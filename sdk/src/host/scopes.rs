@@ -213,10 +213,8 @@ impl Host {
     }
 
     pub(super) fn render_every_context(&mut self, extension: &mut dyn Extension) {
-        let views: Vec<_> = self.views.keys().cloned().collect();
-        for view in views {
-            self.render_view(extension, &view);
-        }
+        let views = self.views.keys().cloned().collect();
+        self.render_view_ids(extension, views, None);
     }
 }
 

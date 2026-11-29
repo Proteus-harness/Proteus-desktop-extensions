@@ -232,18 +232,9 @@ impl Host {
         context: &str,
         first: Option<&str>,
     ) {
-        let mut views: Vec<_> = self
-            .views
-            .keys()
-            .filter(|view| self.view_contexts.get(*view).map(String::as_str) == Some(context))
-            .cloned()
-            .collect();
-        if let Some(at) = first.and_then(|first| views.iter().position(|view| view == first)) {
-            views[..=at].rotate_right(1);
-        }
-        for view in views {
-            self.render_view(extension, &view);
-        }
+        self.render_matching_views(extension, first, |host, view| {
+            host.view_contexts.get(view).map(String::as_str) == Some(context)
+        });
     }
 }
 

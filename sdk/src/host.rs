@@ -628,18 +628,9 @@ impl Host {
     /// An action changes shared data, so other retained views still
     /// refresh, after the surface the user is currently interacting with.
     fn render_all_from(&mut self, extension: &mut dyn Extension, first: Option<&str>) {
-        let mut views: Vec<String> = self
-            .views
-            .keys()
-            .filter(|view| self.view_session(view) == self.session.as_deref())
-            .cloned()
-            .collect();
-        if let Some(index) = first.and_then(|first| views.iter().position(|view| view == first)) {
-            views[..=index].rotate_right(1);
-        }
-        for view in views {
-            self.render_view(extension, &view);
-        }
+        self.render_matching_views(extension, first, |host, view| {
+            host.view_session(view) == host.session.as_deref()
+        });
     }
 
     fn change_session(&mut self, extension: &mut dyn Extension, session: Option<String>) -> bool {
