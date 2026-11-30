@@ -47,7 +47,10 @@ pub fn turn_list(turns: &[Value], selected: &Value, show_all: bool) -> Value {
                         turn.at("turn_id") == selected,
                     ),
                     badge(status_text, facts::turn_tone(status.as_str())),
-                    small(facts::clock(turn.at("started_at_ms")), "muted"),
+                    small(
+                        proteus_extension::local_timestamp_millis(turn.f64("started_at_ms")),
+                        "muted",
+                    ),
                 ]),
                 small(prompt, "default").with("single_line", true),
             ])

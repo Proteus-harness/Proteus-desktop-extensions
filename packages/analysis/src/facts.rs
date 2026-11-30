@@ -205,20 +205,3 @@ pub fn turn_duration(steps: &[Value]) -> String {
         _ => "—".to_owned(),
     }
 }
-
-/// `дд.мм ЧЧ:ММ:СС` in local time for Unix milliseconds; `—` when unknown or out of range.
-pub fn clock(ms: &Value) -> String {
-    let time = ms
-        .as_f64()
-        .map(|ms| (ms / 1000.).floor())
-        .filter(|seconds| seconds.abs() < 1e15)
-        .map(proteus_extension::local)
-        .filter(|time| (1..=9999).contains(&time.year));
-    match time {
-        Some(time) => format!(
-            "{:02}.{:02} {:02}:{:02}:{:02}",
-            time.day, time.month, time.hour, time.minute, time.second
-        ),
-        None => "—".to_owned(),
-    }
-}

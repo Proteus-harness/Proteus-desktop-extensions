@@ -16,7 +16,7 @@ mod value;
 
 pub use analytics::Analytics;
 pub use anyhow::{Context as _, Error, anyhow, bail};
-pub use clock::{LocalTime, local, local_time, utc};
+pub use clock::{LocalTime, local, local_time, local_timestamp_millis, utc};
 pub use conversation::ConversationView;
 pub use format::{exact, file_icon, tokens};
 pub use host::{ApiError, Content, Host, Server, run};

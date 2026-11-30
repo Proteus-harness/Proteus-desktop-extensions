@@ -238,7 +238,7 @@ pub fn step_card(step: &Value, open: &Open) -> Value {
     let timing = format!(
         "{} · {}",
         facts::duration(step.at("started_at_ms"), step.at("finished_at_ms")),
-        facts::clock(step.at("started_at_ms"))
+        proteus_extension::local_timestamp_millis(step.f64("started_at_ms"))
     );
     let mut nodes = vec![row(vec![
         badge(state, facts::tone(state)),

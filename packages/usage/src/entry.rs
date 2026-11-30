@@ -48,7 +48,7 @@ pub fn entry(request: &Value, number: usize, turn_number: Option<usize>, open: b
     head.push(note(format!(
         "{place} · {} · {}",
         report::seconds(request),
-        report::clock(request.f64("started_at_ms"))
+        proteus_extension::local_timestamp_millis(request.f64("started_at_ms"))
     )));
     head.push(label(
         if reported {
@@ -86,7 +86,10 @@ fn details(request: &Value) -> Vec<Value> {
             }
             .to_owned(),
         ),
-        ("Начало", report::clock(request.f64("started_at_ms"))),
+        (
+            "Начало",
+            proteus_extension::local_timestamp_millis(request.f64("started_at_ms")),
+        ),
         ("Длительность", report::seconds(request)),
         ("Сообщений на входе", plain(request.at("message_count"))),
         ("Доступных инструментов", plain(request.at("tool_count"))),

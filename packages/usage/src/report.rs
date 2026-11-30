@@ -93,22 +93,6 @@ pub fn money(value: f64) -> String {
     format!("${text}")
 }
 
-/// `дд.мм ЧЧ:ММ:СС` in local time for Unix milliseconds; `—` when unknown or out of range.
-pub fn clock(ms: Option<f64>) -> String {
-    let time = ms
-        .map(|ms| (ms / 1000.).floor())
-        .filter(|seconds| seconds.abs() < 1e15)
-        .map(proteus_extension::local)
-        .filter(|time| (1..=9999).contains(&time.year));
-    match time {
-        Some(time) => format!(
-            "{:02}.{:02} {:02}:{:02}:{:02}",
-            time.day, time.month, time.hour, time.minute, time.second
-        ),
-        None => "—".to_owned(),
-    }
-}
-
 fn model_parts(request: &Value) -> (&str, &str) {
     let model = request.at("model");
     (model.str("provider"), model.str("model"))

@@ -482,12 +482,3 @@ fn closing_the_last_view_releases_cached_answers_but_keeps_a_sibling_cache() {
     );
     server.join().unwrap();
 }
-
-#[test]
-fn formats_local_time_or_a_dash() {
-    let text = facts::clock(&json!(1_700_000_000_000.));
-    assert_eq!(text.len(), 14, "{text}");
-    assert_eq!(&text[2..3], ".");
-    assert_eq!(facts::clock(&Value::Null), "—");
-    assert_eq!(facts::clock(&json!(1e300)), "—");
-}

@@ -20,6 +20,22 @@ pub fn local_time(timestamp: f64) -> String {
     )
 }
 
+/// `дд.мм ЧЧ:ММ:СС` in local time for Unix milliseconds; `—` when unknown or out of range.
+pub fn local_timestamp_millis(ms: Option<f64>) -> String {
+    let time = ms
+        .map(|ms| (ms / 1000.).floor())
+        .filter(|seconds| seconds.abs() < 1e15)
+        .map(local)
+        .filter(|time| (1..=9999).contains(&time.year));
+    match time {
+        Some(time) => format!(
+            "{:02}.{:02} {:02}:{:02}:{:02}",
+            time.day, time.month, time.hour, time.minute, time.second
+        ),
+        None => "—".to_owned(),
+    }
+}
+
 #[cfg(unix)]
 pub fn local(timestamp: f64) -> LocalTime {
     use std::ffi::{c_char, c_int, c_long};
@@ -95,6 +111,36 @@ pub fn utc(timestamp: f64) -> LocalTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_clock_keeps_floor_and_fallback_rules() {
+        let text = local_timestamp_millis(Some(1_700_000_000_000.));
+        assert_eq!(text.len(), 14, "{text}");
+        assert_eq!(&text[2..3], ".");
+        let before = local(-1.);
+        assert_eq!(
+            local_timestamp_millis(Some(-0.5)),
+            format!(
+                "{:02}.{:02} {:02}:{:02}:{:02}",
+                before.day, before.month, before.hour, before.minute, before.second
+            ),
+        );
+        assert_eq!(
+            local_timestamp_millis(Some(-999.)),
+            local_timestamp_millis(Some(-1000.))
+        );
+        for value in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(1e300),
+            Some(-1e18),
+            Some(1e18),
+        ] {
+            assert_eq!(local_timestamp_millis(value), "—");
+        }
+    }
 
     #[test]
     fn formats_day_month_and_time() {

@@ -359,15 +359,6 @@ fn switching_sessions_drops_filters() {
 }
 
 #[test]
-fn formats_local_time_or_a_dash() {
-    let text = report::clock(Some(1_700_000_000_000.));
-    assert_eq!(text.len(), 14, "{text}");
-    assert_eq!(&text[2..3], ".");
-    assert_eq!(report::clock(None), "—");
-    assert_eq!(report::clock(Some(1e300)), "—");
-}
-
-#[test]
 fn model_totals_keep_first_seen_ties_and_duplicate_requests() {
     let request = |provider: &str, model: &str, input: i64| json!({"model": {"provider": provider, "model": model}, "usage": {"input_tokens": input}});
     let first = request("z", "first", 4);
