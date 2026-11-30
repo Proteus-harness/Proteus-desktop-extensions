@@ -27,20 +27,81 @@ struct Entry {
     /// One canonical record, regardless of which full/short alias read it.
     aliases: Vec<String>,
     value: Arc<Value>,
+}
+
+struct Weighted<E> {
+    entry: E,
     bytes: usize,
 }
 
-pub(crate) struct HistoryCache {
-    entries: VecDeque<Entry>,
+/// One owner of promotion, eviction order and byte accounting, instantiated
+/// independently for mutable worktree snapshots and immutable history.
+struct Retention<E> {
+    entries: VecDeque<Weighted<E>>,
     bytes: usize,
     entry_limit: usize,
     byte_limit: usize,
 }
 
-impl Default for HistoryCache {
+impl<E> Retention<E> {
+    fn with_limits(entry_limit: usize, byte_limit: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            entry_limit,
+            byte_limit,
+        }
+    }
+
+    fn access(&mut self, mut matches: impl FnMut(&E) -> bool) -> Option<&E> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| matches(&entry.entry))?;
+        let entry = self.entries.remove(index)?;
+        self.entries.push_back(entry);
+        self.entries.back().map(|entry| &entry.entry)
+    }
+
+    fn insert(&mut self, entry: E, bytes: usize, replaces: Option<fn(&E, &E) -> bool>) {
+        if self.entry_limit == 0 || bytes > self.byte_limit {
+            return;
+        }
+        if let Some(replaces) = replaces {
+            self.retain(|old| !replaces(old, &entry));
+        }
+        while self.entries.len() >= self.entry_limit || bytes > self.byte_limit - self.bytes {
+            self.bytes -= self.entries.pop_front().expect("occupied retention").bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push_back(Weighted { entry, bytes });
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&E) -> bool) {
+        self.entries.retain(|entry| {
+            let keep = keep(&entry.entry);
+            if !keep {
+                self.bytes -= entry.bytes;
+            }
+            keep
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+impl<E> Default for Retention<E> {
     fn default() -> Self {
         Self::with_limits(ENTRIES, BYTES)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryCache {
+    retention: Retention<Entry>,
 }
 
 /// Count exactly serde_json's UTF-8 encoding, without a second payload string.
@@ -78,34 +139,25 @@ pub(crate) fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
 /// budget; immutable commit records cannot crowd them out (or vice versa).
 #[derive(Default)]
 pub(crate) struct WorkingCache {
-    entries: VecDeque<(String, Rc<Value>, usize)>,
-    bytes: usize,
+    retention: Retention<(String, Rc<Value>)>,
 }
 
 impl WorkingCache {
     pub(crate) fn get(&mut self, path: &str) -> Option<Rc<Value>> {
-        let index = self.entries.iter().position(|(key, _, _)| key == path)?;
-        let entry = self.entries.remove(index)?;
-        let diff = Rc::clone(&entry.1);
-        self.entries.push_back(entry);
-        Some(diff)
+        self.retention
+            .access(|(key, _)| key == path)
+            .map(|(_, diff)| Rc::clone(diff))
     }
 
     pub(crate) fn insert(&mut self, path: String, value: Rc<Value>) {
+        // A refreshed worktree diff invalidates its previous value even when
+        // the replacement is too large to keep.
         self.remove(&path);
         let Some(bytes) = encoded_bytes(&value).and_then(|size| size.checked_add(path.len()))
         else {
             return;
         };
-        if bytes > BYTES {
-            return;
-        }
-        while self.entries.len() >= ENTRIES || bytes > BYTES - self.bytes {
-            let (_, _, bytes) = self.entries.pop_front().unwrap();
-            self.bytes -= bytes;
-        }
-        self.bytes += bytes;
-        self.entries.push_back((path, value, bytes));
+        self.retention.insert((path, value), bytes, None);
     }
 
     pub(crate) fn remove(&mut self, path: &str) {
@@ -113,49 +165,39 @@ impl WorkingCache {
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str, &Value) -> bool) {
-        self.entries.retain(|(key, value, bytes)| {
-            if keep(key, value) {
-                true
-            } else {
-                self.bytes -= bytes;
-                false
-            }
-        });
+        self.retention.retain(|(key, value)| keep(key, value));
     }
 
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
+        self.retention.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.retention.entries.len()
     }
+
     #[cfg(test)]
     pub(crate) fn contains_key(&self, path: &str) -> bool {
-        self.entries.iter().any(|(key, _, _)| key == path)
+        self.retention
+            .entries
+            .iter()
+            .any(|entry| entry.entry.0 == path)
     }
 }
 
 impl HistoryCache {
+    #[cfg(test)]
     fn with_limits(entry_limit: usize, byte_limit: usize) -> Self {
         Self {
-            entries: VecDeque::new(),
-            bytes: 0,
-            entry_limit,
-            byte_limit,
+            retention: Retention::with_limits(entry_limit, byte_limit),
         }
     }
 
     fn get(&mut self, kind: &Kind, hash: &str) -> Option<Arc<Value>> {
-        let index = self.entries.iter().position(|entry| {
-            entry.kind == *kind && entry.aliases.iter().any(|alias| alias == hash)
-        })?;
-        let entry = self.entries.remove(index)?;
-        let value = Arc::clone(&entry.value);
-        self.entries.push_back(entry);
-        Some(value)
+        self.retention
+            .access(|entry| entry.kind == *kind && entry.aliases.iter().any(|alias| alias == hash))
+            .map(|entry| Arc::clone(&entry.value))
     }
 
     pub(crate) fn commit(&mut self, hash: &str) -> Option<Arc<Value>> {
@@ -167,13 +209,12 @@ impl HistoryCache {
     }
 
     fn insert(&mut self, kind: Kind, aliases: Vec<String>, value: Arc<Value>) {
-        let mut counter = Counter(0);
-        if serde_json::to_writer(&mut counter, value.as_ref()).is_err() {
+        let Some(encoded) = encoded_bytes(value.as_ref()) else {
             return;
-        }
+        };
         let Some(bytes) = aliases
             .iter()
-            .try_fold(counter.0, |bytes, alias| bytes.checked_add(alias.len()))
+            .try_fold(encoded, |bytes, alias| bytes.checked_add(alias.len()))
             .and_then(|bytes| {
                 bytes.checked_add(match &kind {
                     Kind::Commit => 0,
@@ -185,29 +226,20 @@ impl HistoryCache {
         };
         // Oversized values are still returned/rendered, but never cached or
         // allowed to evict useful small records.
-        if self.entry_limit == 0 || bytes > self.byte_limit || aliases.is_empty() {
+        if aliases.is_empty() {
             return;
         }
-        self.entries.retain(|entry| {
-            let duplicate =
-                entry.kind == kind && aliases.iter().any(|alias| entry.aliases.contains(alias));
-            if duplicate {
-                self.bytes -= entry.bytes;
-            }
-            !duplicate
-        });
-        while self.entries.len() >= self.entry_limit || bytes > self.byte_limit - self.bytes {
-            if let Some(entry) = self.entries.pop_front() {
-                self.bytes -= entry.bytes;
-            }
-        }
-        self.bytes += bytes;
-        self.entries.push_back(Entry {
-            kind,
-            aliases,
-            value,
+        self.retention.insert(
+            Entry {
+                kind,
+                aliases,
+                value,
+            },
             bytes,
-        });
+            Some(|old, new| {
+                old.kind == new.kind && new.aliases.iter().any(|alias| old.aliases.contains(alias))
+            }),
+        );
     }
 
     pub(crate) fn insert_commit(&mut self, requested: &str, value: Arc<Value>) {
@@ -222,8 +254,10 @@ impl HistoryCache {
 
     pub(crate) fn insert_diff(&mut self, hash: &str, path: &str, value: Arc<Value>) {
         let aliases = self
+            .retention
             .entries
             .iter()
+            .map(|entry| &entry.entry)
             .find(|entry| {
                 entry.kind == Kind::Commit && entry.aliases.iter().any(|alias| alias == hash)
             })
@@ -246,7 +280,7 @@ mod tests {
                 n.to_string(),
                 json!({"patch":"\n\\\"Ж".repeat(30_000), "revision":"r"}).into(),
             );
-            assert!(cache.bytes <= BYTES);
+            assert!(cache.retention.bytes <= BYTES);
             assert!(cache.len() <= ENTRIES);
         }
         assert!(cache.get("0").is_none());
@@ -256,7 +290,7 @@ mod tests {
         assert!(!cache.contains_key("large"));
         assert!(cache.contains_key("99"));
         cache.retain(|_, _| false);
-        assert_eq!(cache.bytes, 0);
+        assert_eq!(cache.retention.bytes, 0);
     }
 
     #[test]
@@ -276,6 +310,28 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 
+    #[test]
+    fn oversized_replacement_invalidates_worktree_but_preserves_history() {
+        let mut working = WorkingCache {
+            retention: Retention::with_limits(2, 120),
+        };
+        let mut history = HistoryCache::with_limits(2, 120);
+        working.insert("file".into(), json!({"patch": "small"}).into());
+        working.insert("sibling".into(), json!({"patch": "small"}).into());
+        history.insert_commit("short", commit("full", "short"));
+
+        working.insert("file".into(), json!({"patch": "x".repeat(200)}).into());
+        history.insert_commit(
+            "short",
+            json!({"hash": "full", "short": "short", "patch": "x".repeat(200)}).into(),
+        );
+
+        assert!(working.get("file").is_none());
+        assert!(working.get("sibling").is_some());
+        assert_eq!(history.commit("short").unwrap()["patch"], "synthetic");
+        assert!(history.commit("full").is_some());
+    }
+
     fn commit(hash: &str, short: &str) -> Arc<Value> {
         Arc::new(json!({"hash": hash, "short": short, "patch": "synthetic"}))
     }
@@ -293,7 +349,7 @@ mod tests {
         assert!(cache.commit("second").is_none());
         assert!(cache.commit("second-full").is_none());
         assert!(cache.commit("first").is_some());
-        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.retention.entries.len(), 2);
     }
 
     #[test]
@@ -309,11 +365,16 @@ mod tests {
                 "file",
                 Arc::new(json!({"patch":"synthetic\\\"\n☕"})),
             );
-            assert!(cache.entries.len() <= 3);
-            assert!(cache.bytes <= 200);
+            assert!(cache.retention.entries.len() <= 3);
+            assert!(cache.retention.bytes <= 200);
             assert_eq!(
-                cache.bytes,
-                cache.entries.iter().map(|entry| entry.bytes).sum::<usize>()
+                cache.retention.bytes,
+                cache
+                    .retention
+                    .entries
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum::<usize>()
             );
         }
     }
@@ -327,11 +388,11 @@ mod tests {
         let mut cache = HistoryCache::with_limits(16, bytes + 1);
         cache.insert_commit("first", first);
         cache.insert_commit("other", commit("other-full", "other"));
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.retention.entries.len(), 1);
         assert!(cache.commit("first").is_none());
         assert!(cache.commit("first-full").is_none());
         assert!(cache.commit("other").is_some());
-        assert!(cache.bytes <= bytes + 1);
+        assert!(cache.retention.bytes <= bytes + 1);
     }
 
     #[test]
@@ -362,7 +423,7 @@ mod tests {
         );
         let mut cache = HistoryCache::with_limits(2, 80);
         cache.insert_commit("short", value.clone());
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.retention.entries.len(), 1);
         let large = Arc::new(json!({"hash":"large", "short":"large", "patch":"x".repeat(100)}));
         cache.insert_commit("large", large);
         assert!(cache.commit("large").is_none());
