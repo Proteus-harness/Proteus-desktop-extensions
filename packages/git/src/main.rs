@@ -3,6 +3,7 @@ mod details;
 mod document;
 mod graph;
 mod history;
+mod history_data;
 mod list;
 mod model;
 mod panel;
@@ -17,19 +18,12 @@ use std::time::{Duration, Instant};
 use proteus_extension::ui::{badge_preview, muted, tree};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
-use document::Document;
-use model::Group;
+use history_data::Log;
+use model::{Document, Group};
 
 const POLL: Duration = Duration::from_secs(5);
 const REMOTE: Duration = Duration::from_secs(130);
 const HOOKS: Duration = Duration::from_secs(120);
-
-/// Loaded pages of `/workspace/log`.
-#[derive(Debug, Default)]
-pub struct Log {
-    pub entries: Vec<history::LogEntry>,
-    pub more: bool,
-}
 
 #[derive(Default)]
 pub struct Git {

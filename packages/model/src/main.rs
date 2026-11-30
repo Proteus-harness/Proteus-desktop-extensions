@@ -223,7 +223,7 @@ fn hidden(host: &Host) -> bool {
         && settings::catalog_error(host).is_none()
         && host.setting("model").is_none()
         && settings::efforts(host).is_empty()
-        && settings::extra(host).is_empty()
+        && settings::extra(host).next().is_none()
         && !popup::has_groups(host, None)
 }
 

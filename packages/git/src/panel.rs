@@ -5,13 +5,16 @@ use std::rc::Rc;
 
 use proteus_extension::ui::{
     Node, bar, button, confirm, empty, fill, icon, input, item, menu, menu_header, muted, note,
-    panel_editor, prompt, spacer, split_button, stats, tree,
+    panel_editor, prompt, spacer, split_button, stats, text, tree,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
-use crate::document::danger;
 use crate::model::{self, Counts, Group, Remote, Section, Staging};
 use crate::{Git, history};
+
+pub fn danger(value: impl ToString) -> Value {
+    text(value).with("tone", "danger")
+}
 
 pub fn status_label(status: &str) -> &str {
     match status {
@@ -277,6 +280,16 @@ fn remote_button(changes: &Value) -> Value {
     .with("hint", hint)
 }
 
+/// The two tabs already contain widget trees; move them into the native layout.
+fn panel_tabs(change_count: usize, changes: Vec<Value>, history: Vec<Value>) -> Value {
+    let changes =
+        json!({"label": "Changes", "count": change_count}).with("children", Value::Array(changes));
+    let history = json!({"label": "History"}).with("children", Value::Array(history));
+    let tabs =
+        json!({"type": "tabs", "action": "tab"}).with("tabs", Value::Array(vec![changes, history]));
+    fill(vec![tabs])
+}
+
 impl Git {
     pub fn branch_menu(&mut self, host: &Host, current: &str) -> Result<Vec<Value>> {
         let mut items = vec![menu_header("Branches")];
@@ -350,11 +363,7 @@ impl Git {
         changes_tab.push(self.commit_editor(&changes, entries, counts));
         changes_tab.extend(self.last_commit(host, &changes));
         let history_tab = self.history_tab(host, view, &changes);
-        let tabs = json!({"type": "tabs", "action": "tab", "tabs": [
-            {"label": "Changes", "count": entries.len(), "children": changes_tab},
-            {"label": "History", "children": history_tab},
-        ]});
-        Ok(fill(vec![tabs]))
+        Ok(panel_tabs(entries.len(), changes_tab, history_tab))
     }
 
     fn changes_tab(&self, changes: &Value, entries: &[Value], counts: Counts) -> Vec<Value> {
@@ -532,5 +541,41 @@ impl Git {
                 .with("hint", "Открыть граф коммитов"),
         );
         Some(bar(items))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn danger_preserves_exact_wire_shape() {
+        assert_eq!(
+            danger("Ошибка").to_string(),
+            r#"{"type":"text","text":"Ошибка","tone":"danger"}"#,
+        );
+    }
+
+    #[test]
+    fn panel_tabs_moves_both_prebuilt_trees_in_exact_wire_order() {
+        let changes = vec![json!({"type":"tree", "rows":[{"z":"Пример", "a":false}]})];
+        let history = vec![json!({"type":"list", "rows":[]})];
+        let pointers = [changes.as_ptr(), history.as_ptr()];
+        let expected = fill(vec![json!({"type": "tabs", "action": "tab", "tabs": [
+            {"label": "Changes", "count": 3, "children": changes},
+            {"label": "History", "children": history},
+        ]})]);
+        let panel = panel_tabs(3, changes, history);
+        assert_eq!(panel.to_string(), expected.to_string());
+        let tabs = panel["children"][0]["tabs"].as_array().unwrap();
+        for (tab, ptr) in tabs.iter().zip(pointers) {
+            assert_eq!(tab["children"].as_array().unwrap().as_ptr(), ptr);
+        }
+
+        let empty = panel_tabs(0, Vec::new(), Vec::new());
+        assert_eq!(
+            empty.to_string(),
+            r#"{"type":"fill","children":[{"type":"tabs","action":"tab","tabs":[{"label":"Changes","count":0,"children":[]},{"label":"History","children":[]}]}]}"#
+        );
     }
 }

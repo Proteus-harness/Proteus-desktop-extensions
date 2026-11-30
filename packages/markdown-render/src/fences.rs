@@ -1,6 +1,7 @@
 // Адаптировано из Zed: crates/agent_ui/src/conversation_view/thread_view.rs
 // (replace only completed top-level registered fences).
 //! Exact source offsets and stable ordinal identity of root code/math blocks.
+use super::RenderLanguages;
 use std::{borrow::Cow, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +20,7 @@ pub(super) struct Parsed<'a> {
     pub definitions: Vec<super::references::Definition>,
 }
 
-pub(super) fn parse<'a>(text: &'a str, languages: &[String]) -> Parsed<'a> {
+pub(super) fn parse<'a>(text: &'a str, languages: &RenderLanguages<'_>) -> Parsed<'a> {
     // This tree only supplies code/display-math blocks and reference definitions.
     // Skip it only if none can occur; ordinary GFM HTML is still parsed normally.
     if !["```", "~~~", "$$", "    ", "\t", "]:"]
@@ -44,42 +45,31 @@ pub(super) fn parse<'a>(text: &'a str, languages: &[String]) -> Parsed<'a> {
         .filter_map(|node| match node {
             markdown::mdast::Node::Code(code) => Some((
                 code.position,
-                code.lang.unwrap_or_default(),
+                Some(code.lang.unwrap_or_default()),
                 code.value,
-                false,
             )),
-            markdown::mdast::Node::Math(math) => {
-                Some((math.position, "latex".into(), math.value, true))
-            }
+            markdown::mdast::Node::Math(math) => Some((math.position, None, math.value)),
             _ => None,
         })
         .enumerate()
-        .filter_map(|(ordinal, (position, language, value, math))| {
+        .filter_map(|(ordinal, (position, code_language, value))| {
             let position = position?;
             let range = position.start.offset..position.end.offset;
             let raw = text.get(range.clone())?;
-            let language = language.to_ascii_lowercase();
             let closed = closed_source(raw);
-            // markdown-rs accepts EOF as a math terminator. During streaming
-            // keep that unfinished source in prose, including its opening $$.
-            if math && closed.is_none() {
-                return None;
-            }
-            let language = if math
-                && !languages.iter().any(|name| name == "latex")
-                && languages.iter().any(|name| name == "tex")
-            {
-                "tex".into()
+            let (language, claimed) = if let Some(language) = code_language {
+                let language = language.to_ascii_lowercase();
+                let claimed = closed.is_some() && languages.can_embed(&language);
+                (language, claimed)
             } else {
-                language
+                // markdown-rs accepts EOF as a math terminator. Keep
+                // unfinished display math in prose, including its opener.
+                closed.as_ref()?;
+                (
+                    languages.math.unwrap_or("latex").to_owned(),
+                    languages.math.is_some(),
+                )
             };
-            // Markdown fences are source examples inside a Markdown document,
-            // even when this process is registered for md/markdown content.
-            // Rendering them recursively turns a tutorial's "write this"
-            // into a second copy of the separately authored rendered result.
-            let claimed = closed.is_some()
-                && !matches!(language.as_str(), "md" | "markdown")
-                && languages.iter().any(|name| *name == language);
             Some(Fence {
                 ordinal,
                 range,
@@ -133,13 +123,13 @@ fn closed_source(raw: &str) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod line_ending_tests {
-    use super::{closed_source, parse};
+    use super::{RenderLanguages, closed_source, parse};
 
     #[test]
     fn registered_fences_keep_parser_offsets_and_original_payload() {
         for separator in ["\n", "\r\n", "\r"] {
             let source = format!("```mermaid{separator}α --> β{separator}```");
-            let document = parse(&source, &["mermaid".into()]);
+            let document = parse(&source, &RenderLanguages::new(&["mermaid".into()]));
             assert_eq!(document.blocks.len(), 1);
             let fence = &document.blocks[0];
             assert!(fence.claimed && fence.closed);
@@ -184,7 +174,7 @@ mod routing_tests {
         for eol in ["\n", "\r", "\r\n"] {
             for indent in ["    ", "\t", "  \t"] {
                 let input = format!("before{eol}{eol}{indent}indented");
-                let result = parse(&input, &languages);
+                let result = parse(&input, &RenderLanguages::new(&languages));
                 assert_eq!(result.blocks.len(), 1, "{input:?}");
                 assert_eq!(result.blocks[0].code, "indented");
             }
@@ -194,13 +184,18 @@ mod routing_tests {
                 ("$$", "$$", "latex"),
             ] {
                 let input = format!("   {open}{eol}α{eol}{close}{eol}");
-                let result = parse(&input, &languages);
+                let result = parse(&input, &RenderLanguages::new(&languages));
                 assert_eq!(result.blocks.len(), 1);
                 assert_eq!(result.blocks[0].language, language);
                 assert!(result.blocks[0].claimed);
             }
             let input = format!("> [late{eol}> label]: https://example.org/x");
-            assert_eq!(parse(&input, &languages).definitions.len(), 1);
+            assert_eq!(
+                parse(&input, &RenderLanguages::new(&languages))
+                    .definitions
+                    .len(),
+                1
+            );
         }
     }
 }

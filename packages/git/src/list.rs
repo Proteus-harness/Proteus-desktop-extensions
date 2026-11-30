@@ -2,8 +2,7 @@
 
 use proteus_extension::{Host, Value, ValueExt, json};
 
-use crate::document::Document;
-use crate::model::{self, Section, Staging};
+use crate::model::{self, Document, Section, Staging};
 use crate::{Git, panel};
 
 impl Git {

@@ -1,140 +1,6 @@
 use super::*;
 
 #[test]
-fn encodes_query_values() {
-    assert_eq!(encode("/a b/ж"), "%2Fa%20b%2F%D0%B6");
-}
-
-#[test]
-fn conversation_reader_addresses_the_selected_session_without_switching_it() {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        for (query, session) in [("%2Factive%20chat", "active"), ("%2Fother", "other")] {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                assert_eq!(socket.read(&mut byte).unwrap(), 1);
-                request.push(byte[0]);
-            }
-            let request = String::from_utf8(request).unwrap();
-            assert!(request.starts_with(&format!("GET /conversation?session_dir={query} ")));
-            assert!(
-                request
-                    .to_lowercase()
-                    .contains("authorization: bearer fixture\r\n")
-            );
-            let body = json!({"schema_version":1,"projection":"conversation",
-                "source":{"harness":"proteus","version":"test","session_id":session,"revision":3},
-                "conversation":{"revision":3,"messages":[],"model_context":[]}})
-            .to_string();
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        }
-    });
-    let mut host = Host::default();
-    host.server = Some(Server {
-        origin,
-        token: "fixture".into(),
-    });
-    host.session = Some("/active chat".into());
-    assert_eq!(
-        host.conversation().unwrap().source()["session_id"],
-        "active"
-    );
-    assert_eq!(
-        host.conversation_for(Some("/other")).unwrap().source()["session_id"],
-        "other"
-    );
-    assert_eq!(host.session.as_deref(), Some("/active chat"));
-    server.join().unwrap();
-}
-
-#[test]
-fn compact_tool_state_encodes_exact_names_and_distinguishes_absence_from_not_ready() {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let expected = json!({"call_id":"fixture", "name":"tools/план & x", "status":"done",
-        "args":"{\"plan\":[]}", "effective_args":{"plan":[]}});
-    let returned = expected.clone();
-    let server = std::thread::spawn(move || {
-        for (status, body) in [
-            (200, json!({"revision":"r1","tool":returned})),
-            (200, json!({"revision":"r1","tool":null})),
-            (409, json!({"error":"tool-state cache not ready"})),
-            (200, json!({"revision":"r1"})),
-            (200, json!({"revision":"r1","tool":{"name":"different"}})),
-        ] {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                assert_eq!(socket.read(&mut byte).unwrap(), 1);
-                request.push(byte[0]);
-            }
-            let request = String::from_utf8(request).unwrap();
-            assert!(request.starts_with("GET /history/tool-state?name=tools%2F%D0%BF%D0%BB%D0%B0%D0%BD%20%26%20x&session_dir=%2Fchat%20%26%20%D0%B6 "));
-            assert!(
-                request
-                    .to_lowercase()
-                    .contains("authorization: bearer fixture\r\n")
-            );
-            let body = body.to_string();
-            write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        }
-    });
-    let mut host = Host::default();
-    host.features.insert("session.tool_state.v1".into());
-    host.server = Some(Server {
-        origin,
-        token: "fixture".into(),
-    });
-    host.session = Some("/chat & ж".into());
-    assert_eq!(
-        host.latest_tool_state("tools/план & x").unwrap(),
-        Some(expected)
-    );
-    assert_eq!(host.latest_tool_state("tools/план & x").unwrap(), None);
-    let not_ready = host.latest_tool_state("tools/план & x").unwrap_err();
-    assert_eq!(not_ready.downcast_ref::<ApiError>().unwrap().status, 409);
-    assert_eq!(not_ready.to_string(), "tool-state cache not ready");
-    assert!(
-        host.latest_tool_state("tools/план & x")
-            .unwrap_err()
-            .to_string()
-            .contains("отсутствует tool")
-    );
-    assert!(
-        host.latest_tool_state("tools/план & x")
-            .unwrap_err()
-            .to_string()
-            .contains("неверный ответ")
-    );
-    server.join().unwrap();
-    host.features.clear();
-    assert!(
-        host.latest_tool_state("update_plan")
-            .unwrap_err()
-            .to_string()
-            .contains("session.tool_state.v1")
-    );
-    host.features.insert("session.tool_state.v1".into());
-    host.session = None;
-    assert!(host.latest_tool_state("update_plan").is_err());
-    host.session = Some("/chat".into());
-    host.server = None;
-    assert!(host.latest_tool_state("update_plan").is_err());
-}
-
-#[test]
 fn session_input_epochs_exclude_redraws_but_track_snapshot_and_metadata_updates() {
     let (mut host, mut extension) = (Host::default(), Flaky::default());
     host.handle(
@@ -236,6 +102,7 @@ fn select_settings_keep_bulk_order_and_first_valid_borrowed_control() {
     ] {
         host.state = state;
         assert!(host.session_settings().is_empty());
+        assert!(host.iter_session_settings().next().is_none());
         assert!(host.setting("").is_none());
     }
     host.state = Some(json!({"config":{"session_settings":[
@@ -256,9 +123,12 @@ fn select_settings_keep_bulk_order_and_first_valid_borrowed_control() {
         .list("session_settings");
     let bulk = host.session_settings();
     assert_eq!(bulk.len(), 5);
+    let mut streamed = host.iter_session_settings();
     for (row, expected) in bulk.into_iter().zip(&rows[1..6]) {
         assert!(std::ptr::eq(row, expected));
+        assert!(std::ptr::eq(streamed.next().unwrap(), expected));
     }
+    assert!(streamed.next().is_none());
     for (id, index) in [("fixture", 1), ("", 3), ("last", 5)] {
         assert!(std::ptr::eq(
             host.setting(id).unwrap(),

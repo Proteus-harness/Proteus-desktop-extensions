@@ -126,32 +126,47 @@ fn disclosure_with_text(
         text
     };
     let height = height(&text, wrap);
-    let block = Value::Object(Map::from_iter([
-        ("type".into(), "code".into()),
-        ("id".into(), format!("analysis-{key}").into()),
-        ("text".into(), Value::Null),
-        ("language".into(), if wrap { "text" } else { "json" }.into()),
-        ("height".into(), height.into()),
-    ]))
-    .maybe("wrap", wrap.then_some(true));
-    // The SDK serializes its children into a new value. Fill the large text afterward.
-    let mut node =
-        proteus_extension::ui::disclosure(key, title, vec![block]).with("open", revealed);
     let text = match text {
         Cow::Owned(text) if text.capacity() == text.len() => text,
         text => text.as_ref().to_owned(),
     };
-    *node
-        .get_mut("children")
-        .and_then(|children| children.get_mut(0))
-        .and_then(|block| block.get_mut("text"))
-        .expect("disclosure contains the code block's text field") = Value::String(text);
-    node
+    let block = Value::Object(Map::from_iter([
+        ("type".into(), "code".into()),
+        ("id".into(), format!("analysis-{key}").into()),
+        ("text".into(), Value::String(text)),
+        ("language".into(), if wrap { "text" } else { "json" }.into()),
+        ("height".into(), height.into()),
+    ]))
+    .maybe("wrap", wrap.then_some(true));
+    proteus_extension::ui::disclosure(key, title, vec![block]).with("open", revealed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disclosure_moves_a_tight_body_into_its_native_code_block() {
+        let body = "🚀".repeat(1024);
+        assert_eq!(body.len(), body.capacity());
+        let ptr = body.as_ptr();
+        let node = disclosure_text("fixture:answer", "Ответ", body, &Open);
+        let block = &node["children"][0];
+        assert_eq!(block["text"].as_str().unwrap().as_ptr(), ptr);
+        assert_eq!(block["height"], 196);
+        assert_eq!(block["wrap"], true);
+        assert_eq!(node["open"], true);
+
+        let mut slack = String::with_capacity(2048);
+        slack.push_str("Пример");
+        let node = disclosure_text("fixture:details", "Подробности", slack, &Open);
+        let Value::String(retained) = &node["children"][0]["text"] else {
+            panic!("code block lost its text");
+        };
+        assert_eq!(retained, "Пример");
+        assert_eq!(retained.capacity(), retained.len());
+        assert_eq!(node["open"], false);
+    }
 
     #[test]
     fn heights_follow_wrapped_lines() {

@@ -361,7 +361,7 @@ mod tests {
     fn rows_keep_labels_neutral_and_show_status_on_icons() {
         let mut files = Files {
             cwd: Some("/w/proj".to_owned()),
-            git: Git::parse(&json!({"repository": true, "entries": [
+            git: Git::parse(json!({"repository": true, "entries": [
                 {"path": "src/main.rs", "status": "modified"},
                 {"path": "docs/new.md", "status": "untracked"},
             ]})),

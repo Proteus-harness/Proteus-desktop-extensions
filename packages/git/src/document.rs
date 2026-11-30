@@ -1,7 +1,4 @@
 //! Document tabs: a working tree diff, all changes, a commit and the commit graph.
-//!
-//! Arguments double as tab titles (`document.label` is `{filename}`):
-//! `src/a.rs · diff`, `Все изменения`, `Коммит abc1234`, `Граф коммитов`.
 
 use std::rc::Rc;
 
@@ -10,66 +7,16 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Value, ValueExt, json, local_time};
 
-use crate::model::{self, Staging};
-use crate::{Git, history};
+use crate::details::icon_button;
+use crate::model::{self, Document, Staging};
+use crate::panel::danger;
+use crate::{Git, history_data};
 
-const DIFF: &str = " · diff";
-const CHANGES: &str = "Все изменения";
-const COMMIT: &str = "Коммит ";
-const GRAPH: &str = "Граф коммитов";
 /// Files whose diffs the changes document reads at most.
 const CHANGES_LIMIT: usize = 40;
 /// Encoded patch/file payload, leaving ample headroom for the 16 MiB frame's
 /// envelope and other nodes. This is a wire-byte budget, including escaping.
 const CHANGES_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Document {
-    Diff(String),
-    Changes,
-    Commit(String),
-    Graph,
-}
-
-impl Document {
-    pub fn parse(argument: &str) -> Self {
-        if let Some(path) = argument.strip_suffix(DIFF) {
-            return Self::Diff(path.to_owned());
-        }
-        if let Some(hash) = argument.strip_prefix(COMMIT)
-            && (4..=64).contains(&hash.len())
-            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Self::Commit(hash.to_owned());
-        }
-        match argument {
-            CHANGES => Self::Changes,
-            GRAPH => Self::Graph,
-            path => Self::Diff(path.to_owned()),
-        }
-    }
-
-    pub fn argument(&self) -> String {
-        match self {
-            Self::Diff(path) => format!("{path}{DIFF}"),
-            Self::Changes => CHANGES.to_owned(),
-            Self::Commit(hash) => format!("{COMMIT}{hash}"),
-            Self::Graph => GRAPH.to_owned(),
-        }
-    }
-}
-
-pub fn danger(value: impl ToString) -> Value {
-    text(value).with("tone", "danger")
-}
-
-pub(crate) fn icon_button(icon: &str, action: &str, value: impl Into<Value>, hint: &str) -> Value {
-    button("", action)
-        .with("value", value.into())
-        .with("variant", "ghost")
-        .with("icon", icon)
-        .with("hint", hint)
-}
 
 fn diff_info(data: &Value, entry: Option<&Value>) -> Value {
     let message = match data.str("kind") {
@@ -98,10 +45,6 @@ fn aggregate_patch(patch: String) -> Value {
 }
 
 impl Git {
-    pub fn commit_argument(&self, hash: &str) -> String {
-        Document::Commit(self.short_of(hash)).argument()
-    }
-
     pub fn document(&mut self, host: &Host, document: &Document) -> Value {
         let mut children = Vec::new();
         children.extend(self.error.as_ref().map(danger));
@@ -260,7 +203,7 @@ impl Git {
                     .with("hint", "Открыть родительский коммит"),
             );
         }
-        let mut header = vec![text(history::summary(&commit)).with("size", "large")];
+        let mut header = vec![text(history_data::summary(&commit)).with("size", "large")];
         if !commit.str("body").is_empty() {
             header.push(muted(commit.str("body")));
         }
@@ -319,25 +262,5 @@ mod tests {
             };
             assert_eq!(text.capacity(), text.len());
         }
-    }
-
-    #[test]
-    fn arguments_round_trip_and_read_as_titles() {
-        for document in [
-            Document::Diff("src/a.rs".into()),
-            Document::Changes,
-            Document::Commit("abc1234".into()),
-            Document::Graph,
-        ] {
-            assert_eq!(Document::parse(&document.argument()), document);
-        }
-        assert_eq!(
-            Document::parse("sample.py"),
-            Document::Diff("sample.py".into())
-        );
-        assert_eq!(
-            Document::parse("Коммит xyz"),
-            Document::Diff("Коммит xyz".into())
-        );
     }
 }

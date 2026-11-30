@@ -141,18 +141,17 @@ impl Files {
                 *path = moved;
             }
         }
-        let modes = std::mem::take(&mut self.modes);
+        // Finish selecting old keys before inserting destinations. Moved
+        // modes override an existing destination mode, as before.
         let mut moved_modes = Vec::new();
-        for (path, mode) in modes {
-            if let Some(moved) = paths::moved(&path, from, to) {
-                moved_modes.push((moved, mode));
-            } else {
-                self.modes.insert(path, mode);
-            }
-        }
-        for (path, mode) in moved_modes {
-            self.modes.insert(path, mode);
-        }
+        self.modes.retain(|path, mode| {
+            let Some(moved) = paths::moved(path, from, to) else {
+                return true;
+            };
+            moved_modes.push((moved, std::mem::take(mode)));
+            false
+        });
+        self.modes.extend(moved_modes);
         changes
     }
 
@@ -189,6 +188,8 @@ mod tests {
         }
         files.modes.insert("src/a.rs".into(), "diff".into());
         files.modes.insert("src/deep/b.rs".into(), "file".into());
+        files.modes.insert("lib/a.rs".into(), "file".into());
+        files.modes.insert("srcs/a.rs".into(), "opaque".into());
         let changed = files.moved_documents("src", "lib");
         assert_eq!(
             changed.len(),
@@ -202,5 +203,8 @@ mod tests {
         assert_eq!(files.modes["lib/a.rs"], "diff");
         assert_eq!(files.modes["lib/deep/b.rs"], "file");
         assert!(!files.modes.contains_key("src/a.rs"));
+        assert_eq!(files.modes["srcs/a.rs"], "opaque");
+        assert!(files.moved_documents("", "ignored").is_empty());
+        assert_eq!(files.modes.len(), 3);
     }
 }

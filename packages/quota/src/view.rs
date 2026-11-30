@@ -3,7 +3,9 @@
 use proteus_extension::ui::{Node, card, kv, note, progress, text};
 use proteus_extension::{Value, ValueExt, local_time};
 
-use crate::describe::{credit_value, credits, duration, number, overage, remaining, reset_label};
+use crate::describe::{
+    BucketStatus, credit_value, credits, duration, number, overage, remaining, reset_label,
+};
 
 pub fn render(
     snapshot: &Value,
@@ -15,10 +17,8 @@ pub fn render(
     for bucket in snapshot.list("buckets") {
         let name = bucket.opt_str("name").unwrap_or(bucket.str("id"));
         let mut windows = Vec::new();
-        if bucket.at("limit_reached").as_bool() == Some(true) {
-            windows.push(note("Лимит исчерпан").with("tone", "danger"));
-        } else if bucket.at("allowed").as_bool() == Some(false) {
-            windows.push(note("Использование недоступно").with("tone", "warning"));
+        if let Some((message, tone)) = BucketStatus::reported(bucket).notice() {
+            windows.push(note(message).with("tone", tone));
         }
         for window in bucket.list("windows") {
             let Some(used) = window.f64("used_percent") else {
@@ -107,7 +107,9 @@ mod tests {
         };
         for informational in [false, true] {
             let snapshot = sample(informational);
-            let (remaining, lines) = describe(&snapshot, 1., true);
+            let crate::describe::BadgeSummary {
+                remaining, lines, ..
+            } = describe(&snapshot, 1., true);
             assert_eq!(remaining, Some(75.));
             assert_eq!(
                 lines.contains(&format!("shared: {INFORMATIONAL_SCOPE}")),
@@ -178,7 +180,11 @@ mod tests {
             (127.5, "0% · сверх лимита 27,5%"),
         ] {
             let data = snapshot(used);
-            let (left, lines) = crate::describe::describe(&data, 1_700_000_000., true);
+            let crate::describe::BadgeSummary {
+                remaining: left,
+                lines,
+                ..
+            } = crate::describe::describe(&data, 1_700_000_000., true);
             assert_eq!(left, Some((100.0_f64 - used).max(0.0)));
             assert_eq!(
                 lines[0],

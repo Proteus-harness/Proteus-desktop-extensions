@@ -3,8 +3,10 @@
 //! Расширение — отдельная программа: клиент пишет ей JSON-строки в stdin и
 //! читает ответы из stdout (см. PROTOCOL.md). [`run`] ведёт этот цикл,
 //! [`Host`] хранит состояние сессии и отправляет сообщения, [`ui`] строит
-//! виджеты, [`Analytics`] помогает страницам, которые читают HTTP API сервера.
+//! виджеты. Возможность Cargo `http-api` (включена по умолчанию) добавляет
+//! HTTP-методы и `Analytics` для страниц, которые читают API сервера.
 
+#[cfg(feature = "http-api")]
 mod analytics;
 mod clock;
 mod conversation;
@@ -13,7 +15,9 @@ mod host;
 mod preferences;
 pub mod ui;
 mod value;
+mod widget_primitives;
 
+#[cfg(feature = "http-api")]
 pub use analytics::Analytics;
 pub use anyhow::{Context as _, Error, anyhow, bail};
 pub use clock::{LocalTime, local, local_time, local_timestamp_millis, utc};

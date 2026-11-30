@@ -672,3 +672,36 @@ fn listing_moves_only_tight_raw_paths_and_preserves_defaults() {
     );
     assert!(Listing::parse(json!({"entries":17})).entries.is_empty());
 }
+
+#[test]
+fn folder_rename_moves_only_the_original_matching_keys() {
+    let mut project = Project::default();
+    project.expanded = ["", "src", "src/sub", "src/sub/a", "src-other", "lib"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    project.moved("src", "src/sub");
+    assert_eq!(
+        project.expanded,
+        [
+            "",
+            "src/sub",
+            "src/sub/sub",
+            "src/sub/sub/a",
+            "src-other",
+            "lib"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
+    project.moved("src/sub", "lib");
+    project.moved("", "ignored");
+    assert_eq!(
+        project.expanded,
+        ["", "lib", "lib/sub", "lib/sub/a", "src-other"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+}

@@ -1,7 +1,7 @@
 //! GFM policy, retained segment conversions and closed-fence routing.
 use std::sync::Arc;
 
-use super::fences;
+use super::{RenderLanguages, fences};
 use proteus_extension::{Result, Value, json, ui, ui::Node as _};
 
 #[derive(Default)]
@@ -106,7 +106,8 @@ impl Document {
         } else {
             (0, 0)
         };
-        let parsed = fences::parse(&source[boundary..], languages);
+        let policy = RenderLanguages::new(languages);
+        let parsed = fences::parse(&source[boundary..], &policy);
         let prefix_definitions = if reuse { prefix.definitions } else { 0 };
         let definitions = Definitions {
             prefix: &self.definitions[..prefix_definitions],
@@ -134,7 +135,7 @@ impl Document {
                     .as_deref()
                     .filter(|source| source.contains('['))
                 {
-                    piece.node = Arc::new(prose(&piece.id, source, &definitions, languages)?);
+                    piece.node = Arc::new(prose(&piece.id, source, &definitions, policy.math)?);
                 }
             }
         }
@@ -161,7 +162,7 @@ impl Document {
                     format!("prose-{index}"),
                     &source[start..begin],
                     &definitions,
-                    languages,
+                    policy.math,
                 )?);
             }
             let id = format!("code-{index}");
@@ -208,7 +209,7 @@ impl Document {
                 format!("prose-{blocks}"),
                 &source[start..],
                 &definitions,
-                languages,
+                policy.math,
             )?);
         }
         self.segments = pieces;
@@ -248,7 +249,7 @@ fn segment(
     id: String,
     source: &str,
     definitions: &Definitions<'_>,
-    languages: &[String],
+    math_language: Option<&str>,
 ) -> Result<Segment> {
     // A prose id occurs at most once (before its fence ordinal or at the
     // final tail). If its source changed, free the old source and widget
@@ -259,7 +260,7 @@ fn segment(
             return Ok(previous);
         }
     }
-    let node = prose(&id, source, definitions, languages)?;
+    let node = prose(&id, source, definitions, math_language)?;
     Ok(Segment {
         id,
         source: Some(source.into()),
@@ -271,14 +272,14 @@ fn prose(
     id: &str,
     source: &str,
     definitions: &Definitions<'_>,
-    languages: &[String],
+    math_language: Option<&str>,
 ) -> Result<Value> {
     // Definitions emit no HTML. Prepending the document's source-ordered
     // table also preserves first-definition-wins across separate segments.
     // Ordinary prose incurs no extra buffer or parse work for this table.
     let use_definitions = definitions.len() != 0 && source.contains('[');
     let resolved = use_definitions.then(|| resolved_prose(definitions, source));
-    super::inlines::render(id, resolved.as_deref().unwrap_or(source), languages)
+    super::inlines::render(id, resolved.as_deref().unwrap_or(source), math_language)
 }
 
 fn resolved_prose(definitions: &Definitions<'_>, source: &str) -> String {
@@ -872,6 +873,31 @@ mod tests {
         assert_eq!(fallback["children"][1]["type"], "code");
         assert_eq!(fallback["children"][1]["text"], formula);
         assert_eq!(fallback["children"][1]["embedded"], true);
+    }
+
+    #[test]
+    fn one_language_policy_routes_inline_and_display_math_but_not_markdown_examples() {
+        let source = "До $x$.\n\n$$\ny\n$$\n\n```markdown\nФормула: $z$\n```";
+        let mut doc = Document::default();
+        for (names, expected) in [
+            (&["tex", "markdown"][..], "tex"),
+            (&["tex", "latex", "markdown"][..], "latex"),
+            (&["latex", "tex", "markdown"][..], "latex"),
+        ] {
+            let languages = names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            let root = doc.render(source, &languages).unwrap();
+            assert_eq!(root["children"][0]["inlines"][0]["language"], expected);
+            assert_eq!(root["children"][1]["type"], "content");
+            assert_eq!(root["children"][1]["language"], expected);
+            assert_eq!(root["children"][2]["type"], "code");
+        }
+        let fallback = doc.render(source, &["markdown".into()]).unwrap();
+        assert!(fallback["children"][0].get("inlines").is_none());
+        assert_eq!(fallback["children"][1]["type"], "code");
+        assert_eq!(fallback["children"][1]["language"], "latex");
     }
 
     #[test]

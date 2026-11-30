@@ -10,7 +10,7 @@ name = "mermaid-render"
 path = "src/main.rs"
 
 [dependencies]
-proteus-extension.workspace = true
+proteus-extension = { path = "../../sdk", default-features = false }
 anyhow.workspace = true
 serde = "1"
 serde_json.workspace = true

@@ -191,9 +191,7 @@ fn model_option<'a>(host: &'a Host, model: &SelectedModel) -> &'a Value {
 }
 
 /// Select settings beyond mode, model and reasoning.
-pub fn extra(host: &Host) -> Vec<&Value> {
-    host.session_settings()
-        .into_iter()
+pub fn extra(host: &Host) -> impl Iterator<Item = &Value> {
+    host.iter_session_settings()
         .filter(|setting| !matches!(setting.str("id"), "mode" | "model" | "reasoning_effort"))
-        .collect()
 }

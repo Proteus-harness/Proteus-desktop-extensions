@@ -94,10 +94,21 @@ fn new_select_settings_need_no_native_client_change() {
         {"id": "org.example/style", "name": "Style", "category": "future-category",
          "control": {"type": "select", "value": "short", "options": [{"value": "short", "name": "Short"}, {"value": "long", "name": "Long"}]}},
         {"id": "future-slider", "name": "Future", "control": {"type": "slider", "value": 1}},
+        select("mode", "normal", &["normal"]),
+        select("org.example/layout", "wide", &["wide", "narrow"]),
     ]}));
-    let root = popup::render(&host, false).to_string();
-    assert!(root.contains("setting:org.example/style"));
-    assert!(!root.contains("future-slider"));
+    let root = popup::render(&host, false);
+    assert_eq!(root["transition"], "summary");
+    let actions: Vec<_> = root
+        .list("children")
+        .iter()
+        .filter_map(|node| node.opt_str("action"))
+        .collect();
+    assert_eq!(
+        actions,
+        ["setting:org.example/style", "setting:org.example/layout"]
+    );
+    assert!(!hidden(&host));
     let mut model = Model::default();
     model
         .action(
@@ -436,8 +447,8 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
     assert_eq!(efforts.len(), 2);
     assert!(std::ptr::eq(efforts[0], &options[1]));
     assert!(std::ptr::eq(efforts[1], &options[4]));
-    let extra = settings::extra(&host);
-    assert_eq!(extra.len(), 2);
-    assert!(std::ptr::eq(extra[0], &raw[1]));
-    assert!(std::ptr::eq(extra[1], &raw[4]));
+    let mut extra = settings::extra(&host);
+    assert!(std::ptr::eq(extra.next().unwrap(), &raw[1]));
+    assert!(std::ptr::eq(extra.next().unwrap(), &raw[4]));
+    assert!(extra.next().is_none());
 }

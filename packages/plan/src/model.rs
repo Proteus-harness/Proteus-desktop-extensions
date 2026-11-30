@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 
-use proteus_extension::{Value, ValueExt, json, ui};
-use ui::Node as _;
+use proteus_extension::{Value, ValueExt};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Visibility {
@@ -114,57 +113,20 @@ impl Snapshot<'static> {
 }
 
 /// The latest accepted update is authoritative, even if it clears the plan.
-/// Current mode has the same user-turn boundary and idle completion rule as
-/// the composer strip; Always uses the last real plan across the entire chat.
-pub fn latest(entries: &[Value], visibility: Visibility, running: bool) -> Option<Snapshot<'_>> {
+/// Read only the current turn. Whole-chat mode has a separate authoritative
+/// history source; the resident window must never stand in for it.
+pub fn current_turn(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
     let tool = entries
         .iter()
         .rev()
-        .take_while(|entry| visibility == Visibility::Always || entry.str("role") != "user")
+        .take_while(|entry| entry.str("role") != "user")
         .map(|entry| entry.at("tool"))
         .find(|tool| {
             tool.str("name") == "update_plan" && !matches!(tool.str("status"), "failed" | "denied")
         })?;
     let plan = Snapshot::from_tool(tool);
-    if plan.steps.is_empty()
-        || (visibility == Visibility::Current && plan.done == plan.steps.len() && !running)
-    {
+    if plan.steps.is_empty() || (plan.done == plan.steps.len() && !running) {
         return None;
     }
     Some(plan)
-}
-
-/// Real details and the opt-in settings example share every rendering rule.
-pub fn details(plan: &Snapshot<'_>) -> Value {
-    ui::stack(
-        plan.steps
-            .iter()
-            .map(|step| {
-                let (icon, tone) = match step.status {
-                    Status::Completed => ("circle-check", "success"),
-                    Status::InProgress => ("circle-dot", "warning"),
-                    Status::Pending => ("minus", "muted"),
-                };
-                ui::row(vec![
-                    ui::icon(icon).with("tone", tone),
-                    ui::text(&step.text).with(
-                        "tone",
-                        if step.status == Status::Completed {
-                            "muted"
-                        } else {
-                            "default"
-                        },
-                    ),
-                ])
-            })
-            .collect(),
-    )
-}
-
-pub fn demo() -> Snapshot<'static> {
-    Snapshot::from_tool_owned(&json!({"args":{"plan":[
-        {"step":"Изучить задачу", "status":"completed"},
-        {"step":"Подготовить изменения", "status":"in_progress"},
-        {"step":"Проверить результат", "status":"pending"}
-    ]}}))
 }

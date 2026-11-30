@@ -203,7 +203,6 @@ impl Host {
                 self.activate_context(&next);
             }
         }
-        self.prune_sessions();
     }
 
     pub(super) fn prune_sessions(&mut self) {

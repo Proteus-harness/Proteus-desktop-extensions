@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use proteus_extension::{Extension, Host, Server, Value, ValueExt, json};
 
 use crate::Git;
+use crate::history_data::{Log, LogEntry};
 
 fn changes() -> Value {
     json!({"repository": true, "refs_revision": "refs-1", "branch": "main", "head": {"short": "abc1234", "summary": "Last"}, "upstream": null,
@@ -198,8 +199,8 @@ fn remote_operations_and_explicit_refresh_reload_branches_with_an_unchanged_head
         let mut fake = Fake::new();
         let original = fake.git.branch_list(&fake.host).unwrap();
         assert_eq!(original.len(), 2);
-        fake.git.log = Some(crate::Log::default());
-        fake.git.graph = Some(crate::Log::default());
+        fake.git.log = Some(Log::default());
+        fake.git.graph = Some(Log::default());
         fake.responses.lock().unwrap().insert(
             "/workspace/branches".into(),
             json!({"branches":[{"name":"main"},{"name":"topic"},{"name":"origin/new"}]}),
@@ -372,8 +373,8 @@ fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
 fn external_ref_changes_invalidate_catalog_and_decorations_without_a_head_change() {
     let mut fake = Fake::new();
     fake.git.branch_list(&fake.host).unwrap();
-    fake.git.log = Some(crate::Log::default());
-    fake.git.graph = Some(crate::Log::default());
+    fake.git.log = Some(Log::default());
+    fake.git.graph = Some(Log::default());
     // An ordinary status poll with unchanged refs preserves paginated history.
     fake.git.update(changes());
     assert!(fake.git.branches.is_some() && fake.git.log.is_some() && fake.git.graph.is_some());
@@ -701,12 +702,12 @@ fn history_and_documents_render() {
     fake.act("log", json!({"id": "abc1234", "event": "open"}));
     assert_eq!(fake.git.commit.as_deref(), Some("abc1234"));
     assert_eq!(fake.git.commit_argument("abc1234"), "Коммит abc1234");
-    let document = crate::document::Document::parse("Коммит abc1234");
+    let document = crate::model::Document::parse("Коммит abc1234");
     let root = fake.git.document(&fake.host, &document);
     assert!(find(&root, "diff").is_some());
     let root = fake
         .git
-        .document(&fake.host, &crate::document::Document::Graph);
+        .document(&fake.host, &crate::model::Document::Graph);
     assert!(find(&root, "lanes").is_some());
 }
 
@@ -724,13 +725,13 @@ fn server_errors_are_shown() {
 #[test]
 fn a_changed_graph_query_starts_at_first_match_and_navigation_wraps() {
     let mut fake = Fake::new();
-    fake.git.graph = Some(crate::Log {
+    fake.git.graph = Some(Log {
         entries: [
             json!({"hash":"a", "summary":"Fix parser"}),
             json!({"hash":"b", "summary":"Fix picker"}),
             json!({"hash":"c", "summary":"fix lower"}),
         ]
-        .map(crate::history::LogEntry::from)
+        .map(LogEntry::from)
         .into(),
         more: false,
     });
@@ -808,7 +809,7 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
         json!({"path":"synthetic", "revision":"r", "kind":"text", "patch":"\n\\\"".repeat(160_000)}));
     let root = fake
         .git
-        .document(&fake.host, &crate::document::Document::Changes);
+        .document(&fake.host, &crate::model::Document::Changes);
     let encoded =
         serde_json::to_vec(&json!({"type":"render", "view":"test", "root":root})).unwrap();
     assert!(encoded.len() < 5 * 1024 * 1024);
@@ -820,15 +821,13 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
     for n in 0..40 {
         fake.git.document(
             &fake.host,
-            &crate::document::Document::Diff(format!("file-{n}")),
+            &crate::model::Document::Diff(format!("file-{n}")),
         );
         assert!(fake.git.diffs.len() <= 16);
     }
     let before = fake.calls.lock().unwrap().len();
-    fake.git.document(
-        &fake.host,
-        &crate::document::Document::Diff("file-0".into()),
-    );
+    fake.git
+        .document(&fake.host, &crate::model::Document::Diff("file-0".into()));
     assert_eq!(fake.calls.lock().unwrap().len(), before + 1);
 }
 
@@ -866,7 +865,7 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
         .lock()
         .unwrap()
         .insert("/workspace/commit".into(), commit);
-    let document = crate::document::Document::Commit("abc1234".into());
+    let document = crate::model::Document::Commit("abc1234".into());
     for _ in 0..2 {
         let root = fake.git.document(&fake.host, &document);
         assert_eq!(find(&root, "diff").unwrap().str("patch"), patch);
@@ -885,7 +884,7 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
 #[test]
 fn closing_one_preview_keeps_sibling_data_and_session_change_discards_cache() {
     let mut fake = Fake::new();
-    let document = crate::document::Document::Commit("abc1234".into());
+    let document = crate::model::Document::Commit("abc1234".into());
     let first = fake.git.document(&fake.host, &document);
     let sibling = fake.git.document(&fake.host, &document);
     fake.git.closed(&mut fake.host, "first-preview");
@@ -1072,10 +1071,8 @@ fn non_history_action_values_remain_inactive_for_only_the_addressed_view() {
 
 #[test]
 fn compact_log_preserves_head_parent_presence_and_short_lookup_order() {
-    use crate::history::LogEntry;
-
     let mut fake = Fake::new();
-    fake.git.log = Some(crate::Log {
+    fake.git.log = Some(Log {
         entries: [
             json!({"hash":"duplicate","short":"head","parents":[null]}),
             json!({"hash":"duplicate","short":"later"}),
@@ -1084,7 +1081,7 @@ fn compact_log_preserves_head_parent_presence_and_short_lookup_order() {
         .into(),
         more: true,
     });
-    fake.git.graph = Some(crate::Log {
+    fake.git.graph = Some(Log {
         entries: [json!({"hash":"duplicate","short":"graph"})]
             .map(LogEntry::from)
             .into(),

@@ -20,15 +20,30 @@ PACKAGES = ROOT / "packages"
 SOURCE = ("src", "Cargo.toml", "bin", "__pycache__", "*.pyc", "update-vendor.py")
 
 
-def binaries(build=True):
-    """Builds the Rust packages; maps each package folder to its binary."""
+# These renderers opt out of the SDK's HTTP feature. Cargo would turn it
+# back on if they shared the normal extension build.
+LOCAL_RENDERERS = frozenset(("json-render", "mermaid-render"))
+
+
+def binaries(build=True, *, isolate_renderers=False):
+    """Build Rust packages and map their folders to verified artifacts."""
     crates = [manifest.parent for manifest in sorted(PACKAGES.glob("*/Cargo.toml"))
               if json.loads((manifest.parent / "extension.json").read_text())["command"][0].startswith("bin/")]
     if not crates:
         return {}
     if build:
-        outputs = built_binaries(crates, ["cargo", "build", "--release", "--locked", "--quiet",
-                                         "--message-format=json-render-diagnostics"])
+        command = ["cargo", "build", "--release", "--locked", "--quiet",
+                   "--message-format=json-render-diagnostics"]
+        renderers = [p for p in crates if p.name in LOCAL_RENDERERS] if isolate_renderers else []
+        if not renderers:
+            outputs = built_binaries(crates, command)
+        else:
+            ordinary = [p for p in crates if p not in renderers]
+            outputs = {}
+            for group in (ordinary, renderers):
+                if group:
+                    selection = [arg for p in group for arg in ("-p", f"extension-{p.name}")]
+                    outputs.update(built_binaries(group, command + selection))
         return {package: (outputs[package], json.loads((package / "extension.json").read_text())["command"][0])
                 for package in crates}
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
@@ -61,7 +76,7 @@ def stage_package(source, destination, artifact):
 
 def assemble(destination, build=True):
     destination.mkdir(parents=True, exist_ok=True)
-    built = binaries(build=build)
+    built = binaries(build=build, isolate_renderers=True)
     for manifest in sorted(PACKAGES.glob("*/extension.json")):
         source = manifest.parent
         stage_package(source, destination / source.name, built.get(source))

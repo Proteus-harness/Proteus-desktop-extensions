@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/git_ui/src/git_graph.rs (render_commit_detail_panel, render_search_bar)
 //! Graph document and its selection inspector. Native controls own columns,
 //! disclosures, tree navigation, scrolling and document preview behavior.
-use crate::document::icon_button;
+use crate::history_data::{self, LogEntry};
 use crate::{Git, history, panel};
 use proteus_extension::ui::{
     Node, bar, button, disclosure, divider, empty, fill, note, person, search, spacer, split,
@@ -9,6 +9,14 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json, local_time};
 use std::collections::{BTreeMap, btree_map::Entry};
+
+pub(crate) fn icon_button(icon: &str, action: &str, value: impl Into<Value>, hint: &str) -> Value {
+    button("", action)
+        .with("value", value.into())
+        .with("variant", "ghost")
+        .with("icon", icon)
+        .with("hint", hint)
+}
 
 // Most leaf groups contain only one file. Keep that reference inline.
 enum FileGroup<'a> {
@@ -157,7 +165,7 @@ impl Git {
         );
         let added: u64 = files.iter().filter_map(|f| f.at("added").as_u64()).sum();
         let deleted: u64 = files.iter().filter_map(|f| f.at("deleted").as_u64()).sum();
-        let mut message = vec![text(history::summary(commit))];
+        let mut message = vec![text(history_data::summary(commit))];
         if !commit.str("body").is_empty() {
             message.push(text(commit.str("body")));
         }
@@ -227,10 +235,7 @@ impl Git {
         }
     }
 
-    fn graph_matches<'a>(
-        &'a self,
-        entries: &'a [history::LogEntry],
-    ) -> impl Iterator<Item = &'a str> {
+    fn graph_matches<'a>(&'a self, entries: &'a [LogEntry]) -> impl Iterator<Item = &'a str> {
         let query = if self.graph_case {
             self.graph_query.clone()
         } else {
@@ -329,6 +334,18 @@ fn adjacent_match<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_button_preserves_exact_wire_shape() {
+        assert_eq!(
+            icon_button("x", "close_commit_details", Value::Null, "Закрыть сведения").to_string(),
+            r#"{"type":"button","label":"","action":"close_commit_details","value":null,"variant":"ghost","icon":"x","hint":"Закрыть сведения"}"#,
+        );
+        assert_eq!(
+            icon_button("copy", "copy", "src/λ.rs", "Копировать путь").to_string(),
+            r#"{"type":"button","label":"","action":"copy","value":"src/λ.rs","variant":"ghost","icon":"copy","hint":"Копировать путь"}"#,
+        );
+    }
 
     #[test]
     fn commit_file_groups_preserve_paths_and_selection_when_expanded() {

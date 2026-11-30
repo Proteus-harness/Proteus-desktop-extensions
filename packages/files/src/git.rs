@@ -49,7 +49,7 @@ impl Git {
     pub fn poll(host: &Host, legacy: &mut bool) -> Result<Self> {
         if !*legacy {
             match host.api("/workspace/changes/paths", &[]) {
-                Ok(changes) => return Ok(Self::parse(&changes)),
+                Ok(changes) => return Ok(Self::parse(changes)),
                 Err(error)
                     if error.downcast_ref::<ApiError>().is_some_and(|error| {
                         error.status == 404 && error.message == "unknown app-server HTTP endpoint"
@@ -60,35 +60,48 @@ impl Git {
                 Err(error) => return Err(error),
             }
         }
-        host.api("/workspace/changes", &[])
-            .map(|changes| Self::parse(&changes))
+        host.api("/workspace/changes", &[]).map(Self::parse)
     }
 
-    pub fn parse(changes: &Value) -> Self {
+    pub fn parse(mut changes: Value) -> Self {
         let mut git = Self {
             repository: changes.bool("repository"),
             ..Self::default()
         };
-        for entry in changes.list("entries") {
-            let path = entry.str("path");
+        let Some(Value::Array(entries)) = changes.get_mut("entries").map(Value::take) else {
+            return git;
+        };
+        // The legacy response can include unused metadata. Do not keep it
+        // alive while constructing the retained Git decoration cache.
+        drop(changes);
+        for mut entry in entries {
+            let Some(Value::String(path)) = entry.get_mut("path").map(Value::take) else {
+                continue;
+            };
             if path.is_empty() || path.starts_with("../") {
                 continue;
             }
             let status = Status::parse(entry.str("status"));
-            git.files.insert(path.to_owned(), status);
-            let Some(status) = status else {
-                continue;
-            };
-            for parent in paths::parents(path) {
-                match git.folders.get_mut(parent) {
-                    // Ancestors already carry at least the status of this folder.
-                    Some(strongest) if *strongest >= status => break,
-                    Some(strongest) => *strongest = status,
-                    None => {
-                        git.folders.insert(parent.to_owned(), status);
+            if let Some(status) = status {
+                for parent in paths::parents(&path) {
+                    match git.folders.get_mut(parent) {
+                        // Ancestors already carry at least the status of this folder.
+                        Some(strongest) if *strongest >= status => break,
+                        Some(strongest) => *strongest = status,
+                        None => {
+                            git.folders.insert(parent.to_owned(), status);
+                        }
                     }
                 }
             }
+            // Move exact-fit decoded keys, but keep the old compact capacity
+            // when a caller's string owns more storage than its visible path.
+            let path = if path.capacity() == path.len() {
+                path
+            } else {
+                path.as_str().to_owned()
+            };
+            git.files.insert(path, status);
         }
         git
     }
@@ -112,7 +125,7 @@ mod tests {
 
     #[test]
     fn folders_take_the_strongest_status_below() {
-        let git = Git::parse(&json!({"repository": true, "entries": [
+        let git = Git::parse(json!({"repository": true, "entries": [
             {"path": "src/a/x.py", "status": "untracked"},
             {"path": "src/b.rs", "status": "modified"},
             {"path": "lib/gone.c", "status": "deleted"},
@@ -172,7 +185,7 @@ mod tests {
                     json!({"path": path, "status": raw})
                 })
                 .collect();
-            let git = Git::parse(&json!({"repository": true, "entries": entries}));
+            let git = Git::parse(json!({"repository": true, "entries": entries}));
             assert_eq!(git.files.len(), expected_files.len(), "offset {offset}");
             for (path, raw) in expected_files {
                 assert_eq!(
@@ -190,6 +203,30 @@ mod tests {
     }
 
     #[test]
+    fn decoded_git_paths_reuse_their_allocation_without_retaining_spare_capacity() {
+        let exact = String::from("folder/файл.rs");
+        assert_eq!(exact.capacity(), exact.len());
+        let exact_ptr = exact.as_ptr();
+        let mut spare = String::with_capacity(4096);
+        spare.push_str("folder/other.rs");
+        let mut response = json!({"repository": true, "entries": [
+            {"path":null,"status":"renamed"},
+            {"path":null,"status":"deleted"}
+        ]});
+        response["entries"][0]["path"] = Value::String(exact);
+        response["entries"][1]["path"] = Value::String(spare);
+
+        let git = Git::parse(response);
+        let (owned, status) = git.files.get_key_value("folder/файл.rs").unwrap();
+        assert_eq!(owned.as_ptr(), exact_ptr);
+        assert_eq!(*status, Some(Status::Modified));
+        let (owned, status) = git.files.get_key_value("folder/other.rs").unwrap();
+        assert_eq!(owned.capacity(), owned.len());
+        assert_eq!(*status, Some(Status::Deleted));
+        assert_eq!(git.row("folder", true).0, Some(Status::Deleted));
+    }
+
+    #[test]
     fn tones_follow_zed_priority() {
         assert_eq!(Status::Conflict.tone(), "warning");
         assert_eq!(Status::Deleted.tone(), "danger");
@@ -201,7 +238,7 @@ mod tests {
 
     #[test]
     fn changed_membership_survives_unknown_status_and_folder_rollup_sees_all_rows() {
-        let git = Git::parse(&json!({"repository":true,"entries":[
+        let git = Git::parse(json!({"repository":true,"entries":[
             {"path":"edir/a","status":"conflict"},
             {"path":"edir/a","status":"unknown"},
             {"path":"edir/b","status":"ignored"},

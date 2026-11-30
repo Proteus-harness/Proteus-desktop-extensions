@@ -8,79 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use proteus_extension::ui::{Node, item, lane_row, lane_segment, lanes, list, list_row};
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
+use crate::Git;
 use crate::graph::{self, Segment};
-use crate::{Git, Log};
+use crate::history_data::{Log, LogEntry};
+use crate::model::Document;
 
 pub const PAGE: usize = 100;
-
-/// The top-level log record has a fixed set of fields used by History and Graph.
-/// Keep parent/ref elements as received: the HEAD affordance checks raw parents,
-/// while graph lanes and ref chips apply their own interpretation.
-#[derive(Debug)]
-pub struct LogEntry {
-    pub hash: String,
-    pub short: String,
-    pub author: String,
-    pub email: String,
-    summary: String,
-    parents: Vec<Value>,
-    refs: Vec<Value>,
-    time: Option<f64>,
-}
-
-impl From<Value> for LogEntry {
-    fn from(mut entry: Value) -> Self {
-        fn take(entry: &mut Value, key: &str) -> Value {
-            entry.get_mut(key).map(Value::take).unwrap_or_default()
-        }
-
-        fn text(entry: &mut Value, key: &str) -> String {
-            match take(entry, key) {
-                Value::String(text) => text,
-                _ => String::new(),
-            }
-        }
-
-        fn list(entry: &mut Value, key: &str) -> Vec<Value> {
-            match take(entry, key) {
-                Value::Array(items) => items,
-                _ => Vec::new(),
-            }
-        }
-
-        Self {
-            hash: text(&mut entry, "hash"),
-            short: text(&mut entry, "short"),
-            author: text(&mut entry, "author"),
-            email: text(&mut entry, "email"),
-            summary: text(&mut entry, "summary"),
-            parents: list(&mut entry, "parents"),
-            refs: list(&mut entry, "refs"),
-            time: entry.f64("time"),
-        }
-    }
-}
-
-impl LogEntry {
-    pub fn summary(&self) -> &str {
-        summary_or_placeholder(&self.summary)
-    }
-}
-
-impl Log {
-    fn from_page(mut page: Value) -> Self {
-        let more = page.bool("has_more");
-        let entries = match page.get_mut("entries").map(Value::take) {
-            Some(Value::Array(items)) => {
-                let mut entries = Vec::with_capacity(items.len());
-                entries.extend(items.into_iter().map(LogEntry::from));
-                entries
-            }
-            _ => Vec::new(),
-        };
-        Self { entries, more }
-    }
-}
 
 pub fn now() -> f64 {
     SystemTime::now()
@@ -120,18 +53,6 @@ fn segments(segments: &[Segment]) -> Vec<Value> {
         .iter()
         .map(|segment| lane_segment(segment.from, segment.to, segment.color))
         .collect()
-}
-
-pub fn summary(entry: &Value) -> &str {
-    summary_or_placeholder(entry.str("summary"))
-}
-
-fn summary_or_placeholder(summary: &str) -> &str {
-    if summary.is_empty() {
-        "(без описания)"
-    } else {
-        summary
-    }
 }
 
 /// Rows of the `lanes` widget for commits newest first.
@@ -324,6 +245,10 @@ impl Git {
         Ok(diff)
     }
 
+    pub fn commit_argument(&self, hash: &str) -> String {
+        Document::Commit(self.short_of(hash)).argument()
+    }
+
     pub fn short_of(&self, hash: &str) -> String {
         let logs = [self.log.as_ref(), self.graph.as_ref()];
         logs.into_iter()
@@ -338,6 +263,21 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_argument_keeps_cached_short_and_seven_character_fallback() {
+        let git = Git {
+            log: Some(Log::from_page(json!({
+                "entries": [{"hash": "abcdef012345", "short": "AbCd"}],
+            }))),
+            graph: Some(Log::from_page(json!({
+                "entries": [{"hash": "abcdef012345", "short": "ffff"}],
+            }))),
+            ..Git::default()
+        };
+        assert_eq!(git.commit_argument("abcdef012345"), "Коммит AbCd");
+        assert_eq!(git.commit_argument("0123456789"), "Коммит 0123456");
+    }
 
     #[test]
     fn ago_names_the_largest_unit() {

@@ -396,11 +396,15 @@ impl Project {
 
     /// Keeps the open state of folders renamed from `from` to `to`.
     pub fn moved(&mut self, from: &str, to: &str) {
-        self.expanded = self
-            .expanded
-            .drain()
-            .map(|open| paths::moved(&open, from, to).unwrap_or(open))
-            .collect();
+        let mut moved = Vec::new();
+        self.expanded.retain(|open| {
+            let Some(destination) = paths::moved(open, from, to) else {
+                return true;
+            };
+            moved.push(destination);
+            false
+        });
+        self.expanded.extend(moved);
     }
 
     pub fn removed(&mut self, path: &str) {

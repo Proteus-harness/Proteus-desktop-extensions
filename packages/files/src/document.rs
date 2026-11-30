@@ -159,7 +159,7 @@ mod tests {
     fn toolbar_offers_only_available_actions_and_can_return_from_a_diff() {
         let mut files = Files::default();
         files.deadline = Some(Instant::now() + crate::POLL);
-        files.git = crate::git::Git::parse(&json!({
+        files.git = crate::git::Git::parse(json!({
             "repository": true,
             "entries": [{"path": "dirty.md", "status": "modified"}],
         }));

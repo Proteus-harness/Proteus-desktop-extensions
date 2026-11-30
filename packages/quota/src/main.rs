@@ -4,7 +4,7 @@ mod view;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use describe::{credits, describe, number};
+use describe::{BadgeSummary, credits, describe, number};
 use proteus_extension::ui::{
     Node as _, badge_preview, button, checkbox, metric_badge, note, row, setting_reset,
     setting_row, stack, text,
@@ -55,7 +55,9 @@ impl Extension for Quota {
         let hide_zero = hide_zero_credits(host);
         if surface == Surface::Preview {
             let sample = preview();
-            let (left, _) = describe(&sample, PREVIEW_TIME, hide_zero);
+            let BadgeSummary {
+                remaining: left, ..
+            } = describe(&sample, PREVIEW_TIME, hide_zero);
             let body = stack(view::render(
                 &sample,
                 Some("gpt-6.2-sol"),
@@ -224,20 +226,12 @@ impl Quota {
             );
             return;
         }
-        let (remaining, lines) = describe(&self.snapshot, now(), hide_zero);
-        let buckets = self.snapshot.list("buckets");
-        let blocked = if buckets.iter().any(|bucket| {
-            !bucket.bool("informational") && bucket.at("limit_reached").as_bool() == Some(true)
-        }) {
-            Some(("Лимит исчерпан", "danger"))
-        } else if buckets.iter().any(|bucket| {
-            !bucket.bool("informational") && bucket.at("allowed").as_bool() == Some(false)
-        }) {
-            Some(("Использование недоступно", "warning"))
-        } else {
-            None
-        };
-        if let Some((title, tone)) = blocked {
+        let BadgeSummary {
+            remaining,
+            status,
+            lines,
+        } = describe(&self.snapshot, now(), hide_zero);
+        if let Some((title, tone)) = status.notice() {
             host.badge(
                 view,
                 title,
@@ -253,7 +247,7 @@ impl Quota {
             ),
             None => ("Лимиты модели".to_owned(), None),
         };
-        let empty = buckets.is_empty()
+        let empty = self.snapshot.list("buckets").is_empty()
             && self.snapshot.list("notices").is_empty()
             && !credits(&self.snapshot, hide_zero).is_some_and(Value::is_object);
         host.send_badge(

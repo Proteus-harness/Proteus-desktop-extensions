@@ -96,10 +96,46 @@ pub fn credit_value(credits: &Value) -> String {
     }
 }
 
-/// The smallest reported remainder across all quota windows, and the lines.
-pub fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Option<f64>, Vec<String>) {
+/// One interpretation of a bucket's reported flags, in badge priority order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BucketStatus {
+    #[default]
+    NoNotice,
+    Unavailable,
+    Exhausted,
+}
+
+impl BucketStatus {
+    pub(crate) fn reported(bucket: &Value) -> Self {
+        if bucket.at("limit_reached").as_bool() == Some(true) {
+            Self::Exhausted
+        } else if bucket.at("allowed").as_bool() == Some(false) {
+            Self::Unavailable
+        } else {
+            Self::NoNotice
+        }
+    }
+
+    pub(crate) fn notice(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::NoNotice => None,
+            Self::Unavailable => Some(("Использование недоступно", "warning")),
+            Self::Exhausted => Some(("Лимит исчерпан", "danger")),
+        }
+    }
+}
+
+pub(crate) struct BadgeSummary {
+    pub(crate) remaining: Option<f64>,
+    pub(crate) status: BucketStatus,
+    pub(crate) lines: Vec<String>,
+}
+
+/// Badge text and enforced limits from a single pass over the quota snapshot.
+pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> BadgeSummary {
     let mut lines = Vec::new();
     let mut limiting: Option<f64> = None;
+    let mut status = BucketStatus::default();
     let plan = snapshot.at("plan");
     if !plan.is_null() {
         lines.push(format!("План: {}", display(plan)));
@@ -109,13 +145,17 @@ pub fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Option<
             .opt_str("name")
             .filter(|name| !name.is_empty())
             .unwrap_or(bucket.str("id"));
-        if bucket.bool("informational") {
+        let reported = BucketStatus::reported(bucket);
+        let informational = bucket.bool("informational");
+        if informational {
             lines.push(format!("{name}: {INFORMATIONAL_SCOPE}"));
+        } else {
+            status = status.max(reported);
         }
-        if bucket.at("limit_reached").as_bool() == Some(true) {
-            lines.push(format!("{name}: лимит исчерпан"));
-        } else if bucket.at("allowed").as_bool() == Some(false) {
-            lines.push(format!("{name}: использование недоступно"));
+        match reported {
+            BucketStatus::Exhausted => lines.push(format!("{name}: лимит исчерпан")),
+            BucketStatus::Unavailable => lines.push(format!("{name}: использование недоступно")),
+            BucketStatus::NoNotice => {}
         }
         for window in bucket.list("windows") {
             let Some(used) = window.f64("used_percent") else {
@@ -123,7 +163,7 @@ pub fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Option<
             };
             let left = remaining(used);
             let seconds = window.i64("duration_seconds");
-            if !bucket.bool("informational") {
+            if !informational {
                 limiting = Some(limiting.map_or(left, |known| known.min(left)));
             }
             let label = duration(seconds, window.str("id"));
@@ -145,7 +185,11 @@ pub fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Option<
         "Данные на {}",
         local_time(snapshot.f64("observed_at").unwrap_or(0.))
     ));
-    (limiting, lines)
+    BadgeSummary {
+        remaining: limiting,
+        status,
+        lines,
+    }
 }
 
 #[cfg(test)]
@@ -175,7 +219,11 @@ mod tests {
                 {"id": "other", "duration_seconds": 604_800, "used_percent": 80},
                 {"id": "burst", "used_percent": 10, "resets_at": 5}]},
                 {"id": "spare", "name": "Spare", "allowed": false, "windows": []}]});
-        let (left, lines) = describe(&snapshot, 10., true);
+        let BadgeSummary {
+            remaining: left,
+            lines,
+            ..
+        } = describe(&snapshot, 10., true);
         assert_eq!(left, Some(7.5));
         assert_eq!(
             lines[..5],
@@ -192,7 +240,11 @@ mod tests {
             ["Spare: использование недоступно", "Кредиты: 12.5"]
         );
         assert!(lines[7].starts_with("Данные на "));
-        let (left, lines) = describe(
+        let BadgeSummary {
+            remaining: left,
+            lines,
+            ..
+        } = describe(
             &json!({"observed_at": 0, "buckets": [], "credits": {"unlimited": true}}),
             10.,
             true,
@@ -207,13 +259,46 @@ mod tests {
         let snapshot = json!({"observed_at":1700000000,"buckets":[
             {"id":"shared","windows":[{"id":"rolling","used_percent":96},{"id":"weekly","used_percent":21},{"id":"unknown"}]},
             {"id":"budget","informational":true,"windows":[{"id":"budget","used_percent":99}]}]});
-        let (left, lines) = describe(&snapshot, 1700000000., true);
+        let BadgeSummary {
+            remaining: left,
+            lines,
+            ..
+        } = describe(&snapshot, 1700000000., true);
         assert_eq!(left, Some(4.));
         assert!(!lines.iter().any(|line| line.contains("unknown")));
         assert!(lines.iter().any(|line| line.contains("осталось 1%")));
         assert_eq!(
             reset_label(Some(1_700_003_600.), 1_700_000_000.),
             format!("Сброс {}", local_time(1_700_003_600.))
+        );
+    }
+
+    #[test]
+    fn badge_status_ignores_informational_flags_and_picks_highest_severity() {
+        let mut snapshot = json!({"buckets":[
+            {"id":"advisory","informational":true,"limit_reached":true},
+            {"id":"active","allowed":false}
+        ]});
+        let summary = describe(&snapshot, 0., false);
+        assert_eq!(summary.status, BucketStatus::Unavailable);
+        assert!(
+            summary
+                .lines
+                .iter()
+                .any(|line| line == "advisory: лимит исчерпан")
+        );
+        snapshot["buckets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"exhausted","limit_reached":true,"allowed":false}));
+        assert_eq!(
+            describe(&snapshot, 0., false).status,
+            BucketStatus::Exhausted
+        );
+        snapshot["buckets"].as_array_mut().unwrap().reverse();
+        assert_eq!(
+            describe(&snapshot, 0., false).status,
+            BucketStatus::Exhausted
         );
     }
 

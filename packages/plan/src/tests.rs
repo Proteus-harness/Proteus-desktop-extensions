@@ -17,7 +17,7 @@ fn user() -> Value {
 }
 
 fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
-    model::latest(entries, Visibility::Current, running)
+    model::current_turn(entries, running)
 }
 
 #[test]
@@ -74,12 +74,7 @@ fn failed_and_denied_updates_cannot_replace_the_last_accepted_plan() {
         let mut next = plan("rejected", "pending");
         next["tool"]["status"] = json!(rejected);
         let entries = [plan("accepted", "pending"), next];
-        for visibility in [Visibility::Current, Visibility::Always] {
-            assert_eq!(
-                model::latest(&entries, visibility, false).unwrap().steps[0].text,
-                "accepted"
-            );
-        }
+        assert_eq!(current(&entries, false).unwrap().steps[0].text, "accepted");
     }
 }
 
@@ -98,46 +93,26 @@ fn live_updates_and_native_status_fallback_remain_visible() {
 }
 
 #[test]
-fn current_turn_and_last_plan_of_chat_have_distinct_boundaries() {
+fn current_turn_stops_at_the_latest_user_message() {
     let mut entries = vec![user(), plan("earlier turn", "pending"), user()];
     assert!(current(&entries, true).is_none());
-    assert_eq!(
-        model::latest(&entries, Visibility::Always, false)
-            .unwrap()
-            .steps[0]
-            .text,
-        "earlier turn"
-    );
     entries.push(plan("current turn", "in_progress"));
     assert_eq!(
         current(&entries, true).unwrap().steps[0].text,
         "current turn"
     );
-    assert_eq!(
-        model::latest(&entries, Visibility::Always, false)
-            .unwrap()
-            .steps[0]
-            .text,
-        "current turn"
-    );
 }
 
 #[test]
-fn completed_plan_hides_when_idle_only_in_current_mode() {
+fn completed_current_plan_hides_when_idle() {
     let entries = [user(), plan("finished", "completed")];
     assert!(current(&entries, false).is_none());
     assert_eq!(current(&entries, true).unwrap().done, 1);
     assert_eq!(current(&entries, true).unwrap().current(), None);
-    assert_eq!(
-        model::latest(&entries, Visibility::Always, false)
-            .unwrap()
-            .done,
-        1
-    );
 }
 
 #[test]
-fn empty_or_malformed_accepted_update_clears_in_both_modes() {
+fn empty_or_malformed_accepted_update_clears_the_current_plan() {
     for args in [
         json!({"plan":[]}),
         json!({"plan":[{"step":4,"status":"pending"}]}),
@@ -147,9 +122,7 @@ fn empty_or_malformed_accepted_update_clears_in_both_modes() {
         Value::Null,
     ] {
         let entries = [plan("old", "pending"), call(args)];
-        for visibility in [Visibility::Current, Visibility::Always] {
-            assert!(model::latest(&entries, visibility, true).is_none());
-        }
+        assert!(current(&entries, true).is_none());
     }
     for effective in [json!({}), json!([]), json!(false), json!("{broken")] {
         let mut edited = plan("must not revive args", "pending");
@@ -164,11 +137,9 @@ fn no_plan_or_cleared_and_replaced_session_never_fabricates_or_retains_steps() {
     host.entries.push(plan("old session", "pending"));
     assert!(current(&host.entries, false).is_some());
     host.entries.clear();
-    for visibility in [Visibility::Current, Visibility::Always] {
-        assert!(model::latest(&host.entries, visibility, false).is_none());
-    }
+    assert!(current(&host.entries, false).is_none());
     host.entries.push(user());
-    assert!(model::latest(&host.entries, Visibility::Always, false).is_none());
+    assert!(current(&host.entries, false).is_none());
     host.entries.push(plan("new session", "pending"));
     assert_eq!(
         current(&host.entries, false).unwrap().steps[0].text,
@@ -206,7 +177,7 @@ fn options_and_individual_reset_follow_the_effective_mode() {
 fn example_has_no_session_or_retained_state_and_uses_real_details() {
     let settings = settings::page(Visibility::Current);
     assert_eq!(settings["children"].as_array().unwrap().len(), 1);
-    let details = model::details(&model::demo());
+    let details = presentation::details(&presentation::demo());
     assert_eq!(
         details["children"][0]["children"][0]["name"],
         "circle-check"
@@ -218,7 +189,7 @@ fn example_has_no_session_or_retained_state_and_uses_real_details() {
     let mut host = Host::default();
     host.entries.push(plan("private chat data", "pending"));
     extension.closed(&mut host, "preview");
-    assert_eq!(model::demo().steps[0].text, "Изучить задачу");
+    assert_eq!(presentation::demo().steps[0].text, "Изучить задачу");
 }
 
 #[test]

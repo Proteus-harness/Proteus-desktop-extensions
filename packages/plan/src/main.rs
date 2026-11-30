@@ -1,5 +1,6 @@
 mod cache;
 mod model;
+mod presentation;
 mod settings;
 
 use proteus_extension::{
@@ -39,7 +40,7 @@ impl Extension for Plan {
         if surface == Surface::Preview {
             // The host opens this only on demand. It owns no retained data and
             // never reads entries, session state, preferences, or the server.
-            host.show(view, model::details(&model::demo()));
+            host.show(view, presentation::details(&presentation::demo()));
             return Ok(());
         }
         let visibility = settings::visibility(host.preferences());
@@ -48,16 +49,16 @@ impl Extension for Plan {
                 host.show(view, settings::page(visibility));
             }
             Surface::Badge | Surface::Popup => {
-                let running = host
-                    .state
-                    .as_ref()
-                    .is_some_and(|state| !state.at("execution").at("active").is_null());
                 let current;
                 let snapshot = if visibility == Visibility::Always {
                     self.always.always(host)
                 } else {
                     self.always.clear();
-                    current = model::latest(&host.entries, visibility, running);
+                    let running = host
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| !state.at("execution").at("active").is_null());
+                    current = model::current_turn(&host.entries, running);
                     Ok(current.as_ref())
                 };
                 let snapshot = match snapshot {
@@ -92,7 +93,7 @@ impl Extension for Plan {
                         );
                     }
                     (Surface::Badge, None) => host.hide_badge(view, "План"),
-                    (_, Some(plan)) => host.show(view, model::details(&plan)),
+                    (_, Some(plan)) => host.show(view, presentation::details(&plan)),
                     (_, None) => host.show(view, ui::stack(Vec::new())),
                 }
             }

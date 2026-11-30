@@ -6,32 +6,7 @@ use serde_json::{Map, Value, json};
 
 pub mod metric_badge;
 
-/// Adds optional fields to a node.
-pub trait Node {
-    fn with(self, key: &str, value: impl Into<Value>) -> Value;
-    /// Adds the field only when `value` is `Some`.
-    fn maybe(self, key: &str, value: Option<impl Into<Value>>) -> Value;
-}
-
-impl Node for Value {
-    fn with(mut self, key: &str, value: impl Into<Value>) -> Value {
-        if let Value::Object(map) = &mut self {
-            map.insert(key.to_owned(), value.into());
-        }
-        self
-    }
-
-    fn maybe(self, key: &str, value: Option<impl Into<Value>>) -> Value {
-        match value {
-            Some(value) => self.with(key, value),
-            None => self,
-        }
-    }
-}
-
-pub fn text(value: impl ToString) -> Value {
-    json!({"type": "text", "text": value.to_string()})
-}
+pub use crate::widget_primitives::{Node, SharedColumn, button, row, text};
 
 // Serde's value serializer copies owned strings. Preserve wire order and keep
 // only a tight string in the retained widget, as the copied value used to do.
@@ -76,32 +51,6 @@ pub fn note(value: impl ToString) -> Value {
 
 pub fn stack(children: Vec<Value>) -> Value {
     json!({"type": "stack", "direction": "column"}).with("children", Value::Array(children))
-}
-
-/// Stack whose immutable widgets are shared with an extension's render cache.
-/// The visible root and error fallback use the same nodes without copying.
-#[derive(serde::Serialize)]
-pub struct SharedColumn {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    direction: &'static str,
-    gap: &'static str,
-    children: Vec<std::sync::Arc<Value>>,
-}
-
-impl SharedColumn {
-    pub fn new(gap: &'static str, children: Vec<std::sync::Arc<Value>>) -> Self {
-        Self {
-            kind: "stack",
-            direction: "column",
-            gap,
-            children,
-        }
-    }
-}
-
-pub fn row(children: Vec<Value>) -> Value {
-    json!({"type": "stack", "direction": "row"}).with("children", Value::Array(children))
 }
 
 /// Prepend the compact native badge to a package's isolated preview body.
@@ -237,10 +186,6 @@ pub fn kv(rows: Vec<(&str, String)>) -> Value {
             .map(|(key, value)| vec![key.to_owned(), value])
             .collect(),
     )
-}
-
-pub fn button(label: &str, action: &str) -> Value {
-    json!({"type": "button", "label": label, "action": action, "value": null})
 }
 
 /// Asks the user before a button or menu item sends its action.
@@ -464,7 +409,7 @@ pub fn lane_segment(from: usize, to: usize, color: usize) -> Value {
 
 /// A disclosure animated and remembered by the native renderer.
 pub fn disclosure(id: &str, label: &str, children: Vec<Value>) -> Value {
-    json!({"type":"disclosure", "id":id, "label":label, "children":children})
+    json!({"type":"disclosure", "id":id, "label":label}).with("children", Value::Array(children))
 }
 
 /// A centered local avatar with the person's name and secondary line.
@@ -704,6 +649,10 @@ mod tests {
         assert_layout(
             |children| card(None, children),
             json!({"type":"card","children":null}),
+        );
+        assert_layout(
+            |children| disclosure("details", "Подробности", children),
+            json!({"type":"disclosure","id":"details","label":"Подробности","children":null}),
         );
         assert_eq!(
             stack(Vec::new()).to_string(),

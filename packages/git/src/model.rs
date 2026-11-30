@@ -4,6 +4,48 @@
 
 use proteus_extension::{Value, ValueExt};
 
+const DIFF: &str = " · diff";
+const CHANGES: &str = "Все изменения";
+const COMMIT: &str = "Коммит ";
+const GRAPH: &str = "Граф коммитов";
+
+/// Arguments double as tab titles (`document.label` is `{filename}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Document {
+    Diff(String),
+    Changes,
+    Commit(String),
+    Graph,
+}
+
+impl Document {
+    pub fn parse(argument: &str) -> Self {
+        if let Some(path) = argument.strip_suffix(DIFF) {
+            return Self::Diff(path.to_owned());
+        }
+        if let Some(hash) = argument.strip_prefix(COMMIT)
+            && (4..=64).contains(&hash.len())
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Self::Commit(hash.to_owned());
+        }
+        match argument {
+            CHANGES => Self::Changes,
+            GRAPH => Self::Graph,
+            path => Self::Diff(path.to_owned()),
+        }
+    }
+
+    pub fn argument(&self) -> String {
+        match self {
+            Self::Diff(path) => format!("{path}{DIFF}"),
+            Self::Changes => CHANGES.to_owned(),
+            Self::Commit(hash) => format!("{COMMIT}{hash}"),
+            Self::Graph => GRAPH.to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Group {
     /// Конфликты / Отслеживаемые / Новые.
@@ -323,6 +365,58 @@ impl Remote {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    #[test]
+    fn arguments_round_trip_and_read_as_titles() {
+        for document in [
+            Document::Diff("src/a.rs".into()),
+            Document::Changes,
+            Document::Commit("abc1234".into()),
+            Document::Graph,
+        ] {
+            assert_eq!(Document::parse(&document.argument()), document);
+        }
+        assert_eq!(
+            Document::parse("sample.py"),
+            Document::Diff("sample.py".into())
+        );
+        assert_eq!(
+            Document::parse("Коммит xyz"),
+            Document::Diff("Коммит xyz".into())
+        );
+    }
+
+    #[test]
+    fn document_arguments_keep_exact_titles_precedence_and_hash_bounds() {
+        for (document, argument) in [
+            (Document::Diff("src/λ.rs".into()), "src/λ.rs · diff"),
+            (Document::Changes, "Все изменения"),
+            (Document::Commit("Ff00".into()), "Коммит Ff00"),
+            (Document::Graph, "Граф коммитов"),
+        ] {
+            assert_eq!(document.argument(), argument);
+            assert_eq!(Document::parse(argument), document);
+        }
+        let raw = "Коммит Ff00";
+        assert_eq!(
+            Document::parse(&format!("{raw} · diff")),
+            Document::Diff(raw.into()),
+        );
+        for hash in [
+            "Ff0".to_owned(),
+            "a".repeat(65),
+            "abcdé".into(),
+            "ab-z".into(),
+        ] {
+            let argument = format!("Коммит {hash}");
+            assert_eq!(Document::parse(&argument), Document::Diff(argument));
+        }
+        let hash = "aB".repeat(32);
+        assert_eq!(
+            Document::parse(&format!("Коммит {hash}")),
+            Document::Commit(hash),
+        );
+    }
 
     fn entry(path: &str, status: &str, staged: Option<&str>, unstaged: Option<&str>) -> Value {
         json!({"path": path, "status": status, "staged": staged, "unstaged": unstaged})

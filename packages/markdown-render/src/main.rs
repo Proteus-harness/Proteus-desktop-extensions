@@ -10,6 +10,26 @@ use anyhow::anyhow;
 use proteus_extension::{Extension, Host, Result, Surface, run};
 use std::collections::HashMap;
 
+/// Renderer policy is fixed for one document update and shared by both parsers.
+struct RenderLanguages<'a> {
+    enabled: &'a [String],
+    math: Option<&'static str>,
+}
+
+impl<'a> RenderLanguages<'a> {
+    fn new(enabled: &'a [String]) -> Self {
+        let math = ["latex", "tex"]
+            .into_iter()
+            .find(|name| enabled.iter().any(|language| language == name));
+        Self { enabled, math }
+    }
+
+    fn can_embed(&self, language: &str) -> bool {
+        // Authored Markdown fences are examples, not nested Markdown views.
+        !matches!(language, "md" | "markdown") && self.enabled.iter().any(|name| name == language)
+    }
+}
+
 #[derive(Default)]
 struct Markdown {
     views: HashMap<String, render::Document>,

@@ -30,9 +30,9 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     let model = host.setting("model");
     let pending = host.pending_setting("model").is_some();
     let efforts = settings::efforts(host);
-    let extra = settings::extra(host);
+    let mut extra = settings::extra(host).peekable();
     let stepper = efforts.len() >= 2;
-    let has_summary = pending || stepper || !extra.is_empty();
+    let has_summary = pending || stepper || extra.peek().is_some();
     if models_open || !has_summary {
         let back = has_summary;
         let mut rows = if grouped {
@@ -89,7 +89,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
             json!({"type": "steps", "id": "reasoning", "options": options, "selected": shown, "action": "effort"}),
         ]);
     }
-    for setting in &extra {
+    for setting in extra {
         let id = setting.str("id");
         let choices: Vec<(Value, String)> = setting
             .at("control")

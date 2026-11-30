@@ -1,16 +1,44 @@
 """Standalone delivery: every bundled package runs without the checkout."""
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class BundleTests(unittest.TestCase):
+    def test_renderer_build_is_separate_and_failure_does_not_stage_any_packages(self):
+        spec = importlib.util.spec_from_file_location("extensions_packager", ROOT / "package.py")
+        packager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packager)
+        calls = []
+
+        def build(packages, command):
+            names = [package.name for package in packages]
+            calls.append(names)
+            selected = [command[i + 1] for i, arg in enumerate(command) if arg == "-p"]
+            self.assertEqual(selected, [f"extension-{name}" for name in names])
+            if len(calls) == 2:
+                raise subprocess.CalledProcessError(1, command)
+            return {package: package for package in packages}
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory)
+            with patch.object(packager, "built_binaries", side_effect=build):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    packager.assemble(destination)
+            self.assertFalse(list(destination.iterdir()))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("usage", calls[0])
+        self.assertEqual(calls[1], ["json-render", "mermaid-render"])
+        self.assertFalse(set(calls[0]) & set(calls[1]))
+
     def test_selected_zip_runs_without_checkout_or_other_packages(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

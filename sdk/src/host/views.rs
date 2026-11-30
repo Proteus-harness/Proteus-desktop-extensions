@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::Host;
 use crate::Extension;
-use crate::ui::SharedColumn;
+use crate::widget_primitives::SharedColumn;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -203,7 +203,10 @@ mod tests {
         let mut host = Host::default();
         let widget = Arc::new(ui::text("shared 🧪"));
         let cached = Arc::downgrade(&widget);
-        host.show_shared_column("figure", SharedColumn::new("medium", vec![widget.clone()]));
+        host.show_shared_column(
+            "figure",
+            ui::SharedColumn::new("medium", vec![widget.clone()]),
+        );
         assert_eq!(Arc::strong_count(&widget), 2);
         drop(widget);
 

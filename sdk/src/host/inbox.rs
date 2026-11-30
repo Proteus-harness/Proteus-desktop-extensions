@@ -122,41 +122,6 @@ pub(super) fn start() -> mpsc::Receiver<Incoming> {
     inbox
 }
 
-/// Outstanding requests remain ordered until command_result. Reject new work
-/// at admission instead of retaining arbitrary values while the backend stalls.
-pub(super) fn settings_budget<'a>(
-    pending: impl IntoIterator<Item = &'a [(String, String, Value)]>,
-    kind: &str,
-    value: &Value,
-) -> io::Result<()> {
-    struct Counter(usize);
-    impl io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .filter(|size| *size <= 1024 * 1024)
-                .ok_or_else(|| io::Error::other("pending session settings exceed 1 MiB"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    // Reserve the next generated id and tuple punctuation as well as values.
-    let mut counter = Counter(64);
-    let mut count = 0usize;
-    for session in pending {
-        count = count.saturating_add(session.len());
-        if count >= 128 {
-            return Err(io::Error::other("too many pending session settings"));
-        }
-        serde_json::to_writer(&mut counter, session)?;
-    }
-    serde_json::to_writer(&mut counter, &(kind, value))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

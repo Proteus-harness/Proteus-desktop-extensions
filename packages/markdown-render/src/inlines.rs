@@ -13,10 +13,7 @@ struct Math<'source> {
     source: &'source str,
 }
 
-pub(super) fn render(id: &str, source: &str, languages: &[String]) -> Result<Value> {
-    let language = ["latex", "tex"]
-        .into_iter()
-        .find(|language| languages.iter().any(|enabled| enabled == language));
+pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<Value> {
     let mut maths = Vec::new();
     if language.is_some() && source.contains('$') {
         let mut options = markdown::ParseOptions::gfm();
@@ -297,7 +294,7 @@ fn push_inline_fallback(html: &mut String, slot: &str, source: &str) {
 mod tests {
     use super::*;
     fn math(source: &str) -> Value {
-        render("prose-0", source, &["latex".into()]).unwrap()
+        render("prose-0", source, Some("latex")).unwrap()
     }
 
     #[test]
@@ -390,10 +387,10 @@ mod tests {
 
     #[test]
     fn disabled_provider_and_tex_registration_keep_generic_policy() {
-        let fallback = render("a", "Энергия $E=mc^2$", &[]).unwrap();
+        let fallback = render("a", "Энергия $E=mc^2$", None).unwrap();
         assert_eq!(fallback["html"], "<p>Энергия $E=mc^2$</p>");
         assert!(fallback.get("inlines").is_none());
-        let tex = render("a", "$x$", &["tex".into()]).unwrap();
+        let tex = render("a", "$x$", Some("tex")).unwrap();
         assert_eq!(tex["inlines"][0]["language"], "tex");
     }
 
