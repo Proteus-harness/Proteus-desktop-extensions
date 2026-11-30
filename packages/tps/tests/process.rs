@@ -34,7 +34,9 @@ fn serve() -> Api {
                 request.push_str(&line);
             }
             let path = request.split(' ').nth(1).unwrap_or("");
-            assert!(path.starts_with("/usage?"));
+            assert!(path.starts_with("/usage/latest?"));
+            let query = path.split_once('?').unwrap().1;
+            let has = |pair| query.split('&').any(|part| part == pair);
             assert!(
                 request
                     .to_lowercase()
@@ -45,16 +47,18 @@ fn serve() -> Api {
                     "500 Internal Server Error",
                     json!({"error":"fixture failure"}),
                 )
+            } else if has("provider=fixture") && has("model=other") {
+                ("200 OK", json!({"requests":[]}))
             } else {
                 let mut sample = json!({"origin":"direct","status":"completed","model":{"provider":"fixture","model":"model"},
-                    "started_at_ms":1000,"finished_at_ms":3000,"usage":{"output_tokens":120,"reasoning_output_tokens":40}});
-                if path.ends_with("%2Fb") {
+                    "started_at_ms":1000,"finished_at_ms":3000,"usage":{"output_tokens":120}});
+                if has("session_dir=%2Fb") {
                     sample["usage"]["output_tokens"] = json!(60);
                 }
-                if path.ends_with("%2Fzero") {
+                if has("session_dir=%2Fzero") {
                     sample["usage"]["output_tokens"] = json!(0);
                 }
-                if path.ends_with("%2Fmissing") {
+                if has("session_dir=%2Fmissing") {
                     sample["usage"] = Value::Null;
                 }
                 ("200 OK", json!({"requests":[sample]}))

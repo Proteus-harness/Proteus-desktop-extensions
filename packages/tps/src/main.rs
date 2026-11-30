@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use proteus_extension::ui::{
     Node, badge_preview, button, kv, metric_badge, note, row, stack, text,
 };
-use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
+use proteus_extension::{
+    ApiError, Extension, Host, Result, Surface, Value, ValueExt, bail, json, run,
+};
 use sample::{EXPLANATION, Model, Sample, decimal};
 
 const POLL: Duration = Duration::from_secs(2);
@@ -35,6 +37,7 @@ struct Tps {
     stale: bool,
     running: bool,
     deadline: Option<Instant>,
+    legacy_usage: bool,
 }
 
 impl Extension for Tps {
@@ -88,8 +91,8 @@ impl Extension for Tps {
                     .is_none_or(|deadline| Instant::now() >= deadline);
         if due && self.session.is_some() && host.server.is_some() {
             self.stale = false;
-            let result = host
-                .api("/usage", &[])
+            let result = self
+                .usage(host)
                 .map_err(|error| {
                     Issue::FetchFailed(format!("Не удалось получить скорость: {error}"))
                 })
@@ -164,6 +167,34 @@ impl Extension for Tps {
             self.stale = true;
         }
         Ok(())
+    }
+}
+
+impl Tps {
+    fn usage(&mut self, host: &Host) -> Result<Value> {
+        if !self.legacy_usage {
+            let query = self.model.as_ref().map(|model| {
+                [
+                    ("provider", model.provider.as_str()),
+                    ("model", model.name.as_str()),
+                ]
+            });
+            match host.api(
+                "/usage/latest",
+                query.as_ref().map_or(&[], |query| query.as_slice()),
+            ) {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(error)
+                    if error.downcast_ref::<ApiError>().is_some_and(|error| {
+                        error.status == 404 && error.message == "unknown app-server HTTP endpoint"
+                    }) =>
+                {
+                    self.legacy_usage = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        host.api("/usage", &[])
     }
 }
 

@@ -172,6 +172,20 @@ class Api(http.server.BaseHTTPRequestHandler):
         elif path=="/config":
             # A model catalogue/configuration outage must not delay Files.
             self.send_error(503, "Synthetic model catalogue unavailable");return
+        elif path=="/usage/latest":
+            session=query.get("session_dir",[""])[0]
+            if session in ("/tps-legacy","/tps-missing"):
+                reason="unknown app-server HTTP endpoint" if session=="/tps-legacy" else "session not found"
+                self.send_response(404);self.send_header("Content-Type","application/json");self.end_headers()
+                self.wfile.write(json.dumps({"error":reason}).encode());return
+            if session=="/empty-metrics":
+                data={"requests":[]}
+            else:
+                request=usage()["requests"][0]
+                models=(query.get("provider"),query.get("model"))
+                assert models in ((None,None),(["fixture"],["gpt-6-astra"])),models
+                data={"requests":[{key:request[key] for key in ("model","origin","status","started_at_ms","finished_at_ms")} |
+                                  {"usage":{"output_tokens":request["usage"]["output_tokens"]}}]}
         elif path=="/usage": data={"requests":[]} if query.get("session_dir")==["/empty-metrics"] else usage()
         elif path=="/context": data=context()
         elif path=="/model/quota":
@@ -446,6 +460,18 @@ def exercise_metric_widget(process, identity):
     def badge(session, predicate):
         return process.wait(lambda message: message["type"] == "badge"
                             and message.get("session_dir") == session and predicate(message))
+
+    if identity == "tps":
+        regular = next(message for message in process.wire if message.get("type") == "badge")
+        assert regular["face"]["text"] == "1000,0 TPS", regular
+        for session,expected in (("/tps-legacy","1000,0 TPS"),("/tps-missing","— TPS")):
+            process.send({"type":"context","session_dir":session,"workspace":"/workspace"})
+            process.send({"type":"session_snapshot","session_dir":session,"state":state(),"entries":[]})
+            response = badge(session, lambda message: "Загрузка…" not in message["lines"])
+            assert response["face"]["text"] == expected,response
+        assert ("/usage/latest","/session") in READS,READS
+        assert ("/usage","/tps-legacy") in READS,READS
+        assert ("/usage","/tps-missing") not in READS,READS
 
     page = next(message for message in process.wire if message.get("view") == "page")
     selectors = {node["id"]: node for node in walk(page["root"]) if node["type"] == "select"}
