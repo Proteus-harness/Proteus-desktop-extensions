@@ -28,60 +28,82 @@ pub fn build(target: &Target) -> Vec<Value> {
     } else {
         paths::parent(path)
     };
-    let mut groups = vec![
-        vec![
-            item("Новый файл", "new-file").with("value", folder).with(
+    let restore = target.repository && !target.directory && target.restorable;
+    let diff = target.repository && !target.directory && target.changed;
+    let count = if root {
+        4
+    } else {
+        6 + 2 * usize::from(target.repository)
+            + usize::from(restore)
+            + usize::from(diff)
+            + 2 * usize::from(target.directory)
+    };
+    let mut items = Vec::with_capacity(count);
+    items.extend([
+        item("Новый файл", "new-file").with("value", folder).with(
+            "prompt",
+            ask("Новый файл", "Создать").with("placeholder", "имя или папка/имя"),
+        ),
+        item("Новая папка", "new-folder")
+            .with("value", folder)
+            .with(
                 "prompt",
-                ask("Новый файл", "Создать").with("placeholder", "имя или папка/имя"),
+                ask("Новая папка", "Создать").with("placeholder", "имя или папка/имя"),
             ),
-            item("Новая папка", "new-folder")
-                .with("value", folder)
-                .with(
-                    "prompt",
-                    ask("Новая папка", "Создать").with("placeholder", "имя или папка/имя"),
-                ),
-        ],
-        vec![item("Копировать путь", "copy").with("value", target.absolute)],
-    ];
+        item("Копировать путь", "copy")
+            .with("value", target.absolute)
+            .with("separated", true),
+    ]);
     if root {
-        groups.push(vec![
-            item("Свернуть всё", "collapse-all").with("value", path),
-        ]);
-        return separated(groups);
+        items.push(
+            item("Свернуть всё", "collapse-all")
+                .with("value", path)
+                .with("separated", true),
+        );
+        return items;
     }
-    groups[1].push(item("Копировать относительный путь", "copy").with("value", path));
+    items.push(item("Копировать относительный путь", "copy").with("value", path));
     if target.repository {
-        let mut git = Vec::new();
-        if !target.directory && target.restorable {
-            git.push(
-                item("Discard Changes", "restore").with("value", path).with(
-                    "confirm",
-                    confirm(&format!("Отменить изменения в `{name}`?"))
-                        .with(
-                            "message",
-                            "Несохранённые в git изменения файла будут потеряны.",
-                        )
-                        .with("ok", "Discard Changes")
-                        .with("danger", true),
-                ),
+        if restore {
+            items.push(
+                item("Discard Changes", "restore")
+                    .with("value", path)
+                    .with(
+                        "confirm",
+                        confirm(&format!("Отменить изменения в `{name}`?"))
+                            .with(
+                                "message",
+                                "Несохранённые в git изменения файла будут потеряны.",
+                            )
+                            .with("ok", "Discard Changes")
+                            .with("danger", true),
+                    )
+                    .with("separated", true),
             );
         }
-        git.push(item("Add to .gitignore", "ignore").with("value", json!([path, "gitignore"])));
-        git.push(
+        let ignore = item("Add to .gitignore", "ignore").with("value", json!([path, "gitignore"]));
+        items.push(if restore {
+            ignore
+        } else {
+            ignore.with("separated", true)
+        });
+        items.push(
             item("Add to .git/info/exclude", "ignore").with("value", json!([path, "exclude"])),
         );
-        if !target.directory && target.changed {
-            git.push(item("View Diff", "diff").with("value", path));
+        if diff {
+            items.push(item("View Diff", "diff").with("value", path));
         }
-        groups.push(git);
     }
-    groups.push(vec![
-        item("Переименовать", "rename").with("value", path).with(
-            "prompt",
-            ask("Переименовать", "Переименовать")
-                .with("value", name)
-                .with("stem", !target.directory),
-        ),
+    items.extend([
+        item("Переименовать", "rename")
+            .with("value", path)
+            .with(
+                "prompt",
+                ask("Переименовать", "Переименовать")
+                    .with("value", name)
+                    .with("stem", !target.directory),
+            )
+            .with("separated", true),
         item("Удалить", "delete")
             .with("value", path)
             .with("danger", true)
@@ -97,32 +119,18 @@ pub fn build(target: &Target) -> Vec<Value> {
             }),
     ]);
     if target.directory {
-        groups.push(vec![
-            item("Развернуть всё", "expand-all").with("value", path),
+        items.extend([
+            item("Развернуть всё", "expand-all")
+                .with("value", path)
+                .with("separated", true),
             item("Свернуть всё", "collapse-all").with("value", path),
         ]);
     }
-    separated(groups)
+    items
 }
 
 fn ask(title: &str, ok: &str) -> Value {
     prompt(title).with("ok", ok)
-}
-
-/// Joins non-empty groups with separators like Zed's `ContextMenu::separator`.
-fn separated(groups: Vec<Vec<Value>>) -> Vec<Value> {
-    let mut items = Vec::new();
-    for group in groups.into_iter().filter(|group| !group.is_empty()) {
-        let first = !items.is_empty();
-        for (index, entry) in group.into_iter().enumerate() {
-            items.push(if first && index == 0 {
-                entry.with("separated", true)
-            } else {
-                entry
-            });
-        }
-    }
-    items
 }
 
 #[cfg(test)]
