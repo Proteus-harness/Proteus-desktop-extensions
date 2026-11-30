@@ -172,6 +172,25 @@ class SelectedPackageReview(unittest.TestCase):
         self.assert_untouched(selected_archive=False)
         self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
 
+    def test_bundle_and_selected_zip_share_the_installed_layout(self):
+        import shutil
+
+        release = self.root / "no-build" / "release"
+        release.mkdir(parents=True)
+        shutil.copy2(self.binary, release / "plan")
+        shutil.copy2(self.packages / "files/bin/files", release / "files")
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(release.parent)}):
+            self.invoke("--bundle", str(self.root / "bundle"), "--no-build")
+        self.assertFalse(self.calls)
+        self.invoke("--package", "plan", "--output", str(self.dist))
+        installed = self.root / "bundle" / "plan"
+        with zipfile.ZipFile(self.dist / "plan.zip") as archive:
+            self.assertEqual(set(archive.namelist()), set(self.snapshot(installed)))
+            for info in archive.infolist():
+                path = installed / info.filename
+                self.assertEqual(archive.read(info), path.read_bytes(), info.filename)
+                self.assertEqual(info.external_attr >> 16 & 0o777, path.stat().st_mode & 0o777)
+
     def full_archive(self, *, failing=False, invalid=False):
         def assemble(destination, **_):
             import shutil

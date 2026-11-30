@@ -42,31 +42,35 @@ def binaries(build=True):
     return built
 
 
-def place(built, package, destination):
-    binary, program = built[package]
+def place(artifact, destination):
+    binary, program = artifact
     target = destination / program
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, target)
+
+
+def stage_package(source, destination, artifact):
+    """Stage the same distributable layout for a bundle or a standalone ZIP."""
+    shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*SOURCE))
+    if artifact is not None:
+        place(artifact, destination)
+    # copytree follows the crate's LICENSE-GPL/LICENSE-APACHE symlink.
+    if not any(path.is_file() for path in destination.glob("LICENSE*")):
+        raise SystemExit(f"{source.name}: no LICENSE-GPL or LICENSE-APACHE")
 
 
 def assemble(destination, build=True):
     destination.mkdir(parents=True, exist_ok=True)
     built = binaries(build=build)
     for manifest in sorted(PACKAGES.glob("*/extension.json")):
-        package = destination / manifest.parent.name
-        shutil.copytree(manifest.parent, package, ignore=shutil.ignore_patterns(*SOURCE))
-        if manifest.parent in built:
-            place(built, manifest.parent, package)
-        # copytree follows the crate's LICENSE-GPL/LICENSE-APACHE symlink.
-        if not list(package.glob("LICENSE*")):
-            raise SystemExit(f"{manifest.parent.name}: no LICENSE-GPL or LICENSE-APACHE")
+        source = manifest.parent
+        stage_package(source, destination / source.name, built.get(source))
 
 
 def develop(build=True):
     """Puts fresh binaries next to the manifests of the source tree."""
-    built = binaries(build=build)
-    for package in built:
-        place(built, package, package)
+    for package, artifact in binaries(build=build).items():
+        place(artifact, package)
 
 
 def selected_package(name):
@@ -182,10 +186,7 @@ def selected_archive(package, binary, output):
     """Stage one complete package and atomically publish only its ZIP."""
     with tempfile.TemporaryDirectory() as directory:
         staged = Path(directory) / package.name
-        shutil.copytree(package, staged, ignore=shutil.ignore_patterns(*SOURCE))
-        place({package: (binary, f"bin/{package.name}")}, package, staged)
-        if not any(path.is_file() for path in staged.glob("LICENSE*")):
-            raise SystemExit(f"{package.name}: no LICENSE-GPL or LICENSE-APACHE")
+        stage_package(package, staged, (binary, f"bin/{package.name}"))
         publish_archive(staged, output)
 
 
