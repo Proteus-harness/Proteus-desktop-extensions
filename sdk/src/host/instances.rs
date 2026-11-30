@@ -22,6 +22,12 @@ impl<E: Extension + Default> Instances<E> {
             .entry(host.session.clone())
             .or_insert_with(|| initial.take().unwrap_or_default())
     }
+    pub(super) fn session_poll_ready(&self, session: &Option<String>) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|extension| extension.poll().is_some() && extension.poll_ready())
+    }
+
     pub(super) fn prune(&mut self, host: &Host) {
         retain_live_sessions(&host.contexts, &mut self.sessions);
     }
@@ -38,12 +44,6 @@ impl<E: Extension + Default> Extension for Instances<E> {
             .chain(self.sessions.values())
             .filter_map(Extension::poll)
             .min()
-    }
-    fn poll_ready(&self) -> bool {
-        self.initial
-            .iter()
-            .chain(self.sessions.values())
-            .any(|extension| extension.poll().is_some() && extension.poll_ready())
     }
     fn render(
         &mut self,

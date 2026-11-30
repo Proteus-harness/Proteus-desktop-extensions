@@ -173,11 +173,15 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn view_session(&self, view: &str) -> Option<&str> {
+    pub(super) fn view_session_key(&self, view: &str) -> &Option<String> {
         self.view_contexts
             .get(view)
             .and_then(|context| self.contexts.get(context))
-            .map_or(self.session.as_deref(), |scope| scope.session.as_deref())
+            .map_or(&self.session, |scope| &scope.session)
+    }
+
+    pub(super) fn view_session(&self, view: &str) -> Option<&str> {
+        self.view_session_key(view).as_deref()
     }
 
     pub(super) fn acknowledge(&mut self, session: Option<&str>, id: &str) {
@@ -210,11 +214,6 @@ impl Host {
             self.session = None;
             SessionContext::default().mount(self);
         }
-    }
-
-    pub(super) fn render_every_context(&mut self, extension: &mut dyn Extension) {
-        let views = self.views.keys().cloned().collect();
-        self.render_view_ids(extension, views, None);
     }
 }
 

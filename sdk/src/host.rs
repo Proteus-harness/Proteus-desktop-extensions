@@ -161,6 +161,28 @@ impl Host {
             .flatten()
     }
 
+    fn render_poll_ready<E: Extension + Default>(
+        &mut self,
+        extension: &mut instances::Instances<E>,
+    ) {
+        let mut readiness = HashMap::new();
+        let views = self
+            .views
+            .iter()
+            .filter(|(view, (surface, _))| {
+                if *surface == Surface::Preview {
+                    return false;
+                }
+                let session = self.view_session_key(view);
+                *readiness
+                    .entry(session)
+                    .or_insert_with(|| extension.session_poll_ready(session))
+            })
+            .map(|(view, _)| view.clone())
+            .collect();
+        self.render_view_ids(extension, views, None);
+    }
+
     pub fn send(&self, message: Value) {
         self.send_ref(&message);
     }
@@ -895,9 +917,7 @@ pub fn run(extension: impl Extension + Default) {
             Some(timeout) => match inbox.recv_timeout(timeout) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if extension.poll_ready() {
-                        host.render_every_context(&mut extension);
-                    }
+                    host.render_poll_ready(&mut extension);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,

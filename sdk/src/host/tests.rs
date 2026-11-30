@@ -960,12 +960,82 @@ fn retained_render_fanout_preserves_scope_and_freezes_membership_before_callback
     host.activate_context("a");
     host.render_visual_context(&mut probe, "a", Some("c"));
     assert_eq!(probe.rendered(), [a, d]);
+}
 
-    probe.0.clear();
-    host.activate_context("a");
-    host.render_every_context(&mut probe);
-    let e = ("e", Some("e"), Some("/two"));
-    assert_eq!(probe.rendered(), [a, b, c, d, e]);
+#[test]
+fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
+    #[derive(Default)]
+    struct TimerProbe {
+        mode: String,
+        ready_checks: std::cell::Cell<usize>,
+    }
+    impl Extension for TimerProbe {
+        fn poll(&self) -> Option<Duration> {
+            (self.mode != "/off").then_some(Duration::from_millis(10))
+        }
+        fn poll_ready(&self) -> bool {
+            self.ready_checks.set(self.ready_checks.get() + 1);
+            matches!(self.mode.as_str(), "/one" | "/preview")
+        }
+        fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
+            self.mode = host.session.clone().unwrap_or_default();
+            host.send(json!({"view": view, "session_dir": self.mode,
+                             "ready_checks": self.ready_checks.get()}));
+            Ok(())
+        }
+    }
+
+    let mut host = Host::default();
+    let mut extension = instances::Instances::new(TimerProbe::default());
+    scoped_message(
+        &mut host,
+        &mut extension,
+        json!({"type":"hello", "protocol":4, "server":{"origin":"http://fixture.invalid"}}),
+    );
+    for (view, session, surface) in [
+        ("a", "/one", "page"),
+        ("b", "/one", "panel"),
+        ("waiting", "/waiting", "page"),
+        ("off", "/off", "page"),
+        ("preview", "/preview", "preview"),
+    ] {
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({
+                "type":"render", "context":view, "view":view, "surface":surface,
+                "session_dir": session,
+            }),
+        );
+    }
+
+    assert_eq!(host.poll(&extension), Some(Duration::from_millis(10)));
+    host.sent.borrow_mut().clear();
+    host.render_poll_ready(&mut extension);
+    assert_eq!(
+        *host.sent.borrow(),
+        [
+            json!({"view":"a","session_dir":"/one","ready_checks":1}),
+            json!({"view":"b","session_dir":"/one","ready_checks":1}),
+        ]
+    );
+
+    for view in ["a", "b"] {
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({"type":"close", "view":view}),
+        );
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({"type":"close_context", "context":view}),
+        );
+        extension.prune(&host);
+    }
+    host.sent.borrow_mut().clear();
+    host.render_poll_ready(&mut extension);
+    assert!(host.sent.borrow().is_empty());
 }
 
 #[test]
