@@ -106,7 +106,6 @@ impl Extension for Model {
             }
             return Ok(());
         }
-        let current = |host: &Host, id: &str| host.setting_value(id).unwrap_or(Value::Null);
         match action {
             "escape" if self.models_open => {
                 self.models_open = false;
@@ -127,14 +126,21 @@ impl Extension for Model {
                     .as_u64()
                     .and_then(|index| efforts.get(index as usize))
                     .map(|option| option.at("value"));
-                if let Some(chosen) =
-                    chosen.filter(|chosen| **chosen != current(host, "reasoning_effort"))
-                {
+                if let Some(chosen) = chosen.filter(|chosen| {
+                    *chosen
+                        != host
+                            .setting_value_ref("reasoning_effort")
+                            .unwrap_or(&Value::Null)
+                }) {
                     host.set_session("reasoning_effort", chosen.clone())?;
                 }
             }
             "effort_reset" if host.pending_setting("model").is_none() => {
-                if current(host, "reasoning_effort").as_str() != Some(DEFAULT) {
+                if host
+                    .setting_value_ref("reasoning_effort")
+                    .and_then(Value::as_str)
+                    != Some(DEFAULT)
+                {
                     host.set_session("reasoning_effort", DEFAULT.into())?;
                 }
             }

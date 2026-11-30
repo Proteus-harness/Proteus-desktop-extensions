@@ -41,7 +41,7 @@ def state():
         "config":{"profile":"fixture","permission_mode":"normal","model":{"provider":"fixture","name":"gpt-6-astra","label":"Test model"},
                   "session_settings":[
                       {"id":"behavior_mode","name":"Behavior","category":"behavior","control":{"type":"select","value":"_default","options":[{"value":"_default","name":"Из конфига"},{"value":"review","name":"Проверка"}]}},
-                      {"id":"mode","name":"Permissions","category":"mode","control":{"type":"select","value":"normal","options":[{"value":mode,"name":mode} for mode in ("normal","auto","plan")]}},
+                      {"id":"mode","name":"Permissions","category":"mode","control":{"type":"select","value":"normal","options":[{"value":mode,"name":"Тестовое разрешение: "+mode} for mode in ("normal","auto","plan")]}},
                       {"id":"model","name":"Model","category":"model","control":{"type":"select","value":"gpt-6-astra","options":[{"value":"gpt-6-astra","name":"Test model"}]}},
                       {"id":"reasoning_effort","name":"Reasoning","category":"thought_level","control":{"type":"select","value":"_default","options":[{"value":"_default","name":"Default"},{"value":"effort:low","name":"low"},{"value":"effort:high","name":"high"}]}},
                   ],
@@ -720,6 +720,8 @@ def exercise(packages=PACKAGES):
                 elif identity in {"tps", "context", "quota"}:
                     exercise_metric_widget(process, identity)
                 elif identity=="mode":
+                    badge=next(message for message in process.wire if message.get("type")=="badge")
+                    assert badge["lines"]==["Разрешения: Тестовое разрешение: normal"],badge
                     popup=next(message for message in process.wire if message.get("type")=="view" and message.get("view")=="popup")
                     pickers={node["id"]:node for node in walk(popup["root"]) if node.get("type")=="picker"}
                     chooser=pickers["permission-modes"]

@@ -97,12 +97,12 @@ pub fn render(host: &Host, models_open: bool) -> Value {
             .iter()
             .map(|option| (option.at("value").clone(), option.str("name").to_owned()))
             .collect();
-        let selected = host.setting_value(id).unwrap_or(Value::Null);
+        let selected = host.setting_value_ref(id).unwrap_or(&Value::Null);
         rows.push(select(
             id,
             setting.str("name"),
             &choices,
-            &selected,
+            selected,
             &format!("setting:{id}"),
         ));
     }

@@ -33,7 +33,7 @@ impl SelectedModel {
 
 /// A pending qualified choice carries its own provider until Core acknowledges it.
 pub fn selected_model(host: &Host) -> Option<SelectedModel> {
-    let chosen = host.setting_value("model").unwrap_or(Value::Null);
+    let chosen = host.setting_value_ref("model").unwrap_or(&Value::Null);
     let confirmed = config(host).at("model");
     let name = chosen
         .opt_str("model")
@@ -100,7 +100,7 @@ pub fn changed_model_value(host: &Host, value: &Value) -> Option<Value> {
         // command runs, even when its target matches the confirmed provider.
         let same_provider = config(host).at("model").opt_str("provider") == Some(provider)
             && host
-                .setting_value("model")
+                .setting_value_ref("model")
                 .is_none_or(|value| !value.is_object());
         if same_provider
             && host.setting("model").is_some_and(|control| {
@@ -141,19 +141,18 @@ pub fn efforts(host: &Host) -> Vec<&Value> {
 
 /// The effort follows the profile instead of an explicit choice.
 pub fn by_profile(host: &Host) -> bool {
-    host.setting_value("reasoning_effort")
-        .as_ref()
+    host.setting_value_ref("reasoning_effort")
         .and_then(Value::as_str)
         == Some(DEFAULT)
 }
 
 pub fn effort_position(host: &Host, efforts: &[&Value]) -> usize {
     let effort = host
-        .setting_value("reasoning_effort")
-        .unwrap_or(Value::Null);
+        .setting_value_ref("reasoning_effort")
+        .unwrap_or(&Value::Null);
     if let Some(position) = efforts
         .iter()
-        .position(|option| *option.at("value") == effort)
+        .position(|option| option.at("value") == effort)
     {
         return position;
     }

@@ -267,6 +267,7 @@ fn select_settings_keep_bulk_order_and_first_valid_borrowed_control() {
     }
     assert!(host.setting("invalid").is_none());
     assert!(host.setting("missing").is_none());
+    assert_eq!(host.setting_value_ref("last"), None);
     assert_eq!(host.setting_value("last"), None);
 }
 
@@ -281,10 +282,22 @@ fn newest_pending_null_is_distinct_from_absent_configured_value() {
         ("latest".into(), "fixture".into(), Value::Null),
         ("other".into(), "unrelated".into(), json!(true)),
     ];
+    assert!(std::ptr::eq(
+        host.setting_value_ref("fixture").unwrap(),
+        &host.pending[1].2,
+    ));
     assert_eq!(host.setting_value("fixture"), Some(Value::Null));
     host.pending.retain(|(id, _, _)| id != "latest");
+    assert!(std::ptr::eq(
+        host.setting_value_ref("fixture").unwrap(),
+        &host.pending[0].2,
+    ));
     assert_eq!(host.setting_value("fixture"), Some(json!("first pending")));
     host.pending.clear();
+    assert!(std::ptr::eq(
+        host.setting_value_ref("fixture").unwrap(),
+        host.setting("fixture").unwrap().at("value"),
+    ));
     assert_eq!(host.setting_value("fixture"), Some(json!("configured")));
 }
 

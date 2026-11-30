@@ -32,20 +32,19 @@ impl Extension for Mode {
         let options = permission
             .map(|control| control.list("options"))
             .unwrap_or(&[]);
-        let current = host.setting_value("mode").unwrap_or(Value::Null);
+        let current = host.setting_value_ref("mode").unwrap_or(&Value::Null);
         let behavior = behavior_control(host);
-        let behavior_current = host.setting_value("behavior_mode").unwrap_or(Value::Null);
+        let behavior_current = host
+            .setting_value_ref("behavior_mode")
+            .unwrap_or(&Value::Null);
         match surface {
             Surface::Badge => {
                 let (text, lines) = match behavior {
-                    Some(options) => (
-                        label(options, &behavior_current),
-                        vec![format!(
-                            "Разрешения: {}",
-                            label(options_for(host, "mode"), &current)
-                        )],
+                    Some(behavior_options) => (
+                        label(behavior_options, behavior_current),
+                        vec![format!("Разрешения: {}", label(options, current))],
                     ),
-                    None => (label(options, &current), Vec::new()),
+                    None => (label(options, current), Vec::new()),
                 };
                 let face = badge_face(text);
                 host.send_badge(
@@ -64,8 +63,8 @@ impl Extension for Mode {
                 view,
                 popup(
                     options,
-                    &current,
-                    behavior.map(|options| (options, &behavior_current)),
+                    current,
+                    behavior.map(|options| (options, behavior_current)),
                 ),
             ),
             _ => {}
@@ -87,7 +86,7 @@ impl Extension for Mode {
                 .iter()
                 .any(|option| option.at("value") == value)
         {
-            if host.setting_value(action).as_ref() != Some(value) {
+            if host.setting_value_ref(action) != Some(value) {
                 host.set_session(action, value.clone())?;
             }
             host.close_popup();

@@ -592,13 +592,19 @@ impl Host {
     }
 
     /// Значение настройки с учётом ещё не подтверждённых изменений.
-    pub fn setting_value(&self, id: &str) -> Option<Value> {
+    /// Явный pending null сохраняется, а настроенный null считается отсутствием.
+    pub fn setting_value_ref(&self, id: &str) -> Option<&Value> {
         if let Some(value) = self.pending_setting(id) {
-            return Some(value.clone());
+            return Some(value);
         }
         self.setting(id)
-            .map(|control| control.at("value").clone())
+            .map(|control| control.at("value"))
             .filter(|value| !value.is_null())
+    }
+
+    /// Собственная копия значения, когда оно должно пережить чтение Host.
+    pub fn setting_value(&self, id: &str) -> Option<Value> {
+        self.setting_value_ref(id).cloned()
     }
 
     fn failed(&mut self, view: &str, error: &str) {
