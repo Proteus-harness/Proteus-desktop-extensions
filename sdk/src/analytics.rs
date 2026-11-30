@@ -174,33 +174,13 @@ impl Analytics {
     /// Select of saved sessions; sends action `session`.
     pub fn session_picker(&mut self, host: &Host) -> Result<Value> {
         let sessions = self.fetch_shared(host, "/sessions", &[], false)?;
-        let choices: Vec<(Value, String)> = sessions
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-            .iter()
-            .map(|session| {
-                let preview = session_preview(session);
-                (
-                    session.at("session_dir").clone(),
-                    format!(
-                        "{preview} · {} сообщ.",
-                        session.i64("message_count").unwrap_or(0)
-                    ),
-                )
-            })
-            .collect();
         let selected = self
             .selected_session(host)
             .map(Value::from)
             .unwrap_or(Value::Null);
-        let title = choices
-            .iter()
-            .find(|(value, _)| *value == selected)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| "Сохранённая сессия".to_owned());
-        Ok(ui::select(
-            "session", &title, &choices, &selected, "session",
+        Ok(session_select(
+            sessions.as_array().map(Vec::as_slice).unwrap_or(&[]),
+            &selected,
         ))
     }
 
@@ -221,6 +201,26 @@ impl Analytics {
     }
 }
 
+fn session_label(session: &Value) -> String {
+    format!(
+        "{} · {} сообщ.",
+        session_preview(session),
+        session.i64("message_count").unwrap_or(0)
+    )
+}
+
+fn session_select(sessions: &[Value], selected: &Value) -> Value {
+    let title = sessions
+        .iter()
+        .find(|session| session.at("session_dir") == selected)
+        .map(session_label)
+        .unwrap_or_else(|| "Сохранённая сессия".to_owned());
+    let choices = sessions
+        .iter()
+        .map(|session| (session.at("session_dir").clone(), session_label(session)));
+    ui::select_owned("session", &title, choices, selected, "session")
+}
+
 fn session_preview(session: &Value) -> &str {
     let text = session
         .opt_str("preview")
@@ -236,6 +236,55 @@ fn session_preview(session: &Value) -> &str {
 mod session_preview_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_select_preserves_choice_order_and_first_matching_title() {
+        let sessions = vec![
+            json!({"session_dir":"/same","preview":"first 🧪","message_count":2}),
+            json!({"session_dir":"/same","preview":"second","message_count":4}),
+            json!({"preview":"missing identifier","message_count":3}),
+            json!({"session_dir":37,"preview":"", "message_count":"invalid"}),
+            json!({"session_dir":"/long","preview":"λ".repeat(65)}),
+        ];
+        let expected = [
+            "first 🧪 · 2 сообщ.".to_owned(),
+            "second · 4 сообщ.".to_owned(),
+            "missing identifier · 3 сообщ.".to_owned(),
+            "Новая сессия · 0 сообщ.".to_owned(),
+            format!("{} · 0 сообщ.", "λ".repeat(60)),
+        ];
+        let choices: Vec<_> = [
+            json!("/same"),
+            json!("/same"),
+            Value::Null,
+            json!(37),
+            json!("/long"),
+        ]
+        .into_iter()
+        .zip(expected.iter().cloned())
+        .collect();
+        for (selected, title) in [
+            (json!("/same"), expected[0].as_str()),
+            (Value::Null, expected[2].as_str()),
+            (json!(37), expected[3].as_str()),
+            (json!("/missing"), "Сохранённая сессия"),
+        ] {
+            assert_eq!(
+                session_select(&sessions, &selected).to_string(),
+                ui::select("session", title, &choices, &selected, "session").to_string(),
+            );
+        }
+        assert_eq!(
+            session_select(&[], &Value::Null),
+            ui::select(
+                "session",
+                "Сохранённая сессия",
+                &[],
+                &Value::Null,
+                "session"
+            ),
+        );
+    }
 
     #[test]
     fn preview_prefix_borrows_exact_sixty_scalar_prefix() {
