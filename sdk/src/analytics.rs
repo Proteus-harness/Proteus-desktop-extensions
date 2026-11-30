@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -13,7 +12,8 @@ use crate::{Host, ValueExt, ui};
 // all analytics paths/queries share these entry and encoded-payload budgets.
 const ENTRIES: usize = 16;
 const BYTES: usize = 8 * 1024 * 1024;
-type Key = (String, Option<String>, String);
+type Query = Box<[(Box<str>, Box<str>)]>;
+type Key = (String, Option<String>, Query);
 
 struct Cached {
     key: Key,
@@ -82,12 +82,7 @@ impl Analytics {
         query: &[(&str, &str)],
         active: bool,
     ) -> Result<Arc<Value>> {
-        let query_key = if query.is_empty() {
-            Cow::Borrowed("[]")
-        } else {
-            Cow::Owned(format!("{query:?}"))
-        };
-        let index = self.cache_index(path, self.session_for(host, active), &query_key);
+        let index = self.cache_index(path, self.session_for(host, active), query);
         if let Some(value) = index.and_then(|index| self.touch_cached(index)) {
             return Ok(value);
         }
@@ -99,23 +94,37 @@ impl Analytics {
         let key = (
             path.to_owned(),
             session.map(str::to_owned),
-            query_key.into_owned(),
+            query
+                .iter()
+                .map(|&(name, value)| (name.into(), value.into()))
+                .collect(),
         );
         Ok(self.remember(key, value))
     }
 
-    fn cache_index(&self, path: &str, session: Option<&str>, query: &str) -> Option<usize> {
+    fn cache_index(
+        &self,
+        path: &str,
+        session: Option<&str>,
+        query: &[(&str, &str)],
+    ) -> Option<usize> {
         self.cached.iter().position(|entry| {
             let (key_path, key_session, key_query) = &entry.key;
             key_path.as_str() == path
                 && key_session.as_deref() == session
-                && key_query.as_str() == query
+                && key_query.len() == query.len()
+                && key_query
+                    .iter()
+                    .zip(query)
+                    .all(|((key, value), &(name, expected))| {
+                        key.as_ref() == name && value.as_ref() == expected
+                    })
         })
     }
 
     #[cfg(test)]
     fn cached_value(&mut self, key: &Key) -> Option<Arc<Value>> {
-        let index = self.cache_index(&key.0, key.1.as_deref(), &key.2)?;
+        let index = self.cached.iter().position(|entry| entry.key == *key)?;
         self.touch_cached(index)
     }
 
@@ -318,18 +327,28 @@ fn encoded_size(key: &Key, value: &Value, limit: usize) -> Option<usize> {
     let bytes = key
         .0
         .len()
-        .checked_add(key.1.as_ref().map_or(0, String::len))?
-        .checked_add(key.2.len())?;
+        .checked_add(key.1.as_ref().map_or(0, String::len))?;
     struct Size {
         bytes: usize,
         limit: usize,
     }
-    impl Write for Size {
-        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+    impl Size {
+        fn add(&mut self, len: usize) -> Option<()> {
             self.bytes = self
                 .bytes
-                .checked_add(input.len())
-                .filter(|bytes| *bytes <= self.limit)
+                .checked_add(len)
+                .filter(|bytes| *bytes <= self.limit)?;
+            Some(())
+        }
+    }
+    impl std::fmt::Write for Size {
+        fn write_str(&mut self, input: &str) -> std::fmt::Result {
+            self.add(input.len()).ok_or(std::fmt::Error)
+        }
+    }
+    impl Write for Size {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            self.add(input.len())
                 .ok_or_else(|| io::Error::other("analytics cache budget exceeded"))?;
             Ok(input.len())
         }
@@ -338,6 +357,8 @@ fn encoded_size(key: &Key, value: &Value, limit: usize) -> Option<usize> {
         }
     }
     let mut size = Size { bytes, limit };
+    // Keep the previous encoded-key charge without materializing a Debug string.
+    std::fmt::write(&mut size, format_args!("{:?}", key.2)).ok()?;
     serde_json::to_writer(&mut size, value).ok()?;
     Some(size.bytes)
 }

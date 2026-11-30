@@ -5,7 +5,7 @@ fn key(turn: usize) -> Key {
     (
         "/analysis".into(),
         Some("/saved".into()),
-        format!("turn_id={turn}"),
+        Box::new([("turn_id".into(), turn.to_string().into_boxed_str())]),
     )
 }
 
@@ -66,7 +66,7 @@ fn ttl_expiration_and_clear_release_retention_and_encoded_size_counts_utf8() {
     let target = key(1);
     let expected = target.0.len()
         + target.1.as_ref().unwrap().len()
-        + target.2.len()
+        + format!("{:?}", target.2).len()
         + serde_json::to_vec(&value).unwrap().len();
     assert_eq!(encoded_size(&target, &value, expected), Some(expected));
     assert_eq!(encoded_size(&target, &value, expected - 1), None);
@@ -111,4 +111,57 @@ fn shared_reads_preserve_identity_and_outlive_only_their_cache_entry() {
     drop(second);
     analytics.clear();
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn ordered_query_hits_use_exact_pairs_and_keep_the_legacy_budget() {
+    let mut analytics = Analytics::new(None);
+    let mut host = Host::default();
+    host.session = Some("/session".into());
+    let query = [
+        (
+            "name",
+            "café ☕\
+",
+        ),
+        ("name", "second"),
+        ("", ""),
+    ];
+    let key = (
+        "/analysis".into(),
+        host.session.clone(),
+        query
+            .iter()
+            .map(|&(name, value)| (name.into(), value.into()))
+            .collect(),
+    );
+    let value = json!({"ok":true});
+    let budget = "/analysis".len()
+        + "/session".len()
+        + format!("{query:?}").len()
+        + serde_json::to_vec(&value).unwrap().len();
+    assert_eq!(encoded_size(&key, &value, budget), Some(budget));
+    assert_eq!(encoded_size(&key, &value, budget - 1), None);
+    let first = analytics.remember(key, value);
+    let hit = analytics
+        .fetch_shared(&host, "/analysis", &query, false)
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &hit));
+    let mut reordered = query;
+    reordered.swap(0, 1);
+    assert!(
+        analytics
+            .cache_index("/analysis", host.session.as_deref(), &reordered)
+            .is_none()
+    );
+    assert!(
+        analytics
+            .cache_index("/analysis", host.session.as_deref(), &query[..2])
+            .is_none()
+    );
+    assert!(
+        analytics
+            .cache_index("/analysis", Some("/other"), &query)
+            .is_none()
+    );
 }
