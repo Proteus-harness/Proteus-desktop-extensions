@@ -1,6 +1,8 @@
 mod view;
 mod window;
 
+use std::sync::Arc;
+
 use proteus_extension::ui::{Node, badge_preview, metric_badge, muted, stack};
 use proteus_extension::{
     Extension, Host, Result, Surface, Value, ValueExt, bail, json, run, tokens,
@@ -13,8 +15,8 @@ const PREVIEW_TRIGGER: u32 = 56_000;
 
 #[derive(Default)]
 struct Context {
-    /// The snapshot with the session and window usage it was read for.
-    snapshot: Option<(String, Value)>,
+    /// The rendered view with the session and window usage it was read for.
+    popup_root: Option<(String, Arc<Value>)>,
 }
 
 impl Extension for Context {
@@ -33,7 +35,7 @@ impl Extension for Context {
             Surface::Page => host.show(view, metric_badge::page(host, HIDE_BY_DEFAULT, true)),
             Surface::Popup => {
                 let root = self.popup(host, view)?;
-                host.show(view, root);
+                host.show_shared_root(view, root);
             }
             Surface::Badge => present(host, view),
             _ => bail!("Unsupported Context surface"),
@@ -100,38 +102,28 @@ fn preview_snapshot() -> Value {
 }
 
 impl Context {
-    fn popup(&mut self, host: &mut Host, view: &str) -> Result<Value> {
+    fn popup(&mut self, host: &Host, view: &str) -> Result<Arc<Value>> {
         let Some(session) = host.session.as_deref() else {
-            return Ok(muted("Сессия не открыта."));
+            return Ok(Arc::new(muted("Сессия не открыта.")));
         };
-        // The snapshot follows the window usage the session reports, so
-        // streaming updates reuse it; a freshly opened popup always asks anew.
+        // The view follows the window usage the session reports. Unchanged
+        // mounted popups share the rendered root rather than rebuilding it.
         let usage = host
             .state
             .as_ref()
             .map(|state| state.at("context").to_string())
             .unwrap_or_default();
-        let hit = host.is_shown(view)
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|(known, _)| key_matches(known, session, &usage));
-        if !hit {
-            let key = format!("{session}\n{usage}");
-            let mut snapshot = host.api("/context", &[])?;
-            // The popup reads compaction totals, not the per-message lineage.
-            // This snapshot can outlive the popup in the session instance.
-            if let Some(lineage) = snapshot
-                .get_mut("latest_compaction")
-                .and_then(|compaction| compaction.get_mut("report"))
-                .and_then(|report| report.get_mut("user_message_replacements"))
-            {
-                *lineage = Value::Null;
-            }
-            self.snapshot = Some((key, snapshot));
+        if host.is_shown(view)
+            && let Some((known, root)) = &self.popup_root
+            && key_matches(known, session, &usage)
+        {
+            return Ok(Arc::clone(root));
         }
-        let snapshot = &self.snapshot.as_ref().expect("fetched above").1;
-        Ok(stack(view::render(snapshot)).with("gap", "medium"))
+        // A new view still fetches, even if a previous popup used the same key.
+        let snapshot = host.api("/context", &[])?;
+        let root = Arc::new(stack(view::render(&snapshot)).with("gap", "medium"));
+        self.popup_root = Some((format!("{session}\n{usage}"), Arc::clone(&root)));
+        Ok(root)
     }
 }
 
