@@ -699,11 +699,22 @@ def exercise(packages=PACKAGES):
             read_start=len(READS)
             process=Process(package,f"http://127.0.0.1:{server.server_port}")
             try:
-                if "activity" in process.manifest["surfaces"]:
-                    process.render("badge")
-                for surface in process.manifest["surfaces"]:
-                    if surface not in ("preview", "activity"): process.render(surface)
                 identity=package.name
+                surfaces=process.manifest["surfaces"]
+                if identity=="git":
+                    process.render("badge")
+                    start=len(READS)
+                    popup=process.render("popup")
+                    branches=next(node for node in walk(popup["root"]) if node["type"]=="picker")
+                    assert READS[start:]==[("/workspace/branches", "/session")], READS[start:]
+                    assert [option["value"] for option in branches["options"] if option["selected"]]==["main"], branches
+                if "activity" in surfaces:
+                    process.render("badge")
+                for surface in surfaces:
+                    if surface not in ("preview", "activity") and not (
+                        identity=="git" and surface in ("badge", "popup")
+                    ):
+                        process.render(surface)
                 if identity=="plan":
                     exercise_plan(process, server)
                 elif identity in {"tps", "context", "quota"}:
@@ -790,6 +801,7 @@ def exercise(packages=PACKAGES):
                     assert failed["error"] and failed["session_dir"]=="/session",failed
                     assert not any(message["type"] in ("set_session","open_document") for message in process.wire),process.wire
                 elif identity=="git":
+                    assert READS[read_start:].count(("/workspace/branches", "/session"))==1, READS[read_start:]
                     panel=next(message["root"] for message in process.wire if message.get("view")=="panel")
                     changes_tab=next(node["tabs"][0] for node in walk(panel) if node["type"]=="tabs")
                     toolbar=changes_tab["children"][0]

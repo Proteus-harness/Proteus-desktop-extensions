@@ -39,8 +39,8 @@ pub struct Git {
     // A summary can refresh the badge, but never satisfies a detailed view.
     badge_summary: Option<Value>,
     deadline: Option<Instant>,
-    // Only menu and picker names survive the branch response.
-    branches: Option<Vec<String>>,
+    /// Branch picker has a separate freshness window from the working-tree snapshot.
+    branches: Option<BranchSnapshot>,
     /// History of the current branch and, for the graph document, of every ref.
     log: Option<Log>,
     graph: Option<Log>,
@@ -72,6 +72,12 @@ pub struct Git {
     detail_folders: HashSet<String>,
     graph_query: String,
     graph_case: bool,
+}
+
+struct BranchSnapshot {
+    current: Option<String>,
+    names: Vec<String>,
+    refresh_at: Instant,
 }
 
 fn branch_names(mut reply: Value) -> Vec<String> {
@@ -106,6 +112,7 @@ impl Extension for Git {
     fn event(&mut self, _: &mut Host, event: &str) {
         if matches!(event, "session_opened" | "run_settled") {
             self.deadline = None;
+            self.branches = None;
         }
     }
 
@@ -167,19 +174,19 @@ impl Extension for Git {
             );
             return Ok(());
         }
+        if surface == Surface::Popup {
+            let root = self.branch_picker(host)?;
+            host.show(view, root);
+            return Ok(());
+        }
         self.refresh(host)?;
-        let branch = branch_name(&self.changes);
         match surface {
-            Surface::Popup => {
-                let root = self.branch_picker(host, &branch)?;
-                host.show(view, root);
-            }
             Surface::Panel => {
                 if !host.is_shown(view) {
                     // A new panel opens on its first tab.
                     self.tabs.remove(view);
                 }
-                let root = self.panel(host, view, &branch)?;
+                let root = self.panel(host, view, &branch_name(&self.changes))?;
                 host.show(view, root);
             }
             Surface::Document => {
@@ -193,7 +200,11 @@ impl Extension for Git {
                 let root = self.document(host, &document);
                 host.show_with_title(view, root, &title);
             }
-            Surface::Badge | Surface::Page | Surface::Content | Surface::Preview => {}
+            Surface::Badge
+            | Surface::Popup
+            | Surface::Page
+            | Surface::Content
+            | Surface::Preview => {}
         }
         Ok(())
     }
@@ -453,7 +464,17 @@ impl Git {
             changes.at("refs_revision").clone(),
         );
         if self.head.as_ref() != Some(&head) {
+            // The first detailed view does not invalidate a fresh picker
+            // snapshot if both agree on the current symbolic branch.
+            let picker = if self.head.is_none() {
+                self.branches.take().filter(|snapshot| {
+                    snapshot.current.as_deref() == head.0.as_str().filter(|name| !name.is_empty())
+                })
+            } else {
+                None
+            };
             self.invalidate_refs();
+            self.branches = picker;
             self.head = Some(head);
         }
         self.changes = Rc::new(changes);
@@ -546,14 +567,37 @@ impl Git {
         }
     }
 
-    fn branch_list(&mut self, host: &Host) -> Result<&[String]> {
-        if self.branches.is_none() {
-            self.branches = Some(branch_names(host.api("/workspace/branches", &[])?));
-        }
-        Ok(self
+    fn branch_snapshot(&mut self, host: &Host) -> Result<&BranchSnapshot> {
+        if self
             .branches
-            .as_deref()
-            .expect("branch catalogue was loaded"))
+            .as_ref()
+            .is_none_or(|snapshot| Instant::now() >= snapshot.refresh_at)
+        {
+            let mut reply = host.api("/workspace/branches", &[])?;
+            let current = match reply.get_mut("current").map(Value::take) {
+                Some(Value::String(name)) if !name.is_empty() => Some(name),
+                // Older or partial replies can reuse a known symbolic branch.
+                // An explicit null means detached HEAD or no repository.
+                None => self
+                    .badge_summary
+                    .as_ref()
+                    .unwrap_or(&self.changes)
+                    .opt_str("branch")
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            };
+            self.branches = Some(BranchSnapshot {
+                current,
+                names: branch_names(reply),
+                refresh_at: Instant::now() + POLL,
+            });
+        }
+        Ok(self.branches.as_ref().expect("branch catalogue was loaded"))
+    }
+
+    fn branch_list(&mut self, host: &Host) -> Result<&[String]> {
+        Ok(&self.branch_snapshot(host)?.names)
     }
 
     fn sync_line(changes: &Value) -> Option<String> {

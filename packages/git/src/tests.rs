@@ -20,7 +20,9 @@ fn changes() -> Value {
 
 fn reply(path: &str) -> Value {
     match path {
-        "/workspace/branches" => json!({"branches": [{"name": "main"}, {"name": "topic"}]}),
+        "/workspace/branches" => {
+            json!({"current":"main","branches": [{"name": "main"}, {"name": "topic"}]})
+        }
         "/workspace/log" => json!({"head": "abc1234", "has_more": true, "entries": [
             {"hash": "abc1234", "short": "abc1234", "parents": ["0000000"], "summary": "Last", "author": "A",
              "email": "a@x", "time": 0, "refs": [{"name": "main", "kind": "branch"}]}]}),
@@ -258,7 +260,12 @@ fn branch_catalogue_warm_empty_and_error_retry_keep_request_semantics() {
         .unwrap()
         .insert("/workspace/branches".into(), json!({"branches":false}));
     assert!(fake.git.branch_list(&fake.host).unwrap().is_empty());
-    assert!(fake.git.branches.as_ref().is_some_and(Vec::is_empty));
+    assert!(
+        fake.git
+            .branches
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.names.is_empty())
+    );
     assert!(fake.git.branch_list(&fake.host).unwrap().is_empty());
     assert_eq!(
         fake.calls
@@ -268,6 +275,96 @@ fn branch_catalogue_warm_empty_and_error_retry_keep_request_semantics() {
             .filter(|(path, _)| path.ends_with("/branches"))
             .count(),
         3,
+    );
+}
+
+#[test]
+fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
+    let mut fake = Fake::new();
+    fake.git = Git::default();
+    fake.calls.lock().unwrap().clear();
+    fake.git
+        .render(
+            &mut fake.host,
+            "badge",
+            proteus_extension::Surface::Badge,
+            None,
+        )
+        .unwrap();
+    fake.git
+        .render(
+            &mut fake.host,
+            "popup",
+            proteus_extension::Surface::Popup,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        ["/workspace/changes", "/workspace/branches"]
+    );
+    assert_eq!(
+        fake.git
+            .branch_snapshot(&fake.host)
+            .unwrap()
+            .current
+            .as_deref(),
+        Some("main")
+    );
+
+    // External checkout/new branches are picked up without a worktree read.
+    fake.responses.lock().unwrap().insert(
+        "/workspace/branches".into(),
+        json!({"current":"new","branches":[{"name":"new"},{"name":"main"}]}),
+    );
+    fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
+    let root = fake.git.branch_picker(&fake.host).unwrap();
+    let picker = find(&root, "picker").unwrap();
+    assert_eq!(picker["options"][0]["value"], "new");
+    assert_eq!(picker["options"][0]["selected"], true);
+
+    // Detached HEAD cannot select a similarly named local branch.
+    fake.responses.lock().unwrap().insert(
+        "/workspace/branches".into(),
+        json!({"current":null,"branches":[{"name":"main"}]}),
+    );
+    fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
+    let root = fake.git.branch_picker(&fake.host).unwrap();
+    assert_eq!(
+        find(&root, "picker").unwrap()["options"][0]["selected"],
+        false
+    );
+    assert_eq!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/workspace/changes")
+            .count(),
+        1
+    );
+
+    fake.git
+        .render(
+            &mut fake.host,
+            "panel",
+            proteus_extension::Surface::Panel,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/workspace/changes")
+            .count(),
+        2
     );
 }
 

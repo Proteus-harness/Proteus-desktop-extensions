@@ -303,21 +303,27 @@ impl Git {
         Ok(items)
     }
 
-    pub fn branch_picker(&mut self, host: &Host, current: &str) -> Result<Value> {
+    pub fn branch_picker(&mut self, host: &Host) -> Result<Value> {
         let mut children = vec![note("Переключить ветку")];
         children.extend(self.error.as_ref().map(danger));
-        let branches = self.branch_list(host)?;
-        if branches.is_empty() {
+        let snapshot = self.branch_snapshot(host)?;
+        if snapshot.names.is_empty() {
             children.push(muted("Веток нет."));
         }
-        let choices: Vec<_> = branches
+        let choices: Vec<_> = snapshot
+            .names
             .iter()
             .map(|name| (json!(name), name.clone()))
             .collect();
         children.push(
-            proteus_extension::ui::picker("branches", &choices, &json!(current), "checkout")
-                .with("placeholder", "Поиск Branch")
-                .with("empty", "Подходящих Branch нет"),
+            proteus_extension::ui::picker(
+                "branches",
+                &choices,
+                &json!(snapshot.current),
+                "checkout",
+            )
+            .with("placeholder", "Поиск Branch")
+            .with("empty", "Подходящих Branch нет"),
         );
         let ask = prompt("Новая ветка")
             .with("placeholder", "Имя ветки")
