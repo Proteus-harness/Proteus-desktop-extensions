@@ -78,6 +78,7 @@ impl Entry {
 #[cfg_attr(test, derive(Clone))]
 pub struct Listing {
     entries: Vec<Entry>,
+    pub workspace_path: Option<String>,
     pub truncated: bool,
 }
 
@@ -114,6 +115,10 @@ impl Listing {
             .collect();
         Self {
             entries,
+            workspace_path: value
+                .opt_str("workspace_path")
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
             truncated: value.bool("truncated"),
         }
     }
@@ -198,13 +203,18 @@ impl Project {
             .map(|entry| entry.kind)
     }
 
-    /// Visible rows below the root row `root_label`; fails only when the
-    /// session folder itself cannot be listed.
-    pub fn lines(&mut self, root_label: &str, load: &mut Loader) -> Result<Vec<Line>> {
-        if !self.listings.contains_key("") {
+    pub fn root_listing(&mut self, load: &mut Loader) -> Result<&Listing> {
+        if self.cached("").is_none() {
             let root = load("")?;
             self.listings.insert(String::new(), Some(Rc::new(root)));
         }
+        Ok(self.cached("").expect("root listing just loaded"))
+    }
+
+    /// Visible rows below the root row `root_label`; fails only when the
+    /// session folder itself cannot be listed.
+    pub fn lines(&mut self, root_label: &str, load: &mut Loader) -> Result<Vec<Line>> {
+        self.root_listing(load)?;
         let open = self.expanded.contains("");
         let mut lines = vec![Line {
             path: String::new(),

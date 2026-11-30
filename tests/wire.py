@@ -115,6 +115,7 @@ def analysis():
 
 WRITES=[]
 READS=[]
+ROOT_LISTS=[]
 TOOL_QUERIES=[]
 
 
@@ -167,7 +168,7 @@ class Api(http.server.BaseHTTPRequestHandler):
         elif path=="/sessions/current":
             session=query.get("session_dir",[""])[0]
             data=[{"session_dir":"/unrelated","workspace_path":"/wrong-project"},
-                  {"session_dir":session,"workspace_path":"/other-workspace" if session=="/other-session" else "/workspace"}]
+                  {"session_dir":session,"workspace_path":"/other-workspace" if session in ("/other-session","/legacy-session") else "/workspace"}]
         elif path=="/config":
             # A model catalogue/configuration outage must not delay Files.
             self.send_error(503, "Synthetic model catalogue unavailable");return
@@ -198,6 +199,11 @@ class Api(http.server.BaseHTTPRequestHandler):
             if folder not in tree:
                 self.send_error(404);return
             data={"path":folder,"entries":[{"name":name,"path":f"{folder}/{name}".lstrip("/"),"kind":kind} for name,kind in tree[folder]],"truncated":False}
+            session=query.get("session_dir",[""])[0]
+            if not folder:
+                ROOT_LISTS.append(session)
+                if session != "/legacy-session":
+                    data["workspace_path"]="/other-workspace" if session=="/other-session" else "/workspace"
         elif path=="/workspace/search": data={"query":query["q"][0],"entries":[{"name":"sample.py","path":"sample.py","kind":"file"}],"truncated":False}
         elif path=="/workspace/file": data={"path":"sample.py","size":12,"kind":"text","text":"print('ok')\n"}
         elif path=="/workspace/diff": data={"path":query["path"][0],"kind":"text","patch":patch(query["path"][0]),"revision":"fixture:"+query["path"][0]}
@@ -680,8 +686,15 @@ def exercise(packages=PACKAGES):
                     other=process.wait(lambda message:message.get("view")=="panel" and message.get("session_dir")=="/other-session")
                     root=other["root"]["children"][-1]["rows"][0]
                     assert (root["label"],root["hint"])==("other-workspace","/other-workspace"),root
+                    assert any(item.get("action")=="copy" and item.get("value")=="/other-workspace"
+                               for item in root["menu"]),root
+                    assert ROOT_LISTS.count("/other-session")==1,ROOT_LISTS
+                    process.send({"type":"render","surface":"panel","view":"panel","session_dir":"/legacy-session"})
+                    legacy=process.wait(lambda message:message.get("view")=="panel" and message.get("session_dir")=="/legacy-session")
+                    assert legacy["root"]["children"][-1]["rows"][0] == root, legacy
                     reads=READS[read_start:]
-                    assert ("/sessions/current","/session") in reads and ("/sessions/current","/other-session") in reads,reads
+                    catalog_reads=[session for path,session in reads if path=="/sessions/current"]
+                    assert catalog_reads == ["/legacy-session"],reads
                     assert not any(path=="/config" for path,_ in reads),reads
                 elif identity=="usage":
                     process.action("page","request","request-1")

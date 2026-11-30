@@ -219,6 +219,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_listing_budget() {
     project.expand_all(path, &mut |folder| {
         reads.push(folder.to_owned());
         Ok(Listing {
+            workspace_path: None,
             entries: if folder == path {
                 (0..EXPAND_ALL)
                     .map(|i| Entry::new(&format!("d{i}"), format!("{path}/d{i}"), Kind::Directory))
@@ -245,6 +246,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_descendant_depth() {
     project.expand_all(path, &mut |folder| {
         reads.push(folder.to_owned());
         Ok(Listing {
+            workspace_path: None,
             entries: vec![Entry::new(
                 "child",
                 format!("{folder}/child"),
@@ -449,6 +451,7 @@ fn only_complete_parent_absence_prunes_unknown_descendants() {
     project.listings.insert(
         "a".into(),
         Some(Rc::new(Listing {
+            workspace_path: None,
             entries: Vec::new(),
             truncated: true,
         })),
@@ -494,6 +497,7 @@ fn recovered_listing_does_not_reverse_explicit_collapse() {
 #[test]
 fn failed_collapsed_lookahead_still_obeys_per_render_budget() {
     let root = Listing {
+        workspace_path: None,
         entries: (0..LOOKAHEAD + 8)
             .map(|index| {
                 let path = format!("folder-{index}");

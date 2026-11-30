@@ -23,7 +23,7 @@ const ROOT: &str = ".";
 struct Files {
     project: Project,
     git: Git,
-    /// Absolute folder of the addressed session from `/sessions/current`.
+    /// Absolute folder of the addressed session.
     cwd: Option<String>,
     selected: Option<String>,
     deadline: Option<Instant>,
@@ -110,8 +110,8 @@ impl Extension for Files {
         }
         match surface {
             Surface::Panel => {
-                self.refresh(host);
-                let root = self.panel(host)?;
+                let refreshed = self.refresh(host);
+                let root = self.panel(host, refreshed)?;
                 host.show_with_keys(view, root, json!({"escape": "escape"}));
             }
             Surface::Document => {
@@ -150,28 +150,12 @@ impl Files {
         self.stale = true;
     }
 
-    fn refresh(&mut self, host: &Host) {
+    fn refresh(&mut self, host: &Host) -> bool {
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() < deadline)
         {
-            return;
-        }
-        if self.cwd.is_none() {
-            // The full config awaits the model catalogue. Session metadata
-            // already carries the addressed workspace without that dependency.
-            self.cwd = host
-                .api("/sessions/current", &[])
-                .ok()
-                .and_then(|sessions| {
-                    sessions
-                        .as_array()?
-                        .iter()
-                        .find(|summary| Some(summary.str("session_dir")) == host.session.as_deref())
-                        .and_then(|summary| summary.opt_str("workspace_path"))
-                        .map(str::to_owned)
-                })
-                .filter(|cwd| !cwd.is_empty());
+            return false;
         }
         // Without Git (or when status fails) the tree simply stays uncoloured.
         self.git = host
@@ -180,6 +164,7 @@ impl Files {
             .unwrap_or_default();
         self.project.invalidate(std::mem::take(&mut self.stale));
         self.deadline = Some(Instant::now() + POLL);
+        true
     }
 
     fn root_label(&self, host: &Host) -> String {
@@ -202,17 +187,30 @@ impl Files {
         }
     }
 
-    fn lines(&mut self, host: &Host) -> Result<Vec<Line>> {
-        let label = self.root_label(host);
+    fn panel(&mut self, host: &Host, refreshed: bool) -> Result<Value> {
         let mut load = |path: &str| {
             host.api("/workspace/list", &[("path", path)])
                 .map(tree::Listing::parse)
         };
-        self.project.lines(&label, &mut load)
-    }
-
-    fn panel(&mut self, host: &Host) -> Result<Value> {
-        let lines = self.lines(host)?;
+        let root = self.project.root_listing(&mut load)?;
+        if self.cwd.is_none() {
+            self.cwd = root.workspace_path.clone().or_else(|| {
+                if !refreshed {
+                    return None;
+                }
+                // Retained Core versions do not send the root in the listing.
+                let sessions = host.api("/sessions/current", &[]).ok()?;
+                sessions
+                    .as_array()?
+                    .iter()
+                    .find(|summary| Some(summary.str("session_dir")) == host.session.as_deref())?
+                    .opt_str("workspace_path")
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(str::to_owned)
+            });
+        }
+        let label = self.root_label(host);
+        let lines = self.project.lines(&label, &mut load)?;
         if self
             .selected
             .as_deref()
