@@ -36,6 +36,7 @@ struct Files {
     /// Live document views in this session, shared across its windows.
     document_views: HashMap<String, String>,
     modes: HashMap<String, String>,
+    legacy_git_status: bool,
 }
 
 impl Extension for Files {
@@ -158,10 +159,7 @@ impl Files {
             return false;
         }
         // Without Git (or when status fails) the tree simply stays uncoloured.
-        self.git = host
-            .api("/workspace/changes", &[])
-            .map(|changes| Git::parse(&changes))
-            .unwrap_or_default();
+        self.git = Git::poll(host, &mut self.legacy_git_status).unwrap_or_default();
         self.project.invalidate(std::mem::take(&mut self.stale));
         self.deadline = Some(Instant::now() + POLL);
         true

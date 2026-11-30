@@ -184,6 +184,15 @@ class Api(http.server.BaseHTTPRequestHandler):
             else:
                 data = {"observed_at": 1700000000, "buckets": [
                     {"id": "main", "windows": [{"id": "week", "duration_seconds": 604800, "used_percent": 80}]}]}
+        elif path=="/workspace/changes/paths":
+            session=query.get("session_dir",[""])[0]
+            if session in ("/git-legacy","/git-missing"):
+                reason="unknown app-server HTTP endpoint" if session=="/git-legacy" else "session not found"
+                self.send_response(404);self.send_header("Content-Type","application/json");self.end_headers()
+                self.wfile.write(json.dumps({"error":reason}).encode());return
+            full=changes()
+            data={"repository":full["repository"],"truncated":full["truncated"],
+                  "entries":[{key:entry[key] for key in ("path","status")} for entry in full["entries"]]}
         elif path=="/workspace/changes":
             data=changes()
             if query.get("view")==["summary"]:
@@ -696,6 +705,17 @@ def exercise(packages=PACKAGES):
                     catalog_reads=[session for path,session in reads if path=="/sessions/current"]
                     assert catalog_reads == ["/legacy-session"],reads
                     assert not any(path=="/config" for path,_ in reads),reads
+                    assert ("/workspace/changes/paths","/session") in reads,reads
+                    assert not any(path=="/workspace/changes" for path,_ in reads),reads
+                    for session,expected_tone in (("/git-legacy","warning"),("/git-missing","default")):
+                        process.send({"type":"render","surface":"panel","view":"panel","session_dir":session})
+                        message=process.wait(lambda message:message.get("view")=="panel" and message.get("session_dir")==session)
+                        file=next(row for row in message["root"]["children"][-1]["rows"] if row["id"]=="sample.py")
+                        assert file["icon_tone"]==expected_tone,file
+                    git_reads=[entry for entry in READS[read_start:] if entry[0].startswith("/workspace/changes")]
+                    assert ("/workspace/changes","/git-legacy") in git_reads,git_reads
+                    assert not any(path=="/workspace/changes" and session!="/git-legacy"
+                                   for path,session in git_reads),git_reads
                 elif identity=="usage":
                     process.action("page","request","request-1")
                     assert "Причина завершения" in json.dumps(process.wait(lambda message:message.get("view")=="page" and message.get("sequence")==1),ensure_ascii=False)

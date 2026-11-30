@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use proteus_extension::{Value, ValueExt};
+use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
 use crate::paths;
 
@@ -46,6 +46,24 @@ pub struct Git {
 }
 
 impl Git {
+    pub fn poll(host: &Host, legacy: &mut bool) -> Result<Self> {
+        if !*legacy {
+            match host.api("/workspace/changes/paths", &[]) {
+                Ok(changes) => return Ok(Self::parse(&changes)),
+                Err(error)
+                    if error.downcast_ref::<ApiError>().is_some_and(|error| {
+                        error.status == 404 && error.message == "unknown app-server HTTP endpoint"
+                    }) =>
+                {
+                    *legacy = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        host.api("/workspace/changes", &[])
+            .map(|changes| Self::parse(&changes))
+    }
+
     pub fn parse(changes: &Value) -> Self {
         let mut git = Self {
             repository: changes.bool("repository"),
