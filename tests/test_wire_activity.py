@@ -23,10 +23,12 @@ class ActivityWireFixtureTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="unit-", dir=wire.TEST_WIRE)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.enterContext(patch.dict(os.environ, {}))
+        os.environ.pop("PROTEUS_TEST_EXTENSION_HELLO", None)
 
     def package(self, failure=False):
         package = self.root / "fixture"
-        package.mkdir()
+        package.mkdir(exist_ok=True)
         program = """
 import json, os, pathlib, sys
 hello = json.loads(sys.stdin.readline())
@@ -39,7 +41,8 @@ for line in sys.stdin:
         if failure:
             program += "sys.stderr.write('synthetic failure')\n"
         (package / "extension.json").write_text(json.dumps({
-            "id":"wire-fixture", "command":[sys.executable, "-c", program], "surfaces":{},
+            "protocol":4, "id":"wire-fixture", "command":[sys.executable, "-c", program], "surfaces":{},
+            "required_features":["session.tool_state.v1", "manifest.dependencies.tools.v1"],
         }))
         return package
 
@@ -63,6 +66,30 @@ for line in sys.stdin:
         self.assertFalse(isolated.exists())
         self.assertEqual(list(real.iterdir()), [marker])
         self.assertEqual(marker.read_text(), '{"existing":true}')
+
+    def test_process_receives_exact_host_hello_when_provided(self):
+        features = ["session.tool_state.v1", "host.test-feature", "manifest.dependencies.tools.v1"]
+        supplied = json.dumps({"protocol": 4, "features": features})
+        with patch.dict(os.environ, {"PROTEUS_TEST_EXTENSION_HELLO": supplied}):
+            process = wire.Process(self.package(), "http://fixture.invalid")
+            try:
+                response = process.wait(lambda message: message["type"] == "fixture")
+                self.assertEqual(response["hello"]["protocol"], 4)
+                self.assertEqual(response["hello"]["features"], features)
+            finally:
+                process.close()
+
+    def test_inconsistent_host_is_rejected_before_launch(self):
+        for host, error in [
+            ({"protocol": 4, "features": []}, "did not advertise"),
+            ({"protocol": 1, "features": []}, "does not match manifest"),
+            ({"protocol": 4, "features": "not-an-array"}, "Invalid PROTEUS_TEST_EXTENSION_HELLO"),
+        ]:
+            with self.subTest(host=host), patch.object(wire.subprocess, "Popen") as launch:
+                with patch.dict(os.environ, {"PROTEUS_TEST_EXTENSION_HELLO": json.dumps(host)}):
+                    with self.assertRaisesRegex(ValueError, error):
+                        wire.Process(self.package(), "")
+                launch.assert_not_called()
 
     def test_failed_process_close_still_removes_preferences(self):
         process = wire.Process(self.package(failure=True), "", preview=True)

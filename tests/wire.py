@@ -19,6 +19,7 @@ import urllib.parse
 
 PACKAGES = Path(__file__).resolve().parents[1] / "packages"
 TEST_WIRE = PACKAGES.parent / "build" / "test-wire"
+BADGE_PREVIEW_FIXTURES = {"context", "git", "mode", "model", "quota", "tps"}
 
 
 def walk(node):
@@ -263,13 +264,37 @@ class Api(http.server.BaseHTTPRequestHandler):
     def log_message(self,*_): pass
 
 
+def hello_contract(manifest, supplied):
+    required = manifest.get("required_features", [])
+    if supplied is None:
+        # Standalone fixtures exercise the optional badge sample on these packages.
+        optional = ["widgets.badge_preview.v1"] if manifest["id"] in BADGE_PREVIEW_FIXTURES else []
+        return {"protocol": manifest["protocol"], "features": list(dict.fromkeys(required + optional))}
+    try:
+        advertised = json.loads(supplied)
+        version, features = advertised["protocol"], advertised["features"]
+        if type(version) is not int or not isinstance(features, list) or not all(
+            isinstance(feature, str) for feature in features
+        ):
+            raise ValueError("expected an integer protocol and a string array")
+    except (ValueError, TypeError, KeyError) as error:
+        raise ValueError(f"Invalid PROTEUS_TEST_EXTENSION_HELLO: {error}") from error
+    if version != manifest["protocol"]:
+        raise ValueError(f"{manifest['id']}: fixture protocol {version} does not match manifest")
+    missing = sorted(set(required).difference(features))
+    if missing:
+        raise ValueError(f"{manifest['id']}: host did not advertise {', '.join(missing)}")
+    return {"protocol": version, "features": features}
+
+
 class Process:
     def __init__(self,package,origin,preview=False):
         self.manifest=json.loads((package/"extension.json").read_text())
+        environment=os.environ.copy()
+        contract=hello_contract(self.manifest, environment.pop("PROTEUS_TEST_EXTENSION_HELLO", None))
         TEST_WIRE.mkdir(parents=True, exist_ok=True)
         self.temporary=tempfile.TemporaryDirectory(prefix=self.manifest.get("id", "fixture")+"-", dir=TEST_WIRE)
         self.config_home=Path(self.temporary.name)
-        environment=os.environ.copy()
         environment["XDG_CONFIG_HOME"]=str(self.config_home)
         try:
             self.process=subprocess.Popen(self.manifest["command"],cwd=package,env=environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
@@ -285,7 +310,8 @@ class Process:
                 message=json.loads(line);self.wire.append(message);self.messages.put(message)
             self.messages.put(None)
         self.reader=threading.Thread(target=read,daemon=True);self.reader.start()
-        self.send({"type":"hello","protocol":4,"features":["preferences.visual.v1","session.settings.v1","session.tool_state.v1","manifest.dependencies.tools.v1","manifest.dependencies.core.v1","widgets.controls.v1","widgets.search.v1","widgets.selection.v1","widgets.diff.v1","widgets.lanes.v2","widgets.disclosure.v1","widgets.setting_row.v1","widgets.setting_row.reset.v1","surfaces.badge.visibility.v1","surfaces.badge.ring_display.v1","widgets.person.v1","documents.title.v1","documents.retarget.v1","widgets.picker.v1","widgets.picker.v2","widgets.picker.v3","widgets.transitions.v1","widgets.status.v1","surfaces.content.v1","widgets.svg.v1","widgets.rich_text.v1","widgets.rich_text.inlines.v1","widgets.svg.typography.v1","widgets.content.v1","widgets.code_embedded.v1","surfaces.preview.v1","widgets.badge_preview.v1","surfaces.page.embedded.v1","surfaces.activity.v1","surfaces.invalidate.v1","surfaces.content.invalidate.v1"],"workspace":"" if preview else "/workspace","server":{"origin":origin,"token":"" if preview else "fixture"}})
+        self.send({"type":"hello",**contract,"workspace":"" if preview else "/workspace",
+                   "server":{"origin":origin,"token":"" if preview else "fixture"}})
         if "preferences.visual.v1" in self.manifest.get("required_features", []):
             self.send({"type":"context", "session_dir":None if preview else "/session",
                        "workspace":"" if preview else "/workspace"})
@@ -840,7 +866,7 @@ def exercise(packages=PACKAGES):
                     assert not any(node.get("type")=="button" and node.get("label")=="Повторить" for node in walk(response["root"])), response
                     assert response["root"].get("children", [True]) or response["root"].get("type") != "stack", response
                     assert not any(node.get("type")=="terminal" for node in walk(response["root"])), response
-                    if identity in {"context", "git", "mode", "model", "quota", "tps"}:
+                    if identity in BADGE_PREVIEW_FIXTURES:
                         exercise_badge_preview(preview, response, identity)
                     preview.send({"type":"close","view":"preview"})
                 finally:
