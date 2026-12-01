@@ -21,7 +21,10 @@ impl Extension for Visualizations {
         let content = host
             .content(view)
             .ok_or_else(|| anyhow!("content source is missing"))?;
-        let root = catalog::render(&content.language, &content.source)?;
+        let mut root = catalog::render(&content.language, &content.source)?;
+        if !host.has_feature("widgets.table.filterable.v1") {
+            catalog::remove_table_filters(&mut root);
+        }
         host.show(view, root);
         Ok(())
     }

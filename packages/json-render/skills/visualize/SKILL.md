@@ -21,6 +21,7 @@ description: Представляй сравнения, метрики, табл
   `single_line`, `mono`. По умолчанию текст переносится.
 - `metric`: строки `label`, `value`, необязательные `detail`, `tone`.
 - `table`: строки `columns`, массивы строк `rows`; число ячеек равно числу колонок.
+  Необязательное `filterable: true` включает поиск по ячейкам.
 - `bar_chart`: `bars` из `{label, value, tone?}`, необязательный `unit`.
   `value` — конечное неотрицательное число.
 - `tabs`: `tabs` из `{label, count?, children?}`. Переключение локальное,

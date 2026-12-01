@@ -39,6 +39,19 @@ pub(super) fn render(language: &str, source: &str) -> Result<Value> {
     }
 }
 
+pub(super) fn remove_table_filters(value: &mut Value) {
+    match value {
+        Value::Object(node) => {
+            if node.get("type").and_then(Value::as_str) == Some("table") {
+                node.remove("filterable");
+            }
+            node.values_mut().for_each(remove_table_filters);
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_table_filters),
+        _ => {}
+    }
+}
+
 fn object<'a>(value: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>> {
     let map = value
         .as_object()
@@ -146,7 +159,13 @@ fn check(value: &Value, depth: usize, count: &mut usize) -> Result<()> {
             tone(map)?;
         }
         "table" => {
-            let map = object(value, &["type", "columns", "rows"])?;
+            let map = object(value, &["type", "columns", "rows", "filterable"])?;
+            if map
+                .get("filterable")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                bail!("filterable must be a boolean");
+            }
             let columns = array(map, "columns")?;
             if columns.iter().any(|v| !v.is_string()) {
                 bail!("table columns must be strings");

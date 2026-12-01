@@ -1,4 +1,4 @@
-use super::{MAX_DEPTH, MAX_NODES, MAX_SOURCE, render};
+use super::{MAX_DEPTH, MAX_NODES, MAX_SOURCE, remove_table_filters, render};
 use serde_json::{Value, json};
 
 #[test]
@@ -26,7 +26,7 @@ fn resolves_named_elements_tabs_and_scalar_display_values() {
         "elements": {
             "report": {"type":"Card","props":{"title":"Report"},"children":["tabs"]},
             "tabs": {"type":"Tabs","props":{"labels":["Tools","Checks"]},"children":["tools","checks"]},
-            "tools": {"type":"Table","props":{"columns":["Name","Count"],"rows":[["read",2]]},"children":[]},
+            "tools": {"type":"Table","props":{"columns":["Name","Count"],"rows":[["read",2]],"filterable":true},"children":[]},
             "checks": {"type":"Stack","props":{},"children":["flag","count","note"]},
             "flag": {"type":"Metric","props":{"label":"Valid","value":true},"children":[]},
             "count": {"type":"Metric","props":{"label":"Errors","value":0}},
@@ -34,17 +34,19 @@ fn resolves_named_elements_tabs_and_scalar_display_values() {
         }
     });
     let expected = json!({"type":"card","title":"Report","children":[{"type":"tabs","tabs":[
-        {"label":"Tools","children":[{"type":"table","columns":["Name","Count"],"rows":[["read","2"]]}]},
+        {"label":"Tools","children":[{"type":"table","columns":["Name","Count"],"rows":[["read","2"]],"filterable":true}]},
         {"label":"Checks","children":[{"type":"stack","children":[
             {"type":"metric","label":"Valid","value":"true"},
             {"type":"metric","label":"Errors","value":"0"},
             {"type":"text","text":"Done"}
         ]}]}
     ]}]});
-    assert_eq!(
-        render("json-render", &source.to_string()).unwrap(),
-        expected
-    );
+    let mut root = render("json-render", &source.to_string()).unwrap();
+    assert_eq!(root, expected);
+    remove_table_filters(&mut root);
+    let table = &root["children"][0]["tabs"][0]["children"][0];
+    assert!(table.get("filterable").is_none());
+    assert_eq!(table["rows"], json!([["read", "2"]]));
 }
 
 #[test]
@@ -153,6 +155,7 @@ fn malformed_unknown_and_actionable_data_falls_back_instead_of_becoming_controls
         json!({"type":"tabs","tabs":[],"action":"switch"}),
         json!({"type":"text","text":"x","href":"https://example.com"}),
         json!({"type":"table","columns":["A"],"rows":[["a","b"]]}),
+        json!({"type":"table","columns":["A"],"rows":[["a"]],"filterable":"true"}),
         json!({"type":"bar_chart","bars":[{"label":"A","value":-1}]}),
         json!({"type":"svg","source":"<svg/>","width":0,"height":20}),
         json!({"type":"text","text":"x","tone":"#nothex"}),
