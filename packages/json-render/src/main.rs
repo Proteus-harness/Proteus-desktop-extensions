@@ -11,20 +11,21 @@ struct Visualizations;
 
 impl Extension for Visualizations {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        if surface == Surface::Preview {
-            host.show(view, catalog::render("json-render", SAMPLE)?);
-            return Ok(());
-        }
-        if surface != Surface::Content {
-            return Err(anyhow!("visualizations require a content surface"));
-        }
-        let content = host
-            .content(view)
-            .ok_or_else(|| anyhow!("content source is missing"))?;
-        let mut root = catalog::render(&content.language, &content.source)?;
-        if !host.has_feature("widgets.table.filterable.v1") {
-            catalog::remove_table_filters(&mut root);
-        }
+        let (language, source) = match surface {
+            Surface::Preview => ("json-render", SAMPLE),
+            Surface::Content => {
+                let content = host
+                    .content(view)
+                    .ok_or_else(|| anyhow!("content source is missing"))?;
+                (content.language.as_str(), content.source.as_str())
+            }
+            _ => return Err(anyhow!("visualizations require a content surface")),
+        };
+        let root = catalog::render(
+            language,
+            source,
+            host.has_feature("widgets.table.filterable.v1"),
+        )?;
         host.show(view, root);
         Ok(())
     }
@@ -38,7 +39,7 @@ mod preview_tests {
 
     #[test]
     fn demo_uses_the_production_catalog() {
-        let root = catalog::render("json-render", SAMPLE).unwrap();
+        let root = catalog::render("json-render", SAMPLE, false).unwrap();
         assert_eq!(root["children"][1]["type"], "bar_chart");
         assert_eq!(root["children"][2]["rows"][0][1], "Готово");
     }

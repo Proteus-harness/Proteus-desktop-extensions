@@ -12,19 +12,18 @@ const MAX_SOURCE: usize = 256 * 1024;
 const MAX_DEPTH: usize = 24;
 const MAX_NODES: usize = 2_000;
 
-pub(super) fn render(language: &str, source: &str) -> Result<Value> {
+pub(super) fn render(language: &str, source: &str, table_filters: bool) -> Result<Value> {
     if source.len() > MAX_SOURCE {
         bail!("visualization source exceeds 256 KiB");
     }
     match language {
         "json-render" => {
-            let root: Value = serde_json::from_str(source).context("invalid json-render source")?;
-            let root = if root.get("elements").is_some() {
-                element_tree::resolve(&root)?
-            } else {
-                root
-            };
-            check(&root, 0, &mut 0)?;
+            let mut root: Value =
+                serde_json::from_str(source).context("invalid json-render source")?;
+            if root.get("elements").is_some() {
+                root = element_tree::resolve(root)?;
+            }
+            check(&mut root, 0, &mut 0, table_filters)?;
             Ok(root)
         }
         // The package only chooses the preferred viewport. SVG validation,
@@ -39,27 +38,19 @@ pub(super) fn render(language: &str, source: &str) -> Result<Value> {
     }
 }
 
-pub(super) fn remove_table_filters(value: &mut Value) {
-    match value {
-        Value::Object(node) => {
-            if node.get("type").and_then(Value::as_str) == Some("table") {
-                node.remove("filterable");
-            }
-            node.values_mut().for_each(remove_table_filters);
-        }
-        Value::Array(items) => items.iter_mut().for_each(remove_table_filters),
-        _ => {}
-    }
-}
-
 fn object<'a>(value: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>> {
     let map = value
         .as_object()
         .ok_or_else(|| anyhow!("catalog entry must be an object"))?;
+    validate_fields(map, allowed)?;
+    Ok(map)
+}
+
+fn validate_fields(map: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
     if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
         bail!("unsupported field {key:?}");
     }
-    Ok(map)
+    Ok(())
 }
 
 fn string<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
@@ -104,16 +95,24 @@ fn tone(map: &Map<String, Value>) -> Result<()> {
     bail!("tone must be a semantic name or #rrggbb");
 }
 
-fn children(map: &Map<String, Value>, depth: usize, count: &mut usize) -> Result<()> {
-    if map.contains_key("children") {
-        for child in array(map, "children")? {
-            check(child, depth + 1, count)?;
+fn children(
+    map: &mut Map<String, Value>,
+    depth: usize,
+    count: &mut usize,
+    table_filters: bool,
+) -> Result<()> {
+    if let Some(children) = map.get_mut("children") {
+        for child in children
+            .as_array_mut()
+            .context("children must be an array")?
+        {
+            check(child, depth + 1, count, table_filters)?;
         }
     }
     Ok(())
 }
 
-fn check(value: &Value, depth: usize, count: &mut usize) -> Result<()> {
+fn check(value: &mut Value, depth: usize, count: &mut usize, table_filters: bool) -> Result<()> {
     if depth > MAX_DEPTH {
         bail!("visualization exceeds {MAX_DEPTH} levels");
     }
@@ -121,25 +120,28 @@ fn check(value: &Value, depth: usize, count: &mut usize) -> Result<()> {
     if *count > MAX_NODES {
         bail!("visualization exceeds {MAX_NODES} widgets");
     }
-    let kind = value
+    let map = value
+        .as_object_mut()
+        .context("catalog entry needs a string type")?;
+    let kind = map
         .get("type")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("catalog entry needs a string type"))?;
+        .context("catalog entry needs a string type")?;
     match kind {
         "stack" => {
-            let map = object(value, &["type", "direction", "gap", "children"])?;
+            validate_fields(map, &["type", "direction", "gap", "children"])?;
             choice(map, "direction", &["column", "row"])?;
             choice(map, "gap", &["none", "small", "medium", "large"])?;
-            children(map, depth, count)?;
+            children(map, depth, count, table_filters)?;
         }
         "card" => {
-            let map = object(value, &["type", "title", "children"])?;
+            validate_fields(map, &["type", "title", "children"])?;
             optional_string(map, "title")?;
-            children(map, depth, count)?;
+            children(map, depth, count, table_filters)?;
         }
         "text" => {
-            let map = object(
-                value,
+            validate_fields(
+                map,
                 &["type", "text", "single_line", "tone", "size", "mono"],
             )?;
             string(map, "text")?;
@@ -152,14 +154,14 @@ fn check(value: &Value, depth: usize, count: &mut usize) -> Result<()> {
             }
         }
         "metric" => {
-            let map = object(value, &["type", "label", "value", "detail", "tone"])?;
+            validate_fields(map, &["type", "label", "value", "detail", "tone"])?;
             string(map, "label")?;
             string(map, "value")?;
             optional_string(map, "detail")?;
             tone(map)?;
         }
         "table" => {
-            let map = object(value, &["type", "columns", "rows", "filterable"])?;
+            validate_fields(map, &["type", "columns", "rows", "filterable"])?;
             if map
                 .get("filterable")
                 .is_some_and(|value| !value.is_boolean())
@@ -178,9 +180,12 @@ fn check(value: &Value, depth: usize, count: &mut usize) -> Result<()> {
                     bail!("table rows must contain one string per column");
                 }
             }
+            if !table_filters {
+                map.remove("filterable");
+            }
         }
         "bar_chart" => {
-            let map = object(value, &["type", "bars", "unit"])?;
+            validate_fields(map, &["type", "bars", "unit"])?;
             optional_string(map, "unit")?;
             for bar in array(map, "bars")? {
                 let bar = object(bar, &["label", "value", "tone"])?;
@@ -196,9 +201,16 @@ fn check(value: &Value, depth: usize, count: &mut usize) -> Result<()> {
             }
         }
         "tabs" => {
-            let map = object(value, &["type", "tabs"])?;
-            for tab in array(map, "tabs")? {
-                let tab = object(tab, &["label", "count", "children"])?;
+            validate_fields(map, &["type", "tabs"])?;
+            let tabs = map
+                .get_mut("tabs")
+                .and_then(Value::as_array_mut)
+                .context("tabs must be an array")?;
+            for tab in tabs {
+                let tab = tab
+                    .as_object_mut()
+                    .context("catalog entry must be an object")?;
+                validate_fields(tab, &["label", "count", "children"])?;
                 string(tab, "label")?;
                 if tab
                     .get("count")
@@ -206,11 +218,11 @@ fn check(value: &Value, depth: usize, count: &mut usize) -> Result<()> {
                 {
                     bail!("tab count must be a non-negative integer or null");
                 }
-                children(tab, depth, count)?;
+                children(tab, depth, count, table_filters)?;
             }
         }
         "svg" => {
-            let map = object(value, &["type", "source", "width", "height"])?;
+            validate_fields(map, &["type", "source", "width", "height"])?;
             if string(map, "source")?.trim().is_empty() {
                 bail!("svg source is empty");
             }
