@@ -262,7 +262,7 @@ pub struct Totals {
 
 impl Totals {
     /// Accumulate in request order, including the original sequence of floating-point additions.
-    fn add(&mut self, request: &Value) {
+    fn add(&mut self, request: &Value, price: Option<f64>) {
         self.requests += 1;
         self.auxiliary += usize::from(request.str("origin") == "auxiliary");
         match request.str("status") {
@@ -284,29 +284,29 @@ impl Totals {
             add_optional(&mut self.written, "cache_creation_input_tokens");
             add_optional(&mut self.reasoning, "reasoning_output_tokens");
         }
-        if let Some(price) = cost(request) {
+        if let Some(price) = price {
             self.priced += 1;
             self.cost += price;
         }
     }
 }
 
-pub fn totals(requests: &[&Value]) -> Totals {
+/// Period totals and optional per-model totals in original request order.
+pub fn summarize(requests: &[&Value], group_by_model: bool) -> (Totals, Vec<(String, Totals)>) {
     let mut total = Totals::default();
-    for &request in requests {
-        total.add(request);
-    }
-    total
-}
-
-/// Totals per model, largest token use first.
-pub fn by_model(requests: &[&Value]) -> Vec<(String, Totals)> {
     // Insertion order is the tie-breaker when two models use the same number of tokens.
     let mut parts: IndexMap<String, Totals> = IndexMap::new();
     for &request in requests {
-        parts.entry(model_key(request)).or_default().add(request);
+        let price = cost(request);
+        total.add(request, price);
+        if group_by_model {
+            parts
+                .entry(model_key(request))
+                .or_default()
+                .add(request, price);
+        }
     }
     let mut groups: Vec<_> = parts.into_iter().collect();
     groups.sort_by_key(|(_, part)| Reverse(part.input + part.output));
-    groups
+    (total, groups)
 }

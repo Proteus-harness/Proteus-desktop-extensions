@@ -217,7 +217,7 @@ fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: &[String]) -> Val
 }
 
 fn summary(scope: &[&Value], may_show_model_table: bool) -> Value {
-    let total = report::totals(scope);
+    let (total, models) = report::summarize(scope, may_show_model_table);
     let parts: Vec<String> = [
         (total.auxiliary, "вспомогательные"),
         (total.errors, "ошибки"),
@@ -280,10 +280,7 @@ fn summary(scope: &[&Value], may_show_model_table: bool) -> Value {
             "small",
         ));
     }
-    let models = may_show_model_table
-        .then(|| report::by_model(scope))
-        .filter(|models| models.len() > 1);
-    if let Some(models) = models {
+    if models.len() > 1 {
         let rows = models
             .iter()
             .map(|(model, part)| {
