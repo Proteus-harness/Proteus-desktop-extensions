@@ -257,6 +257,24 @@ fn session_setting_admission_bounds_outstanding_requests_and_values() {
 }
 
 #[test]
+fn session_setting_sends_large_values_but_keeps_compact_pending_storage() {
+    let mut host = Host::default();
+    host.features.insert("session.settings.v1".into());
+    host.session = Some("/fixture".into());
+    let text = "Ж🦀".repeat(32_768);
+    let mut reserved = String::with_capacity(2 * 1024 * 1024);
+    reserved.push_str(&text);
+    host.set_session("fixture", Value::String(reserved))
+        .unwrap();
+    assert_eq!(last(&host)["setting"], json!({"id":"fixture","value":text}));
+    let Value::String(pending) = &host.pending[0].2 else {
+        panic!("expected a string value");
+    };
+    assert_eq!(pending, &text);
+    assert_eq!(pending.capacity(), pending.len());
+}
+
+#[test]
 fn parked_sessions_share_the_pending_settings_budget() {
     let mut host = Host::default();
     host.features.insert("session.settings.v1".into());

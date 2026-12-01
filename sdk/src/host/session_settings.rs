@@ -14,7 +14,7 @@ impl Host {
         if !self.has_feature("session.settings.v1") {
             bail!("The client does not support session.settings.v1");
         }
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.session.as_deref() else {
             return Ok(());
         };
         settings_budget(
@@ -28,10 +28,14 @@ impl Host {
         self.pending
             .push((id.clone(), kind.to_owned(), value.clone()));
         self.command_error = None;
-        self.send(
-            json!({"type": "set_session", "context": self.current_context, "view": self.current_view, "id": id, "session_dir": session,
-                         "setting": {"id": kind, "value": value}}),
-        );
+        let mut message = json!({
+            "type": "set_session", "context": self.current_context, "view": self.current_view,
+            "id": id, "session_dir": session, "setting": {"id": kind, "value": null},
+        });
+        // The pending copy remains compact under the encoded-byte budget.
+        // The synchronous send can take the caller's original value.
+        message["setting"]["value"] = value;
+        self.send(message);
         Ok(())
     }
 }
