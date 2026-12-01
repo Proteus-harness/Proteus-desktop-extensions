@@ -65,3 +65,53 @@ impl ValueExt for Value {
         }
     }
 }
+
+// Count encoded bytes without allocating a copy. The callers own the
+// admission thresholds, byte offsets and diagnostics for their domains.
+pub(crate) struct EncodedByteBudget {
+    bytes: usize,
+    limit: usize,
+    message: &'static str,
+}
+
+impl EncodedByteBudget {
+    pub(crate) fn new(bytes: usize, limit: usize, message: &'static str) -> Self {
+        Self {
+            bytes,
+            limit,
+            message,
+        }
+    }
+
+    #[cfg(feature = "http-api")]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn add(&mut self, len: usize) -> Option<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(len)
+            .filter(|bytes| *bytes <= self.limit)?;
+        Some(())
+    }
+}
+
+#[cfg(feature = "http-api")]
+impl std::fmt::Write for EncodedByteBudget {
+    fn write_str(&mut self, input: &str) -> std::fmt::Result {
+        self.add(input.len()).ok_or(std::fmt::Error)
+    }
+}
+
+impl std::io::Write for EncodedByteBudget {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        self.add(input.len())
+            .ok_or_else(|| std::io::Error::other(self.message))?;
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

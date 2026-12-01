@@ -126,7 +126,7 @@ impl Cache {
             self.clear();
             let outcome = match load() {
                 Ok(tool) => Outcome::Ready(tool.and_then(|tool| {
-                    let plan = Snapshot::from_tool_owned(&tool);
+                    let plan = Snapshot::from_tool_owned(tool);
                     (!plan.steps.is_empty()).then_some(plan)
                 })),
                 Err(error)

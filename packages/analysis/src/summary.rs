@@ -12,14 +12,26 @@ const LONGEST: usize = 200;
 const TASK: usize = 600;
 
 /// Newest first; the recent ones unless expanded, always with the selected turn.
-pub fn turn_rows<'a>(turns: &'a [Value], selected: &Value, show_all: bool) -> Vec<&'a Value> {
+pub fn turn_rows<'a>(
+    turns: &'a [Value],
+    selected: &'a Value,
+    show_all: bool,
+) -> impl Iterator<Item = &'a Value> {
     let limit = if show_all { LONGEST } else { RECENT };
-    let mut newest_first = turns.iter().rev();
-    let mut rows: Vec<_> = newest_first.by_ref().take(limit).collect();
-    if selected.truthy() && rows.iter().all(|turn| turn.at("turn_id") != selected) {
-        rows.extend(newest_first.filter(|turn| turn.at("turn_id") == selected));
-    }
-    rows
+    let (older, visible) = turns.split_at(turns.len().saturating_sub(limit));
+    let mut visible = visible.iter().rev();
+    let mut older = older.iter().rev();
+    let mut keep_older_matches = selected.truthy();
+    std::iter::from_fn(move || {
+        if let Some(turn) = visible.next() {
+            keep_older_matches = keep_older_matches && turn.at("turn_id") != selected;
+            Some(turn)
+        } else if keep_older_matches {
+            older.find(|turn| turn.at("turn_id") == selected)
+        } else {
+            None
+        }
+    })
 }
 
 pub fn turn_list(turns: &[Value], selected: &Value, show_all: bool) -> Value {

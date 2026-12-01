@@ -1,12 +1,11 @@
 use std::collections::VecDeque;
-use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::{Host, ValueExt, ui};
+use crate::{Host, ValueExt, ui, value::EncodedByteBudget};
 
 // A process may inspect many saved turns. Freshness does not limit retention:
 // all analytics paths/queries share these entry and encoded-payload budgets.
@@ -328,39 +327,11 @@ fn encoded_size(key: &Key, value: &Value, limit: usize) -> Option<usize> {
         .0
         .len()
         .checked_add(key.1.as_ref().map_or(0, String::len))?;
-    struct Size {
-        bytes: usize,
-        limit: usize,
-    }
-    impl Size {
-        fn add(&mut self, len: usize) -> Option<()> {
-            self.bytes = self
-                .bytes
-                .checked_add(len)
-                .filter(|bytes| *bytes <= self.limit)?;
-            Some(())
-        }
-    }
-    impl std::fmt::Write for Size {
-        fn write_str(&mut self, input: &str) -> std::fmt::Result {
-            self.add(input.len()).ok_or(std::fmt::Error)
-        }
-    }
-    impl Write for Size {
-        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-            self.add(input.len())
-                .ok_or_else(|| io::Error::other("analytics cache budget exceeded"))?;
-            Ok(input.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut size = Size { bytes, limit };
+    let mut size = EncodedByteBudget::new(bytes, limit, "analytics cache budget exceeded");
     // Keep the previous encoded-key charge without materializing a Debug string.
     std::fmt::write(&mut size, format_args!("{:?}", key.2)).ok()?;
     serde_json::to_writer(&mut size, value).ok()?;
-    Some(size.bytes)
+    Some(size.bytes())
 }
 
 #[cfg(test)]

@@ -33,6 +33,16 @@ pub enum Status {
     Completed,
 }
 
+impl Status {
+    fn parse(value: &str) -> Self {
+        match value {
+            "completed" => Self::Completed,
+            "in_progress" => Self::InProgress,
+            _ => Self::Pending,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step<'a> {
     pub text: Cow<'a, str>,
@@ -45,44 +55,60 @@ pub struct Snapshot<'a> {
     pub done: usize,
 }
 
+// Explicit empty or malformed effective arguments clear the old plan.
+fn args_key(tool: &Value) -> &'static str {
+    if tool
+        .get("effective_args")
+        .is_some_and(|value| !value.is_null())
+    {
+        "effective_args"
+    } else {
+        "args"
+    }
+}
+
 impl<'a> Snapshot<'a> {
     pub fn from_tool(tool: &'a Value) -> Self {
-        Self::from_tool_with(tool, Cow::Borrowed)
-    }
-
-    fn from_tool_with<'b>(tool: &'b Value, text: impl Fn(&'b str) -> Cow<'a, str>) -> Self {
-        // effective_args is optional, not truthy: an explicit empty object or
-        // malformed edited argument must clear the old plan rather than revive args.
-        let args = tool
-            .get("effective_args")
-            .filter(|value| !value.is_null())
-            .unwrap_or_else(|| tool.at("args"));
+        let args = tool.at(args_key(tool));
         if let Some(encoded) = args.as_str() {
-            let decoded = serde_json::from_str::<Value>(encoded).unwrap_or(Value::Null);
-            // A decoded argument is temporary, so its steps must be owned.
-            Self::from_args(&decoded, |step| Cow::Owned(step.to_owned()))
-        } else {
-            Self::from_args(args, text)
+            return Self::from_owned_args(serde_json::from_str(encoded).unwrap_or_default());
         }
+        Self::from_steps(args.list("plan").iter().filter_map(|step| {
+            Some(Step {
+                text: Cow::Borrowed(step.opt_str("step")?),
+                status: Status::parse(step.opt_str("status")?),
+            })
+        }))
     }
 
-    fn from_args<'b>(args: &'b Value, text: impl Fn(&'b str) -> Cow<'a, str>) -> Self {
+    fn from_owned_args(mut args: Value) -> Self {
+        let Some(Value::Array(steps)) = args.get_mut("plan").map(Value::take) else {
+            return Self {
+                steps: Vec::new(),
+                done: 0,
+            };
+        };
+        Self::from_steps(steps.into_iter().filter_map(|mut step| {
+            let status = Status::parse(step.opt_str("status")?);
+            let Value::String(mut text) = step.get_mut("step")?.take() else {
+                return None;
+            };
+            // The cache keeps accepted text, not the response's spare capacity.
+            text.shrink_to_fit();
+            Some(Step {
+                text: Cow::Owned(text),
+                status,
+            })
+        }))
+    }
+
+    fn from_steps(steps: impl Iterator<Item = Step<'a>>) -> Self {
         let mut done = 0;
-        let steps: Vec<_> = args
-            .list("plan")
-            .iter()
-            .filter_map(|step| {
-                Some(Step {
-                    text: text(step.opt_str("step")?),
-                    status: match step.opt_str("status")? {
-                        "completed" => {
-                            done += 1;
-                            Status::Completed
-                        }
-                        "in_progress" => Status::InProgress,
-                        _ => Status::Pending,
-                    },
-                })
+        let steps = steps
+            .inspect(|step| {
+                if step.status == Status::Completed {
+                    done += 1;
+                }
             })
             .collect();
         Self { steps, done }
@@ -94,9 +120,15 @@ impl<'a> Snapshot<'a> {
 }
 
 impl Snapshot<'static> {
-    /// A cached projection outlives the API response, not just this render.
-    pub fn from_tool_owned(tool: &Value) -> Self {
-        Self::from_tool_with(tool, |step| Cow::Owned(step.to_owned()))
+    /// The compact API response is owned here; its text can become the cache.
+    pub fn from_tool_owned(mut tool: Value) -> Self {
+        let key = args_key(&tool);
+        let args = tool.get_mut(key).map(Value::take).unwrap_or_default();
+        let args = match args {
+            Value::String(encoded) => serde_json::from_str(&encoded).unwrap_or_default(),
+            other => other,
+        };
+        Self::from_owned_args(args)
     }
 }
 

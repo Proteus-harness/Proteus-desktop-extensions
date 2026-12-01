@@ -55,15 +55,18 @@ fn immediate_plan_borrows_typed_step_text_but_decoded_and_cached_plans_own_it() 
     let source = tool["effective_args"]["plan"][0]["step"].as_str().unwrap();
     assert!(matches!(&projected.steps[0].text, Cow::Borrowed(text) if std::ptr::eq(*text, source)));
 
-    let retained = Snapshot::from_tool_owned(&tool);
-    drop(tool);
-    assert!(matches!(&retained.steps[0].text, Cow::Owned(text) if text == "новый шаг"));
+    let source_ptr = source.as_ptr();
+    let retained = Snapshot::from_tool_owned(tool);
+    assert!(matches!(&retained.steps[0].text,
+        Cow::Owned(text) if text == "новый шаг" && text.as_ptr() == source_ptr));
 
     let encoded = json!({"args":{"plan":[{"step":"previous","status":"pending"}]},
                          "effective_args":r#"{"plan":[{"step":"строка","status":"completed"}]}"#});
     let decoded = Snapshot::from_tool(&encoded);
     assert!(matches!(&decoded.steps[0].text, Cow::Owned(text) if text == "строка"));
     assert_eq!(decoded.done, 1);
+    let retained = Snapshot::from_tool_owned(encoded.clone());
+    assert_eq!(retained, decoded);
 }
 
 #[test]

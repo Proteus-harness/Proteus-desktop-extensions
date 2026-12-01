@@ -1,6 +1,6 @@
 //! Readable details of one analysis step by kind: model, tool, compaction, hooks.
 
-use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use proteus_extension::{Value, ValueExt};
 
@@ -8,15 +8,24 @@ use crate::facts::{self, number};
 use crate::nodes::{Open, badge, card, disclosure, disclosure_text, kv, label, row, small};
 use crate::text::{self, get, plain};
 
-fn instruction_line(block: &Value) -> String {
-    let kind = text::tagged(block.at("kind"));
-    let priority = plain(block.at("priority"));
-    let body = match block.get("text") {
-        Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
-        Some(value) => Cow::Owned(plain(value)),
-        None => Cow::Borrowed(""),
-    };
-    format!("[{kind} · приоритет {priority}]\n{body}")
+fn instructions_text(blocks: &[Value]) -> String {
+    let mut out = String::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if index != 0 {
+            out.push_str("\n\n");
+        }
+        let kind = text::tagged(block.at("kind"));
+        let priority = plain(block.at("priority"));
+        writeln!(out, "[{kind} · приоритет {priority}]").expect("writing to a String");
+        match block.get("text") {
+            Some(Value::String(text)) => out.push_str(text),
+            Some(value) => out.push_str(&plain(value)),
+            None => {}
+        }
+    }
+    // The disclosure keeps this text. Trim spare capacity without making
+    // the view allocate a second assembled string.
+    out.into_boxed_str().into_string()
 }
 
 fn model(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> {
@@ -57,12 +66,11 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> 
         ));
     }
     let instructions = request.list("instructions");
-    let blocks: Vec<String> = instructions.iter().map(instruction_line).collect();
     let title = format!("Инструкции · {}", instructions.len());
     nodes.push(disclosure_text(
         &key("instructions"),
         &title,
-        blocks.join("\n\n"),
+        instructions_text(instructions),
         open,
     ));
     let messages = request.list("messages");
@@ -300,12 +308,12 @@ mod instruction_tests {
             ),
         ] {
             assert_eq!(
-                instruction_line(&make(input)),
+                instructions_text(&[make(input)]),
                 format!("{prefix}{expected}")
             );
         }
         assert_eq!(
-            instruction_line(&json!({"kind":{"developer":{}}, "priority":false})),
+            instructions_text(&[json!({"kind":{"developer":{}}, "priority":false})]),
             prefix
         );
     }

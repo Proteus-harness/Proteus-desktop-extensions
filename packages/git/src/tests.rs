@@ -1132,10 +1132,7 @@ fn badge_summary_is_shared_until_panel_requests_full_changes() {
             None,
         )
         .unwrap();
-    assert_eq!(
-        crate::branch_name(fake.git.badge_summary.as_ref().unwrap()),
-        "abcd123"
-    );
+    assert_eq!(fake.git.badge_summary.as_ref().unwrap().label, "abcd123");
     let calls = fake.calls.lock().unwrap().len();
     fake.git
         .render(
@@ -1154,4 +1151,42 @@ fn badge_summary_is_shared_until_panel_requests_full_changes() {
     assert_eq!(fake.calls.lock().unwrap().len(), calls + 1);
     assert!(fake.git.badge_summary.is_none());
     assert_eq!(fake.git.changes.list("entries").len(), 4);
+}
+
+#[test]
+fn badge_projection_keeps_legacy_count_and_distinguishes_detached_from_symbolic() {
+    let cases = [
+        (
+            json!({"repository":true,"branch":"main","count":0,"entries":[{}],
+                "upstream":"origin/main","ahead":2,"behind":1}),
+            "main",
+            Some("main"),
+            0,
+            "origin/main: ↑2 ↓1",
+        ),
+        (
+            json!({"repository":true,"branch":null,"head":{"short":"baf010"},
+                "count":"old","entries":[{}, {}, {}]}),
+            "baf010",
+            None,
+            3,
+            "Ветка не опубликована",
+        ),
+        (
+            json!({"branch":"","detached_head":"abcd123","head":{"short":"ignored"},
+                "count":-1,"entries":null,"upstream":"origin/branch","ahead":null,"behind":false}),
+            "abcd123",
+            None,
+            0,
+            "origin/branch: ↑null ↓false",
+        ),
+    ];
+    for (changes, label, branch, count, sync) in cases {
+        let badge = crate::BadgeSummary::from_changes(&changes);
+        drop(changes);
+        assert_eq!(badge.label, label);
+        assert_eq!(badge.symbolic_branch(), branch);
+        assert_eq!(badge.count, count);
+        assert_eq!(badge.sync, sync);
+    }
 }

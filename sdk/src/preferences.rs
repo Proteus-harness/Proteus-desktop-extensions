@@ -1,8 +1,6 @@
 //! Read-only presentation values supplied by the owning Desktop window.
 
-use std::io;
-
-use crate::{Map, Result, Value};
+use crate::{Map, Result, Value, value::EncodedByteBudget};
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
 
@@ -27,28 +25,19 @@ impl Preferences {
 }
 
 pub(crate) fn check_bytes(values: &Map<String, Value>) -> Result {
-    serde_json::to_writer(Counter(0), values)?;
+    serde_json::to_writer(
+        EncodedByteBudget::new(0, MAX_BYTES, "visual preferences exceed 64 KiB"),
+        values,
+    )?;
     Ok(())
 }
 
 pub(crate) fn check_pending(values: &[(&str, Option<&Value>)]) -> Result {
-    serde_json::to_writer(Counter(0), values)?;
+    serde_json::to_writer(
+        EncodedByteBudget::new(0, MAX_BYTES, "visual preferences exceed 64 KiB"),
+        values,
+    )?;
     Ok(())
-}
-
-struct Counter(usize);
-impl io::Write for Counter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .filter(|size| *size <= MAX_BYTES)
-            .ok_or_else(|| io::Error::other("visual preferences exceed 64 KiB"))?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

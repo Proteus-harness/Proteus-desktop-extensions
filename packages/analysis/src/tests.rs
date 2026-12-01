@@ -282,7 +282,6 @@ fn turns_are_newest_first_and_keep_the_selection() {
     let turns = data.list("turns");
     let numbers = |selected: &str, all: bool| -> Vec<i64> {
         turn_rows(turns, &json!(selected), all)
-            .iter()
             .filter_map(|turn| turn.i64("number"))
             .collect()
     };
@@ -293,7 +292,7 @@ fn turns_are_newest_first_and_keep_the_selection() {
 
 #[test]
 fn selected_turn_outside_the_visible_limit_keeps_all_matching_rows() {
-    let turns: Vec<_> = (0..205)
+    let mut turns: Vec<_> = (0..205)
         .map(|number| {
             let id = if number < 2 {
                 "selected".to_owned()
@@ -305,12 +304,13 @@ fn selected_turn_outside_the_visible_limit_keeps_all_matching_rows() {
         .collect();
     for (show_all, limit) in [(false, 8), (true, 200)] {
         let numbers: Vec<_> = turn_rows(&turns, &json!("selected"), show_all)
-            .iter()
             .filter_map(|turn| turn.i64("number"))
             .collect();
         let expected: Vec<_> = ((205 - limit)..205).rev().chain([1, 0]).collect();
         assert_eq!(numbers, expected);
     }
+    turns[204]["turn_id"] = json!("selected");
+    assert_eq!(turn_rows(&turns, &json!("selected"), false).count(), 8);
 }
 
 #[test]

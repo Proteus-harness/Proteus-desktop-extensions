@@ -31,7 +31,7 @@ pub struct Git {
     /// action may borrow its entries while mutating other extension state.
     changes: Rc<Value>,
     // A summary can refresh the badge, but never satisfies a detailed view.
-    badge_summary: Option<Value>,
+    badge_summary: Option<BadgeSummary>,
     deadline: Option<Instant>,
     /// Branch picker has a separate freshness window from the working-tree snapshot.
     branches: Option<BranchSnapshot>,
@@ -40,8 +40,8 @@ pub struct Git {
     graph: Option<Log>,
     /// Whether HEAD has a parent to uncommit to, by HEAD's short hash.
     head_parent: Option<(String, bool)>,
-    /// Branch, HEAD commit and complete refs revision of the cached catalog/logs.
-    head: Option<(Value, Value, Value)>,
+    /// Even a null or partial reply establishes the first detailed baseline.
+    has_detailed_snapshot: bool,
     collapsed: HashSet<&'static str>,
     group: Group,
     /// Native tab selection belongs to each panel; history data stays shared.
@@ -66,6 +66,42 @@ pub struct Git {
     detail_folders: HashSet<String>,
     graph_query: String,
     graph_case: bool,
+}
+
+/// The badge owns only its display data, not the detailed status payload
+/// that older or partial server replies may still include.
+struct BadgeSummary {
+    label: String,
+    symbolic: bool,
+    repository: bool,
+    count: u64,
+    sync: String,
+}
+
+impl BadgeSummary {
+    fn from_changes(changes: &Value) -> Self {
+        let branch = changes.str("branch");
+        Self {
+            label: branch_name(changes),
+            symbolic: !branch.is_empty(),
+            repository: changes.bool("repository"),
+            count: changes["count"]
+                .as_u64()
+                .unwrap_or_else(|| changes.list("entries").len() as u64),
+            sync: match changes.opt_str("upstream").filter(|up| !up.is_empty()) {
+                None => "Ветка не опубликована".to_owned(),
+                Some(upstream) => format!(
+                    "{upstream}: ↑{} ↓{}",
+                    changes.at("ahead"),
+                    changes.at("behind")
+                ),
+            },
+        }
+    }
+
+    fn symbolic_branch(&self) -> Option<&str> {
+        self.symbolic.then_some(&self.label)
+    }
 }
 
 struct BranchSnapshot {
@@ -149,22 +185,23 @@ impl Extension for Git {
                 .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline)
             {
-                self.badge_summary = Some(host.api("/workspace/changes", &[("view", "summary")])?);
+                let changes = host.api("/workspace/changes", &[("view", "summary")])?;
+                self.badge_summary = Some(BadgeSummary::from_changes(&changes));
                 self.deadline = Some(Instant::now() + POLL);
             }
-            let changes = self.badge_summary.as_ref().unwrap_or(&self.changes);
-            let count = changes["count"]
-                .as_u64()
-                .unwrap_or_else(|| changes.list("entries").len() as u64);
-            let branch = branch_name(changes);
-            let mut lines = vec![format!("Изменений: {count}")];
-            lines.extend(Self::sync_line(changes));
+            let detailed;
+            let badge = if let Some(summary) = &self.badge_summary {
+                summary
+            } else {
+                detailed = BadgeSummary::from_changes(&self.changes);
+                &detailed
+            };
             host.send_badge(
                 view,
-                &format!("Branch {branch}"),
-                lines,
-                Some(badge_face(&branch)),
-                !changes.bool("repository"),
+                &format!("Branch {}", badge.label),
+                vec![format!("Изменений: {}", badge.count), badge.sync.clone()],
+                Some(badge_face(&badge.label)),
+                !badge.repository,
             );
             return Ok(());
         }
@@ -427,6 +464,14 @@ pub fn branch_name(changes: &Value) -> String {
     .to_owned()
 }
 
+fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
+    (
+        changes.at("branch"),
+        changes.at("head").at("short"),
+        changes.at("refs_revision"),
+    )
+}
+
 impl Git {
     fn refresh(&mut self, host: &Host) -> Result {
         if self.badge_summary.is_some()
@@ -452,24 +497,23 @@ impl Git {
                 entry.str("path") == path && entry.opt_str("revision") == Some(revision)
             })
         });
-        let head = (
-            changes.at("branch").clone(),
-            changes.at("head").at("short").clone(),
-            changes.at("refs_revision").clone(),
-        );
-        if self.head.as_ref() != Some(&head) {
+        // The previous detailed reply already owns these fields. The badge
+        // may be newer, but does not establish the catalog/history baseline.
+        let current_refs = refs_identity(&changes);
+        if !self.has_detailed_snapshot || refs_identity(&self.changes) != current_refs {
             // The first detailed view does not invalidate a fresh picker
             // snapshot if both agree on the current symbolic branch.
-            let picker = if self.head.is_none() {
+            let picker = if !self.has_detailed_snapshot {
                 self.branches.take().filter(|snapshot| {
-                    snapshot.current.as_deref() == head.0.as_str().filter(|name| !name.is_empty())
+                    snapshot.current.as_deref()
+                        == current_refs.0.as_str().filter(|name| !name.is_empty())
                 })
             } else {
                 None
             };
             self.invalidate_refs();
             self.branches = picker;
-            self.head = Some(head);
+            self.has_detailed_snapshot = true;
         }
         self.changes = Rc::new(changes);
         self.badge_summary = None;
@@ -572,13 +616,14 @@ impl Git {
                 Some(Value::String(name)) if !name.is_empty() => Some(name),
                 // Older or partial replies can reuse a known symbolic branch.
                 // An explicit null means detached HEAD or no repository.
-                None => self
-                    .badge_summary
-                    .as_ref()
-                    .unwrap_or(&self.changes)
-                    .opt_str("branch")
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned),
+                None => match &self.badge_summary {
+                    Some(badge) => badge.symbolic_branch(),
+                    None => self
+                        .changes
+                        .opt_str("branch")
+                        .filter(|name| !name.is_empty()),
+                }
+                .map(str::to_owned),
                 _ => None,
             };
             self.branches = Some(BranchSnapshot {
@@ -592,19 +637,6 @@ impl Git {
 
     fn branch_list(&mut self, host: &Host) -> Result<&[String]> {
         Ok(&self.branch_snapshot(host)?.names)
-    }
-
-    fn sync_line(changes: &Value) -> Option<String> {
-        Some(
-            match changes.opt_str("upstream").filter(|up| !up.is_empty()) {
-                None => "Ветка не опубликована".to_owned(),
-                Some(upstream) => format!(
-                    "{upstream}: ↑{} ↓{}",
-                    changes.at("ahead"),
-                    changes.at("behind")
-                ),
-            },
-        )
     }
 }
 

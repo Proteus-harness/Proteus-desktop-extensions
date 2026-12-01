@@ -6,7 +6,7 @@ use anyhow::bail;
 use serde_json::{Value, json};
 
 use super::{Host, scopes::SessionContext};
-use crate::Result;
+use crate::{Result, value::EncodedByteBudget};
 
 impl Host {
     /// Меняет настройку сессии (`session.settings.v1`); ответ придёт как `command_result`.
@@ -47,22 +47,9 @@ fn settings_budget<'a>(
     kind: &str,
     value: &Value,
 ) -> io::Result<()> {
-    struct Counter(usize);
-    impl io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .filter(|size| *size <= 1024 * 1024)
-                .ok_or_else(|| io::Error::other("pending session settings exceed 1 MiB"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     // Reserve the next generated id and tuple punctuation as well as values.
-    let mut counter = Counter(64);
+    let mut counter =
+        EncodedByteBudget::new(64, 1024 * 1024, "pending session settings exceed 1 MiB");
     let mut count = 0usize;
     for session in pending {
         count = count.saturating_add(session.len());
