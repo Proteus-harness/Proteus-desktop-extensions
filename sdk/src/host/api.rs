@@ -145,16 +145,15 @@ impl Host {
         timeout: Option<Duration>,
     ) -> Result<String> {
         let mut url = server.origin.clone() + path;
-        let pairs: Vec<(&str, &str)> = query
+        let pairs = query
             .iter()
             .copied()
-            .chain(session.map(|session| ("session_dir", session)))
-            .collect();
-        for (index, (key, value)) in pairs.iter().enumerate() {
+            .chain(session.map(|session| ("session_dir", session)));
+        for (index, (key, value)) in pairs.enumerate() {
             url.push(if index == 0 { '?' } else { '&' });
-            url.push_str(&encode(key));
+            push_encoded(&mut url, key);
             url.push('=');
-            url.push_str(&encode(value));
+            push_encoded(&mut url, value);
         }
         let authorization = format!("Bearer {}", server.token);
         let timeout = Some(timeout.unwrap_or(Duration::from_secs(15)));
@@ -192,17 +191,20 @@ impl Host {
     }
 }
 
-fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn push_encoded(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in text.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -212,7 +214,9 @@ mod tests {
 
     #[test]
     fn encodes_query_values() {
-        assert_eq!(encode("/a b/ж"), "%2Fa%20b%2F%D0%B6");
+        let mut url = String::from("/fixture?q=");
+        push_encoded(&mut url, "/a b/ж+%&#=~-_.");
+        assert_eq!(url, "/fixture?q=%2Fa%20b%2F%D0%B6%2B%25%26%23%3D~-_.");
     }
 
     #[test]
