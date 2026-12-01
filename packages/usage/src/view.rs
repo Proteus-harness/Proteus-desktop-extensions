@@ -194,8 +194,7 @@ fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: &[String]) -> Val
         "period",
     )];
     if models.len() > 1 {
-        let mut options = vec![(Value::Null, "Все модели".to_owned())];
-        options.extend(
+        let options = std::iter::once((Value::Null, "Все модели".to_owned())).chain(
             models
                 .iter()
                 .map(|model| (Value::from(model.as_str()), model.clone())),
@@ -205,10 +204,10 @@ fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: &[String]) -> Val
             .as_deref()
             .map(Value::from)
             .unwrap_or(Value::Null);
-        children.push(select(
+        children.push(select_owned(
             "model",
             state.model.as_deref().unwrap_or("Все модели"),
-            &options,
+            options,
             &selected,
             "model",
         ));
