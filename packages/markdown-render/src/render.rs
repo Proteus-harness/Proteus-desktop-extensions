@@ -4,6 +4,8 @@ use std::sync::Arc;
 use super::{RenderLanguages, fences};
 use proteus_extension::{Result, Value, json, ui, ui::Node as _};
 
+const MAX_PROSE_SECTIONS: usize = 128;
+
 #[derive(Default)]
 pub(super) struct Document {
     segments: Vec<Segment>,
@@ -21,6 +23,8 @@ struct Prefix {
     segments: usize,
     blocks: usize,
     definitions: usize,
+    inside_prose: bool,
+    prose_sections: usize,
 }
 struct Segment {
     id: String,
@@ -85,14 +89,15 @@ impl Document {
             // policy. Release their source and widgets before parsing.
             old = Vec::new();
         }
+        // Footnotes have numbering and back links scoped to one HTML fragment.
+        let split_prose = !source.contains("[^");
         let reuse = prefix.bytes > 0
             && !policy_changed
+            && (split_prose || prefix.prose_sections == 0)
             // The fingerprint excludes this lookahead byte. Recheck the
             // ended-line condition that made the closing fence cacheable.
-            && matches!(
-                source.as_bytes().get(prefix.bytes),
-                Some(b'\r' | b'\n')
-            )
+            && ((prefix.inside_prose && source.len() > prefix.bytes)
+                || matches!(source.as_bytes().get(prefix.bytes), Some(b'\r' | b'\n')))
             && source
                 .get(..prefix.bytes)
                 .is_some_and(|bytes| fingerprint(bytes) == prefix.hash);
@@ -146,20 +151,49 @@ impl Document {
         {
             self.parsed_bytes = source.len() - boundary;
         }
-        let mut last_closed = None;
-        for block in parsed.blocks {
-            let end = boundary + block.range.end;
-            let begin = boundary + block.range.start;
-            let index = ordinal + block.ordinal;
-            if start < begin {
+        let mut inside_prose = prefix.inside_prose;
+        let mut prose_sections = prefix.prose_sections;
+        let mut anchor = None;
+        let mut cuts = parsed
+            .prose_breaks
+            .into_iter()
+            .map(|cut| cut + boundary)
+            .peekable();
+        for block in parsed.blocks.into_iter().map(Some).chain([None]) {
+            let begin = block
+                .as_ref()
+                .map_or(source.len(), |block| boundary + block.range.start);
+            while let Some(cut) = cuts.next_if(|cut| *cut < begin) {
+                if !split_prose
+                    || prose_sections >= MAX_PROSE_SECTIONS
+                    || cut.saturating_sub(start) < fences::PROSE_SECTION_BYTES
+                {
+                    continue;
+                }
                 pieces.push(segment(
                     &mut old,
-                    format!("prose-{index}"),
+                    prose_id(blocks, start, inside_prose),
+                    &source[start..cut],
+                    &definitions,
+                    policy.math,
+                )?);
+                start = cut;
+                inside_prose = true;
+                prose_sections += 1;
+                anchor = Some((cut, pieces.len(), blocks, inside_prose));
+            }
+            if start < begin || (block.is_none() && pieces.is_empty()) {
+                pieces.push(segment(
+                    &mut old,
+                    prose_id(blocks, start, inside_prose),
                     &source[start..begin],
                     &definitions,
                     policy.math,
                 )?);
             }
+            let Some(block) = block else { break };
+            let end = boundary + block.range.end;
+            let index = ordinal + block.ordinal;
             let id = format!("code-{index}");
             let node = if block.claimed {
                 ui::content(&id, &block.language, block.code)
@@ -178,13 +212,13 @@ impl Document {
             });
             start = end;
             blocks = index + 1;
+            inside_prose = false;
             if block.closed && matches!(source.as_bytes().get(end), Some(b'\r' | b'\n')) {
-                last_closed = Some((end, pieces.len(), blocks));
+                anchor = Some((end, pieces.len(), blocks, inside_prose));
             }
         }
-        // Only the last terminated fence can become the next reuse boundary.
-        // Hash it once rather than hashing every growing prefix of this render.
-        if let Some((end, segments, blocks)) = last_closed {
+        // Hash the last verified boundary once per update.
+        if let Some((end, segments, blocks, inside_prose)) = anchor {
             let definitions_before = parsed
                 .definitions
                 .iter()
@@ -196,16 +230,9 @@ impl Document {
                 segments,
                 blocks,
                 definitions: prefix_definitions + definitions_before,
+                inside_prose,
+                prose_sections,
             };
-        }
-        if start < source.len() || pieces.is_empty() {
-            pieces.push(segment(
-                &mut old,
-                format!("prose-{blocks}"),
-                &source[start..],
-                &definitions,
-                policy.math,
-            )?);
         }
         self.segments = pieces;
         if policy_changed {
@@ -236,6 +263,14 @@ impl Document {
             .map(|segment| Arc::clone(&segment.node))
             .collect();
         ui::SharedColumn::new("medium", children)
+    }
+}
+
+fn prose_id(block: usize, start: usize, inside_prose: bool) -> String {
+    if inside_prose {
+        format!("prose-{block}-{start}")
+    } else {
+        format!("prose-{block}")
     }
 }
 
@@ -318,6 +353,50 @@ mod tests {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    #[test]
+    fn long_prose_reuses_finished_sections_and_resolves_late_references() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let first = format!("{} [late]{eol}{eol}", "Начало с **форматом**. ".repeat(110));
+            let source = format!("{first}### Второй раздел{eol}{eol}Хвост");
+            let mut document = Document::default();
+            document.render(&source, &[]).unwrap();
+            let finished = Arc::clone(&document.segments[0].node);
+            let extended = format!("{source} ещё немного");
+            let result = document.render(&extended, &[]).unwrap();
+            assert!(Arc::ptr_eq(&finished, &document.segments[0].node));
+            assert_eq!(document.parsed_bytes, extended.len() - first.len());
+            assert_eq!(result, Document::default().render(&extended, &[]).unwrap());
+
+            let linked = format!("{extended}{eol}{eol}[late]: https://example.org");
+            let result = document.render(&linked, &[]).unwrap();
+            assert!(
+                result["children"][0]["html"]
+                    .as_str()
+                    .unwrap()
+                    .contains("https://example.org")
+            );
+            assert_eq!(result, Document::default().render(&linked, &[]).unwrap());
+        }
+    }
+
+    #[test]
+    fn footnotes_recombine_prose_before_resolving_links() {
+        let first = format!("{}\n\n", "Первый абзац. ".repeat(200));
+        let source = format!("{first}Второй абзац");
+        let mut document = Document::default();
+        assert_eq!(
+            document.render(&source, &[]).unwrap()["children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let footnote = format!("{source}[^note]\n\n[^note]: пояснение");
+        let result = document.render(&footnote, &[]).unwrap();
+        assert_eq!(result, Document::default().render(&footnote, &[]).unwrap());
+        assert_eq!(result["children"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -483,7 +562,11 @@ mod tests {
         let mut document = Document::default();
         document.render("Начало", &languages).unwrap();
         let retained = document.languages.as_ptr();
-        let names: Vec<_> = document.languages.iter().map(|name| name.as_ptr()).collect();
+        let names: Vec<_> = document
+            .languages
+            .iter()
+            .map(|name| name.as_ptr())
+            .collect();
 
         let edited = "Начало и **продолжение** 🧪";
         let same_languages = languages.clone();
@@ -492,7 +575,13 @@ mod tests {
         assert_eq!(warm.to_string(), cold.to_string());
         assert_eq!(document.parsed_bytes, edited.len());
         assert_eq!(document.languages.as_ptr(), retained);
-        assert!(document.languages.iter().map(|name| name.as_ptr()).eq(names));
+        assert!(
+            document
+                .languages
+                .iter()
+                .map(|name| name.as_ptr())
+                .eq(names)
+        );
     }
 
     #[test]

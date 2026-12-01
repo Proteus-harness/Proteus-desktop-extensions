@@ -18,14 +18,18 @@ pub(super) struct Fence<'a> {
 pub(super) struct Parsed<'a> {
     pub blocks: Vec<Fence<'a>>,
     pub definitions: Vec<super::references::Definition>,
+    pub prose_breaks: Vec<usize>,
 }
+
+pub(super) const PROSE_SECTION_BYTES: usize = 1536;
 
 pub(super) fn parse<'a>(text: &'a str, languages: &RenderLanguages<'_>) -> Parsed<'a> {
     // This tree only supplies code/display-math blocks and reference definitions.
     // Skip it only if none can occur; ordinary GFM HTML is still parsed normally.
-    if !["```", "~~~", "$$", "    ", "\t", "]:"]
-        .iter()
-        .any(|marker| text.contains(marker))
+    if !(text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
+        && !["```", "~~~", "$$", "    ", "\t", "]:"]
+            .iter()
+            .any(|marker| text.contains(marker))
     {
         return Parsed::default();
     }
@@ -39,6 +43,11 @@ pub(super) fn parse<'a>(text: &'a str, languages: &RenderLanguages<'_>) -> Parse
     let markdown::mdast::Node::Root(root) = root else {
         return Parsed::default();
     };
+    let prose_breaks = root
+        .children
+        .windows(2)
+        .filter_map(|nodes| prose_break(text, &nodes[0], &nodes[1]))
+        .collect();
     let blocks = root
         .children
         .into_iter()
@@ -88,7 +97,44 @@ pub(super) fn parse<'a>(text: &'a str, languages: &RenderLanguages<'_>) -> Parse
     Parsed {
         blocks,
         definitions,
+        prose_breaks,
     }
+}
+
+fn has_blank_line(text: &str) -> bool {
+    text.match_indices(['\n', '\r']).any(|(offset, ending)| {
+        let rest = &text[offset + 1..];
+        let rest = if ending == "\r" {
+            rest.strip_prefix('\n').unwrap_or(rest)
+        } else {
+            rest
+        };
+        rest.trim_start_matches([' ', '\t'])
+            .starts_with(['\n', '\r'])
+    })
+}
+
+fn prose_break(
+    text: &str,
+    previous: &markdown::mdast::Node,
+    next: &markdown::mdast::Node,
+) -> Option<usize> {
+    use markdown::mdast::Node;
+    if !matches!(previous, Node::Paragraph(_))
+        || !matches!(next, Node::Paragraph(_) | Node::Heading(_))
+    {
+        return None;
+    }
+    let end = previous.position()?.end.offset;
+    let start = next.position()?.start.offset;
+    let line = text[..start].rfind(['\r', '\n'])? + 1;
+    let between = text.get(end..line)?.trim_start_matches([' ', '\t']);
+    let after_line = between
+        .strip_prefix("\r\n")
+        .or_else(|| between.strip_prefix(['\r', '\n']))?;
+    // Keep the entire blank line in the verified prefix: a later edit at
+    // the beginning of the next block cannot extend the previous paragraph.
+    (after_line.trim().is_empty() && after_line.contains(['\r', '\n'])).then_some(line)
 }
 
 fn closed_source(raw: &str) -> Option<Range<usize>> {
