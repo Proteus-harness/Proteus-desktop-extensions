@@ -13,6 +13,37 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BundleTests(unittest.TestCase):
+    def test_artifact_placement_reuses_the_command_selected_from_each_manifest(self):
+        spec = importlib.util.spec_from_file_location("extensions_packager", ROOT / "package.py")
+        packager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packager)
+        read_text = Path.read_text
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "rust-worker"
+            other = root / "external"
+            for folder, executable in ((package, "bin/native"), (other, "outside")):
+                folder.mkdir()
+                (folder / "Cargo.toml").touch()
+                (folder / "extension.json").write_text(json.dumps({"command": [executable, "arg"]}))
+            artifact = root / "reported" / "native"
+            for build, expected in ((False, root / "custom-target/release/native"), (True, artifact)):
+                reads = []
+
+                def observe(path, *args, **kwargs):
+                    if path.name == "extension.json":
+                        reads.append(path)
+                    return read_text(path, *args, **kwargs)
+
+                with (patch.object(packager, "PACKAGES", root),
+                      patch.object(packager, "ROOT", root),
+                      patch.dict("os.environ", {"CARGO_TARGET_DIR": "custom-target"}),
+                      patch.object(Path, "read_text", observe),
+                      patch.object(packager, "built_binaries", return_value={package: artifact}) as cargo):
+                    self.assertEqual(packager.binaries(build), {package: (expected, "bin/native")})
+                self.assertEqual(reads, [other / "extension.json", package / "extension.json"])
+                self.assertEqual(cargo.call_count, int(build))
+
     def test_renderer_build_is_separate_and_failure_does_not_stage_any_packages(self):
         spec = importlib.util.spec_from_file_location("extensions_packager", ROOT / "package.py")
         packager = importlib.util.module_from_spec(spec)

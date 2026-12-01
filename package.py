@@ -27,11 +27,16 @@ LOCAL_RENDERERS = frozenset(("json-render", "mermaid-render"))
 
 def binaries(build=True, *, isolate_renderers=False):
     """Build Rust packages and map their folders to verified artifacts."""
-    crates = [manifest.parent for manifest in sorted(PACKAGES.glob("*/Cargo.toml"))
-              if json.loads((manifest.parent / "extension.json").read_text())["command"][0].startswith("bin/")]
-    if not crates:
+    programs = {}
+    for manifest in sorted(PACKAGES.glob("*/Cargo.toml")):
+        package = manifest.parent
+        program = json.loads((package / "extension.json").read_text())["command"][0]
+        if program.startswith("bin/"):
+            programs[package] = program
+    if not programs:
         return {}
     if build:
+        crates = list(programs)
         command = ["cargo", "build", "--release", "--locked", "--quiet",
                    "--message-format=json-render-diagnostics"]
         renderers = [p for p in crates if p.name in LOCAL_RENDERERS] if isolate_renderers else []
@@ -44,17 +49,12 @@ def binaries(build=True, *, isolate_renderers=False):
                 if group:
                     selection = [arg for p in group for arg in ("-p", f"extension-{p.name}")]
                     outputs.update(built_binaries(group, command + selection))
-        return {package: (outputs[package], json.loads((package / "extension.json").read_text())["command"][0])
-                for package in crates}
+        return {package: (outputs[package], program) for package, program in programs.items()}
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     if not target.is_absolute():
         target = ROOT / target
     target = target / "release"
-    built = {}
-    for package in crates:
-        program = json.loads((package / "extension.json").read_text())["command"][0]
-        built[package] = (target / Path(program).name, program)
-    return built
+    return {package: (target / Path(program).name, program) for package, program in programs.items()}
 
 
 def place(artifact, destination):
