@@ -82,14 +82,14 @@ impl Host {
         }
         let had_state = self.state.is_some();
         let old = SessionContext::take(self);
-        self.sessions.insert(self.session.clone(), old);
-        let target = self.sessions.remove(&session);
+        let previous = std::mem::replace(&mut self.session, session);
+        self.sessions.insert(previous, old);
+        let target = self.sessions.remove(&self.session);
         let fresh = target.is_none();
         let mut target = target.unwrap_or_default();
         if fresh {
             target.awaiting_snapshot = had_state;
         }
-        self.session = session;
         target.mount(self);
         fresh
     }
@@ -219,6 +219,26 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parking_moves_the_existing_session_key_with_its_state() {
+        let mut host = Host::default();
+        let key = format!("/workspace/{}", "session".repeat(32));
+        let pointer = key.as_ptr();
+        assert!(host.activate_session(Some(key)));
+        host.state = Some(json!({"fixture":"one"}));
+        host.entries = vec![json!({"fixture":"entry"})];
+        let entries = host.entries.as_ptr();
+        assert!(host.activate_session(Some("/second".into())));
+        assert!(host.awaiting_snapshot);
+        let parked = host.sessions.keys().find_map(Option::as_ref).unwrap();
+        assert_eq!(parked.as_ptr(), pointer);
+        let next = parked.clone();
+        assert!(!host.activate_session(Some(next)));
+        assert_eq!(host.entries.as_ptr(), entries);
+        assert_eq!(host.state, Some(json!({"fixture":"one"})));
+        assert!(!host.activate_session(host.session.clone()));
+    }
 
     #[test]
     fn pruning_distinguishes_no_window_no_session_and_an_empty_session_id() {
