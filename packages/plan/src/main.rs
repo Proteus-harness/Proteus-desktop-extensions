@@ -40,7 +40,7 @@ impl Extension for Plan {
         if surface == Surface::Preview {
             // The host opens this only on demand. It owns no retained data and
             // never reads entries, session state, preferences, or the server.
-            host.show(view, presentation::details(&presentation::demo()));
+            host.show(view, presentation::details(presentation::DEMO));
             return Ok(());
         }
         let visibility = settings::visibility(host.preferences());
@@ -93,7 +93,7 @@ impl Extension for Plan {
                         );
                     }
                     (Surface::Badge, None) => host.hide_badge(view, "План"),
-                    (_, Some(plan)) => host.show(view, presentation::details(&plan)),
+                    (_, Some(plan)) => host.show(view, presentation::details(&plan.steps)),
                     (_, None) => host.show(view, ui::stack(Vec::new())),
                 }
             }

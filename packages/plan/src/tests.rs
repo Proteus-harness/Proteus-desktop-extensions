@@ -177,7 +177,7 @@ fn options_and_individual_reset_follow_the_effective_mode() {
 fn example_has_no_session_or_retained_state_and_uses_real_details() {
     let settings = settings::page(Visibility::Current);
     assert_eq!(settings["children"].as_array().unwrap().len(), 1);
-    let details = presentation::details(&presentation::demo());
+    let details = presentation::details(presentation::DEMO);
     assert_eq!(
         details["children"][0]["children"][0]["name"],
         "circle-check"
@@ -189,7 +189,7 @@ fn example_has_no_session_or_retained_state_and_uses_real_details() {
     let mut host = Host::default();
     host.entries.push(plan("private chat data", "pending"));
     extension.closed(&mut host, "preview");
-    assert_eq!(presentation::demo().steps[0].text, "Изучить задачу");
+    assert_eq!(presentation::DEMO[0].text, "Изучить задачу");
 }
 
 #[test]

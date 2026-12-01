@@ -1,12 +1,14 @@
-use proteus_extension::{Value, json, ui};
+use std::borrow::Cow;
+
+use proteus_extension::{Value, ui};
 use ui::Node as _;
 
-use super::model::{Snapshot, Status};
+use super::model::{Status, Step};
 
 /// Real details and the opt-in settings example share every rendering rule.
-pub fn details(plan: &Snapshot<'_>) -> Value {
+pub fn details(steps: &[Step<'_>]) -> Value {
     ui::stack(
-        plan.steps
+        steps
             .iter()
             .map(|step| {
                 let (icon, tone) = match step.status {
@@ -30,10 +32,17 @@ pub fn details(plan: &Snapshot<'_>) -> Value {
     )
 }
 
-pub fn demo() -> Snapshot<'static> {
-    Snapshot::from_tool_owned(&json!({"args":{"plan":[
-        {"step":"Изучить задачу", "status":"completed"},
-        {"step":"Подготовить изменения", "status":"in_progress"},
-        {"step":"Проверить результат", "status":"pending"}
-    ]}}))
-}
+pub const DEMO: &[Step<'static>] = &[
+    Step {
+        text: Cow::Borrowed("Изучить задачу"),
+        status: Status::Completed,
+    },
+    Step {
+        text: Cow::Borrowed("Подготовить изменения"),
+        status: Status::InProgress,
+    },
+    Step {
+        text: Cow::Borrowed("Проверить результат"),
+        status: Status::Pending,
+    },
+];
