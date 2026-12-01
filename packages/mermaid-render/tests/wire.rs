@@ -1,24 +1,96 @@
 //! Actual protocol/child lifecycle; synthetic content only, no backend/API.
 #![cfg(target_os = "linux")]
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+// Observe exactly the Node processes started by this renderer. Linux's
+// /proc/<pid>/task/<tid>/children listing is not available on every runner.
+struct NodeTrace(PathBuf);
+
+impl NodeTrace {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let temp = std::path::absolute(std::env::temp_dir()).unwrap();
+        loop {
+            let dir = temp.join(format!(
+                "proteus-mermaid-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create Node trace directory: {error}"),
+            }
+        }
+    }
+
+    fn instrument(&self, command: &mut Command) {
+        let wrapper = self.0.join("node");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+printf '%s\n' "$$" >> "$MERMAID_TEST_TRACE" || exit 1
+PATH="$MERMAID_TEST_REAL_PATH"
+export PATH
+exec node "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let real_path = std::env::var_os("PATH").expect("Node.js must be on PATH");
+        let path = std::env::join_paths(
+            std::iter::once(self.0.clone()).chain(std::env::split_paths(&real_path)),
+        )
+        .unwrap();
+        command
+            .env("PATH", path)
+            .env("MERMAID_TEST_REAL_PATH", real_path)
+            .env("MERMAID_TEST_TRACE", self.0.join("started"));
+    }
+
+    fn started(&self) -> Vec<u32> {
+        match fs::read_to_string(self.0.join("started")) {
+            Ok(text) => text.lines().map(|pid| pid.parse().unwrap()).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read Node trace: {error}"),
+        }
+    }
+}
+
+impl Drop for NodeTrace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn exists(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
 struct Harness {
     child: Child,
     input: Option<ChildStdin>,
     output: Receiver<Value>,
+    trace: NodeTrace,
 }
 
 impl Harness {
     fn new() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mermaid-render"))
+        let trace = NodeTrace::new();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mermaid-render"));
+        trace.instrument(&mut command);
+        let mut child = command
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -43,6 +115,7 @@ impl Harness {
             child,
             input,
             output,
+            trace,
         };
         harness.send(json!({"type":"hello", "protocol":4,
             "features":["surfaces.content.v1","widgets.svg.v1"],
@@ -83,25 +156,10 @@ impl Harness {
         self.receive()
     }
 
-    fn children(&self) -> Vec<u32> {
-        let mut children = Vec::new();
-        let tasks = std::fs::read_dir(format!("/proc/{}/task", self.child.id())).unwrap();
-        for task in tasks.flatten() {
-            if let Ok(text) = std::fs::read_to_string(task.path().join("children")) {
-                children.extend(
-                    text.split_whitespace()
-                        .filter_map(|pid| pid.parse::<u32>().ok()),
-                );
-            }
-        }
-        children.sort_unstable();
-        children.dedup();
-        children
-    }
-
     fn finish(&mut self) {
         self.input.take();
         wait_until(|| self.child.try_wait().unwrap().is_some());
+        assert!(self.child.wait().unwrap().success());
     }
 }
 
@@ -112,14 +170,9 @@ impl Drop for Harness {
         while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        // Only a failed test reaches the forced path; terminate children while
-        // their parent still owns them, then reap the test extension itself.
+        // Only a failed test reaches the forced path. Terminate only the
+        // Child we own; closing its worker pipe also delivers EOF to Node.
         if self.child.try_wait().ok().flatten().is_none() {
-            for pid in self.children() {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -140,8 +193,15 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 #[test]
 fn different_sessions_share_one_worker_and_last_close_and_eof_reap_it() {
     let mut harness = Harness::new();
-    assert!(harness.children().is_empty(), "worker must be lazy");
     harness.context("left", "/synthetic/session-one");
+    let rejected = harness.render(
+        "left",
+        "/synthetic/session-one",
+        "too-large",
+        &"x".repeat(50_001),
+    );
+    assert_eq!(rejected["type"], "content_error");
+    assert!(harness.trace.started().is_empty(), "worker must be lazy");
     let first = harness.render(
         "left",
         "/synthetic/session-one",
@@ -151,8 +211,9 @@ fn different_sessions_share_one_worker_and_last_close_and_eof_reap_it() {
     assert_eq!(first["type"], "view", "{first}");
     assert_eq!(first["root"]["type"], "svg");
     assert!(first["root"]["source"].as_str().unwrap().contains("Привет"));
-    let worker = harness.children();
+    let worker = harness.trace.started();
     assert_eq!(worker.len(), 1);
+    assert!(exists(worker[0]));
     harness.context("right", "/synthetic/session-two");
     let second = harness.render(
         "right",
@@ -162,7 +223,7 @@ fn different_sessions_share_one_worker_and_last_close_and_eof_reap_it() {
     );
     assert_eq!(second["type"], "view", "{second}");
     assert_eq!(
-        harness.children(),
+        harness.trace.started(),
         worker,
         "one child across session instances"
     );
@@ -175,13 +236,13 @@ fn different_sessions_share_one_worker_and_last_close_and_eof_reap_it() {
     );
     assert_eq!(cached["root"], second["root"]);
     assert_eq!(
-        harness.children(),
+        harness.trace.started(),
         worker,
         "closing one view keeps the shared child"
     );
+    assert!(exists(worker[0]));
     harness.send(json!({"type":"close", "view":"second"}));
-    wait_until(|| harness.children().is_empty());
-    assert!(!Path::new(&format!("/proc/{}", worker[0])).exists());
+    wait_until(|| !exists(worker[0]));
     let reopened = harness.render(
         "right",
         "/synthetic/session-two",
@@ -189,10 +250,12 @@ fn different_sessions_share_one_worker_and_last_close_and_eof_reap_it() {
         "flowchart TB\n A-->B",
     );
     assert_eq!(reopened["type"], "view", "{reopened}");
-    let worker = harness.children();
-    assert_eq!(worker.len(), 1);
+    let starts = harness.trace.started();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(&starts[..1], worker.as_slice());
+    assert!(exists(starts[1]));
     harness.finish();
-    wait_until(|| !Path::new(&format!("/proc/{}", worker[0])).exists());
+    wait_until(|| !exists(starts[1]));
 }
 
 #[test]
@@ -207,5 +270,7 @@ fn unsupported_mermaid_is_an_addressed_content_error() {
             .as_str()
             .is_some_and(|error| !error.is_empty())
     );
-    wait_until(|| harness.children().is_empty());
+    let starts = harness.trace.started();
+    assert_eq!(starts.len(), 1);
+    wait_until(|| !exists(starts[0]));
 }
