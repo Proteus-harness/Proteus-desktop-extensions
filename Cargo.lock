@@ -93,7 +93,6 @@ name = "extension-mode"
 version = "0.1.0"
 dependencies = [
  "proteus-extension",
- "serde_json",
 ]
 
 [[package]]
@@ -101,7 +100,6 @@ name = "extension-model"
 version = "0.1.0"
 dependencies = [
  "proteus-extension",
- "serde_json",
 ]
 
 [[package]]
@@ -125,7 +123,6 @@ name = "extension-terminal"
 version = "0.1.0"
 dependencies = [
  "proteus-extension",
- "serde_json",
 ]
 
 [[package]]
