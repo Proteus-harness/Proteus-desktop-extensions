@@ -71,7 +71,7 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>, _now: f64) -> Vec<Valu
                 .iter()
                 .map(|chip| json!({"label": chip.str("name"), "tone": tone(chip.str("kind"))}))
                 .collect();
-            let time = entry.time.unwrap_or(0.);
+            let time = proteus_extension::local_time(entry.time.unwrap_or(0.));
             let menu = commit_menu(hash);
             lane_row(hash, entry.summary(), lane.lane, lane.color)
                 .with("up", segments(&lane.up))
@@ -79,13 +79,13 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>, _now: f64) -> Vec<Valu
                 .with("refs", refs)
                 .with(
                     "cells",
-                    vec![
-                        String::new(),
-                        entry.summary().to_owned(),
-                        proteus_extension::local_time(time),
-                        entry.author.clone(),
-                        entry.short.clone(),
-                    ],
+                    Value::Array(vec![
+                        "".into(),
+                        entry.summary().into(),
+                        time.into(),
+                        entry.author.as_str().into(),
+                        entry.short.as_str().into(),
+                    ]),
                 )
                 .with("selected", Some(hash) == selected)
                 .with("menu", menu)
@@ -142,17 +142,17 @@ pub fn panel_rows(entries: &[LogEntry], ahead: usize, now: f64) -> Vec<Value> {
             } else {
                 short.to_owned()
             };
-            let time = entry.time.map(|time| ago(time, now));
+            let time = entry.time.map(|time| ago(time, now)).unwrap_or_default();
             let row = list_row(hash, entry.summary())
                 .with("chips", tags)
                 .with("avatar", true)
                 .with(
                     "meta",
-                    vec![
-                        entry.author.clone(),
-                        time.unwrap_or_default(),
-                        short.to_owned(),
-                    ],
+                    Value::Array(vec![
+                        entry.author.as_str().into(),
+                        time.into(),
+                        short.into(),
+                    ]),
                 )
                 .with("hint", "View Commit")
                 .with("hint_detail", detail)
