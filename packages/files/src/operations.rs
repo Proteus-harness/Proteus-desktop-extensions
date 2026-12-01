@@ -3,7 +3,7 @@
 
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
-use crate::{Files, paths, tree};
+use crate::{Files, paths, workspace_listing};
 
 impl Files {
     pub fn operation(&mut self, host: &mut Host, action: &str, value: &Value) {
@@ -40,10 +40,7 @@ impl Files {
                 )
             }
             "expand-all" => {
-                let mut load = |folder: &str| {
-                    host.api("/workspace/list", &[("path", folder)])
-                        .map(tree::Listing::parse)
-                };
+                let mut load = workspace_listing(host);
                 self.project.expand_all(path, &mut load);
                 Ok(())
             }

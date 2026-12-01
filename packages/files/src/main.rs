@@ -87,14 +87,7 @@ impl Extension for Files {
             };
             self.project.expanded.insert("src".into());
             let lines = self.project.lines("Пример проекта", &mut load)?;
-            let rows = lines.into_iter().map(|line| self.row(line)).collect();
-            host.show(
-                view,
-                proteus_extension::ui::tree("files-preview", rows, "files")
-                    .with("indent", 20)
-                    .with("chevrons", false)
-                    .with("guides", true),
-            );
+            host.show(view, self.tree("files-preview", lines));
             return Ok(());
         }
         let has_session = host
@@ -186,10 +179,7 @@ impl Files {
     }
 
     fn panel(&mut self, host: &Host, refreshed: bool) -> Result<Value> {
-        let mut load = |path: &str| {
-            host.api("/workspace/list", &[("path", path)])
-                .map(tree::Listing::parse)
-        };
+        let mut load = workspace_listing(host);
         let root = self.project.root_listing(&mut load)?;
         if self.cwd.is_none() {
             self.cwd = root.workspace_path.clone().or_else(|| {
@@ -228,14 +218,16 @@ impl Files {
         if lines.len() == 1 && lines[0].expanded == Some(true) {
             children.push(muted("Папка пуста."));
         }
-        let rows = lines.into_iter().map(|line| self.row(line)).collect();
-        children.push(
-            proteus_extension::ui::tree("files", rows, "files")
-                .with("indent", 20)
-                .with("chevrons", false)
-                .with("guides", true),
-        );
+        children.push(self.tree("files", lines));
         Ok(fill(children))
+    }
+
+    fn tree(&self, id: &str, lines: Vec<Line>) -> Value {
+        let rows = lines.into_iter().map(|line| self.row(line)).collect();
+        proteus_extension::ui::tree(id, rows, "files")
+            .with("indent", 20)
+            .with("chevrons", false)
+            .with("guides", true)
     }
 
     fn row(&self, line: Line) -> Value {
@@ -295,10 +287,7 @@ impl Files {
             self.error = None;
         }
         if self.project.kind(path) == Some(Kind::Directory) {
-            let mut load = |folder: &str| {
-                host.api("/workspace/list", &[("path", folder)])
-                    .map(tree::Listing::parse)
-            };
+            let mut load = workspace_listing(host);
             let open = self.project.is_expanded(path);
             match event {
                 // Zed toggles a folder on click and on Enter.
@@ -311,6 +300,13 @@ impl Files {
             self.modes.insert(path.to_owned(), "file".to_owned());
             host.browse_document(path, event);
         }
+    }
+}
+
+fn workspace_listing(host: &Host) -> impl FnMut(&str) -> Result<tree::Listing> + '_ {
+    |path| {
+        host.api("/workspace/list", &[("path", path)])
+            .map(tree::Listing::parse)
     }
 }
 
