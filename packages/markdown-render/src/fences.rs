@@ -170,7 +170,7 @@ mod routing_tests {
 
     #[test]
     fn retains_indented_code_both_fence_markers_math_and_nested_definitions() {
-        let languages = ["mermaid".to_string(), "latex".to_string()];
+        let languages = ["mermaid", "latex"];
         for eol in ["\n", "\r", "\r\n"] {
             for indent in ["    ", "\t", "  \t"] {
                 let input = format!("before{eol}{eol}{indent}indented");

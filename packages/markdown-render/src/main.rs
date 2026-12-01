@@ -12,21 +12,21 @@ use std::collections::HashMap;
 
 /// Renderer policy is fixed for one document update and shared by both parsers.
 struct RenderLanguages<'a> {
-    enabled: &'a [String],
+    enabled: &'a [&'a str],
     math: Option<&'static str>,
 }
 
 impl<'a> RenderLanguages<'a> {
-    fn new(enabled: &'a [String]) -> Self {
+    fn new(enabled: &'a [&'a str]) -> Self {
         let math = ["latex", "tex"]
             .into_iter()
-            .find(|name| enabled.iter().any(|language| language == name));
+            .find(|name| enabled.contains(name));
         Self { enabled, math }
     }
 
     fn can_embed(&self, language: &str) -> bool {
         // Authored Markdown fences are examples, not nested Markdown views.
-        !matches!(language, "md" | "markdown") && self.enabled.iter().any(|name| name == language)
+        !matches!(language, "md" | "markdown") && self.enabled.contains(&language)
     }
 }
 
@@ -67,7 +67,6 @@ impl Extension for Markdown {
             .into_iter()
             .flatten()
             .filter_map(|value| value.as_str())
-            .map(str::to_owned)
             .collect::<Vec<_>>();
         let root = self
             .views

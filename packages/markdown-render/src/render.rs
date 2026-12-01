@@ -51,16 +51,11 @@ impl Definitions<'_> {
 impl Document {
     #[cfg(test)]
     pub fn render(&mut self, source: &str, languages: &[String]) -> Result<Value> {
-        Ok(serde_json::to_value(
-            self.render_shared(source, languages)?,
-        )?)
+        let names: Vec<_> = languages.iter().map(String::as_str).collect();
+        Ok(serde_json::to_value(self.render_shared(source, &names)?)?)
     }
 
-    pub fn render_shared(
-        &mut self,
-        source: &str,
-        languages: &[String],
-    ) -> Result<ui::SharedColumn> {
+    pub fn render_shared(&mut self, source: &str, languages: &[&str]) -> Result<ui::SharedColumn> {
         // A single prose segment already retains the complete input. Reuse
         // that exact source and the full language list, not a hash or another
         // copy of the document. Fixed parser/HTML options add no dynamic inputs.
@@ -214,7 +209,7 @@ impl Document {
         }
         self.segments = pieces;
         if policy_changed {
-            self.languages = languages.to_vec();
+            self.languages = languages.iter().map(|name| (*name).to_owned()).collect();
         }
         if definitions_changed {
             let mut retained = Vec::with_capacity(definition_count);
