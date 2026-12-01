@@ -19,14 +19,20 @@ pub(super) struct Parsed<'a> {
     pub blocks: Vec<Fence<'a>>,
     pub definitions: Vec<super::references::Definition>,
     pub prose_breaks: Vec<usize>,
+    pub prose_at_start: bool,
 }
 
 pub(super) const PROSE_SECTION_BYTES: usize = 1536;
 
-pub(super) fn parse<'a>(text: &'a str, languages: &RenderLanguages<'_>) -> Parsed<'a> {
+pub(super) fn parse<'a>(
+    text: &'a str,
+    languages: &RenderLanguages<'_>,
+    check_prose_start: bool,
+) -> Parsed<'a> {
     // This tree only supplies code/display-math blocks and reference definitions.
     // Skip it only if none can occur; ordinary GFM HTML is still parsed normally.
-    if !(text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
+    if !check_prose_start
+        && !(text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
         && !["```", "~~~", "$$", "    ", "\t", "]:"]
             .iter()
             .any(|marker| text.contains(marker))
@@ -43,6 +49,13 @@ pub(super) fn parse<'a>(text: &'a str, languages: &RenderLanguages<'_>) -> Parse
     let markdown::mdast::Node::Root(root) = root else {
         return Parsed::default();
     };
+    let prose_at_start = check_prose_start
+        && root
+            .children
+            .first()
+            .filter(|node| is_prose(node))
+            .and_then(markdown::mdast::Node::position)
+            .is_some_and(|position| !text[..position.start.offset].contains(['\r', '\n']));
     let prose_breaks = root
         .children
         .windows(2)
@@ -98,6 +111,7 @@ pub(super) fn parse<'a>(text: &'a str, languages: &RenderLanguages<'_>) -> Parse
         blocks,
         definitions,
         prose_breaks,
+        prose_at_start,
     }
 }
 
@@ -120,9 +134,7 @@ fn prose_break(
     next: &markdown::mdast::Node,
 ) -> Option<usize> {
     use markdown::mdast::Node;
-    if !matches!(previous, Node::Paragraph(_))
-        || !matches!(next, Node::Paragraph(_) | Node::Heading(_))
-    {
+    if !matches!(previous, Node::Paragraph(_)) || !is_prose(next) {
         return None;
     }
     let end = previous.position()?.end.offset;
@@ -135,6 +147,13 @@ fn prose_break(
     // Keep the entire blank line in the verified prefix: a later edit at
     // the beginning of the next block cannot extend the previous paragraph.
     (after_line.trim().is_empty() && after_line.contains(['\r', '\n'])).then_some(line)
+}
+
+fn is_prose(node: &markdown::mdast::Node) -> bool {
+    matches!(
+        node,
+        markdown::mdast::Node::Paragraph(_) | markdown::mdast::Node::Heading(_)
+    )
 }
 
 fn closed_source(raw: &str) -> Option<Range<usize>> {
@@ -175,7 +194,7 @@ mod line_ending_tests {
     fn registered_fences_keep_parser_offsets_and_original_payload() {
         for separator in ["\n", "\r\n", "\r"] {
             let source = format!("```mermaid{separator}α --> β{separator}```");
-            let document = parse(&source, &RenderLanguages::new(&["mermaid".into()]));
+            let document = parse(&source, &RenderLanguages::new(&["mermaid".into()]), false);
             assert_eq!(document.blocks.len(), 1);
             let fence = &document.blocks[0];
             assert!(fence.claimed && fence.closed);
@@ -220,7 +239,7 @@ mod routing_tests {
         for eol in ["\n", "\r", "\r\n"] {
             for indent in ["    ", "\t", "  \t"] {
                 let input = format!("before{eol}{eol}{indent}indented");
-                let result = parse(&input, &RenderLanguages::new(&languages));
+                let result = parse(&input, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1, "{input:?}");
                 assert_eq!(result.blocks[0].code, "indented");
             }
@@ -230,14 +249,14 @@ mod routing_tests {
                 ("$$", "$$", "latex"),
             ] {
                 let input = format!("   {open}{eol}α{eol}{close}{eol}");
-                let result = parse(&input, &RenderLanguages::new(&languages));
+                let result = parse(&input, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1);
                 assert_eq!(result.blocks[0].language, language);
                 assert!(result.blocks[0].claimed);
             }
             let input = format!("> [late{eol}> label]: https://example.org/x");
             assert_eq!(
-                parse(&input, &RenderLanguages::new(&languages))
+                parse(&input, &RenderLanguages::new(&languages), false)
                     .definitions
                     .len(),
                 1

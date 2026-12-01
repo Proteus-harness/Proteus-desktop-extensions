@@ -137,3 +137,48 @@ fn several_new_fences_retain_only_the_last_terminated_boundary() {
     assert_eq!(document.prefix.bytes, edited.len());
     assert_eq!(document.prefix.definitions, 3);
 }
+
+#[test]
+fn repeated_appends_keep_the_completed_segment_buffer_in_place() {
+    let mut source = "```rust\nlet n = 1;\n```\n".repeat(400);
+    source.push_str("Tail");
+    let mut document = Document::default();
+    document.render_shared(&source, &[]).unwrap();
+    let prefix = document.prefix.bytes;
+    assert_eq!(document.prefix.segments, 799);
+    let storage = document.segments.as_ptr();
+
+    for _ in 0..32 {
+        source.push_str(" word");
+        document.render_shared(&source, &[]).unwrap();
+        assert_eq!(document.segments.as_ptr(), storage);
+        assert_eq!(document.parsed_bytes, source.len() - prefix);
+    }
+    assert_eq!(
+        document.render(&source, &[]).unwrap(),
+        Document::default().render(&source, &[]).unwrap(),
+    );
+}
+
+#[test]
+fn prose_cut_revalidates_a_completed_table_or_shifted_line() {
+    for ending in ["\n", "\r\n", "\r"] {
+        let prefix = format!("{}{ending}{ending}", "Длинный абзац. ".repeat(100));
+        let header = format!("{prefix}| A | B |{ending}");
+        let table = format!("{header}| - | - |{ending}| 1 | 2 |{ending}");
+        let (root, parsed, _) = compare_after_edit(&header, &table, &[]);
+        assert_eq!(parsed, table.len());
+        assert_eq!(root["children"].as_array().unwrap().len(), 1);
+        assert!(
+            root["children"][0]["html"]
+                .as_str()
+                .unwrap()
+                .contains("<table>")
+        );
+
+        let before = format!("{prefix}Tail");
+        let after = format!("{prefix}{ending}Tail");
+        let (_, parsed, _) = compare_after_edit(&before, &after, &[]);
+        assert_eq!(parsed, after.len());
+    }
+}

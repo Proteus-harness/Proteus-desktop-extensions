@@ -91,7 +91,7 @@ impl Document {
         }
         // Footnotes have numbering and back links scoped to one HTML fragment.
         let split_prose = !source.contains("[^");
-        let reuse = prefix.bytes > 0
+        let prefix_matches = prefix.bytes > 0
             && !policy_changed
             && (split_prose || prefix.prose_sections == 0)
             // The fingerprint excludes this lookahead byte. Recheck the
@@ -101,13 +101,18 @@ impl Document {
             && source
                 .get(..prefix.bytes)
                 .is_some_and(|bytes| fingerprint(bytes) == prefix.hash);
-        let (boundary, ordinal) = if reuse {
-            (prefix.bytes, prefix.blocks)
-        } else {
-            (0, 0)
-        };
+        let mut boundary = if prefix_matches { prefix.bytes } else { 0 };
         let policy = RenderLanguages::new(languages);
-        let parsed = fences::parse(&source[boundary..], &policy);
+        let check_prose_start = prefix_matches && prefix.inside_prose;
+        let mut parsed = fences::parse(&source[boundary..], &policy, check_prose_start);
+        // A prose split depends on the next block still starting here. The
+        // suffix can change from a paragraph to a table after one appended line.
+        if check_prose_start && !parsed.prose_at_start {
+            boundary = 0;
+            parsed = fences::parse(source, &policy, false);
+        }
+        let reuse = boundary > 0;
+        let ordinal = if reuse { prefix.blocks } else { 0 };
         let prefix_definitions = if reuse { prefix.definitions } else { 0 };
         let definitions = Definitions {
             prefix: &self.definitions[..prefix_definitions],
@@ -121,7 +126,10 @@ impl Document {
                 .map(String::as_str)
                 .eq(definitions.tail.iter().map(|item| item.source.as_str()));
         let mut pieces = if reuse {
-            old.drain(..prefix.segments).collect::<Vec<_>>()
+            // Preserve the allocation holding completed segments. Only the
+            // unverified tail moves into the list of reuse candidates.
+            let tail = old.split_off(prefix.segments);
+            std::mem::replace(&mut old, tail)
         } else {
             Vec::new()
         };
