@@ -5,6 +5,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use proteus_extension::ui;
 use serde_json::{Map, Value};
 
+mod element_tree;
 mod svg_size;
 
 const MAX_SOURCE: usize = 256 * 1024;
@@ -18,6 +19,11 @@ pub(super) fn render(language: &str, source: &str) -> Result<Value> {
     match language {
         "json-render" => {
             let root: Value = serde_json::from_str(source).context("invalid json-render source")?;
+            let root = if root.get("elements").is_some() {
+                element_tree::resolve(&root)?
+            } else {
+                root
+            };
             check(&root, 0, &mut 0)?;
             Ok(root)
         }

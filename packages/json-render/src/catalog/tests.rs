@@ -20,6 +20,69 @@ fn accepts_the_display_catalog_without_rewriting_source_values() {
 }
 
 #[test]
+fn resolves_named_elements_tabs_and_scalar_display_values() {
+    let source = json!({
+        "root": "report",
+        "elements": {
+            "report": {"type":"Card","props":{"title":"Report"},"children":["tabs"]},
+            "tabs": {"type":"Tabs","props":{"labels":["Tools","Checks"]},"children":["tools","checks"]},
+            "tools": {"type":"Table","props":{"columns":["Name","Count"],"rows":[["read",2]]},"children":[]},
+            "checks": {"type":"Stack","props":{},"children":["flag","count","note"]},
+            "flag": {"type":"Metric","props":{"label":"Valid","value":true},"children":[]},
+            "count": {"type":"Metric","props":{"label":"Errors","value":0}},
+            "note": {"type":"Text","props":{"text":"Done"}}
+        }
+    });
+    let expected = json!({"type":"card","title":"Report","children":[{"type":"tabs","tabs":[
+        {"label":"Tools","children":[{"type":"table","columns":["Name","Count"],"rows":[["read","2"]]}]},
+        {"label":"Checks","children":[{"type":"stack","children":[
+            {"type":"metric","label":"Valid","value":"true"},
+            {"type":"metric","label":"Errors","value":"0"},
+            {"type":"text","text":"Done"}
+        ]}]}
+    ]}]});
+    assert_eq!(
+        render("json-render", &source.to_string()).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn named_elements_reject_invalid_references_and_use_the_same_closed_catalog() {
+    for elements in [
+        json!({"r":{"type":"Stack","children":["missing"]}}),
+        json!({"r":{"type":"Stack","children":["r"]}}),
+        json!({"r":{"type":"Stack","children":["a","a"]},"a":{"type":"Text","props":{"text":"x"}}}),
+        json!({"r":{"type":"Tabs","props":{"labels":[]}, "children":["a"]},"a":{"type":"Text","props":{"text":"x"}}}),
+        json!({"r":{"type":"Text","props":{"text":"x"}},"orphan":{"type":"Text","props":{"text":"y"}}}),
+        json!({"r":{"type":"Button","props":{"label":"Run"}}}),
+        json!({"r":{"type":"Text","props":{"text":"x","action":"run"}}}),
+        json!({"r":{"type":"Text","props":{"text":"x","children":[]}}}),
+    ] {
+        let source = json!({"root":"r","elements":elements});
+        assert!(
+            render("json-render", &source.to_string()).is_err(),
+            "{source}"
+        );
+    }
+
+    let mut elements = serde_json::Map::new();
+    for depth in 0..=MAX_DEPTH {
+        elements.insert(
+            depth.to_string(),
+            json!({"type":"Stack","children":[(depth + 1).to_string()]}),
+        );
+    }
+    elements.insert(
+        (MAX_DEPTH + 1).to_string(),
+        json!({"type":"Text","props":{"text":"leaf"}}),
+    );
+    let source = json!({"root":"0","elements":elements});
+    let error = render("json-render", &source.to_string()).unwrap_err();
+    assert!(error.to_string().contains("levels"), "{error}");
+}
+
+#[test]
 fn raw_svg_uses_its_authored_dimensions_without_upscaling_or_letterboxing() {
     for (attributes, width, height) in [
         (r#"viewBox="0 0 300 460""#, 300., 460.),
