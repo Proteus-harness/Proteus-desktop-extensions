@@ -16,7 +16,7 @@ pub fn details(steps: &[Step<'_>]) -> Value {
                     Status::InProgress => ("circle-dot", "warning"),
                     Status::Pending => ("minus", "muted"),
                 };
-                ui::row(vec![
+                ui::bar(vec![
                     ui::icon(icon).with("tone", tone),
                     ui::text(&step.text).with(
                         "tone",
@@ -27,9 +27,11 @@ pub fn details(steps: &[Step<'_>]) -> Value {
                         },
                     ),
                 ])
+                .with("border", false)
             })
             .collect(),
     )
+    .with("gap", "none")
 }
 
 pub const DEMO: &[Step<'static>] = &[

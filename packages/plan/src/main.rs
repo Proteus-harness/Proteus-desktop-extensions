@@ -86,7 +86,7 @@ impl Extension for Plan {
                         host.badge(
                             view,
                             &title,
-                            plan.current().map(str::to_owned).into_iter().collect(),
+                            Vec::new(),
                             Some(proteus_extension::json!({
                                 "type":"text", "icon":true, "text":title, "tone":"muted"
                             })),

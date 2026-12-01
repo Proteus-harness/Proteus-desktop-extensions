@@ -9,10 +9,11 @@
   ],
   "session_events": true,
   "surfaces": {
-    "activity": {},
-    "popup": {
-      "width": 440
+    "badge": {
+      "place": "composer_controls_start",
+      "initially_hidden": true
     },
+    "popup": {},
     "page": {
       "embedded": true
     },
@@ -28,7 +29,6 @@
     ]
   },
   "required_features": [
-    "surfaces.activity.v1",
     "surfaces.page.embedded.v1",
     "surfaces.preview.v1",
     "session.tool_state.v1",

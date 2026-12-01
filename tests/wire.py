@@ -391,8 +391,10 @@ class Process:
 
 
 def exercise_plan(process, server):
-    """Exercise fixed Activity roles, cross-view settings and compact history."""
-    assert "activity" in process.manifest["surfaces"] and "badge" not in process.manifest["surfaces"]
+    """Exercise the composer widget, its popup, settings and compact history."""
+    surfaces = process.manifest["surfaces"]
+    assert surfaces["badge"]["place"] == "composer_controls_start"
+    assert surfaces["badge"]["initially_hidden"] is True and "activity" not in surfaces
     views={"badge", "popup", "page"}
 
     def replies():
@@ -415,6 +417,7 @@ def exercise_plan(process, server):
     badge=process.render("badge")
     popup=process.render("popup")
     assert badge["hidden"] is False and badge["title"]=="План 1/2",badge
+    assert badge["lines"] == [],badge
     assert texts(popup)==["One", "Two"],popup
     empty=snapshot([])
     assert empty["badge"]["hidden"] is True and not texts(empty["popup"]),empty

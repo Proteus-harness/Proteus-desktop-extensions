@@ -36,7 +36,6 @@ fn effective_arguments_and_encoded_arguments_share_the_parser() {
     assert_eq!(edited.steps[0].text, "edited");
     assert_eq!(edited.steps[0].status, Status::InProgress);
     assert_eq!(edited.summary(), "План 1/2");
-    assert_eq!(edited.current(), Some("edited"));
     entry["tool"]["effective_args"] = json!(entry["tool"]["effective_args"].to_string());
     assert_eq!(current(&[entry], true), Some(edited));
 
@@ -55,7 +54,6 @@ fn immediate_plan_borrows_typed_step_text_but_decoded_and_cached_plans_own_it() 
     let projected = Snapshot::from_tool(&tool);
     let source = tool["effective_args"]["plan"][0]["step"].as_str().unwrap();
     assert!(matches!(&projected.steps[0].text, Cow::Borrowed(text) if std::ptr::eq(*text, source)));
-    assert_eq!(projected.current(), Some("новый шаг"));
 
     let retained = Snapshot::from_tool_owned(&tool);
     drop(tool);
@@ -108,7 +106,6 @@ fn completed_current_plan_hides_when_idle() {
     let entries = [user(), plan("finished", "completed")];
     assert!(current(&entries, false).is_none());
     assert_eq!(current(&entries, true).unwrap().done, 1);
-    assert_eq!(current(&entries, true).unwrap().current(), None);
 }
 
 #[test]
@@ -193,10 +190,14 @@ fn example_has_no_session_or_retained_state_and_uses_real_details() {
 }
 
 #[test]
-fn manifest_owns_one_activity_and_embedded_settings_with_tool_dependency() {
+fn manifest_uses_a_hidden_until_ready_composer_widget_and_embedded_settings() {
     let manifest: Value = serde_json::from_str(include_str!("../extension.json")).unwrap();
-    assert!(manifest["surfaces"]["activity"].is_object());
-    assert!(manifest["surfaces"].get("badge").is_none());
+    assert!(manifest["surfaces"].get("activity").is_none());
+    assert_eq!(
+        manifest["surfaces"]["badge"],
+        json!({"place": "composer_controls_start", "initially_hidden": true})
+    );
+    assert_eq!(manifest["surfaces"]["popup"], json!({}));
     assert_eq!(manifest["surfaces"]["page"]["embedded"], true);
     assert!(manifest["surfaces"]["preview"].is_object());
     assert_eq!(manifest["dependencies"]["tools"], json!(["update_plan"]));
@@ -239,7 +240,6 @@ fn projected_completed_rows_keep_typed_status_and_duplicates_in_order() {
     let original = Snapshot::from_tool(&tool);
     assert_eq!(original.done, 3);
     assert_eq!(original.summary(), "План 3/7");
-    assert_eq!(original.current(), Some("repeat"));
     let rows: Vec<_> = original
         .steps
         .iter()

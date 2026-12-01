@@ -91,18 +91,6 @@ impl<'a> Snapshot<'a> {
     pub fn summary(&self) -> String {
         format!("План {}/{}", self.done, self.steps.len())
     }
-
-    pub fn current(&self) -> Option<&str> {
-        self.steps
-            .iter()
-            .find(|step| step.status == Status::InProgress)
-            .or_else(|| {
-                self.steps
-                    .iter()
-                    .find(|step| step.status == Status::Pending)
-            })
-            .map(|step| step.text.as_ref())
-    }
 }
 
 impl Snapshot<'static> {
