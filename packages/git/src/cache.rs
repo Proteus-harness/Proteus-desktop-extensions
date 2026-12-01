@@ -194,18 +194,23 @@ impl HistoryCache {
         }
     }
 
-    fn get(&mut self, kind: &Kind, hash: &str) -> Option<Arc<Value>> {
+    fn get(&mut self, hash: &str, matches_kind: impl Fn(&Kind) -> bool) -> Option<Arc<Value>> {
         self.retention
-            .access(|entry| entry.kind == *kind && entry.aliases.iter().any(|alias| alias == hash))
+            .access(|entry| {
+                matches_kind(&entry.kind) && entry.aliases.iter().any(|alias| alias == hash)
+            })
             .map(|entry| Arc::clone(&entry.value))
     }
 
     pub(crate) fn commit(&mut self, hash: &str) -> Option<Arc<Value>> {
-        self.get(&Kind::Commit, hash)
+        self.get(hash, |kind| matches!(kind, Kind::Commit))
     }
 
     pub(crate) fn diff(&mut self, hash: &str, path: &str) -> Option<Arc<Value>> {
-        self.get(&Kind::Diff(path.into()), hash)
+        self.get(
+            hash,
+            |kind| matches!(kind, Kind::Diff(stored) if stored == path),
+        )
     }
 
     fn insert(&mut self, kind: Kind, aliases: Vec<String>, value: Arc<Value>) {
