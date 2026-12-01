@@ -125,26 +125,36 @@ fn category(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Largest remainder; a nonzero value keeps at least one cell.
-pub fn allocate(values: &[f64], total: usize) -> Vec<usize> {
-    let whole: f64 = values.iter().sum();
+fn allocate(
+    values: impl ExactSizeIterator<Item = f64> + Clone,
+    whole: f64,
+    total: usize,
+) -> Vec<usize> {
     if whole <= 0. {
         return vec![0; values.len()];
     }
-    let exact: Vec<f64> = values
-        .iter()
-        .map(|value| value / whole * total as f64)
-        .collect();
-    let mut counts: Vec<usize> = exact.iter().map(|value| *value as usize).collect();
-    let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_by(|a, b| {
-        (exact[*b] - counts[*b] as f64).total_cmp(&(exact[*a] - counts[*a] as f64))
-    });
-    let missing = total.saturating_sub(counts.iter().sum());
-    for index in order.into_iter().take(missing) {
-        counts[index] += 1;
+    let mut counts = Vec::with_capacity(values.len());
+    let mut remainders = Vec::with_capacity(values.len());
+    let mut used = 0usize;
+    for (index, value) in values.clone().enumerate() {
+        let exact = value / whole * total as f64;
+        let count = exact as usize;
+        counts.push(count);
+        remainders.push((index, exact - count as f64));
+        used += count;
     }
-    for index in 0..values.len() {
-        if values[index] > 0. && counts[index] == 0 {
+    let missing = total.saturating_sub(used);
+    if missing > 0 {
+        // Prefer the earlier category on equal fractions, as the stable sort did.
+        remainders.sort_unstable_by(|(a_index, a), (b_index, b)| {
+            b.total_cmp(a).then_with(|| a_index.cmp(b_index))
+        });
+        for (index, _) in remainders.into_iter().take(missing) {
+            counts[index] += 1;
+        }
+    }
+    for (index, value) in values.enumerate() {
+        if value > 0. && counts[index] == 0 {
             let donor = (0..counts.len())
                 .max_by_key(|donor| (counts[*donor], usize::MAX - donor))
                 .unwrap_or(0);
@@ -210,10 +220,10 @@ pub fn cells(snapshot: &Value) -> Vec<Value> {
             }
         }
     }
-    let basis = maximum
-        .unwrap_or_else(|| parts.iter().map(|part| part.2).sum::<f64>())
-        .max(1.);
-    let counts = allocate(&parts.iter().map(|part| part.2).collect::<Vec<_>>(), CELLS);
+    let values = parts.iter().map(|part| part.2);
+    let whole: f64 = values.clone().sum();
+    let basis = maximum.unwrap_or(whole).max(1.);
+    let counts = allocate(values, whole, CELLS);
     parts
         .into_iter()
         .zip(counts)
