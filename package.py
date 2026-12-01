@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,11 +76,23 @@ def stage_package(source, destination, artifact):
 
 
 def assemble(destination, build=True):
-    destination.mkdir(parents=True, exist_ok=True)
+    destination = destination.resolve()
+    mode = None
+    if destination.exists():
+        if not destination.is_dir() or any(destination.iterdir()):
+            raise SystemExit(f"Bundle destination must be a new or empty directory: {destination}")
+        mode = stat.S_IMODE(destination.stat().st_mode)
     built = binaries(build=build, isolate_renderers=True)
-    for manifest in sorted(PACKAGES.glob("*/extension.json")):
-        source = manifest.parent
-        stage_package(source, destination / source.name, built.get(source))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
+        staged = Path(temporary) / "bundle"
+        staged.mkdir()
+        for manifest in sorted(PACKAGES.glob("*/extension.json")):
+            source = manifest.parent
+            stage_package(source, staged / source.name, built.get(source))
+        if mode is not None:
+            staged.chmod(mode)
+        os.replace(staged, destination)
 
 
 def develop(build=True):

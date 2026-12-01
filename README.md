@@ -120,7 +120,7 @@ workspace, `sdk` — крейт `proteus-extension` (цикл протокола
 ```bash
 python3 package.py                         # dist/<id>.zip
 python3 package.py --output dist/packages
-python3 package.py --bundle dist/extensions # новая папка для portable
+python3 package.py --bundle dist/extensions # новая или пустая папка для portable
 python3 package.py --bundle dist/extensions --no-build # готовые release-бинарники без Cargo
 python3 package.py --dev                   # бинарники в packages/<id>/bin для запуска из исходников
 python3 package.py --package quota         # собрать только quota и создать dist/quota.zip

@@ -70,6 +70,31 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(calls[1], ["json-render", "mermaid-render"])
         self.assertFalse(set(calls[0]) & set(calls[1]))
 
+    def test_bundle_staging_failure_leaves_the_destination_ready_to_retry(self):
+        spec = importlib.util.spec_from_file_location("extensions_packager", ROOT / "package.py")
+        packager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packager)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            packages = root / "packages"
+            first = packages / "first"
+            second = packages / "second"
+            for package in (first, second):
+                package.mkdir(parents=True)
+                (package / "extension.json").write_text(json.dumps({
+                    "id": package.name, "command": [package.name],
+                }))
+            (first / "LICENSE-GPL").write_text("fixture license")
+            destination = root / "bundle"
+            destination.mkdir()
+            with patch.object(packager, "PACKAGES", packages):
+                with self.assertRaisesRegex(SystemExit, "second: no LICENSE"):
+                    packager.assemble(destination, build=False)
+                self.assertEqual(list(destination.iterdir()), [])
+                (second / "LICENSE-GPL").write_text("fixture license")
+                packager.assemble(destination, build=False)
+            self.assertEqual({path.name for path in destination.iterdir()}, {"first", "second"})
+
     def test_selected_zip_runs_without_checkout_or_other_packages(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
