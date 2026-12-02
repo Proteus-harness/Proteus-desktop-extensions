@@ -864,6 +864,62 @@ fn retained_render_fanout_preserves_scope_and_freezes_membership_before_callback
 }
 
 #[test]
+fn hidden_panel_keeps_its_route_and_sequence_while_other_views_poll() {
+    #[derive(Default)]
+    struct Probe;
+    impl Extension for Probe {
+        fn poll(&self) -> Option<Duration> {
+            Some(Duration::from_secs(5))
+        }
+        fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
+            host.show(view, json!({"poll":host.is_poll_render()}));
+            Ok(())
+        }
+    }
+    let mut host = Host::default();
+    let mut extension = instances::Instances::new(Probe);
+    scoped_message(
+        &mut host,
+        &mut extension,
+        json!({"type":"hello","protocol":4,"server":{"origin":"http://fixture.invalid"}}),
+    );
+    let panel = json!({"type":"render","context":"left","view":"tree","surface":"panel","session_dir":"/s"});
+    scoped_message(&mut host, &mut extension, panel.clone());
+    scoped_message(
+        &mut host,
+        &mut extension,
+        json!({"type":"action","view":"tree","sequence":7,"action":"select"}),
+    );
+    host.sent.borrow_mut().clear();
+    let mut hidden = panel.clone();
+    hidden["hidden"] = json!(true);
+    scoped_message(&mut host, &mut extension, hidden);
+    assert!(host.poll(&extension).is_none());
+    assert!(host.sent.borrow().is_empty());
+    for (view, surface) in [("other-tree", "panel"), ("file", "document")] {
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({"type":"render","context":"right","view":view,"surface":surface,"session_dir":"/s"}),
+        );
+    }
+    host.sent.borrow_mut().clear();
+    host.render_poll_ready(&mut extension);
+    assert_eq!(host.sent.borrow().len(), 2);
+    assert!(
+        host.sent
+            .borrow()
+            .iter()
+            .all(|m| m["view"] != "tree" && m["root"]["poll"] == true)
+    );
+    host.sent.borrow_mut().clear();
+    scoped_message(&mut host, &mut extension, panel);
+    assert_eq!(host.sent.borrow().len(), 1);
+    assert_eq!(host.sent.borrow()[0]["sequence"], 7);
+    assert_eq!(host.sent.borrow()[0]["root"]["poll"], false);
+}
+
+#[test]
 fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
     #[derive(Default)]
     struct TimerProbe {

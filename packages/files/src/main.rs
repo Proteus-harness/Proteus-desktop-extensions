@@ -35,8 +35,21 @@ struct Files {
     documents: document::Documents,
     /// Live document views in this session, shared across its windows.
     document_views: HashMap<String, String>,
+    panel_inputs: HashMap<String, PanelInputs>,
     modes: HashMap<String, String>,
     legacy_git_status: bool,
+}
+
+/// Inputs to a panel's rows and menus. Comparing these on a timer avoids
+/// rebuilding the much larger widget tree just to detect an unchanged view.
+#[derive(PartialEq)]
+struct PanelInputs {
+    rows: Vec<(Line, (Option<git::Status>, bool, bool))>,
+    cwd: Option<String>,
+    selected: Option<String>,
+    error: Option<String>,
+    repository: bool,
+    truncated: bool,
 }
 
 impl Extension for Files {
@@ -105,8 +118,18 @@ impl Extension for Files {
         match surface {
             Surface::Panel => {
                 let refreshed = self.refresh(host);
-                let root = self.panel(host, refreshed)?;
-                host.show_with_keys(view, root, json!({"escape": "escape"}));
+                let inputs = match self.panel_inputs(host, refreshed) {
+                    Ok(inputs) => inputs,
+                    Err(error) => {
+                        self.panel_inputs.remove(view);
+                        return Err(error);
+                    }
+                };
+                if !host.is_poll_render() || self.panel_inputs.get(view) != Some(&inputs) {
+                    let root = self.panel(&inputs);
+                    host.show_with_keys(view, root, json!({"escape": "escape"}));
+                    self.panel_inputs.insert(view.to_owned(), inputs);
+                }
             }
             Surface::Document => {
                 let children = self.document(host, argument.unwrap_or(""));
@@ -133,6 +156,7 @@ impl Extension for Files {
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
+        self.panel_inputs.remove(view);
         self.track_document_view(view, None);
     }
 }
@@ -178,7 +202,7 @@ impl Files {
         }
     }
 
-    fn panel(&mut self, host: &Host, refreshed: bool) -> Result<Value> {
+    fn panel_inputs(&mut self, host: &Host, refreshed: bool) -> Result<PanelInputs> {
         let mut load = workspace_listing(host);
         let root = self.project.root_listing(&mut load)?;
         if self.cwd.is_none() {
@@ -198,35 +222,56 @@ impl Files {
             });
         }
         let label = self.root_label(host);
-        let mut rows = self.project_rows(&label, &mut load)?;
+        let mut rows = Vec::new();
+        self.project.visit_lines(&label, &mut load, |line| {
+            let status = self.git.row(&line.path, line.kind == Kind::Directory);
+            rows.push((line, status));
+        })?;
         if self
             .selected
             .as_deref()
             .is_some_and(|selected| !self.project.exists(selected))
         {
             self.selected = None;
-            // Preserve the post-traversal selection check even for malformed
-            // listings that return entries outside their declared parent.
-            for row in &mut rows {
-                if row.bool("selected") {
-                    row["selected"] = Value::Bool(false);
-                }
-            }
         }
+        Ok(PanelInputs {
+            rows,
+            cwd: self.cwd.clone(),
+            selected: self.selected.clone(),
+            error: self.error.clone(),
+            repository: self.git.repository,
+            truncated: self.project.truncated,
+        })
+    }
+
+    fn panel(&self, inputs: &PanelInputs) -> Value {
         let mut children = Vec::new();
-        if let Some(error) = &self.error {
+        if let Some(error) = &inputs.error {
             children.push(text(error).with("tone", "danger"));
         }
-        if self.project.truncated {
+        if inputs.truncated {
             children.push(muted(
                 "Часть папок показана не полностью: слишком много файлов.",
             ));
         }
-        if rows.len() == 1 && self.project.is_expanded("") {
+        if inputs.rows.len() == 1 && inputs.rows[0].0.expanded == Some(true) {
             children.push(muted("Папка пуста."));
         }
+        let rows = inputs
+            .rows
+            .iter()
+            .map(|(line, status)| {
+                Self::project_row(
+                    line.clone(),
+                    *status,
+                    inputs.repository,
+                    inputs.cwd.as_deref(),
+                    inputs.selected.as_deref(),
+                )
+            })
+            .collect();
         children.push(Self::tree("files", rows));
-        Ok(fill(children))
+        fill(children)
     }
 
     fn project_rows(&mut self, label: &str, load: &mut tree::Loader) -> Result<Vec<Value>> {
@@ -235,7 +280,14 @@ impl Files {
         let cwd = self.cwd.as_deref();
         let selected = self.selected.as_deref();
         self.project.visit_lines(label, load, |line| {
-            rows.push(Self::project_row(line, git, cwd, selected));
+            let status = git.row(&line.path, line.kind == Kind::Directory);
+            rows.push(Self::project_row(
+                line,
+                status,
+                git.repository,
+                cwd,
+                selected,
+            ));
         })?;
         Ok(rows)
     }
@@ -249,20 +301,32 @@ impl Files {
 
     #[cfg(test)]
     fn row(&self, line: Line) -> Value {
-        Self::project_row(line, &self.git, self.cwd.as_deref(), self.selected.as_deref())
+        let status = self.git.row(&line.path, line.kind == Kind::Directory);
+        Self::project_row(
+            line,
+            status,
+            self.git.repository,
+            self.cwd.as_deref(),
+            self.selected.as_deref(),
+        )
     }
 
-    fn project_row(line: Line, git: &Git, cwd: Option<&str>, selected: Option<&str>) -> Value {
+    fn project_row(
+        line: Line,
+        (status, changed, restorable): (Option<git::Status>, bool, bool),
+        repository: bool,
+        cwd: Option<&str>,
+        selected: Option<&str>,
+    ) -> Value {
         let path = line.path.as_str();
         let directory = line.kind == Kind::Directory;
         let selected = !directory && selected == Some(path);
-        let (status, changed, restorable) = git.row(path, directory);
         let absolute = Self::absolute(cwd, path);
         let items = menu::build(&menu::Target {
             path,
             directory,
             absolute: &absolute,
-            repository: git.repository,
+            repository,
             changed,
             restorable,
         });

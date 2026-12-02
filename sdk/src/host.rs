@@ -96,6 +96,8 @@ pub struct Host {
     pub active_document: Option<Value>,
     pub command_error: Option<String>,
     views: BTreeMap<String, (Surface, Option<String>)>,
+    hidden_panels: HashSet<String>,
+    poll_render: bool,
     shown: HashMap<String, Shown>,
     content: HashMap<String, Content>,
     content_requests: content_requests::ContentRequests,
@@ -137,6 +139,8 @@ impl Default for Host {
             active_document: None,
             command_error: None,
             views: BTreeMap::new(),
+            hidden_panels: HashSet::new(),
+            poll_render: false,
             shown: HashMap::new(),
             content: HashMap::new(),
             content_requests: content_requests::ContentRequests::default(),
@@ -166,8 +170,10 @@ impl Host {
         // has no server, so children cannot start production refresh timers.
         self.server.as_ref()?;
         self.views
-            .values()
-            .any(|(surface, _)| *surface != Surface::Preview)
+            .iter()
+            .any(|(view, (surface, _))| {
+                *surface != Surface::Preview && !self.hidden_panels.contains(view)
+            })
             .then(|| extension.poll())
             .flatten()
     }
@@ -181,7 +187,7 @@ impl Host {
             .views
             .iter()
             .filter(|(view, (surface, _))| {
-                if *surface == Surface::Preview {
+                if *surface == Surface::Preview || self.hidden_panels.contains(*view) {
                     return false;
                 }
                 let session = self.view_session_key(view);
@@ -191,7 +197,15 @@ impl Host {
             })
             .map(|(view, _)| view.clone())
             .collect();
+        self.poll_render = true;
         self.render_view_ids(extension, views, None);
+        self.poll_render = false;
+    }
+
+    /// True in render callbacks started by the idle refresh timer. A package
+    /// may omit an unchanged view while still acknowledging explicit actions.
+    pub fn is_poll_render(&self) -> bool {
+        self.poll_render
     }
 
     pub fn send(&self, mut message: Value) {
@@ -444,6 +458,9 @@ impl Host {
     /// Render only the requested surface. A retained heavy document must
     /// never delay opening an unrelated panel or picker.
     fn render_view(&mut self, extension: &mut dyn Extension, view: &str) {
+        if self.hidden_panels.contains(view) {
+            return;
+        }
         let Some((surface, argument)) = self.views.get(view).cloned() else {
             return;
         };
@@ -661,6 +678,11 @@ impl Host {
                     self.content.remove(view);
                 }
                 self.views.insert(view.to_owned(), (surface, argument));
+                if surface == Surface::Panel && message.bool("hidden") {
+                    self.hidden_panels.insert(view.to_owned());
+                } else {
+                    self.hidden_panels.remove(view);
+                }
                 if let Some(old) = self
                     .view_contexts
                     .insert(view.to_owned(), message.str("context").to_owned())
@@ -678,6 +700,7 @@ impl Host {
                 let view = message.str("view");
                 self.close_callback(extension, view);
                 self.views.remove(view);
+                self.hidden_panels.remove(view);
                 self.content.remove(view);
                 self.shown.remove(view);
                 self.sequences.remove(view);
