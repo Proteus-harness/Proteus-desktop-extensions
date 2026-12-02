@@ -86,8 +86,8 @@ impl Extension for Files {
                 }))
             };
             self.project.expanded.insert("src".into());
-            let lines = self.project.lines("Пример проекта", &mut load)?;
-            host.show(view, self.tree("files-preview", lines));
+            let rows = self.project_rows("Пример проекта", &mut load)?;
+            host.show(view, Self::tree("files-preview", rows));
             return Ok(());
         }
         let has_session = host
@@ -170,8 +170,8 @@ impl Files {
         }
     }
 
-    fn absolute(&self, path: &str) -> String {
-        match &self.cwd {
+    fn absolute(cwd: Option<&str>, path: &str) -> String {
+        match cwd {
             Some(cwd) => paths::absolute(cwd, path),
             None if path.is_empty() => ".".to_owned(),
             None => path.to_owned(),
@@ -198,13 +198,20 @@ impl Files {
             });
         }
         let label = self.root_label(host);
-        let lines = self.project.lines(&label, &mut load)?;
+        let mut rows = self.project_rows(&label, &mut load)?;
         if self
             .selected
             .as_deref()
             .is_some_and(|selected| !self.project.exists(selected))
         {
             self.selected = None;
+            // Preserve the post-traversal selection check even for malformed
+            // listings that return entries outside their declared parent.
+            for row in &mut rows {
+                if row.bool("selected") {
+                    row["selected"] = Value::Bool(false);
+                }
+            }
         }
         let mut children = Vec::new();
         if let Some(error) = &self.error {
@@ -215,32 +222,47 @@ impl Files {
                 "Часть папок показана не полностью: слишком много файлов.",
             ));
         }
-        if lines.len() == 1 && lines[0].expanded == Some(true) {
+        if rows.len() == 1 && self.project.is_expanded("") {
             children.push(muted("Папка пуста."));
         }
-        children.push(self.tree("files", lines));
+        children.push(Self::tree("files", rows));
         Ok(fill(children))
     }
 
-    fn tree(&self, id: &str, lines: Vec<Line>) -> Value {
-        let rows = lines.into_iter().map(|line| self.row(line)).collect();
+    fn project_rows(&mut self, label: &str, load: &mut tree::Loader) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        let git = &self.git;
+        let cwd = self.cwd.as_deref();
+        let selected = self.selected.as_deref();
+        self.project.visit_lines(label, load, |line| {
+            rows.push(Self::project_row(line, git, cwd, selected));
+        })?;
+        Ok(rows)
+    }
+
+    fn tree(id: &str, rows: Vec<Value>) -> Value {
         proteus_extension::ui::tree(id, rows, "files")
             .with("indent", 20)
             .with("chevrons", false)
             .with("guides", true)
     }
 
+    #[cfg(test)]
     fn row(&self, line: Line) -> Value {
+        Self::project_row(line, &self.git, self.cwd.as_deref(), self.selected.as_deref())
+    }
+
+    fn project_row(line: Line, git: &Git, cwd: Option<&str>, selected: Option<&str>) -> Value {
         let path = line.path.as_str();
         let directory = line.kind == Kind::Directory;
-        let selected = !directory && self.selected.as_deref() == Some(path);
-        let (status, changed, restorable) = self.git.row(path, directory);
-        let absolute = self.absolute(path);
+        let selected = !directory && selected == Some(path);
+        let (status, changed, restorable) = git.row(path, directory);
+        let absolute = Self::absolute(cwd, path);
         let items = menu::build(&menu::Target {
             path,
             directory,
             absolute: &absolute,
-            repository: self.git.repository,
+            repository: git.repository,
             changed,
             restorable,
         });

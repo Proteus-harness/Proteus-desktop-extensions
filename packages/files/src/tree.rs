@@ -213,23 +213,35 @@ impl Project {
 
     /// Visible rows below the root row `root_label`; fails only when the
     /// session folder itself cannot be listed.
-    pub fn lines(&mut self, root_label: &str, load: &mut Loader) -> Result<Vec<Line>> {
+    pub fn visit_lines(
+        &mut self,
+        root_label: &str,
+        load: &mut Loader,
+        mut emit: impl FnMut(Line),
+    ) -> Result<()> {
         self.root_listing(load)?;
         let open = self.expanded.contains("");
-        let mut lines = vec![Line {
+        emit(Line {
             path: String::new(),
             label: root_label.to_owned(),
             depth: 0,
             kind: Kind::Directory,
             expanded: Some(open),
-        }];
+        });
         self.truncated = false;
         self.heads.clear();
         if open {
             let mut budget = LOOKAHEAD;
-            self.visit("", 1, load, &mut budget, &mut lines);
+            self.visit("", 1, load, &mut budget, &mut emit);
         }
         self.prune();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn lines(&mut self, root_label: &str, load: &mut Loader) -> Result<Vec<Line>> {
+        let mut lines = Vec::new();
+        self.visit_lines(root_label, load, |line| lines.push(line))?;
         Ok(lines)
     }
 
@@ -239,7 +251,7 @@ impl Project {
         depth: usize,
         load: &mut Loader,
         budget: &mut usize,
-        lines: &mut Vec<Line>,
+        emit: &mut impl FnMut(Line),
     ) {
         // Keep just this immutable listing alive while lookahead/recursion
         // inserts other listings into the map; no copy of its entries.
@@ -249,7 +261,7 @@ impl Project {
         self.truncated |= listing.truncated;
         for entry in &listing.entries {
             if entry.kind != Kind::Directory {
-                lines.push(Line {
+                emit(Line {
                     path: entry.path.clone(),
                     label: entry.name().to_owned(),
                     depth,
@@ -261,7 +273,7 @@ impl Project {
             let (path, label) = self.fold(entry, load, budget);
             let open = self.expanded.contains(&path);
             let expanded_path = open.then(|| path.clone());
-            lines.push(Line {
+            emit(Line {
                 path,
                 label,
                 depth,
@@ -269,7 +281,7 @@ impl Project {
                 expanded: Some(open),
             });
             if let Some(expanded_path) = expanded_path {
-                self.visit(&expanded_path, depth + 1, load, budget, lines);
+                self.visit(&expanded_path, depth + 1, load, budget, emit);
             }
         }
     }
