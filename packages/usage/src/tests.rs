@@ -196,6 +196,29 @@ fn search_requires_every_word_and_unknowns_sort_last() {
 }
 
 #[test]
+fn ranked_requests_keep_input_order_for_ties_and_missing_metrics() {
+    let rows = [
+        json!({"exchange_id":"unpriced-1", "usage":null}),
+        json!({"exchange_id":"priced-1", "model":{"model":"gpt-5.6"},
+               "usage":{"input_tokens":10}, "started_at_ms":-0.0}),
+        json!({"exchange_id":"unpriced-2", "model":{"model":"custom"},
+               "usage":{"input_tokens":5}}),
+        json!({"exchange_id":"priced-2", "model":{"model":"gpt-5.6"},
+               "usage":{"input_tokens":10}, "started_at_ms":0.0}),
+    ];
+    let rows: Vec<_> = rows.iter().collect();
+    let order = |order| ids(&filtered(&rows, "all", "", order).unwrap());
+    assert_eq!(
+        order("cost"),
+        ["priced-1", "priced-2", "unpriced-1", "unpriced-2"]
+    );
+    assert_eq!(
+        order("newest"),
+        ["priced-2", "priced-1", "unpriced-1", "unpriced-2"]
+    );
+}
+
+#[test]
 fn request_numbers_use_the_last_raw_id_even_outside_the_filter() {
     let snapshot = json!({"requests": [
         {"exchange_id": "dup", "turn_id": "show"},

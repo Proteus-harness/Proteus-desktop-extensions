@@ -1,7 +1,7 @@
 //! Usage calculations moved out of the client; the pinned tariff table is kept.
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 
 use indexmap::{IndexMap, IndexSet};
 use proteus_extension::{Result, Value, ValueExt, bail};
@@ -207,25 +207,21 @@ pub fn filtered<'s, 'a>(
         // The default view only reads the already ordered scope.
         return Ok(Cow::Borrowed(requests));
     }
+    let mut lowered = None;
     let eligible = requests
         .iter()
         .copied()
         .filter(|request| status != "problems" || request.str("status") != "completed")
-        .filter(|request| status != "missing" || request.at("usage").is_null());
-    // The unfiltered page does not need to assemble any search text.
-    let rows: Vec<&Value> = if blank_query {
-        eligible.collect()
-    } else {
-        let mut lowered = None;
-        eligible
-            .filter(|request| {
+        .filter(|request| status != "missing" || request.at("usage").is_null())
+        .filter(|request| {
+            // The unfiltered page does not need to assemble any search text.
+            blank_query || {
                 let query = lowered.get_or_insert_with(|| query.to_lowercase());
                 matches(request, query.split_whitespace())
-            })
-            .collect()
-    };
+            }
+        });
     let key: fn(&Value) -> Option<f64> = match order {
-        "oldest" => return Ok(Cow::Owned(rows)),
+        "oldest" => return Ok(Cow::Owned(eligible.collect())),
         "newest" => |request| request.f64("started_at_ms"),
         "longest" => |request| {
             request
@@ -237,11 +233,18 @@ pub fn filtered<'s, 'a>(
         "cost" => cost,
         other => bail!("'{other}'"),
     };
-    let (mut known, unknown): (Vec<&Value>, Vec<&Value>) =
-        rows.into_iter().partition(|request| key(request).is_some());
-    known.sort_by(|a, b| key(b).unwrap_or(0.).total_cmp(&key(a).unwrap_or(0.)));
-    known.extend(unknown);
-    Ok(Cow::Owned(known))
+    // Interpret a request's metric once, then sort the result without
+    // re-reading JSON fields or looking up model tariffs in comparisons.
+    let mut ranked: Vec<_> = eligible.map(|request| (key(request), request)).collect();
+    ranked.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Some(a), Some(b)) => b.total_cmp(a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    });
+    Ok(Cow::Owned(
+        ranked.into_iter().map(|(_, request)| request).collect(),
+    ))
 }
 
 #[derive(Debug, Default)]
