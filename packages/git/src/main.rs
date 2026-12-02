@@ -210,9 +210,9 @@ impl Extension for Git {
             host.show(view, root);
             return Ok(());
         }
-        self.refresh(host)?;
         match surface {
             Surface::Panel => {
+                self.refresh(host)?;
                 if !host.is_shown(view) {
                     // A new panel opens on its first tab.
                     self.tabs.remove(view);
@@ -222,6 +222,11 @@ impl Extension for Git {
             }
             Surface::Document => {
                 let document = Document::parse(argument.unwrap_or(""));
+                // A commit document resolves its own object and optional file
+                // patch; only the other views depend on live status or refs.
+                if !matches!(&document, Document::Commit(_)) {
+                    self.refresh(host)?;
+                }
                 let title = match &document {
                     Document::Commit(hash) => format!("Commit {hash}"),
                     Document::Graph => "Commit Graph".into(),

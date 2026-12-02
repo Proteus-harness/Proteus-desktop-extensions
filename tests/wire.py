@@ -705,6 +705,22 @@ def exercise(packages=PACKAGES):
                 identity=package.name
                 surfaces=process.manifest["surfaces"]
                 if identity=="git":
+                    # A new commit tab needs the object, not a live worktree
+                    # snapshot. A later working-tree view still loads status.
+                    independent=Process(package,f"http://127.0.0.1:{server.server_port}")
+                    try:
+                        start=len(READS)
+                        independent.send({"type":"render","surface":"document","view":"cold-commit",
+                                          "session_dir":"/session","argument":"Коммит bbbbbbb"})
+                        commit=independent.wait(lambda msg:msg.get("view")=="cold-commit" and msg["type"]=="view")
+                        assert commit["title"]=="Commit bbbbbbb", commit
+                        assert any(node["type"]=="diff" for node in walk(commit["root"])), commit
+                        assert READS[start:]==[("/workspace/commit","/session")], READS[start:]
+                        start=len(READS)
+                        independent.render("document")
+                        assert READS[start:]==[("/workspace/changes","/session"),("/workspace/diff","/session")], READS[start:]
+                    finally:
+                        independent.close()
                     process.render("badge")
                     start=len(READS)
                     popup=process.render("popup")
