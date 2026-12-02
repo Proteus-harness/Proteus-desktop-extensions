@@ -718,6 +718,74 @@ SDK автоматически отправляет её при ошибке/п�
 поверхность освобождает процесс при удалении блоков/закрытии чата. Пользовательские
 page/panel/document/badge процессы по-прежнему живут до закрытия workspace.
 
+### Подтверждение конкретного Content Render
+
+`surfaces.content.render_ack.v1` — необязательный режим протокола 4. Он отделяет
+завершение одного запроса от исходника и от публикации его виджетов. Старый
+`source_revision` остаётся проверкой свежести содержимого; он не уникален для
+повторного render после настройки или rehost.
+
+Переход двусторонний, с барьером в тех же упорядоченных stdin/stdout:
+
+1. Desktop добавляет feature в обычный `hello.features`. До согласования Render
+   и ответы имеют прежнюю форму и работают без ожидания handshake.
+2. Новый SDK отвечает `{"type":"capabilities","features":["surfaces.content.render_ack.v1"]}`
+   только если feature объявлен Desktop. Само это сообщение режим не меняет.
+3. Desktop приостанавливает новые Content Render, сохраняя последнюю желаемую
+   source, и отправляет `{"type":"enable_content_render_ack","nonce":"barrier"}`.
+4. SDK обрабатывает барьер после прежних синхронных handlers, включает режим и
+   отвечает `{"type":"content_render_ack_ready","nonce":"barrier"}` после их
+   outputs. Desktop сверяет nonce, сбрасывает старое queue accounting и вновь
+   отправляет latest source каждого живого Content view.
+
+В режиме новый Render имеет дополнительное `render_request_id` — непустую
+непрозрачную строку до 128 bytes без управляющих символов. Desktop создаёт новый
+UUID для каждого принятого запроса; id не переиспользуется для invalidation,
+rehost или нового процесса. Старому SDK поле не отправляется.
+
+```json
+{"type":"render","context":"window","view":"content:one","surface":"content","session_dir":"/session","render_request_id":"request-A","content":{"language":"markdown","source":"Hello","context":{},"source_revision":7}}
+{"type":"view","view":"content:one","session_dir":"/session","source_revision":7,"content_render":{"request_id":"request-A"},"root":{"type":"text","text":"Hello"}}
+{"type":"render_done","view":"content:one","session_dir":"/session","render_request_id":"request-A","outcome":"complete"}
+```
+
+Все современные Content `view` и `content_error` имеют `content_render`.
+Для unsolicited refresh от poll/action/rehost его `request_id` равен `null`;
+эти сообщения не подтверждают Render. SDK ставит id только output адресованного
+render callback, не запоминает «последний request id» для будущих вызовов и не
+передаёт его callback другого view при session refresh.
+
+Только точный `render_done` освобождает один выполняющийся запрос. Сверяются
+view, id и session, захваченная при admission; она может уже отличаться от
+текущего маршрута после rehost. Публикация отдельно проверяет текущую session,
+source revision и action sequence. Дубли, старые и чужие Done ничего не
+подтверждают. После барьера unmarked Content outputs не принимаются.
+
+SDK отправляет один Done после всего синхронного handler, включая его 0/1/N
+roots. `outcome` равен `complete`, `declined` или `error`; отсутствие root даёт
+локальный `content_error` и `declined`, ошибка/перехваченная паника/ошибка visual
+preferences даёт `error` даже после ранее отправленного root. Некорректный
+payload с читаемой identity также получает error и Done. Некорректная identity
+завершает процесс без угадывания id. Смерть/abort процесса и неисправный stdout
+не обязаны доставить Done: Desktop закрывает соответствующие requests при
+ошибке процесса. Синхронный зависший callback не прерывается входящим Close.
+
+Это контракт учёта запросов, не контракт immutable snapshot. Он не меняет
+source/copy, не разрешает показывать промежуточную устаревшую revision и не
+устраняет вторую проверку свежести native HTML parser. Полная гарантия видимого
+продвижения требует отдельного атомарного staging source/root/slots/native state.
+Старые пары продолжают работать в legacy режиме; неоднозначность same-source
+ack у них сохраняется. SDK API `Content` и `Extension` не изменён. Markdown и
+другие пакеты получают handshake при пересборке с новым SDK; protocol/manifest
+не поднимаются и обязательный feature не добавляется.
+
+Проверка: `cargo test --locked -p proteus-extension`, затем собрать SDK example
+`content-render-ack-fixture` и `extension-markdown-render`. Запустить
+`python3 tests/test_content_render_ack.py --candidate /absolute/fixture
+--markdown /absolute/extension-markdown-render`; `--legacy /absolute/old-fixture`
+добавляет реальный old-SDK/new-Desktop compatibility gate. Для portable обновлять
+Desktop и extensions совместно; не подменять pinned source непубликованным SHA.
+
 ### Цветной SVG
 
 `widgets.svg.v1` добавляет общий Node и SDK `ui::svg(source, width, height)`:

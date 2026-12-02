@@ -1,0 +1,196 @@
+"""Real ordered NDJSON, including an optional unmodified protocol-4 SDK peer.
+
+Build `cargo build --locked -p proteus-extension --example content-render-ack-fixture`
+and `cargo build --locked -p extension-markdown-render` first. This script never
+builds or downloads. --legacy is the same fixture linked to the unmodified SDK.
+"""
+import argparse
+import json
+from pathlib import Path
+import queue
+import subprocess
+import threading
+import unittest
+
+FEATURE = "surfaces.content.render_ack.v1"
+BINARIES = {}
+
+
+class Peer:
+    def __init__(self, binary):
+        self.process = subprocess.Popen([str(binary)], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, encoding="utf-8")
+        self.lines = queue.Queue()
+        self.sent = []
+        self.received = []
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.process.stdout:
+            self.lines.put(json.loads(line))
+        self.lines.put(None)
+
+    def send(self, message):
+        self.sent.append(message)
+        self.process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+        self.process.stdin.flush()
+
+    def receive(self):
+        result = self.lines.get(timeout=10)
+        if result is None:
+            raise AssertionError("extension closed stdout before the expected reply")
+        self.received.append(result)
+        return result
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
+
+
+def hello(advertised):
+    return {"type": "hello", "protocol": 4, "workspace": "/synthetic",
+            "server": {"origin": "", "token": ""},
+            "features": [FEATURE] if advertised else []}
+
+
+def render(source, request=None, revision=7):
+    message = {"type": "render", "context": "fixture", "view": "content:fixture",
+               "surface": "content", "session_dir": "/synthetic-session",
+               "content": {"language": "markdown", "source": source,
+                           "context": {}, "source_revision": revision}}
+    if request is not None:
+        message["render_request_id"] = request
+    return message
+
+
+class RenderAckTests(unittest.TestCase):
+    def peer(self, name="candidate"):
+        peer = Peer(BINARIES[name])
+        self.addCleanup(peer.close)
+        return peer
+
+    def enabled(self, peer):
+        peer.send(hello(True))
+        self.assertEqual(peer.receive(), {"type": "capabilities", "features": [FEATURE]})
+        peer.send({"type": "enable_content_render_ack", "nonce": "fifo"})
+        self.assertEqual(peer.receive(), {"type": "content_render_ack_ready", "nonce": "fifo"})
+
+    def test_new_sdk_with_old_desktop_has_only_legacy_roots(self):
+        peer = self.peer()
+        peer.send(hello(False))
+        peer.send(render("many"))
+        for _ in range(2):
+            frame = peer.receive()
+            self.assertEqual(frame["type"], "view")
+            self.assertNotIn("content_render", frame)
+
+    def test_old_sdk_with_new_desktop_ignores_unknown_feature_and_renders(self):
+        if "legacy" not in BINARIES:
+            self.skipTest("unmodified SDK fixture not provided")
+        peer = self.peer("legacy")
+        peer.send(hello(True))
+        peer.send(render("many"))
+        for _ in range(2):
+            frame = peer.receive()
+            self.assertEqual(frame["type"], "view")
+            self.assertNotIn("content_render", frame)
+
+    def test_fifo_upgrade_drains_all_legacy_roots_before_ready(self):
+        peer = self.peer()
+        # Queue all three frames before reading: Hello is not a request barrier.
+        peer.send(hello(True))
+        peer.send(render("many"))
+        peer.send({"type": "enable_content_render_ack", "nonce": "fifo"})
+        frames = [peer.receive() for _ in range(4)]
+        self.assertEqual([frame["type"] for frame in frames],
+                         ["capabilities", "view", "view", "content_render_ack_ready"])
+        self.assertTrue(all("content_render" not in frame for frame in frames[1:3]))
+
+    def test_zero_many_error_and_panic_complete_in_order_with_one_terminal(self):
+        peer = self.peer()
+        self.enabled(peer)
+        for source, outcome, roots in [("none", "declined", 0), ("many", "complete", 2),
+                                       ("error", "error", 1), ("panic", "error", 1)]:
+            peer.send(render(source, request=source))
+            frames = []
+            while True:
+                frame = peer.receive()
+                frames.append(frame)
+                if frame["type"] == "render_done":
+                    break
+            self.assertEqual(frames[-1]["render_request_id"], source)
+            self.assertEqual(frames[-1]["outcome"], outcome)
+            self.assertEqual(sum(frame["type"] == "view" for frame in frames), roots)
+            for frame in frames[:-1]:
+                self.assertEqual(frame["content_render"], {"request_id": source})
+            self.assertEqual(frames[-1]["session_dir"], "/synthetic-session")
+
+    def test_rehost_output_is_unsolicited_and_does_not_echo_the_prior_request(self):
+        peer = self.peer()
+        self.enabled(peer)
+        peer.send(render("one", request="original"))
+        self.assertEqual(peer.receive()["content_render"], {"request_id": "original"})
+        self.assertEqual(peer.receive()["type"], "render_done")
+        peer.send({"type": "rehost", "view": "content:fixture", "context": "fixture"})
+        self.assertEqual(peer.receive()["content_render"], {"request_id": None})
+        peer.send(render("one", request="next"))
+        self.assertEqual(peer.receive()["content_render"], {"request_id": "next"})
+        self.assertEqual(peer.receive()["render_request_id"], "next")
+
+    def test_real_markdown_preserves_roots_in_both_modes_and_finishes_each_request(self):
+        if "markdown" not in BINARIES:
+            self.skipTest("Markdown binary not provided")
+        old = self.peer("markdown")
+        new = self.peer("markdown")
+        old.send(hello(False))
+        self.enabled(new)
+        for revision, source in enumerate(["Привет **мир** 🧪", "Привет **мир** 🧪\n\n```rust\nfn main() {}\n```", "# Замена\n\n[link][r]\n\n[r]: https://example.invalid"], 1):
+            old.send(render(source, revision=revision))
+            new.send(render(source, request=str(revision), revision=revision))
+            legacy = old.receive()
+            modern = new.receive()
+            self.assertEqual(legacy["type"], "view")
+            self.assertEqual(legacy["root"], modern["root"])
+            self.assertNotIn("content_render", legacy)
+            self.assertEqual(modern["content_render"], {"request_id": str(revision)})
+            done = new.receive()
+            self.assertEqual(done["type"], "render_done")
+            self.assertEqual(done["render_request_id"], str(revision))
+
+    def test_close_after_queued_render_and_reopen_keep_distinct_completions(self):
+        peer = self.peer()
+        self.enabled(peer)
+        peer.send(render("many", request="closing"))
+        peer.send({"type": "close", "view": "content:fixture"})
+        peer.send(render("one", request="reopened"))
+        frames = [peer.receive() for _ in range(5)]
+        self.assertEqual([frame["type"] for frame in frames],
+                         ["view", "view", "render_done", "view", "render_done"])
+        self.assertEqual(frames[2]["render_request_id"], "closing")
+        self.assertEqual(frames[4]["render_request_id"], "reopened")
+
+    def test_bad_identity_fails_process_without_guessing_a_done(self):
+        peer = self.peer()
+        self.enabled(peer)
+        peer.send(render("one"))
+        self.assertEqual(peer.process.wait(timeout=5), 1)
+        self.assertIsNone(peer.lines.get(timeout=5))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--legacy", type=Path)
+    parser.add_argument("--markdown", type=Path)
+    options, remaining = parser.parse_known_args()
+    BINARIES.update({name: path.resolve() for name, path in vars(options).items() if path is not None})
+    for path in BINARIES.values():
+        if not path.is_file():
+            parser.error(f"binary does not exist: {path}")
+    unittest.main(argv=[__file__, *remaining])

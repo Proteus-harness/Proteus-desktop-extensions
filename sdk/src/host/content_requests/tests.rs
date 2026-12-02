@@ -1,0 +1,223 @@
+use super::*;
+
+struct Fixture(&'static str);
+
+impl Extension for Fixture {
+    fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
+        if self.0 == "none" {
+            return Ok(());
+        }
+        host.show(view, ui::text("first"));
+        match self.0 {
+            "many" => host.show(view, ui::text("second")),
+            "error" => bail!("deliberate render error"),
+            "panic" => panic!("deliberate render panic"),
+            "other" => host.show("content:other", ui::text("other")),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn hello(host: &mut Host, fixture: &mut Fixture, advertised: bool) {
+    host.handle(
+        fixture,
+        json!({"type":"hello", "protocol":4,
+        "features":if advertised { vec![FEATURE] } else { vec![] },
+        "workspace":"/fixture", "server":{"origin":"", "token":""}}),
+    )
+    .unwrap();
+}
+
+fn render(id: Option<&str>, revision: u64) -> Value {
+    let mut frame = json!({"type":"render", "context":"fixture", "surface":"content",
+        "view":"content:one", "session_dir":"/session", "content":{
+            "language":"markdown", "source":"synthetic **source**", "context":{},
+            "source_revision":revision}});
+    if let Some(id) = id {
+        frame["render_request_id"] = json!(id);
+    }
+    frame
+}
+
+fn enable(host: &mut Host, fixture: &mut Fixture) {
+    hello(host, fixture, true);
+    host.handle(
+        fixture,
+        json!({"type":"enable_content_render_ack", "nonce":"barrier"}),
+    )
+    .unwrap();
+    host.sent.borrow_mut().clear();
+}
+
+fn frames(host: &Host) -> Vec<Value> {
+    host.sent.borrow().clone()
+}
+
+#[test]
+fn old_desktop_gets_exact_legacy_envelopes_and_no_new_messages() {
+    let mut host = Host::default();
+    let mut fixture = Fixture("many");
+    hello(&mut host, &mut fixture, false);
+    assert!(frames(&host).is_empty());
+    host.handle(&mut fixture, render(None, 7)).unwrap();
+    let sent = frames(&host);
+    assert_eq!(sent.len(), 2);
+    for frame in sent {
+        assert_eq!(frame["type"], "view");
+        assert_eq!(frame["source_revision"], 7);
+        assert!(frame.get("content_render").is_none());
+        assert!(frame.get("render_request_id").is_none());
+    }
+    assert!(
+        host.handle(
+            &mut fixture,
+            json!({"type":"enable_content_render_ack", "nonce":"unoffered"})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn offer_does_not_change_wire_until_fifo_barrier_is_handled() {
+    let mut host = Host::default();
+    let mut fixture = Fixture("one");
+    hello(&mut host, &mut fixture, true);
+    host.handle(&mut fixture, render(None, 7)).unwrap();
+    host.handle(
+        &mut fixture,
+        json!({"type":"enable_content_render_ack", "nonce":"fifo"}),
+    )
+    .unwrap();
+    host.handle(&mut fixture, render(Some("first-request"), 7))
+        .unwrap();
+    let sent = frames(&host);
+    assert_eq!(
+        sent.iter()
+            .map(|frame| frame.str("type"))
+            .collect::<Vec<_>>(),
+        [
+            "capabilities",
+            "view",
+            "content_render_ack_ready",
+            "view",
+            "render_done"
+        ]
+    );
+    assert!(sent[1].get("content_render").is_none());
+    assert_eq!(sent[2]["nonce"], "fifo");
+    assert_eq!(sent[3]["content_render"]["request_id"], "first-request");
+    assert_eq!(sent[4]["render_request_id"], "first-request");
+}
+
+#[test]
+fn each_handler_completes_once_after_zero_many_error_or_panicking_roots() {
+    for (mode, roots, outcome) in [
+        ("none", 0, "declined"),
+        ("many", 2, "complete"),
+        ("error", 1, "error"),
+        ("panic", 1, "error"),
+    ] {
+        let mut host = Host::default();
+        let mut fixture = Fixture(mode);
+        enable(&mut host, &mut fixture);
+        host.handle(&mut fixture, render(Some("request"), 7))
+            .unwrap();
+        let sent = frames(&host);
+        assert_eq!(
+            sent.iter()
+                .filter(|frame| frame.str("type") == "view")
+                .count(),
+            roots
+        );
+        assert_eq!(
+            sent.iter()
+                .filter(|frame| frame.str("type") == "render_done")
+                .count(),
+            1
+        );
+        assert_eq!(sent.last().unwrap()["outcome"], outcome);
+        assert_eq!(sent.last().unwrap()["session_dir"], "/session");
+        for frame in &sent[..sent.len() - 1] {
+            assert_eq!(frame["content_render"]["request_id"], "request");
+            assert_eq!(frame["source_revision"], 7);
+        }
+    }
+}
+
+#[test]
+fn validation_failure_still_completes_the_captured_request() {
+    for invalid in ["content", "context", "surface"] {
+        let mut host = Host::default();
+        let mut fixture = Fixture("one");
+        enable(&mut host, &mut fixture);
+        let mut message = render(Some("bad-input"), 9);
+        message[invalid] = Value::Null;
+        host.handle(&mut fixture, message).unwrap();
+        let sent = frames(&host);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["type"], "content_error");
+        assert_eq!(sent[0]["content_render"]["request_id"], "bad-input");
+        assert_eq!(sent[1]["type"], "render_done");
+        assert_eq!(sent[1]["outcome"], "error");
+    }
+}
+
+#[test]
+fn rehost_refresh_and_closed_view_do_not_reuse_the_last_request_id() {
+    let mut host = Host::default();
+    let mut fixture = Fixture("one");
+    enable(&mut host, &mut fixture);
+    host.handle(&mut fixture, render(Some("A"), 7)).unwrap();
+    host.sent.borrow_mut().clear();
+    host.handle(
+        &mut fixture,
+        json!({"type":"rehost", "view":"content:one", "context":"fixture"}),
+    )
+    .unwrap();
+    host.render_all(&mut fixture);
+    let sent = frames(&host);
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .all(|frame| frame["content_render"] == json!({"request_id":null}))
+    );
+    host.handle(&mut fixture, json!({"type":"close", "view":"content:one"}))
+        .unwrap();
+    assert!(!host.views.contains_key("content:one"));
+    host.sent.borrow_mut().clear();
+    host.render_all(&mut fixture);
+    assert!(frames(&host).is_empty());
+    host.handle(&mut fixture, render(Some("B"), 7)).unwrap();
+    assert_eq!(frames(&host).last().unwrap()["render_request_id"], "B");
+}
+
+#[test]
+fn showing_another_view_never_borrows_the_addressed_request_token() {
+    let mut host = Host::default();
+    let mut fixture = Fixture("other");
+    enable(&mut host, &mut fixture);
+    host.views
+        .insert("content:other".into(), (Surface::Content, None));
+    host.handle(&mut fixture, render(Some("one-only"), 7))
+        .unwrap();
+    let sent = frames(&host);
+    let other = sent
+        .iter()
+        .find(|frame| frame["view"] == "content:other")
+        .unwrap();
+    assert_eq!(other["content_render"], json!({"request_id":null}));
+    assert_eq!(sent.last().unwrap()["render_request_id"], "one-only");
+}
+
+#[test]
+fn malformed_request_identity_is_a_protocol_failure_without_guessed_completion() {
+    let mut host = Host::default();
+    let mut fixture = Fixture("one");
+    enable(&mut host, &mut fixture);
+    for id in ["", "\n", &"x".repeat(129)] {
+        assert!(host.handle(&mut fixture, render(Some(id), 7)).is_err());
+    }
+    assert!(host.handle(&mut fixture, render(None, 7)).is_err());
+    assert!(frames(&host).is_empty());
+}

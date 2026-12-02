@@ -29,6 +29,7 @@ impl std::error::Error for ApiError {}
 
 #[cfg(feature = "http-api")]
 mod api;
+mod content_requests;
 mod documents;
 mod inbox;
 mod instances;
@@ -97,6 +98,7 @@ pub struct Host {
     views: BTreeMap<String, (Surface, Option<String>)>,
     shown: HashMap<String, Shown>,
     content: HashMap<String, Content>,
+    content_requests: content_requests::ContentRequests,
     sequences: HashMap<String, u64>,
     pending: Vec<(String, String, Value)>,
     counter: u64,
@@ -137,6 +139,7 @@ impl Default for Host {
             views: BTreeMap::new(),
             shown: HashMap::new(),
             content: HashMap::new(),
+            content_requests: content_requests::ContentRequests::default(),
             sequences: HashMap::new(),
             pending: Vec::new(),
             counter: 0,
@@ -413,8 +416,14 @@ impl Host {
 
     fn failed(&mut self, view: &str, error: &str) {
         if self.surface(view) == Some(Surface::Content) {
-            self.send(json!({"type":"content_error", "session_dir":self.session,
-                "view":view, "error":error, "sequence":self.sequence(view),"source_revision":self.content(view).and_then(|content| content.source_revision)}));
+            self.record_content_output(view, true);
+            let mut message = json!({"type":"content_error", "session_dir":self.session,
+                "view":view, "error":error, "sequence":self.sequence(view),"source_revision":self.content(view).and_then(|content| content.source_revision)});
+            if let Some(render) = self.content_render_metadata(view) {
+                message["content_render"] =
+                    serde_json::to_value(render).expect("content render metadata");
+            }
+            self.send(message);
             return;
         }
         // Прежний вид остаётся под ошибкой, его элементы работают дальше.
@@ -438,6 +447,7 @@ impl Host {
             return;
         }
         let previous_view = self.current_view.replace(view.into());
+        let previous_rendering = self.content_requests.rendering.replace(view.into());
         if let Err(error) = guard(|| extension.render(self, view, surface, argument.as_deref())) {
             if surface == Surface::Badge {
                 self.badge(view, "Ошибка расширения", vec![error], None);
@@ -451,6 +461,7 @@ impl Host {
             self.failed(view, &error);
         }
         self.current_view = previous_view;
+        self.content_requests.rendering = previous_rendering;
     }
 
     fn render_all(&mut self, extension: &mut dyn Extension) {
@@ -494,9 +505,20 @@ impl Host {
         true
     }
 
-    fn handle(&mut self, extension: &mut dyn Extension, mut message: Value) -> Result {
+    fn handle(&mut self, extension: &mut dyn Extension, message: Value) -> Result {
+        if self.content_requests.enabled
+            && message.str("type") == "render"
+            && (message.str("surface") == "content" || message.get("render_request_id").is_some())
+        {
+            return self.handle_content_request(extension, message);
+        }
+        self.handle_message(extension, message)
+    }
+
+    fn handle_message(&mut self, extension: &mut dyn Extension, mut message: Value) -> Result {
         self.route_message(&message)?;
         match message.str("type") {
+            "enable_content_render_ack" => self.enable_content_render_ack(&message)?,
             "context" => {
                 let visual_changed = self.update_visual_context(&mut message)?;
                 let context = message.str("context").to_owned();
@@ -553,6 +575,11 @@ impl Host {
                     token: server.str("token").to_owned(),
                 });
                 self.workspace = message.opt_str("workspace").map(str::to_owned);
+                if self.features.contains(content_requests::FEATURE) {
+                    self.send(
+                        json!({"type":"capabilities", "features":[content_requests::FEATURE]}),
+                    );
+                }
             }
             "visual_preferences_result" => {
                 self.visual_preferences_result(extension, message)?;
@@ -739,8 +766,10 @@ pub fn run(extension: impl Extension + Default) {
         // Keep its permit through handling and prune, including synchronous HTTP.
         let message = incoming.take();
         let hello = message.str("type") == "hello";
+        let contract_message = message.str("type") == "enable_content_render_ack"
+            || host.content_requests.enabled && message.str("type") == "render";
         if let Err(error) = host.handle(&mut extension, message) {
-            if hello {
+            if hello || contract_message {
                 eprintln!("extension: {error}");
                 std::process::exit(1);
             }

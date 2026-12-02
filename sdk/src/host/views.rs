@@ -29,6 +29,8 @@ struct View<'a> {
     sequence: u64,
     source_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    content_render: Option<super::content_requests::ContentRender<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     keys: Option<Value>,
 }
 
@@ -115,6 +117,7 @@ impl Host {
         title: Option<&str>,
         keys: Option<Value>,
     ) {
+        self.record_content_output(view, false);
         self.send_ref(&View {
             kind: "view",
             session_dir: self.session.as_deref(),
@@ -125,6 +128,7 @@ impl Host {
             source_revision: self
                 .content(view)
                 .and_then(|content| content.source_revision),
+            content_render: self.content_render_metadata(view),
             keys,
         });
         self.shown.insert(view.to_owned(), root);
