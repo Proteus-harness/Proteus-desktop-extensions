@@ -110,8 +110,8 @@ impl Write for Counter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 = self
             .0
-            .checked_add(bytes.len())
-            .ok_or_else(|| io::Error::other("JSON size overflow"))?;
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("JSON size limit exceeded"))?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -119,10 +119,10 @@ impl Write for Counter {
     }
 }
 
-pub(crate) fn encoded_bytes(value: &Value) -> Option<usize> {
-    let mut counter = Counter(0);
+pub(crate) fn encoded_bytes(value: &Value, limit: usize) -> Option<usize> {
+    let mut counter = Counter(limit);
     serde_json::to_writer(&mut counter, value).ok()?;
-    Some(counter.0)
+    Some(limit - counter.0)
 }
 
 pub(crate) fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
@@ -130,9 +130,9 @@ pub(crate) fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
     if value.len().checked_add(2)? > limit {
         return None;
     }
-    let mut counter = Counter(0);
+    let mut counter = Counter(limit);
     serde_json::to_writer(&mut counter, value).ok()?;
-    (counter.0 <= limit).then_some(counter.0)
+    Some(limit - counter.0)
 }
 
 /// Mutable worktree snapshots have their own shared per-session retention
@@ -153,11 +153,14 @@ impl WorkingCache {
         // A refreshed worktree diff invalidates its previous value even when
         // the replacement is too large to keep.
         self.remove(&path);
-        let Some(bytes) = encoded_bytes(&value).and_then(|size| size.checked_add(path.len()))
-        else {
+        let Some(available) = self.retention.byte_limit.checked_sub(path.len()) else {
             return;
         };
-        self.retention.insert((path, value), bytes, None);
+        let Some(bytes) = encoded_bytes(&value, available) else {
+            return;
+        };
+        let cost = path.len() + bytes;
+        self.retention.insert((path, value), cost, None);
     }
 
     pub(crate) fn remove(&mut self, path: &str) {
@@ -214,26 +217,31 @@ impl HistoryCache {
     }
 
     fn insert(&mut self, kind: Kind, aliases: Vec<String>, value: Arc<Value>) {
-        let Some(encoded) = encoded_bytes(value.as_ref()) else {
-            return;
-        };
-        let Some(bytes) = aliases
-            .iter()
-            .try_fold(encoded, |bytes, alias| bytes.checked_add(alias.len()))
-            .and_then(|bytes| {
-                bytes.checked_add(match &kind {
-                    Kind::Commit => 0,
-                    Kind::Diff(path) => path.len(),
-                })
-            })
-        else {
-            return;
-        };
         // Oversized values are still returned/rendered, but never cached or
         // allowed to evict useful small records.
         if aliases.is_empty() {
             return;
         }
+        let path_cost = match &kind {
+            Kind::Commit => 0,
+            Kind::Diff(path) => path.len(),
+        };
+        let Some(available) = self
+            .retention
+            .byte_limit
+            .checked_sub(path_cost)
+            .and_then(|left| {
+                aliases
+                    .iter()
+                    .try_fold(left, |left, alias| left.checked_sub(alias.len()))
+            })
+        else {
+            return;
+        };
+        let Some(bytes) = encoded_bytes(value.as_ref(), available) else {
+            return;
+        };
+        let bytes = self.retention.byte_limit - available + bytes;
         self.retention.insert(
             Entry {
                 kind,
@@ -276,6 +284,26 @@ impl HistoryCache {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    #[test]
+    fn exact_json_cost_and_escaping_govern_both_admission_paths() {
+        let text = "\u{0}\n\\\"Ж";
+        let wire = serde_json::to_vec(text).unwrap().len();
+        assert_eq!(encoded_text_bytes(text, wire), Some(wire));
+        assert_eq!(encoded_text_bytes(text, wire - 1), None);
+        let value = json!({"patch":text});
+        let wire = serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(encoded_bytes(&value, wire), Some(wire));
+        assert_eq!(encoded_bytes(&value, wire - 1), None);
+        let mut working = WorkingCache {
+            retention: Retention::with_limits(2, wire + 1),
+        };
+        working.insert("a".into(), Rc::new(value.clone()));
+        assert!(working.contains_key("a"));
+        working.insert("bb".into(), Rc::new(value));
+        assert!(!working.contains_key("bb"));
+        assert!(working.contains_key("a"));
+    }
 
     #[test]
     fn working_diffs_have_an_independent_lru_byte_budget() {
@@ -387,9 +415,8 @@ mod tests {
     #[test]
     fn byte_pressure_evicts_lru_even_below_the_entry_limit() {
         let first = commit("first-full", "first");
-        let mut counter = Counter(0);
-        serde_json::to_writer(&mut counter, first.as_ref()).unwrap();
-        let bytes = counter.0 + "first-full".len() + "first".len();
+        let bytes =
+            serde_json::to_vec(first.as_ref()).unwrap().len() + "first-full".len() + "first".len();
         let mut cache = HistoryCache::with_limits(16, bytes + 1);
         cache.insert_commit("first", first);
         cache.insert_commit("other", commit("other-full", "other"));
@@ -418,14 +445,6 @@ mod tests {
     #[test]
     fn counts_encoded_utf8_without_a_payload_clone_and_rejects_oversize() {
         let value = commit("full", "short");
-        let mut counter = Counter(0);
-        serde_json::to_writer(&mut counter, &json!({"patch":"☕\\\"\n"})).unwrap();
-        assert_eq!(
-            counter.0,
-            serde_json::to_vec(&json!({"patch":"☕\\\"\n"}))
-                .unwrap()
-                .len()
-        );
         let mut cache = HistoryCache::with_limits(2, 80);
         cache.insert_commit("short", value.clone());
         assert_eq!(cache.retention.entries.len(), 1);
@@ -433,7 +452,8 @@ mod tests {
         cache.insert_commit("large", large);
         assert!(cache.commit("large").is_none());
         assert!(Arc::ptr_eq(&value, &cache.commit("short").unwrap()));
-        let mut counter = Counter(usize::MAX);
+        let mut counter = Counter(1);
+        assert_eq!(counter.write(b"x").unwrap(), 1);
         assert!(counter.write(b"x").is_err());
     }
 }

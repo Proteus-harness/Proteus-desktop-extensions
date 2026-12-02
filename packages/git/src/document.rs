@@ -142,9 +142,11 @@ impl Git {
             let data = self.working_diff(host, entry.str("path"))?;
             let file = diff_info(&data, Some(entry));
             let text = data.opt_str("patch").unwrap_or("");
-            let overhead = crate::cache::encoded_bytes(&file)
-                // Newline, array punctuation and conservative per-file slack.
-                .and_then(|size| size.checked_add(32));
+            // Newline, array punctuation and conservative per-file slack.
+            let overhead = (CHANGES_BYTES - bytes)
+                .checked_sub(32)
+                .and_then(|limit| crate::cache::encoded_bytes(&file, limit))
+                .map(|size| size + 32);
             let patch_bytes = overhead
                 .and_then(|size| (CHANGES_BYTES - bytes).checked_sub(size))
                 .and_then(|limit| crate::cache::encoded_text_bytes(text, limit));
