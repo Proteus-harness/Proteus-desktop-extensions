@@ -55,16 +55,9 @@ impl Extension for Quota {
         let hide_zero = hide_zero_credits(host);
         if surface == Surface::Preview {
             let sample = preview();
-            let BadgeSummary {
-                remaining: left, ..
-            } = describe(&sample, PREVIEW_TIME, hide_zero);
-            let body = stack(view::render(
-                &sample,
-                Some("gpt-6.2-sol"),
-                PREVIEW_TIME,
-                hide_zero,
-            ))
-            .with("gap", "medium");
+            let (children, left) =
+                view::render(&sample, Some("gpt-6.2-sol"), PREVIEW_TIME, hide_zero);
+            let body = stack(children).with("gap", "medium");
             let root = match left {
                 Some(left) => badge_preview(host, badge_face(host, left), body),
                 None => body,
@@ -119,7 +112,7 @@ impl Extension for Quota {
                 children.push(note(message));
                 children.extend(view::metadata(&Value::Null, model));
             } else {
-                children.extend(view::render(&self.snapshot, model, now(), hide_zero));
+                children.extend(view::render(&self.snapshot, model, now(), hide_zero).0);
             }
             host.show(view, stack(children).with("gap", "medium"));
         } else {

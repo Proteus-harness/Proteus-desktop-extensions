@@ -4,18 +4,22 @@ use proteus_extension::ui::{Node, card, kv, note, progress, text};
 use proteus_extension::{Value, ValueExt, local_time};
 
 use crate::describe::{
-    BucketStatus, credit_value, credits, duration, number, overage, remaining, reset_label,
+    BucketStatus, credit_value, credits, duration, include_window, number, overage, remaining,
+    reset_label,
 };
 
+/// Detail nodes and the enforced remainder for a preview's badge.
 pub fn render(
     snapshot: &Value,
     model: Option<&str>,
     now: f64,
     hide_zero_credits: bool,
-) -> Vec<Value> {
+) -> (Vec<Value>, Option<f64>) {
     let mut children = Vec::new();
+    let mut limiting = None;
     for bucket in snapshot.list("buckets") {
         let name = bucket.opt_str("name").unwrap_or(bucket.str("id"));
+        let informational = bucket.bool("informational");
         let mut windows = Vec::new();
         if let Some((message, tone)) = BucketStatus::reported(bucket).notice() {
             windows.push(note(message).with("tone", tone));
@@ -26,6 +30,7 @@ pub fn render(
                 continue;
             };
             let left = remaining(used);
+            include_window(&mut limiting, left, informational);
             let label = duration(window.i64("duration_seconds"), window.str("id"));
             // A labeled Progress adds its own rounded integer; show the exact
             // remainder once, together with the window and reset time.
@@ -45,9 +50,8 @@ pub fn render(
         }
         // Keep the scope on the existing title: one more widget per bucket
         // would shrink the set of snapshots that fit the client's node budget.
-        let scoped = bucket
-            .bool("informational")
-            .then(|| format!("{name} · {}", crate::describe::INFORMATIONAL_SCOPE));
+        let scoped =
+            informational.then(|| format!("{name} · {}", crate::describe::INFORMATIONAL_SCOPE));
         children.push(card(Some(scoped.as_deref().unwrap_or(name)), windows));
     }
     for notice in snapshot.list("notices").iter().filter_map(Value::as_str) {
@@ -59,7 +63,7 @@ pub fn render(
         children.push(card(Some("Кредиты"), vec![text(credit_value(credits))]));
     }
     children.extend(metadata(snapshot, model));
-    children
+    (children, limiting)
 }
 
 pub fn metadata(snapshot: &Value, model: Option<&str>) -> Option<Value> {
@@ -102,7 +106,7 @@ mod tests {
         let sample = |informational| {
             json!({"observed_at": 1, "buckets": [
                 {"id":"primary", "windows":[{"id":"daily","used_percent":25}]},
-                {"id":"shared","informational":informational,"limit_reached":true,"windows":[]}
+                {"id":"shared","informational":informational,"limit_reached":true,"windows":[{"id":"weekly","used_percent":99}]}
             ]})
         };
         for informational in [false, true] {
@@ -110,13 +114,14 @@ mod tests {
             let crate::describe::BadgeSummary {
                 remaining, lines, ..
             } = describe(&snapshot, 1., true);
-            assert_eq!(remaining, Some(75.));
+            assert_eq!(remaining, Some(if informational { 75. } else { 1. }));
             assert_eq!(
                 lines.contains(&format!("shared: {INFORMATIONAL_SCOPE}")),
                 informational
             );
             assert!(lines.contains(&"shared: лимит исчерпан".to_owned()));
-            let cards = render(&snapshot, None, 1., true);
+            let (cards, preview_left) = render(&snapshot, None, 1., true);
+            assert_eq!(preview_left, remaining);
             let shared = &cards[1]["children"];
             let expected = if informational {
                 format!("shared · {INFORMATIONAL_SCOPE}")
@@ -124,7 +129,7 @@ mod tests {
                 "shared".to_owned()
             };
             assert_eq!(cards[1]["title"], expected);
-            assert_eq!(shared.as_array().unwrap().len(), 1);
+            assert_eq!(shared.as_array().unwrap().len(), 3);
             assert!(
                 shared
                     .as_array()
@@ -140,7 +145,7 @@ mod tests {
         let snapshot = json!({"observed_at":1700000000,"notices":["Budgets Read required"],"buckets":[
             {"id":"shared","name":"Общий лимит","windows":[{"id":"monthly","used_percent":20}]},
             {"id":"budget","windows":[{"id":"budget","used_percent":25,"amount":{"used":12.5,"limit":50,"unit":"USD"}}]}]});
-        let nodes = render(&snapshot, None, 1700000000., true);
+        let (nodes, _) = render(&snapshot, None, 1700000000., true);
         let row = &nodes[0]["children"];
         assert_eq!(
             row[0]["text"],
@@ -190,7 +195,8 @@ mod tests {
                 lines[0],
                 format!("shared · 7 дн.: осталось {expected} · Время сброса не указано")
             );
-            let nodes = render(&data, None, 1_700_000_000., true);
+            let (nodes, preview_left) = render(&data, None, 1_700_000_000., true);
+            assert_eq!(preview_left, left);
             let children = &nodes[0]["children"];
             assert_eq!(children[1]["type"], "progress");
             assert!(children[1].get("label").is_none());

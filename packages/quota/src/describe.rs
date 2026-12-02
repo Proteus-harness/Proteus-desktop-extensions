@@ -16,6 +16,13 @@ pub fn remaining(used: f64) -> f64 {
     (100. - used).clamp(0., 100.)
 }
 
+/// Informational windows never determine the enforced ring.
+pub fn include_window(limiting: &mut Option<f64>, remaining: f64, informational: bool) {
+    if !informational {
+        *limiting = Some(limiting.map_or(remaining, |known| known.min(remaining)));
+    }
+}
+
 /// Extra text only when the reported percentage actually exceeds the limit.
 pub fn overage(used: f64) -> String {
     if used <= 100. {
@@ -163,9 +170,7 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
             };
             let left = remaining(used);
             let seconds = window.i64("duration_seconds");
-            if !informational {
-                limiting = Some(limiting.map_or(left, |known| known.min(left)));
-            }
+            include_window(&mut limiting, left, informational);
             let label = duration(seconds, window.str("id"));
             let reset = reset_label(window.f64("resets_at"), now);
             lines.push(format!(
