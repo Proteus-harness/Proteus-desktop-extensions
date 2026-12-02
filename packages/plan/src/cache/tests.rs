@@ -70,6 +70,31 @@ fn relevant_plan_update_snapshot_execution_and_session_invalidate_once() {
 }
 
 #[test]
+fn only_the_newest_plan_but_all_user_boundaries_affect_the_key() {
+    let mut host = host();
+    host.entries = vec![
+        json!({"role":"user"}),
+        json!({"role":"assistant", "tool":tool("older")}),
+        json!({"role":"user"}),
+        json!({"role":"assistant", "tool":tool("newest")}),
+        json!({"role":"assistant"}),
+        json!({"role":"user"}),
+    ];
+    let expected = key(&host);
+    host.entries[1]["tool"] = tool("edited older");
+    assert_eq!(key(&host), expected);
+
+    host.entries.swap(0, 1);
+    assert_ne!(key(&host), expected);
+    host.entries.swap(0, 1);
+    host.entries.swap(4, 5);
+    assert_ne!(key(&host), expected);
+    host.entries.swap(4, 5);
+    host.entries[3]["tool"] = tool("edited newest");
+    assert_ne!(key(&host), expected);
+}
+
+#[test]
 fn stale_viewport_plan_cannot_replace_authoritative_newest_plan() {
     let mut host = host();
     let mut cache = Cache::default();

@@ -31,17 +31,20 @@ impl Write for HashWriter<'_> {
 
 fn key(host: &Host) -> Key {
     let mut fingerprint = DefaultHasher::new();
-    for (index, entry) in host.entries.iter().enumerate() {
+    let mut latest = None;
+    // Visit the resident entries once. Once the newest plan is known, older
+    // entries can affect this key only through their user-turn boundaries.
+    for (index, entry) in host.entries.iter().enumerate().rev() {
         if entry.str("role") == "user" {
             index.hash(&mut fingerprint);
         }
+        if latest.is_none() {
+            let tool = entry.at("tool");
+            if tool.str("name") == "update_plan" {
+                latest = Some(tool);
+            }
+        }
     }
-    let latest = host
-        .entries
-        .iter()
-        .rev()
-        .map(|entry| entry.at("tool"))
-        .find(|tool| tool.str("name") == "update_plan");
     latest.is_some().hash(&mut fingerprint);
     if let Some(tool) = latest {
         for field in ["call_id", "status", "args", "effective_args"] {
