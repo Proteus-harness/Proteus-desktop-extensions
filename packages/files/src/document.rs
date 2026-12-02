@@ -429,7 +429,11 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             let server = std::thread::spawn(move || {
-                for content in ["OLD!", "NEW!"] {
+                for (status, content) in [
+                    ("200 OK", "OLD!"),
+                    ("503 Unavailable", ""),
+                    ("200 OK", "NEW!"),
+                ] {
                     let deadline = Instant::now() + Duration::from_secs(3);
                     let mut socket = loop {
                         if let Ok((socket, _)) = listener.accept() {
@@ -460,7 +464,7 @@ mod tests {
                     }
                     count.fetch_add(1, Ordering::SeqCst);
                     let body = json!({"text":content,"patch":content}).to_string();
-                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 }
             });
             let (mut files, mut host) = (Files::default(), host());
@@ -492,6 +496,13 @@ mod tests {
                 "hidden snapshot must be lazy"
             );
             host.active_document = Some(json!("shared.rs"));
+            let saved = files.documents.get("shared.rs", mode).unwrap();
+            let previous = Arc::clone(&saved.body);
+            let checked = saved.checked;
+            assert!(files.documents.body(&host, "shared.rs", mode).is_err());
+            let saved = files.documents.get("shared.rs", mode).unwrap();
+            assert!(Arc::ptr_eq(&previous, &saved.body));
+            assert_eq!(saved.checked, checked);
             assert_eq!(
                 files.documents.body(&host, "shared.rs", mode).unwrap()["text"],
                 "NEW!"
@@ -502,8 +513,8 @@ mod tests {
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                2,
-                "sibling reads share a fresh snapshot"
+                3,
+                "sibling reads share a fresh snapshot after a failed refresh"
             );
             server.join().unwrap();
         }
