@@ -65,8 +65,7 @@ fn page_numbers<'a>(requests: &[Value], page: &[&'a Value]) -> HashMap<&'a str, 
 
 pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
     let requests = snapshot.list("requests");
-    let turns = report::turn_ids(snapshot);
-    let models = report::model_options(requests);
+    let (turns, models) = report::picker_options(requests);
     if state
         .model
         .as_ref()

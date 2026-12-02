@@ -110,16 +110,21 @@ fn same_model_key(key: &str, (provider, name): (&str, &str)) -> bool {
         == Some(name)
 }
 
-/// Model picker labels in first-seen order. Only new labels need allocation.
-pub fn model_options(requests: &[Value]) -> Vec<String> {
-    let mut labels: Vec<String> = Vec::new();
+/// Both pickers describe the unfiltered requests in first-seen order.
+pub fn picker_options(requests: &[Value]) -> (IndexSet<&str>, Vec<String>) {
+    let mut turns = IndexSet::new();
+    let mut models: Vec<String> = Vec::new();
     for request in requests {
+        let id = request.str("turn_id");
+        if !id.is_empty() {
+            turns.insert(id);
+        }
         let parts = model_parts(request);
-        if !labels.iter().any(|key| same_model_key(key, parts)) {
-            labels.push(model_key(request));
+        if !models.iter().any(|key| same_model_key(key, parts)) {
+            models.push(model_key(request));
         }
     }
-    labels
+    (turns, models)
 }
 
 pub fn duration(request: &Value) -> i64 {
@@ -143,18 +148,6 @@ pub fn used(request: &Value) -> Option<i64> {
     let reported = usage.as_object().is_some_and(|usage| !usage.is_empty());
     reported
         .then(|| usage.i64("input_tokens").unwrap_or(0) + usage.i64("output_tokens").unwrap_or(0))
-}
-
-/// The position of each non-empty id is its first-seen turn number minus one.
-pub fn turn_ids(snapshot: &Value) -> IndexSet<&str> {
-    let mut turns = IndexSet::new();
-    for request in snapshot.list("requests") {
-        let id = request.str("turn_id");
-        if !id.is_empty() {
-            turns.insert(id);
-        }
-    }
-    turns
 }
 
 pub fn scoped<'a>(snapshot: &'a Value, period: &str, model: Option<&str>) -> Vec<&'a Value> {

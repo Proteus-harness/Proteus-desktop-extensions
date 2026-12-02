@@ -311,7 +311,7 @@ fn model_picker_and_scope_use_the_same_exact_keys_for_slashes_and_missing_fields
         {"exchange_id":"empty-name","model":{"provider":"a","model":""}}
     ]});
     assert_eq!(
-        report::model_options(snapshot.list("requests")),
+        report::picker_options(snapshot.list("requests")).1,
         ["a/b/名", "/", "a/b/名/2", "/名", "a/"]
     );
     for (label, expected) in [
@@ -427,7 +427,7 @@ fn turn_ids_keep_first_seen_order_and_ignore_outside_turns() {
         {"turn_id":"β"}, {"turn_id":""}, {"turn_id":"α"}, {"turn_id":"β"},
         {"turn_id":null}, {}, {"turn_id":7}
     ]});
-    let turns = report::turn_ids(&snapshot);
+    let (turns, _) = report::picker_options(snapshot.list("requests"));
     assert_eq!(turns.iter().copied().collect::<Vec<_>>(), ["β", "α"]);
     assert_eq!(turns.get_index_of("β"), Some(0));
     assert_eq!(turns.get_index_of("α"), Some(1));
