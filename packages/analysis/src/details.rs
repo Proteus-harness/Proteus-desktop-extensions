@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use proteus_extension::{Value, ValueExt};
 
 use crate::facts::{self, number};
-use crate::nodes::{Open, badge, card, disclosure, disclosure_text, kv, label, row, small};
+use crate::nodes::{badge, card, disclosure, disclosure_text, kv, label, row, small};
 use crate::text::{self, get, plain};
 
 fn instructions_text(blocks: &[Value]) -> String {
@@ -28,7 +28,7 @@ fn instructions_text(blocks: &[Value]) -> String {
     out.into_boxed_str().into_string()
 }
 
-fn model(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> {
+fn model(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
     let (request, response, failure) =
         (data.at("request"), data.at("response"), data.at("failure"));
     let mut nodes = Vec::new();
@@ -71,7 +71,6 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> 
         &key("instructions"),
         &title,
         instructions_text(instructions),
-        open,
     ));
     let messages = request.list("messages");
     nodes.push(small(
@@ -85,7 +84,6 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> 
             &key(&format!("message-{index}")),
             &title,
             body,
-            open,
         ));
     }
     let tools: Vec<String> = request
@@ -94,12 +92,7 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> 
         .map(|tool| get(tool, "name", "?"))
         .collect();
     let title = format!("Доступные инструменты · {}", tools.len());
-    nodes.push(disclosure_text(
-        &key("tools"),
-        &title,
-        tools.join("\n"),
-        open,
-    ));
+    nodes.push(disclosure_text(&key("tools"), &title, tools.join("\n")));
     let answer = if response.truthy() {
         response.list("messages")
     } else if data.at("messages").truthy() {
@@ -120,20 +113,15 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> 
     } else {
         answer
     };
-    nodes.push(disclosure_text(
-        &key("answer"),
-        "Записанный ответ",
-        answer,
-        open,
-    ));
+    nodes.push(disclosure_text(&key("answer"), "Записанный ответ", answer));
     nodes
 }
 
-fn tool(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> {
+fn tool(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
     let (call, result, resolution) = (data.at("call"), data.at("result"), data.at("resolution"));
     let mut nodes = vec![
         kv("call", get(call, "id", "—"), "default"),
-        disclosure(&key("args"), "Аргументы", call.at("args"), open),
+        disclosure(&key("args"), "Аргументы", call.at("args")),
     ];
     if data.at("approval_reason").truthy() {
         nodes.push(kv(
@@ -162,11 +150,11 @@ fn tool(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> {
     }
     let empty = Value::String(String::new());
     let output = result.get("output").unwrap_or(&empty);
-    nodes.push(disclosure(&key("output"), "Результат", output, open));
+    nodes.push(disclosure(&key("output"), "Результат", output));
     nodes
 }
 
-fn compaction(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> {
+fn compaction(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
     let report = data.at("report");
     let messages = format!(
         "{} → {} · версия истории {}",
@@ -192,17 +180,12 @@ fn compaction(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Va
         ));
     }
     if report.at("summary").truthy() {
-        nodes.push(disclosure(
-            &key("summary"),
-            "Сводка",
-            report.at("summary"),
-            open,
-        ));
+        nodes.push(disclosure(&key("summary"), "Сводка", report.at("summary")));
     }
     nodes
 }
 
-fn hook(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> {
+fn hook(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
     let trace = data.at("trace");
     let mut nodes = vec![small("Обработчики", "muted")];
     if trace.list("steps").is_empty() {
@@ -227,18 +210,16 @@ fn hook(data: &Value, key: &dyn Fn(&str) -> String, open: &Open) -> Vec<Value> {
         &key("input"),
         "Входные данные",
         trace.at("input"),
-        open,
     ));
     nodes.push(disclosure(
         &key("chain"),
         "Результат цепочки",
         trace.at("output"),
-        open,
     ));
     nodes
 }
 
-pub fn step_card(step: &Value, open: &Open) -> Value {
+pub fn step_card(step: &Value) -> Value {
     let sequence = plain(step.at("sequence"));
     let key = |name: &str| format!("{sequence}:{name}");
     let data = step.at("data");
@@ -253,12 +234,12 @@ pub fn step_card(step: &Value, open: &Open) -> Value {
         small(timing, "muted"),
     ])];
     nodes.extend(match facts::kind(step) {
-        "model" => model(data, &key, open),
-        "tool" => tool(data, &key, open),
-        "compaction" => compaction(data, &key, open),
-        _ => hook(data, &key, open),
+        "model" => model(data, &key),
+        "tool" => tool(data, &key),
+        "compaction" => compaction(data, &key),
+        _ => hook(data, &key),
     });
-    nodes.push(disclosure(&key("raw"), "Полная запись", step, open));
+    nodes.push(disclosure(&key("raw"), "Полная запись", step));
     let or_dash = |field: &str| {
         Some(step.at(field))
             .filter(|value| value.truthy())

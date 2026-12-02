@@ -13,7 +13,7 @@ use proteus_extension::{
     Analytics, Extension, Host, Result, Surface, Value, ValueExt, bail, json, run,
 };
 
-use nodes::{Open, badge, column, ghost, label, large, row, small};
+use nodes::{badge, column, ghost, label, large, row, small};
 use text::{plain, short_id};
 
 const POLL: Duration = Duration::from_secs(5);
@@ -88,16 +88,14 @@ impl Analysis {
             self.step = facts::default_step(steps);
         }
         let current = steps.iter().find(|step| step.i64("sequence") == self.step);
-        let open = Open;
         let (step_list, metrics) = self.step_list(steps);
         let mut details = vec![summary::turn_summary(
             selected,
             turn.at("number"),
             turn.at("status"),
             &metrics,
-            &open,
         )];
-        details.extend(current.map(|step| details::step_card(step, &open)));
+        details.extend(current.map(|step| details::step_card(step)));
         body.push(summary::turn_list(
             data.list("turns"),
             selected.at("turn_id"),

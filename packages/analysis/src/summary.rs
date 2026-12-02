@@ -4,7 +4,7 @@ use proteus_extension::ui::Node;
 use proteus_extension::{Value, ValueExt, json};
 
 use crate::facts;
-use crate::nodes::{Open, badge, card, column, disclosure, ghost, kv, label, row, small};
+use crate::nodes::{badge, card, column, disclosure, ghost, kv, label, row, small};
 use crate::text::{plain, preview};
 
 const RECENT: usize = 8;
@@ -93,7 +93,6 @@ pub fn turn_summary(
     number: &Value,
     status: &Value,
     metrics: &facts::Metrics,
-    open: &Open,
 ) -> Value {
     let steps = turn.list("steps");
     let task = turn.at("task").at("text");
@@ -117,7 +116,7 @@ pub fn turn_summary(
         label(short, "default").with("single_line", true),
     ];
     if task_text.chars().nth(TASK).is_some() {
-        nodes.push(disclosure(&key("task"), "Полный текст задачи", task, open));
+        nodes.push(disclosure(&key("task"), "Полный текст задачи", task));
     }
     let cwd = turn.at("task").at("cwd");
     if cwd.truthy() {
@@ -138,7 +137,7 @@ pub fn turn_summary(
         missing = "Итоговый ответ не записан.".into();
         &missing
     };
-    nodes.push(disclosure(&key("output"), "Итоговый ответ", output, open));
+    nodes.push(disclosure(&key("output"), "Итоговый ответ", output));
     let config = format!(
         "Конфигурация при запуске · epoch {}",
         plain(turn.at("module_epoch"))
@@ -147,7 +146,6 @@ pub fn turn_summary(
         &key("config"),
         &config,
         turn.at("config_snapshot"),
-        open,
     ));
     let title = if number.truthy() {
         format!("Ход {}", plain(number))
@@ -196,7 +194,6 @@ mod tests {
                 &Value::Null,
                 &Value::Null,
                 &facts::Metrics::default(),
-                &Open,
             );
             let node = summary
                 .list("children")

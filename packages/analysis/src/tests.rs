@@ -319,7 +319,6 @@ fn selected_turn_outside_the_visible_limit_keeps_all_matching_rows() {
 
 #[test]
 fn disclosure_output_keeps_empty_text_null_and_structured_values_distinct() {
-    let open = crate::nodes::Open;
     let outputs = [
         (json!({}), "—", "text"),
         (json!({"output": ""}), "—", "text"),
@@ -333,7 +332,7 @@ fn disclosure_output_keeps_empty_text_null_and_structured_values_distinct() {
     ];
     for (result, text, language) in outputs {
         let step = json!({"sequence": 3, "data": {"kind": "tool", "result": result}});
-        let root = crate::details::step_card(&step, &open);
+        let root = crate::details::step_card(&step);
         let field = root
             .list("children")
             .iter()
@@ -357,7 +356,6 @@ fn disclosure_output_keeps_empty_text_null_and_structured_values_distinct() {
             &Value::Null,
             &Value::Null,
             &facts::Metrics::default(),
-            &open,
         );
         let field = root
             .list("children")

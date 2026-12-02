@@ -9,15 +9,6 @@ use proteus_extension::{Map, Value, json};
 /// Disclosures with these suffixes start revealed.
 const OPEN: [&str; 4] = [":args", ":output", ":answer", ":summary"];
 
-/// Initial disclosure policy; native controls remember subsequent toggles.
-pub struct Open;
-
-impl Open {
-    pub fn is(&self, key: &str) -> bool {
-        OPEN.iter().any(|suffix| key.ends_with(suffix))
-    }
-}
-
 pub fn label(value: impl ToString, tone: &str) -> Value {
     styled_text(value, tone, None)
 }
@@ -99,27 +90,22 @@ fn height(body: &str, wrap: bool) -> usize {
 }
 
 /// A heading that reveals a read-only block; JSON values are pretty-printed, text soft-wraps.
-pub fn disclosure(key: &str, title: &str, body: &Value, open: &Open) -> Value {
+pub fn disclosure(key: &str, title: &str, body: &Value) -> Value {
     let wrap = body.is_string();
     let text = match body.as_str() {
         Some(text) => Cow::Borrowed(text),
         None => Cow::Owned(serde_json::to_string_pretty(body).unwrap_or_default()),
     };
-    disclosure_with_text(key, title, text, wrap, open)
+    disclosure_with_text(key, title, text, wrap)
 }
 
-pub fn disclosure_text(key: &str, title: &str, text: String, open: &Open) -> Value {
-    disclosure_with_text(key, title, Cow::Owned(text), true, open)
+pub fn disclosure_text(key: &str, title: &str, text: String) -> Value {
+    disclosure_with_text(key, title, Cow::Owned(text), true)
 }
 
-fn disclosure_with_text(
-    key: &str,
-    title: &str,
-    text: Cow<'_, str>,
-    wrap: bool,
-    open: &Open,
-) -> Value {
-    let revealed = open.is(key);
+fn disclosure_with_text(key: &str, title: &str, text: Cow<'_, str>, wrap: bool) -> Value {
+    // Native controls remember subsequent toggles.
+    let revealed = OPEN.iter().any(|suffix| key.ends_with(suffix));
     let text = if text.is_empty() {
         Cow::Borrowed("—")
     } else {
@@ -150,7 +136,7 @@ mod tests {
         let body = "🚀".repeat(1024);
         assert_eq!(body.len(), body.capacity());
         let ptr = body.as_ptr();
-        let node = disclosure_text("fixture:answer", "Ответ", body, &Open);
+        let node = disclosure_text("fixture:answer", "Ответ", body);
         let block = &node["children"][0];
         assert_eq!(block["text"].as_str().unwrap().as_ptr(), ptr);
         assert_eq!(block["height"], 196);
@@ -159,7 +145,7 @@ mod tests {
 
         let mut slack = String::with_capacity(2048);
         slack.push_str("Пример");
-        let node = disclosure_text("fixture:details", "Подробности", slack, &Open);
+        let node = disclosure_text("fixture:details", "Подробности", slack);
         let Value::String(retained) = &node["children"][0]["text"] else {
             panic!("code block lost its text");
         };
