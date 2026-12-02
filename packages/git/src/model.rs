@@ -140,37 +140,61 @@ pub fn parent(path: &str) -> &str {
     path.rfind('/').map_or("", |index| &path[..index])
 }
 
+impl Group {
+    fn section_order(self) -> [Section; 3] {
+        match self {
+            Self::Status => [Section::Conflicts, Section::Tracked, Section::New],
+            Self::Staging => [Section::Conflicts, Section::Staged, Section::Unstaged],
+        }
+    }
+
+    /// Membership in the corresponding slots of section_order.
+    fn membership(self, entry: &Value) -> [bool; 3] {
+        let status = entry.str("status");
+        if status == "conflict" {
+            return [true, false, false];
+        }
+        match self {
+            Self::Status => {
+                let new = created_status(status);
+                [false, !new, new]
+            }
+            Self::Staging => [
+                false,
+                entry.at("staged").truthy(),
+                entry.at("unstaged").truthy(),
+            ],
+        }
+    }
+}
+
 /// Sections with their files in display order; a partially staged file is
 /// listed in both staging sections.
 pub fn sections(entries: &[Value], group: Group) -> Vec<(Section, Vec<&Value>)> {
-    let order = match group {
-        Group::Status => [Section::Conflicts, Section::Tracked, Section::New],
-        Group::Staging => [Section::Conflicts, Section::Staged, Section::Unstaged],
-    };
-    let (mut conflicts, mut first, mut second) = (Vec::new(), Vec::new(), Vec::new());
+    let mut buckets: [Vec<&Value>; 3] = Default::default();
     for entry in entries {
-        let status = entry.str("status");
-        if status == "conflict" {
-            conflicts.push(entry);
-            continue;
-        }
-        match group {
-            Group::Status if created_status(status) => second.push(entry),
-            Group::Status => first.push(entry),
-            Group::Staging => {
-                if entry.at("staged").truthy() {
-                    first.push(entry);
-                }
-                if entry.at("unstaged").truthy() {
-                    second.push(entry);
-                }
+        for (bucket, member) in buckets.iter_mut().zip(group.membership(entry)) {
+            if member {
+                bucket.push(entry);
             }
         }
     }
-    order
+    group
+        .section_order()
         .into_iter()
-        .zip([conflicts, first, second])
+        .zip(buckets)
         .filter(|(_, items)| !items.is_empty())
+        .collect()
+}
+
+/// An action on one header does not need the unrelated sections.
+pub fn section_items(entries: &[Value], group: Group, section: Section) -> Vec<&Value> {
+    let Some(index) = group.section_order().iter().position(|key| *key == section) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| group.membership(entry)[index])
         .collect()
 }
 
@@ -524,6 +548,21 @@ mod tests {
                 (Section::Unstaged, Staging::Unstaged, vec![0, 1]),
             ]
         );
+        for group in [Group::Status, Group::Staging] {
+            let shown = sections(&entries, group);
+            for key in Section::ALL {
+                let expected = shown
+                    .iter()
+                    .find(|(section, _)| *section == key)
+                    .map(|(_, items)| items.as_slice())
+                    .unwrap_or_default();
+                let selected = section_items(&entries, group, key);
+                assert_eq!(selected.len(), expected.len());
+                assert!(
+                    selected.iter().zip(expected).all(|(a, b)| std::ptr::eq(*a, *b))
+                );
+            }
+        }
         assert!(sections(&entries[5..6], Group::Staging).is_empty());
         assert!(sections(&[], Group::Status).is_empty());
     }

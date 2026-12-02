@@ -51,11 +51,11 @@ impl Git {
     }
 
     fn check_section(&mut self, host: &Host, section: Section, entries: &[Value]) {
-        let sections = model::sections(entries, self.group);
-        let Some((_, items)) = sections.iter().find(|(key, _)| *key == section) else {
+        let items = model::section_items(entries, self.group, section);
+        if items.is_empty() {
             return;
-        };
-        let unstage = model::section_staging(section, items) == Staging::Staged;
+        }
+        let unstage = model::section_staging(section, &items) == Staging::Staged;
         let paths: Vec<&str> = items
             .iter()
             .filter(|entry| {
