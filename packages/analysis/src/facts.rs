@@ -143,31 +143,37 @@ pub struct Metrics {
     pub output: i64,
 }
 
-pub fn metrics(steps: &[Value]) -> Metrics {
-    let mut result = Metrics::default();
-    for step in steps {
+impl Metrics {
+    pub fn observe(&mut self, step: &Value, kind: &str, failed: bool) {
         let data = step.at("data");
-        result.errors += has_error(step) as usize;
-        match kind(step) {
+        self.errors += usize::from(failed);
+        match kind {
             "model" => {
-                result.models += 1;
-                result.missing +=
+                self.models += 1;
+                self.missing +=
                     (data.at("response").is_null() && !data.at("failure").truthy()) as usize;
                 let usage = data.at("response").at("usage");
                 if usage.truthy() {
-                    result.with_usage += 1;
-                    result.input += usage.i64("input_tokens").unwrap_or(0);
-                    result.output += usage.i64("output_tokens").unwrap_or(0);
+                    self.with_usage += 1;
+                    self.input += usage.i64("input_tokens").unwrap_or(0);
+                    self.output += usage.i64("output_tokens").unwrap_or(0);
                 }
             }
             "tool" => {
-                result.tools += 1;
-                result.missing += data.at("result").is_null() as usize;
+                self.tools += 1;
+                self.missing += data.at("result").is_null() as usize;
             }
             _ => {}
         }
     }
-    result
+}
+
+pub fn metrics(steps: &[Value]) -> Metrics {
+    let mut summary = Metrics::default();
+    for step in steps {
+        summary.observe(step, kind(step), has_error(step));
+    }
+    summary
 }
 
 pub fn usage_text(summary: &Metrics) -> String {

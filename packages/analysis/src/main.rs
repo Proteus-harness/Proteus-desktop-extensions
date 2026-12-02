@@ -89,10 +89,12 @@ impl Analysis {
         }
         let current = steps.iter().find(|step| step.i64("sequence") == self.step);
         let open = Open;
+        let (step_list, metrics) = self.step_list(steps);
         let mut details = vec![summary::turn_summary(
             selected,
             turn.at("number"),
             turn.at("status"),
+            &metrics,
             &open,
         )];
         details.extend(current.map(|step| details::step_card(step, &open)));
@@ -104,7 +106,7 @@ impl Analysis {
         // Turns, steps and details side by side, each column scrolling on its own.
         let columns = vec![
             column(body).with("gap", "medium"),
-            self.step_list(steps),
+            step_list,
             column(details).with("gap", "medium"),
         ];
         let split = json!({"type": "split", "widths": [260, 320, null]})
@@ -112,13 +114,14 @@ impl Analysis {
         fill(vec![split])
     }
 
-    fn step_list(&self, steps: &[Value]) -> Value {
+    fn step_list(&self, steps: &[Value]) -> (Value, facts::Metrics) {
         let query = if steps.is_empty() {
             String::new()
         } else {
             self.query.trim().to_lowercase()
         };
         let mut counts = [0usize; facts::KINDS.len()];
+        let mut metrics = facts::Metrics::default();
         let mut problems = 0;
         let mut shown = 0;
         // Reserve the heading and filter slots, which need the full totals.
@@ -133,6 +136,7 @@ impl Analysis {
                 counts[index] += 1;
             }
             let state = facts::status(step);
+            metrics.observe(step, kind, state == facts::ERROR);
             let problem = facts::is_problem(state);
             problems += usize::from(problem);
             if (self.kind != "all" && self.kind != kind) || (self.problems && !problem) {
@@ -211,7 +215,7 @@ impl Analysis {
         };
         children[0] = large(heading);
         children[1] = row(filters);
-        column(children)
+        (column(children), metrics)
     }
 }
 
@@ -227,7 +231,7 @@ impl Extension for Analysis {
                 view,
                 column(vec![
                     small("Синтетический ход: запрос модели → Hooks → Tools.", "muted"),
-                    summary::statistics(&steps),
+                    summary::statistics(&facts::metrics(&steps)),
                 ])
                 .with("gap", "medium"),
             );

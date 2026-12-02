@@ -8,7 +8,7 @@ use crate::{Analysis, Extension};
 #[test]
 fn compact_demo_uses_production_statistics_without_request_or_hook_bodies() {
     let steps = crate::preview_steps();
-    let root = crate::summary::statistics(&steps);
+    let root = crate::summary::statistics(&metrics(&steps));
     check(&root);
     assert_eq!(metrics(&steps).models, 1);
     assert_eq!(metrics(&steps).tools, 1);
@@ -153,7 +153,8 @@ fn turn_metrics_and_problem_filter() {
             query: query.to_owned(),
             ..Analysis::default()
         };
-        let root = worker.step_list(steps);
+        let (root, totals) = worker.step_list(steps);
+        assert_eq!(totals, metrics(steps));
         check(&root);
         root.list("children")[3..]
             .iter()
@@ -178,7 +179,8 @@ fn step_projection_keeps_full_totals_order_and_a_selected_empty_kind() {
         .collect();
     steps.push(json!({"sequence":999,"data":{"kind":false}}));
     let mut worker = Analysis::default();
-    let root = worker.step_list(&steps);
+    let (root, totals) = worker.step_list(&steps);
+    assert_eq!(totals, metrics(&steps));
     check(&root);
     let children = root.list("children");
     assert_eq!(children[0].str("text"), "Шаги · 422");
@@ -199,7 +201,8 @@ fn step_projection_keeps_full_totals_order_and_a_selected_empty_kind() {
 
     worker.query = "  рЕдКиЙ 🦀\t ".into();
     worker.step = Some(839);
-    let root = worker.step_list(&steps);
+    let (root, totals) = worker.step_list(&steps);
+    assert_eq!(totals, metrics(&steps));
     check(&root);
     let children = root.list("children");
     assert_eq!(children[0].str("text"), "Шаги · 1 из 422");
@@ -210,7 +213,8 @@ fn step_projection_keeps_full_totals_order_and_a_selected_empty_kind() {
     assert_eq!(selected.str("label"), "#839 · РЕДКИЙ 🦀");
 
     worker.kind = "model".into();
-    let root = worker.step_list(&steps);
+    let (root, totals) = worker.step_list(&steps);
+    assert_eq!(totals, metrics(&steps));
     check(&root);
     let children = root.list("children");
     assert_eq!(children[0].str("text"), "Шаги · 0 из 422");
@@ -348,7 +352,13 @@ fn disclosure_output_keeps_empty_text_null_and_structured_values_distinct() {
         (json!(true), "true", "json"),
     ] {
         let turn = json!({"turn_id":"turn", "output":{"text":raw}});
-        let root = crate::summary::turn_summary(&turn, &Value::Null, &Value::Null, &open);
+        let root = crate::summary::turn_summary(
+            &turn,
+            &Value::Null,
+            &Value::Null,
+            &facts::Metrics::default(),
+            &open,
+        );
         let field = root
             .list("children")
             .iter()

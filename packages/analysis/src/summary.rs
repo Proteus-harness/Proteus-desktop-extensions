@@ -88,7 +88,13 @@ fn metric(name: &str, value: impl ToString, tone: &str) -> Value {
     json!({"type": "metric", "label": name, "value": value.to_string(), "tone": tone})
 }
 
-pub fn turn_summary(turn: &Value, number: &Value, status: &Value, open: &Open) -> Value {
+pub fn turn_summary(
+    turn: &Value,
+    number: &Value,
+    status: &Value,
+    metrics: &facts::Metrics,
+    open: &Open,
+) -> Value {
     let steps = turn.list("steps");
     let task = turn.at("task").at("text");
     let task_text = task.as_str().unwrap_or_default();
@@ -117,7 +123,7 @@ pub fn turn_summary(turn: &Value, number: &Value, status: &Value, open: &Open) -
     if cwd.truthy() {
         nodes.push(kv("Каталог", plain(cwd), "default"));
     }
-    nodes.push(statistics(steps));
+    nodes.push(statistics(metrics));
     if turn.at("error").truthy() {
         nodes.push(label(
             format!("Причина завершения: {}", plain(turn.at("error"))),
@@ -152,14 +158,13 @@ pub fn turn_summary(turn: &Value, number: &Value, status: &Value, open: &Open) -
 }
 
 /// Shared compact statistics: the preview never needs request or Hook bodies.
-pub fn statistics(steps: &[Value]) -> Value {
-    let summary = facts::metrics(steps);
+pub fn statistics(summary: &facts::Metrics) -> Value {
     row(vec![
             json!({"type": "metric", "label": "Запросы модели", "value": summary.models.to_string()}),
             json!({"type": "metric", "label": "Tools", "value": summary.tools.to_string()}),
             metric("Ошибки шагов", summary.errors, if summary.errors > 0 { "danger" } else { "default" }),
             metric("Без результата", summary.missing, if summary.missing > 0 { "warning" } else { "default" }),
-            json!({"type": "metric", "label": "Токены: вход / выход", "value": facts::usage_text(&summary),
+            json!({"type": "metric", "label": "Токены: вход / выход", "value": facts::usage_text(summary),
                    "detail": format!("usage у {} из {} запросов", summary.with_usage, summary.models)}),
         ])
         .with("gap", "medium")
@@ -186,7 +191,13 @@ mod tests {
             (json!(whitespace), true),
         ] {
             let turn = json!({"turn_id":"fixture", "task":{"text":value}});
-            let summary = turn_summary(&turn, &Value::Null, &Value::Null, &Open);
+            let summary = turn_summary(
+                &turn,
+                &Value::Null,
+                &Value::Null,
+                &facts::Metrics::default(),
+                &Open,
+            );
             let node = summary
                 .list("children")
                 .iter()
