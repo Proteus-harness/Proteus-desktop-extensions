@@ -10,7 +10,7 @@ use proteus_extension::ui::{
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::model::{self, Counts, Group, Remote, Section, Staging};
-use crate::{Git, history};
+use crate::{Git, branch_name, history};
 
 pub fn danger(value: impl ToString) -> Value {
     text(value).with("tone", "danger")
@@ -291,9 +291,11 @@ fn panel_tabs(change_count: usize, changes: Vec<Value>, history: Vec<Value>) -> 
 }
 
 impl Git {
-    pub fn branch_menu(&mut self, host: &Host, current: &str) -> Result<Vec<Value>> {
+    pub(super) fn branch_menu(&mut self, host: &Host, changes: &Value) -> Result<Value> {
         let mut items = vec![menu_header("Branches")];
-        let branches = self.branch_list(host)?;
+        let snapshot = self.branch_snapshot(host)?;
+        let current = snapshot.current.as_deref();
+        let branches = &snapshot.names;
         if branches.is_empty() {
             items.push(item("Веток нет", "noop").with("disabled", true));
         }
@@ -301,7 +303,7 @@ impl Git {
             items.push(
                 item(name, "checkout")
                     .with("value", name)
-                    .with("selected", name == current),
+                    .with("selected", Some(name) == current),
             );
         }
         let ask = prompt("Новая ветка")
@@ -313,7 +315,18 @@ impl Git {
                 .with("separated", true)
                 .with("prompt", ask),
         );
-        Ok(items)
+        // A detached checkout is not the previous symbolic branch. Display
+        // its known short hash only when the detailed data is detached too.
+        let label = current.unwrap_or_else(|| {
+            if changes.str("branch").is_empty() {
+                branch_name(changes)
+            } else {
+                "—"
+            }
+        });
+        Ok(menu(items)
+            .with("label", label)
+            .with("hint", "Переключить ветку"))
     }
 
     pub fn branch_picker(&mut self, host: &Host) -> Result<Value> {
@@ -350,7 +363,7 @@ impl Git {
         Ok(proteus_extension::ui::stack(children))
     }
 
-    pub fn panel(&mut self, host: &Host, view: &str, branch: &str) -> Result<Value> {
+    pub fn panel(&mut self, host: &Host, view: &str) -> Result<Value> {
         let changes = Rc::clone(&self.changes);
         if !changes.bool("repository") {
             return Ok(fill(vec![empty("Нет git-репозитория")]));
@@ -359,7 +372,7 @@ impl Git {
         let (counts, candidate) = Counts::scan(entries);
         let mut changes_tab = self.changes_tab(&changes, entries, counts);
         changes_tab.extend(self.error.as_ref().map(danger));
-        changes_tab.push(self.footer(host, &changes, branch)?);
+        changes_tab.push(self.footer(host, &changes)?);
         changes_tab.push(self.commit_editor(&changes, counts, model::suggestion(candidate)));
         changes_tab.extend(self.last_commit(host, &changes));
         let history_tab = self.history_tab(host, view, &changes);
@@ -441,10 +454,8 @@ impl Git {
     }
 
     /// Zed's `PanelRepoFooter`: the branch picker and the remote button.
-    fn footer(&mut self, host: &Host, changes: &Value, branch: &str) -> Result<Value> {
-        let branches = menu(self.branch_menu(host, branch)?)
-            .with("label", branch)
-            .with("hint", "Переключить ветку");
+    fn footer(&mut self, host: &Host, changes: &Value) -> Result<Value> {
+        let branches = self.branch_menu(host, changes)?;
         Ok(bar(vec![
             icon("git-branch"),
             branches,

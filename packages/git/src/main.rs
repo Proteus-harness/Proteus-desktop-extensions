@@ -82,7 +82,7 @@ impl BadgeSummary {
     fn from_changes(changes: &Value) -> Self {
         let branch = changes.str("branch");
         Self {
-            label: branch_name(changes),
+            label: branch_name(changes).to_owned(),
             symbolic: !branch.is_empty(),
             repository: changes.bool("repository"),
             count: changes["count"]
@@ -217,7 +217,7 @@ impl Extension for Git {
                     // A new panel opens on its first tab.
                     self.tabs.remove(view);
                 }
-                let root = self.panel(host, view, &branch_name(&self.changes))?;
+                let root = self.panel(host, view)?;
                 host.show(view, root);
             }
             Surface::Document => {
@@ -457,7 +457,7 @@ fn badge_face(branch: &str) -> Value {
     json!({"type":"text", "text":branch, "icon":true, "caret":true, "tone":"muted"})
 }
 
-pub fn branch_name(changes: &Value) -> String {
+fn branch_name(changes: &Value) -> &str {
     [
         changes.str("branch"),
         changes.str("detached_head"),
@@ -466,7 +466,6 @@ pub fn branch_name(changes: &Value) -> String {
     .into_iter()
     .find(|name| !name.is_empty())
     .unwrap_or("—")
-    .to_owned()
 }
 
 fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
@@ -643,10 +642,6 @@ impl Git {
             });
         }
         Ok(self.branches.as_ref().expect("branch catalogue was loaded"))
-    }
-
-    fn branch_list(&mut self, host: &Host) -> Result<&[String]> {
-        Ok(&self.branch_snapshot(host)?.names)
     }
 }
 

@@ -197,7 +197,7 @@ fn pagination_preserves_the_owned_history_on_success_and_error() {
 fn remote_operations_and_explicit_refresh_reload_branches_with_an_unchanged_head() {
     for action in ["fetch", "push", "refresh"] {
         let mut fake = Fake::new();
-        let original = fake.git.branch_list(&fake.host).unwrap();
+        let original = &fake.git.branch_snapshot(&fake.host).unwrap().names;
         assert_eq!(original.len(), 2);
         fake.git.log = Some(Log::default());
         fake.git.graph = Some(Log::default());
@@ -208,7 +208,7 @@ fn remote_operations_and_explicit_refresh_reload_branches_with_an_unchanged_head
         fake.act(action, Value::Null);
         assert!(fake.git.log.is_none());
         assert!(fake.git.graph.is_none());
-        let next = fake.git.branch_list(&fake.host).unwrap();
+        let next = &fake.git.branch_snapshot(&fake.host).unwrap().names;
         assert_eq!(next.len(), 3, "{action}");
         assert_eq!(
             fake.calls
@@ -246,13 +246,13 @@ fn branch_names_move_strings_and_keep_legacy_blank_rows() {
 fn branch_catalogue_warm_empty_and_error_retry_keep_request_semantics() {
     let mut fake = Fake::new();
     fake.fail.store(true, Ordering::SeqCst);
-    assert!(fake.git.branch_list(&fake.host).is_err());
+    assert!(fake.git.branch_snapshot(&fake.host).is_err());
     assert!(fake.git.branches.is_none());
 
     fake.fail.store(false, Ordering::SeqCst);
-    let start = fake.git.branch_list(&fake.host).unwrap().as_ptr();
-    let warm = fake.git.branch_list(&fake.host).unwrap();
-    assert_eq!(warm, ["main", "topic"]);
+    let start = fake.git.branch_snapshot(&fake.host).unwrap().names.as_ptr();
+    let warm = &fake.git.branch_snapshot(&fake.host).unwrap().names;
+    assert_eq!(warm.as_slice(), ["main", "topic"]);
     assert_eq!(warm.as_ptr(), start);
 
     fake.git.invalidate_refs();
@@ -260,14 +260,26 @@ fn branch_catalogue_warm_empty_and_error_retry_keep_request_semantics() {
         .lock()
         .unwrap()
         .insert("/workspace/branches".into(), json!({"branches":false}));
-    assert!(fake.git.branch_list(&fake.host).unwrap().is_empty());
+    assert!(
+        fake.git
+            .branch_snapshot(&fake.host)
+            .unwrap()
+            .names
+            .is_empty()
+    );
     assert!(
         fake.git
             .branches
             .as_ref()
             .is_some_and(|snapshot| snapshot.names.is_empty())
     );
-    assert!(fake.git.branch_list(&fake.host).unwrap().is_empty());
+    assert!(
+        fake.git
+            .branch_snapshot(&fake.host)
+            .unwrap()
+            .names
+            .is_empty()
+    );
     assert_eq!(
         fake.calls
             .lock()
@@ -372,7 +384,7 @@ fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
 #[test]
 fn external_ref_changes_invalidate_catalog_and_decorations_without_a_head_change() {
     let mut fake = Fake::new();
-    fake.git.branch_list(&fake.host).unwrap();
+    fake.git.branch_snapshot(&fake.host).unwrap();
     fake.git.log = Some(Log::default());
     fake.git.graph = Some(Log::default());
     // An ordinary status poll with unchanged refs preserves paginated history.
@@ -385,9 +397,51 @@ fn external_ref_changes_invalidate_catalog_and_decorations_without_a_head_change
 }
 
 #[test]
+fn branch_menu_uses_catalog_selection_when_worktree_status_is_stale() {
+    let mut fake = Fake::new();
+    fake.responses.lock().unwrap().insert(
+        "/workspace/branches".into(),
+        json!({"current":"topic","branches":[{"name":"main"},{"name":"topic"}]}),
+    );
+    let menu = fake.git.branch_menu(&fake.host, &changes()).unwrap();
+    assert_eq!(menu.str("label"), "topic");
+    let selected: Vec<_> = menu
+        .list("items")
+        .iter()
+        .filter(|item| item.bool("selected"))
+        .map(|item| item.str("value"))
+        .collect();
+    assert_eq!(selected, ["topic"]);
+
+    fake.git.branches = None;
+    fake.responses.lock().unwrap().insert(
+        "/workspace/branches".into(),
+        json!({"current":null,"branches":[{"name":"main"},{"name":"topic"}]}),
+    );
+    let detached = fake.git.branch_menu(&fake.host, &changes()).unwrap();
+    assert_eq!(detached.str("label"), "—");
+    assert!(
+        !detached
+            .list("items")
+            .iter()
+            .any(|item| item.bool("selected"))
+    );
+    let mut detail = changes();
+    detail["branch"] = Value::Null;
+    detail["detached_head"] = json!("def5678");
+    assert_eq!(
+        fake.git
+            .branch_menu(&fake.host, &detail)
+            .unwrap()
+            .str("label"),
+        "def5678"
+    );
+}
+
+#[test]
 fn menus_distinguish_exclusive_values_from_boolean_toggles() {
     let mut fake = Fake::new();
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     let grouping = find(&root, "menu").unwrap().list("items");
     let status = grouping
         .iter()
@@ -400,7 +454,7 @@ fn menus_distinguish_exclusive_values_from_boolean_toggles() {
     assert!(status.bool("selected") && !staging.bool("selected"));
     assert!(status.get("checked").is_none() && staging.get("checked").is_none());
     fake.act("group", json!("staging"));
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     let grouping = find(&root, "menu").unwrap().list("items");
     assert!(
         grouping
@@ -410,7 +464,8 @@ fn menus_distinguish_exclusive_values_from_boolean_toggles() {
             .bool("selected")
     );
 
-    let branches = fake.git.branch_menu(&fake.host, "main").unwrap();
+    let menu = fake.git.branch_menu(&fake.host, &changes()).unwrap();
+    let branches = menu.list("items");
     let main = branches
         .iter()
         .find(|item| item.str("value") == "main")
@@ -437,7 +492,7 @@ fn menus_distinguish_exclusive_values_from_boolean_toggles() {
 #[test]
 fn panel_follows_zed() {
     let mut fake = Fake::new();
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     let tabs = find(&root, "tabs").unwrap();
     assert_eq!(
         (tabs["tabs"][0].str("label"), &tabs["tabs"][0]["count"]),
@@ -502,7 +557,7 @@ fn panel_follows_zed() {
     assert_eq!(input.str("placeholder"), "Введите сообщение коммита");
 
     fake.act("toggle_editor", Value::Null);
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     assert!(find(&root, "input").is_none());
     let mut all = Vec::new();
     buttons(&root, &mut all);
@@ -510,12 +565,12 @@ fn panel_follows_zed() {
     fake.act("toggle_editor", Value::Null);
 
     fake.act("group", json!("staging"));
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     let rows = find(&root, "tree").unwrap().list("rows").to_vec();
     let ids: Vec<&str> = rows.iter().map(|row| row.str("id")).collect();
     assert!(ids.contains(&"staged:src/a.rs") && ids.contains(&"unstaged:src/a.rs"));
     fake.act("tree", json!({"id": "section:staged", "event": "collapse"}));
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     let rows = find(&root, "tree").unwrap().list("rows").to_vec();
     assert!(!rows.iter().any(|row| row.str("id") == "staged:src/a.rs"));
 }
@@ -681,11 +736,11 @@ fn panel_actions_reach_the_api() {
 #[test]
 fn history_and_documents_render() {
     let mut fake = Fake::new();
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     let history = &find(&root, "tabs").unwrap()["tabs"][1];
     assert_eq!(history["children"][0]["text"], "Загрузка истории…");
     fake.act("tab", json!(1));
-    let root = fake.git.panel(&fake.host, "panel", "main").unwrap();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
     let list = find(&root, "list").unwrap();
     let row = &list["rows"][0];
     let meta = row.list("meta");
@@ -934,7 +989,7 @@ fn render_panel_view(fake: &mut Fake, view: &str) -> Value {
         .unwrap();
     // Inspect the same production builder after render has applied its
     // new/unshown-view reset. This is not an SDK wire/GPUI test.
-    fake.git.panel(&fake.host, view, "main").unwrap()
+    fake.git.panel(&fake.host, view).unwrap()
 }
 
 fn select_panel_tab(fake: &mut Fake, view: &str, value: Value) {
@@ -1013,7 +1068,7 @@ fn closing_a_panel_discards_only_its_selection_not_shared_data() {
     assert!(!fake.git.tabs.contains_key("a"));
     assert_eq!(fake.git.tabs.get("b"), Some(&1));
     assert!(fake.git.log.is_some());
-    let reopened = fake.git.panel(&fake.host, "a", "main").unwrap();
+    let reopened = fake.git.panel(&fake.host, "a").unwrap();
     assert_eq!(
         panel_history(&reopened)["children"][0]["text"],
         "Загрузка истории…"
