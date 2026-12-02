@@ -59,7 +59,7 @@ impl Files {
     pub fn show(&mut self, host: &Host, path: &str, mode: &str, focus: bool) {
         self.selected = Some(path.to_owned());
         self.modes.insert(path.to_owned(), mode.to_owned());
-        self.documents.remove(&(path.to_owned(), mode.to_owned()));
+        self.documents.remove(path, mode);
         host.open_document(path, !focus, focus);
     }
 

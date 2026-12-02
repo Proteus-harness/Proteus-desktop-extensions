@@ -4,11 +4,54 @@ use proteus_extension::ui::{Node, button, code, content, muted, row, text};
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::{Files, paths};
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
-pub(super) struct SavedDocument {
+struct SavedDocument {
     body: Arc<Value>,
     checked: Instant,
+}
+
+/// Mode buckets keep arbitrary mode labels distinct, while hot lookups
+/// borrow both strings and closing a file removes only its entries.
+#[derive(Default)]
+pub(super) struct Documents(HashMap<String, HashMap<String, SavedDocument>>);
+
+impl Documents {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn remove(&mut self, path: &str, mode: &str) {
+        if let Some(paths) = self.0.get_mut(mode) {
+            paths.remove(path);
+            if paths.is_empty() {
+                self.0.remove(mode);
+            }
+        }
+    }
+
+    fn release(&mut self, path: &str) {
+        self.0.retain(|_, paths| {
+            paths.remove(path);
+            !paths.is_empty()
+        });
+    }
+
+    fn get(&self, path: &str, mode: &str) -> Option<&SavedDocument> {
+        self.0.get(mode)?.get(path)
+    }
+
+    fn insert(&mut self, path: &str, mode: &str, document: SavedDocument) {
+        let paths = match self.0.get_mut(mode) {
+            Some(paths) => paths,
+            None => self.0.entry(mode.to_owned()).or_default(),
+        };
+        if let Some(saved) = paths.get_mut(path) {
+            *saved = document;
+        } else {
+            paths.insert(path.to_owned(), document);
+        }
+    }
 }
 
 fn preview_body(mut document: Value, path: &str, diff: bool) -> Value {
@@ -44,7 +87,7 @@ impl Files {
         {
             // Keep both file/diff variants while another view owns this path.
             // Closing a window must not invalidate an active sibling preview.
-            self.documents.retain(|(path, _), _| path != &previous);
+            self.documents.release(&previous);
         }
         if let Some(path) = path {
             self.document_views.insert(view.to_owned(), path.to_owned());
@@ -54,13 +97,10 @@ impl Files {
     pub fn document(&mut self, host: &Host, path: &str) -> Vec<Arc<Value>> {
         // Documents can stay visible while the file tree is closed.
         self.refresh(host);
-        let mode = self
-            .modes
-            .get(path)
-            .cloned()
-            .unwrap_or_else(|| "file".to_owned());
+        let mode = self.modes.get(path).map_or("file", String::as_str);
         let body = self
-            .body(host, path, &mode)
+            .documents
+            .body(host, path, mode)
             .unwrap_or_else(|error| Arc::new(text(error).with("tone", "danger")));
         let diff = mode == "diff";
         let mut header = vec![text(path)];
@@ -78,36 +118,38 @@ impl Files {
         }
         vec![Arc::new(row(header)), body]
     }
+}
 
+impl Documents {
     fn body(&mut self, host: &Host, path: &str, mode: &str) -> Result<Arc<Value>> {
-        let diff = mode == "diff";
-        let key = (path.to_owned(), mode.to_owned());
         // The server bounds each preview. Recheck only the active document on
         // the package's existing poll interval; hidden retained views keep their
         // snapshot until activation, and sibling views share this one read.
         let active = host.active_document.as_ref().and_then(Value::as_str) == Some(path);
-        let stale = self
-            .documents
-            .get(&key)
-            .is_none_or(|saved| active && saved.checked.elapsed() >= crate::POLL);
-        if stale {
-            let document = host.api(
-                if diff {
-                    "/workspace/diff"
-                } else {
-                    "/workspace/file"
-                },
-                &[("path", path)],
-            )?;
-            self.documents.insert(
-                key.clone(),
-                SavedDocument {
-                    body: Arc::new(preview_body(document, path, diff)),
-                    checked: Instant::now(),
-                },
-            );
+        if let Some(saved) = self.get(path, mode)
+            && (!active || saved.checked.elapsed() < crate::POLL)
+        {
+            return Ok(Arc::clone(&saved.body));
         }
-        Ok(Arc::clone(&self.documents[&key].body))
+        let diff = mode == "diff";
+        let document = host.api(
+            if diff {
+                "/workspace/diff"
+            } else {
+                "/workspace/file"
+            },
+            &[("path", path)],
+        )?;
+        let body = Arc::new(preview_body(document, path, diff));
+        self.insert(
+            path,
+            mode,
+            SavedDocument {
+                body: Arc::clone(&body),
+                checked: Instant::now(),
+            },
+        );
+        Ok(body)
     }
 }
 
@@ -124,7 +166,8 @@ mod tests {
 
     fn seed(files: &mut Files, path: &str, mode: &str) {
         files.documents.insert(
-            (path.into(), mode.into()),
+            path,
+            mode,
             SavedDocument {
                 body: Arc::new(preview_body(
                     json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
@@ -137,7 +180,22 @@ mod tests {
     }
 
     fn contains(files: &Files, path: &str, mode: &str) -> bool {
-        files.documents.contains_key(&(path.into(), mode.into()))
+        files.documents.get(path, mode).is_some()
+    }
+
+    #[test]
+    fn closing_one_path_drops_its_opaque_modes_but_keeps_the_other_paths() {
+        let mut files = Files::default();
+        for mode in ["file", "diff", "legacy"] {
+            seed(&mut files, "a.rs", mode);
+        }
+        seed(&mut files, "b.rs", "file");
+        files.documents.remove("a.rs", "diff");
+        assert!(!files.documents.0.contains_key("diff"));
+        assert!(contains(&files, "a.rs", "legacy"));
+        files.documents.release("a.rs");
+        assert_eq!(files.documents.0.len(), 1);
+        assert!(contains(&files, "b.rs", "file"));
     }
 
     #[test]
@@ -231,8 +289,7 @@ mod tests {
                 .render(&mut host, view, Surface::Document, Some("a.rs"))
                 .unwrap();
         }
-        let key = ("a.rs".into(), "file".into());
-        let original = files.documents[&key].body["text"]
+        let original = files.documents.get("a.rs", "file").unwrap().body["text"]
             .as_str()
             .unwrap()
             .as_ptr();
@@ -240,7 +297,7 @@ mod tests {
             .render(&mut host, "preview", Surface::Document, Some("a.rs"))
             .unwrap();
         assert_eq!(
-            files.documents[&key].body["text"]
+            files.documents.get("a.rs", "file").unwrap().body["text"]
                 .as_str()
                 .unwrap()
                 .as_ptr(),
@@ -263,7 +320,7 @@ mod tests {
         files
             .render(&mut host, "preview", Surface::Page, None)
             .unwrap();
-        assert!(files.documents.is_empty());
+        assert!(files.documents.0.is_empty());
         assert!(files.document_views.is_empty());
     }
 
@@ -300,14 +357,14 @@ mod tests {
         files
             .render(&mut host, "failed", Surface::Document, Some("missing.rs"))
             .unwrap();
-        assert!(files.documents.is_empty());
+        assert!(files.documents.0.is_empty());
         assert_eq!(
             files.document_views.get("failed").map(String::as_str),
             Some("missing.rs")
         );
         files.closed(&mut host, "failed");
         files.closed(&mut host, "failed");
-        assert!(files.documents.is_empty());
+        assert!(files.documents.0.is_empty());
         assert!(files.document_views.is_empty());
     }
 
@@ -319,21 +376,21 @@ mod tests {
             .render(&mut host, "active", Surface::Document, Some("active.rs"))
             .unwrap();
         files.event(&mut host, "run_settled");
-        assert!(files.documents.is_empty());
+        assert!(files.documents.0.is_empty());
         assert_eq!(
             files.document_views.get("active").map(String::as_str),
             Some("active.rs")
         );
         seed(&mut files, "active.rs", "file");
         files.closed(&mut host, "active");
-        assert!(files.documents.is_empty());
+        assert!(files.documents.0.is_empty());
         seed(&mut files, "next.rs", "file");
         files
             .render(&mut host, "next", Surface::Document, Some("next.rs"))
             .unwrap();
         files.modes.insert("next.rs".into(), "file".into());
         files.session_changed(&mut host);
-        assert!(files.documents.is_empty());
+        assert!(files.documents.0.is_empty());
         assert!(files.document_views.is_empty());
         assert!(files.modes.is_empty());
     }
@@ -413,14 +470,20 @@ mod tests {
             });
             host.active_document = Some(json!("shared.rs"));
             assert_eq!(
-                files.body(&host, "shared.rs", mode).unwrap()["text"],
+                files.documents.body(&host, "shared.rs", mode).unwrap()["text"],
                 "OLD!"
             );
-            let key = ("shared.rs".into(), mode.into());
-            files.documents.get_mut(&key).unwrap().checked = Instant::now() - crate::POLL;
+            files
+                .documents
+                .0
+                .get_mut(mode)
+                .unwrap()
+                .get_mut("shared.rs")
+                .unwrap()
+                .checked = Instant::now() - crate::POLL;
             host.active_document = Some(json!("another.rs"));
             assert_eq!(
-                files.body(&host, "shared.rs", mode).unwrap()["text"],
+                files.documents.body(&host, "shared.rs", mode).unwrap()["text"],
                 "OLD!"
             );
             assert_eq!(
@@ -430,11 +493,11 @@ mod tests {
             );
             host.active_document = Some(json!("shared.rs"));
             assert_eq!(
-                files.body(&host, "shared.rs", mode).unwrap()["text"],
+                files.documents.body(&host, "shared.rs", mode).unwrap()["text"],
                 "NEW!"
             );
             assert_eq!(
-                files.body(&host, "shared.rs", mode).unwrap()["text"],
+                files.documents.body(&host, "shared.rs", mode).unwrap()["text"],
                 "NEW!"
             );
             assert_eq!(
