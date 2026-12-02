@@ -51,10 +51,6 @@ pub fn selected_model(host: &Host) -> Option<SelectedModel> {
     })
 }
 
-pub fn model_name(host: &Host) -> Option<String> {
-    selected_model(host).map(|model| model.name)
-}
-
 pub struct CatalogEfforts<'a>(&'a Value);
 
 /// A pending switch can only preview the target's advertised capabilities.
@@ -146,7 +142,7 @@ pub fn by_profile(host: &Host) -> bool {
         == Some(DEFAULT)
 }
 
-pub fn effort_position(host: &Host, efforts: &[&Value]) -> usize {
+pub fn effort_position(host: &Host, efforts: &[&Value], model: Option<&SelectedModel>) -> usize {
     let effort = host
         .setting_value_ref("reasoning_effort")
         .unwrap_or(&Value::Null);
@@ -156,8 +152,8 @@ pub fn effort_position(host: &Host, efforts: &[&Value]) -> usize {
     {
         return position;
     }
-    let fallback = current_option(host)
-        .opt_str("default_reasoning_effort")
+    let fallback = model
+        .and_then(|model| model_option(host, model).opt_str("default_reasoning_effort"))
         .filter(|fallback| !fallback.is_empty());
     fallback
         .and_then(|fallback| {
@@ -167,13 +163,6 @@ pub fn effort_position(host: &Host, efforts: &[&Value]) -> usize {
                 .position(|option| option.at("value").as_str() == Some(value.as_str()))
         })
         .unwrap_or(0)
-}
-
-fn current_option(host: &Host) -> &Value {
-    let Some(model) = selected_model(host) else {
-        return &Value::Null;
-    };
-    model_option(host, &model)
 }
 
 fn model_option<'a>(host: &'a Host, model: &SelectedModel) -> &'a Value {

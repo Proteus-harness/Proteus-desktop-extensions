@@ -41,8 +41,8 @@ fn catalog_failure_keeps_the_active_model_and_replaces_the_empty_picker() {
         "model_catalog_error": error, "model_options": [],
         "session_settings": [select("mode", "normal", &["normal", "auto", "plan"])]
     }));
-    assert!(!hidden(&host));
-    assert_eq!(label(&host), "astra");
+    assert!(!badge(&host).2);
+    assert_eq!(badge(&host).0["text"], "astra");
     assert!(host.setting("model").is_none());
     for models_open in [false, true] {
         let root = popup::render(&host, models_open);
@@ -69,7 +69,7 @@ fn catalog_failure_keeps_the_active_model_and_replaces_the_empty_picker() {
 #[test]
 fn selected_model_stays_visible_without_a_model_selector() {
     let host = host(json!({"model": {"name": "astra"}, "session_settings": []}));
-    assert!(!hidden(&host));
+    assert!(!badge(&host).2);
     let root = popup::render(&host, false);
     assert_eq!(root.at("children")[0]["text"], "astra");
     assert!(!root.to_string().contains("picker"));
@@ -79,13 +79,13 @@ fn selected_model_stays_visible_without_a_model_selector() {
 fn truly_absent_model_is_hidden_but_catalog_failure_is_visible() {
     let mut host =
         host(json!({"model": null, "session_settings": [select("mode", "normal", &["normal"])]}));
-    assert!(hidden(&host));
+    assert!(badge(&host).2);
     host.state.as_mut().unwrap()["config"]["model_catalog_error"] = json!("synthetic failure");
-    assert!(!hidden(&host));
-    assert_eq!(label(&host), "Model");
+    assert!(!badge(&host).2);
+    assert_eq!(badge(&host).0["text"], "Model");
     host.state.as_mut().unwrap()["config"]["model_catalog_error"] = Value::Null;
     host.state.as_mut().unwrap()["config"]["model"] = json!({"name": ""});
-    assert!(hidden(&host));
+    assert!(badge(&host).2);
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn new_select_settings_need_no_native_client_change() {
         actions,
         ["setting:org.example/style", "setting:org.example/layout"]
     );
-    assert!(!hidden(&host));
+    assert!(!badge(&host).2);
     let mut model = Model::default();
     model
         .action(
@@ -129,7 +129,7 @@ fn new_select_settings_need_no_native_client_change() {
 #[test]
 fn profile_effort_follows_the_model_default() {
     let mut host = fixture("_default");
-    assert_eq!(label(&host), "astra");
+    assert_eq!(badge(&host).0["text"], "astra");
     let root = popup::render(&host, false);
     let text = root.to_string();
     assert!(!text.contains("Рассуждения") && !text.contains("effort_reset"));
@@ -138,7 +138,7 @@ fn profile_effort_follows_the_model_default() {
     Model::default()
         .action(&mut host, "popup", "effort", &json!(0))
         .unwrap();
-    assert_eq!(label(&host), "astra · low");
+    assert_eq!(badge(&host).0["text"], "astra · low");
     let root = popup::render(&host, false);
     assert_eq!(root.list("children").len(), 3);
     let header = root.at("children")[0].list("children");
@@ -151,7 +151,7 @@ fn profile_effort_follows_the_model_default() {
         host.setting_value("reasoning_effort"),
         Some(json!("_default"))
     );
-    assert_eq!(label(&host), "astra");
+    assert_eq!(badge(&host).0["text"], "astra");
     assert_eq!(steps(&popup::render(&host, false))["selected"], json!(1));
 }
 
@@ -179,7 +179,7 @@ fn repeated_effort_values_have_one_step_and_keep_action_indices() {
         host.setting_value("reasoning_effort"),
         Some(json!("effort:high"))
     );
-    assert_eq!(label(&host), "astra · high");
+    assert_eq!(badge(&host).0["text"], "astra · high");
 }
 
 #[test]
@@ -192,7 +192,10 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
     }]}));
     let efforts = settings::efforts(&host);
     assert_eq!(efforts.len(), 2);
-    assert_eq!(settings::effort_position(&host, &efforts), 1);
+    assert_eq!(
+        settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
+        1
+    );
 }
 
 #[test]
@@ -223,7 +226,12 @@ fn model_list_opens_and_closes() {
         .action(&mut host, "popup", "model", &json!("nova"))
         .unwrap();
     assert!(!model.models_open);
-    assert_eq!(settings::model_name(&host).as_deref(), Some("nova"));
+    assert_eq!(
+        settings::selected_model(&host)
+            .as_ref()
+            .map(|model| model.name.as_str()),
+        Some("nova")
+    );
 }
 
 #[test]
@@ -382,7 +390,10 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
                              select("reasoning_effort", "_default", &["_default", "effort:low", "effort:high"])]
     }));
     let efforts = settings::efforts(&host);
-    assert_eq!(settings::effort_position(&host, &efforts), 1);
+    assert_eq!(
+        settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
+        1
+    );
     host.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
         json!("effort:high");
     let mut model = Model::default();
@@ -395,7 +406,10 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
         )
         .unwrap();
     assert!(settings::efforts(&host).is_empty());
-    assert_eq!(badge_face(&host, false)["text"], "shared · medium");
+    let (face, lines, hidden) = badge(&host);
+    assert_eq!(face["text"], "shared · medium");
+    assert!(lines.iter().any(|line| line == "По умолчанию: medium"));
+    assert!(!hidden);
     let tree = popup::render(&host, false).to_string();
     assert!(tree.contains("По умолчанию: medium"));
     assert!(tree.contains("Доступно: minimal, medium"));
@@ -420,7 +434,7 @@ fn pending_model_without_advertised_effort_has_no_guess_from_the_previous_provid
             &json!({"provider": "another", "model": "astra"}),
         )
         .unwrap();
-    assert_eq!(badge_face(&host, false)["text"], "astra");
+    assert_eq!(badge(&host).0["text"], "astra");
     let tree = popup::render(&host, false).to_string();
     assert!(tree.contains("Переключаем модель"));
     assert!(!tree.contains("high"));

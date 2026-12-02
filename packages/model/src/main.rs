@@ -21,32 +21,13 @@ impl Extension for Model {
                 let grouped = host.has_feature(GROUPED_PICKER);
                 let sample = self.preview.get_or_insert_with(|| preview_host(grouped));
                 let body = popup::render(sample, self.models_open);
-                host.show(view, badge_preview(host, badge_face(sample, false), body));
+                let selected = settings::selected_model(sample);
+                let (text, _) = badge_label(sample, selected, false);
+                host.show(view, badge_preview(host, badge_face(text, false), body));
             }
             Surface::Badge => {
-                let error = settings::catalog_error(host).is_some();
-                let face = badge_face(host, error);
-                let mut lines = vec![format!("Профиль {}", settings::config(host).str("profile"))];
-                if host.pending_setting("model").is_some() {
-                    lines.push("Переключаем модель".into());
-                    if let Some(default) = settings::selected_model(host)
-                        .and_then(|model| settings::catalog_efforts(host, &model).default())
-                    {
-                        lines.push(format!("По умолчанию: {default}"));
-                    }
-                }
-                if error {
-                    let selected = settings::selected_model(host);
-                    lines.push(
-                        if popup::has_groups(host, selected.as_ref()) {
-                            "Часть моделей недоступна"
-                        } else {
-                            "Каталог моделей недоступен"
-                        }
-                        .into(),
-                    );
-                }
-                host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden(host));
+                let (face, lines, hidden) = badge(host);
+                host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
             Surface::Popup => {
                 let root = popup::render(host, self.models_open);
@@ -156,8 +137,7 @@ impl Extension for Model {
     }
 }
 
-fn badge_face(host: &Host, error: bool) -> Value {
-    let text = label(host);
+fn badge_face(text: String, error: bool) -> Value {
     json!({"type":"text", "caret":true, "text":text, "tone":if error { "warning" } else { "muted" }})
 }
 
@@ -192,39 +172,66 @@ fn preview_model(host: &mut Host, value: &Value) -> Option<Value> {
     Some(json!(name))
 }
 
-/// Badge text: the model and its explicit effort, or the advertised default
-/// while selection is waiting for Core.
-fn label(host: &Host) -> String {
-    let Some(model) = settings::selected_model(host) else {
-        return "Model".to_owned();
-    };
-    if host.pending_setting("model").is_some() {
-        return match settings::catalog_efforts(host, &model).default() {
-            Some(default) => format!("{} · {default}", model.name),
-            None => model.name,
-        };
-    }
-    let name = model.name;
-    if settings::by_profile(host) {
-        return name;
-    }
-    let efforts = settings::efforts(host);
-    if efforts.is_empty() {
-        return name;
-    }
-    format!(
-        "{name} · {}",
-        efforts[settings::effort_position(host, &efforts)].str("name")
-    )
-}
-
-fn hidden(host: &Host) -> bool {
-    settings::model_name(host).is_none()
-        && settings::catalog_error(host).is_none()
+fn badge(host: &Host) -> (Value, Vec<String>, bool) {
+    let selected = settings::selected_model(host);
+    let error = settings::catalog_error(host).is_some();
+    let pending = host.pending_setting("model").is_some();
+    let catalog_notice = error.then(|| {
+        if popup::has_groups(host, selected.as_ref()) {
+            "Часть моделей недоступна"
+        } else {
+            "Каталог моделей недоступен"
+        }
+    });
+    let hidden = selected.is_none()
+        && !error
         && host.setting("model").is_none()
         && settings::efforts(host).is_empty()
         && settings::extra(host).next().is_none()
-        && !popup::has_groups(host, None)
+        && !popup::has_groups(host, None);
+    let (text, pending_default) = badge_label(host, selected, pending);
+    let mut lines = vec![format!("Профиль {}", settings::config(host).str("profile"))];
+    if pending {
+        lines.push("Переключаем модель".into());
+        if let Some(default) = pending_default {
+            lines.push(format!("По умолчанию: {default}"));
+        }
+    }
+    if let Some(notice) = catalog_notice {
+        lines.push(notice.into());
+    }
+    (badge_face(text, error), lines, hidden)
+}
+
+/// Use the target's advertised default both on the badge and in its tooltip.
+fn badge_label<'a>(
+    host: &'a Host,
+    selected: Option<settings::SelectedModel>,
+    pending: bool,
+) -> (String, Option<&'a str>) {
+    let Some(model) = selected else {
+        return ("Model".to_owned(), None);
+    };
+    if pending {
+        let default = settings::catalog_efforts(host, &model).default();
+        let name = model.name;
+        let text = match default {
+            Some(default) => format!("{name} · {default}"),
+            None => name,
+        };
+        return (text, default);
+    }
+    if !settings::by_profile(host) {
+        let efforts = settings::efforts(host);
+        if !efforts.is_empty() {
+            let position = settings::effort_position(host, &efforts, Some(&model));
+            return (
+                format!("{} · {}", model.name, efforts[position].str("name")),
+                None,
+            );
+        }
+    }
+    (model.name, None)
 }
 
 fn main() {
