@@ -6,14 +6,15 @@ use proteus_extension::{Value, ValueExt, exact};
 use crate::window::{self, Cache};
 
 pub fn render(snapshot: &Value) -> Vec<Value> {
+    let window = window::window(snapshot);
     let window::Window {
         used,
         maximum,
         usage,
-    } = window::window(snapshot);
+    } = window;
     let cache = window::cache(usage);
     let (cache_detail, cache_tone) = window::cache_label(cache.status);
-    let segments = window::cells(snapshot);
+    let segments = window::cells(window);
     let whole = |value: f64| exact(Some(value.round() as i64));
     let mut children = vec![
         row(vec![
@@ -51,7 +52,7 @@ pub fn render(snapshot: &Value) -> Vec<Value> {
         } else {
             cells(segments)
         },
-        row(vec![history(snapshot), provider_cache(&cache)]).with("gap", "medium"),
+        row(vec![history(snapshot), provider_cache(&cache, cache_tone)]).with("gap", "medium"),
         row(vec![tools(snapshot), compaction(snapshot)]).with("gap", "medium"),
     ];
     let diagnostics: Vec<Value> = snapshot
@@ -96,7 +97,7 @@ fn history(snapshot: &Value) -> Value {
     card(Some("History"), vec![kv(rows)])
 }
 
-fn provider_cache(cache: &Cache) -> Value {
+fn provider_cache(cache: &Cache, tone: &str) -> Value {
     let value = |tokens: Option<i64>| {
         tokens
             .map(|tokens| exact(Some(tokens)))
@@ -105,9 +106,7 @@ fn provider_cache(cache: &Cache) -> Value {
     card(
         Some("Кэш провайдера"),
         vec![
-            row(vec![
-                badge(cache.status).with("tone", window::cache_label(cache.status).1),
-            ]),
+            row(vec![badge(cache.status).with("tone", tone)]),
             kv(vec![
                 ("Вход", value(cache.input)),
                 ("Из кэша", value(cache.cached)),

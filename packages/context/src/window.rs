@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use proteus_extension::{Map, Value, ValueExt, tokens};
 
+#[derive(Clone, Copy)]
 pub struct Window<'a> {
     pub used: f64,
     pub maximum: Option<f64>,
@@ -168,12 +169,13 @@ fn allocate(
 }
 
 /// Segments of the window: categories scaled to the used size, then free space and reserve.
-pub fn cells(snapshot: &Value) -> Vec<Value> {
-    let Window {
+pub fn cells(
+    Window {
         used,
         maximum,
         usage,
-    } = window(snapshot);
+    }: Window<'_>,
+) -> Vec<Value> {
     let mut parts: Vec<(Cow<'static, str>, &str, f64)> = Vec::new();
     if used > 0. {
         let categories = usage.list("categories").iter().filter_map(|item| {
@@ -181,7 +183,9 @@ pub fn cells(snapshot: &Value) -> Vec<Value> {
             let name = item.str("name");
             (tokens > 0. && !name.starts_with("provider_cache")).then_some((name, tokens))
         });
+        let mut total = 0.;
         for (index, (name, tokens)) in categories.enumerate() {
+            total += tokens;
             let (label, color) = category(name)
                 .map(|(label, color)| (Cow::Borrowed(label), color))
                 .unwrap_or_else(|| {
@@ -195,7 +199,6 @@ pub fn cells(snapshot: &Value) -> Vec<Value> {
         if parts.is_empty() {
             parts.push(("занято".into(), PALETTE[0], used));
         } else {
-            let total: f64 = parts.iter().map(|part| part.2).sum();
             for (_, _, value) in &mut parts {
                 *value = used * *value / total;
             }
@@ -247,9 +250,13 @@ mod tests {
     use super::*;
     use proteus_extension::json;
 
+    fn segments(snapshot: &Value) -> Vec<Value> {
+        cells(window(snapshot))
+    }
+
     #[test]
     fn small_nonzero_categories_keep_a_cell() {
-        let segments = cells(
+        let segments = segments(
             &json!({"history": {"estimated_tokens": 100000}, "latest_usage": {
             "max_input_tokens": 200000, "compaction_trigger_tokens": 180000,
             "categories": [{"name": "messages", "tokens": 99999}, {"name": "tiny", "tokens": 1},
@@ -285,7 +292,7 @@ mod tests {
 
     #[test]
     fn category_projection_preserves_palette_after_filtering_and_stable_remainders() {
-        let segments = cells(&json!({"latest_usage":{
+        let segments = segments(&json!({"latest_usage":{
             "estimated_input_tokens":400.0,
             "categories":[
                 {"name":"provider_cache_read","tokens":9000},
