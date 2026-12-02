@@ -493,14 +493,7 @@ impl Git {
         // A status/count snapshot is not a content revision: a same-size
         // edit can retain both the status and +N/−M. Keep only patches whose
         // per-path source token still matches, preserving unrelated caches.
-        self.diffs.retain(|path, diff| {
-            let Some(revision) = diff.opt_str("revision") else {
-                return false;
-            };
-            changes.list("entries").iter().any(|entry| {
-                entry.str("path") == path && entry.opt_str("revision") == Some(revision)
-            })
-        });
+        self.diffs.retain_revisions(changes.list("entries"));
         // The previous detailed reply already owns these fields. The badge
         // may be newer, but does not establish the catalog/history baseline.
         let current_refs = refs_identity(&changes);

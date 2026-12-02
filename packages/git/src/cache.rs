@@ -6,7 +6,7 @@
 //! serde's tree and active view roots have their own allocations. Closing a
 //! preview does not invalidate an immutable snapshot needed by a sibling view.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -164,11 +164,44 @@ impl WorkingCache {
     }
 
     pub(crate) fn remove(&mut self, path: &str) {
-        self.retain(|key, _| key != path);
+        self.retention.retain(|(key, _)| key != path);
     }
 
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str, &Value) -> bool) {
-        self.retention.retain(|(key, value)| keep(key, value));
+    pub(crate) fn retain_revisions<'a>(&mut self, entries: impl IntoIterator<Item = &'a Value>) {
+        if self.retention.entries.is_empty() {
+            return;
+        }
+        let mut keep = vec![false; self.retention.entries.len()];
+        {
+            // Index only cached diffs, borrowing their keys and revision tokens.
+            // No index proportional to the size of the incoming Git snapshot.
+            let mut pending: HashMap<_, _> = self
+                .retention
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cached)| {
+                    let (path, diff) = &cached.entry;
+                    Some(((path.as_str(), diff.opt_str("revision")?), index))
+                })
+                .collect();
+            if !pending.is_empty() {
+                for entry in entries {
+                    if let Some(revision) = entry.opt_str("revision")
+                        && let Some(index) = pending.remove(&(entry.str("path"), revision))
+                    {
+                        keep[index] = true;
+                        if pending.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut keep = keep.into_iter();
+        // Retention owns byte accounting and preserves LRU order.
+        self.retention
+            .retain(|_| keep.next().expect("one decision per cached diff"));
     }
 
     pub(crate) fn clear(&mut self) {
@@ -322,8 +355,70 @@ mod tests {
         cache.insert("large".into(), json!({"patch":"x".repeat(BYTES)}).into());
         assert!(!cache.contains_key("large"));
         assert!(cache.contains_key("99"));
-        cache.retain(|_, _| false);
+        cache.retain_revisions(&[]);
         assert_eq!(cache.retention.bytes, 0);
+    }
+
+    #[test]
+    fn a_single_status_walk_preserves_matching_duplicates_and_expires_the_rest() {
+        let mut cache = WorkingCache::default();
+        for (path, revision) in [
+            ("same", json!("v1")),
+            ("different", json!("v2")),
+            ("missing", json!("v3")),
+            ("legacy", Value::Null),
+            ("empty-token", json!("")),
+        ] {
+            cache.insert(path.into(), json!({"revision": revision}).into());
+        }
+        let mut rows = vec![json!({"path":"irrelevant","revision":"r"}); 4096];
+        rows.extend([
+            json!({"path":"same","revision":"not-v1"}),
+            json!({"path":"different","revision":"not-v2"}),
+            json!({"path":"same","revision":"v1"}),
+            json!({"path":"same","revision":"not-v1"}),
+            json!({"path":"legacy"}),
+            json!({"path":"empty-token","revision":""}),
+        ]);
+        let mut old_visits = 0;
+        let expected: Vec<_> = cache
+            .retention
+            .entries
+            .iter()
+            .filter_map(|item| {
+                let (path, diff) = &item.entry;
+                let revision = diff.opt_str("revision")?;
+                rows.iter()
+                    .inspect(|_| old_visits += 1)
+                    .any(|row| row.str("path") == path && row.opt_str("revision") == Some(revision))
+                    .then(|| path.clone())
+            })
+            .collect();
+        let mut visits = 0;
+        cache.retain_revisions(rows.iter().inspect(|_| visits += 1));
+        assert_eq!(visits, rows.len());
+        assert_eq!(old_visits, 16_405);
+        assert_eq!(
+            cache
+                .retention
+                .entries
+                .iter()
+                .map(|x| x.entry.0.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            cache.retention.bytes,
+            cache
+                .retention
+                .entries
+                .iter()
+                .map(|x| x.bytes)
+                .sum::<usize>()
+        );
+        let mut visits = 0;
+        cache.retain_revisions(rows.iter().chain(&rows).inspect(|_| visits += 1));
+        assert_eq!(visits, rows.len());
     }
 
     #[test]
