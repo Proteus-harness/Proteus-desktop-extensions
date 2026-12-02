@@ -1,4 +1,4 @@
-use proteus_extension::ui::{Node, badge_preview, picker, stack};
+use proteus_extension::ui::{Node, badge_preview, picker_from, stack};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
 #[derive(Default)]
@@ -145,9 +145,8 @@ fn popup(options: &[Value], current: &Value, behavior: Option<(&[Value], &Value)
 fn selector(id: &str, title: &str, options: &[Value], current: &Value, action: &str) -> Value {
     let choices = options
         .iter()
-        .map(|option| (option.at("value").clone(), option.str("name").to_owned()))
-        .collect::<Vec<_>>();
-    picker(id, &choices, current, action)
+        .map(|option| (option.at("value"), option.str("name")));
+    picker_from(id, choices, current, action)
         .with("title", title)
         .with("search", false)
 }
