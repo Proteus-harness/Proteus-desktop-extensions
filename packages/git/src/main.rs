@@ -593,9 +593,14 @@ impl Git {
             self.message = typed.to_owned();
         }
         let entries = self.changes.list("entries");
-        let message = model::message(&self.message, entries);
-        let button =
-            model::commit_button(model::Counts::of(entries), self.amend, message.is_some());
+        let (counts, candidate) = model::Counts::scan(entries);
+        let suggestion = if self.message.is_empty() {
+            model::suggestion(candidate)
+        } else {
+            None
+        };
+        let message = model::message(&self.message, suggestion.as_deref());
+        let button = model::commit_button(counts, self.amend, message.is_some());
         if let Some(reason) = button.blocked {
             self.error = Some(reason.to_owned());
             return;

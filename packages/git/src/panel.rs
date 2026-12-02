@@ -356,11 +356,11 @@ impl Git {
             return Ok(fill(vec![empty("Нет git-репозитория")]));
         }
         let entries = changes.list("entries");
-        let counts = Counts::of(entries);
+        let (counts, candidate) = Counts::scan(entries);
         let mut changes_tab = self.changes_tab(&changes, entries, counts);
         changes_tab.extend(self.error.as_ref().map(danger));
         changes_tab.push(self.footer(host, &changes, branch)?);
-        changes_tab.push(self.commit_editor(&changes, entries, counts));
+        changes_tab.push(self.commit_editor(&changes, counts, model::suggestion(candidate)));
         changes_tab.extend(self.last_commit(host, &changes));
         let history_tab = self.history_tab(host, view, &changes);
         Ok(panel_tabs(entries.len(), changes_tab, history_tab))
@@ -455,11 +455,10 @@ impl Git {
     }
 
     /// Zed's commit editor and the commit footer under it.
-    fn commit_editor(&self, changes: &Value, entries: &[Value], counts: Counts) -> Value {
-        let message = model::message(&self.message, entries);
+    fn commit_editor(&self, changes: &Value, counts: Counts, suggestion: Option<String>) -> Value {
+        let message = model::message(&self.message, suggestion.as_deref());
         let state = model::commit_button(counts, self.amend, message.is_some());
-        let placeholder =
-            model::suggestion(entries).unwrap_or_else(|| "Введите сообщение коммита".to_owned());
+        let placeholder = suggestion.unwrap_or_else(|| "Введите сообщение коммита".to_owned());
         let mut options = Vec::new();
         if changes
             .at("head")
