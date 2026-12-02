@@ -194,7 +194,20 @@ impl Host {
         self.render_view_ids(extension, views, None);
     }
 
-    pub fn send(&self, message: Value) {
+    pub fn send(&self, mut message: Value) {
+        // Public raw output predates show*. Preserve its &self API and legacy
+        // wire, while assigning modern causality from the active callback.
+        // Caller-supplied tokens cannot label another request or view.
+        let failed = message.str("type") == "content_error";
+        if self.content_requests.enabled
+            && (failed || message.str("type") == "view")
+            && let Some(view) = message.opt_str("view")
+            && let Some(render) = self.content_render_metadata(view)
+        {
+            self.record_content_output(view, failed);
+            message["content_render"] =
+                serde_json::to_value(render).expect("content render metadata");
+        }
         self.send_ref(&message);
     }
 
@@ -416,14 +429,8 @@ impl Host {
 
     fn failed(&mut self, view: &str, error: &str) {
         if self.surface(view) == Some(Surface::Content) {
-            self.record_content_output(view, true);
-            let mut message = json!({"type":"content_error", "session_dir":self.session,
-                "view":view, "error":error, "sequence":self.sequence(view),"source_revision":self.content(view).and_then(|content| content.source_revision)});
-            if let Some(render) = self.content_render_metadata(view) {
-                message["content_render"] =
-                    serde_json::to_value(render).expect("content render metadata");
-            }
-            self.send(message);
+            self.send(json!({"type":"content_error", "session_dir":self.session,
+                "view":view, "error":error, "sequence":self.sequence(view),"source_revision":self.content(view).and_then(|content| content.source_revision)}));
             return;
         }
         // Прежний вид остаётся под ошибкой, его элементы работают дальше.

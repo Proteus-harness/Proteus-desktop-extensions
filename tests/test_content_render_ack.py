@@ -182,6 +182,26 @@ class RenderAckTests(unittest.TestCase):
         self.assertEqual(peer.process.wait(timeout=5), 1)
         self.assertIsNone(peer.lines.get(timeout=5))
 
+    def test_public_raw_send_keeps_working_for_old_and_new_hosts(self):
+        peer = self.peer()
+        self.enabled(peer)
+        for source, kind, outcome in [("raw", "view", "complete"), ("raw-error", "content_error", "error")]:
+            peer.send(render(source, request=source))
+            frame = peer.receive()
+            self.assertEqual(frame["type"], kind)
+            self.assertEqual(frame["content_render"], {"request_id": source})
+            done = peer.receive()
+            self.assertEqual(done["type"], "render_done")
+            self.assertEqual(done["outcome"], outcome)
+        old = self.peer()
+        old.send(hello(False))
+        old.send(render("raw"))
+        frame = old.receive()
+        self.assertEqual(frame["type"], "view")
+        self.assertNotIn("content_render", frame)
+        old.send(render("one"))
+        self.assertEqual(old.receive()["type"], "view")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

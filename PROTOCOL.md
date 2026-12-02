@@ -755,6 +755,13 @@ rehost или нового процесса. Старому SDK поле не о
 render callback, не запоминает «последний request id» для будущих вызовов и не
 передаёт его callback другого view при session refresh.
 
+Публичный `Host::send(&self, Value)` также поддержан: для известных Content
+`view`/`content_error` SDK сам добавляет marker и учитывает output текущего
+callback. Пользовательский `content_render` заменяется достоверной identity;
+прочие поля raw payload остаются за отправителем. Legacy сообщения и сообщения
+других поверхностей не меняются. Существующим пользователям `send` не требуется
+переходить на `show*`; прямая запись stdout в обход Host не получает эти свойства.
+
 Только точный `render_done` освобождает один выполняющийся запрос. Сверяются
 view, id и session, захваченная при admission; она может уже отличаться от
 текущего маршрута после rehost. Публикация отдельно проверяет текущую session,
@@ -769,6 +776,9 @@ payload с читаемой identity также получает error и Done. 
 завершает процесс без угадывания id. Смерть/abort процесса и неисправный stdout
 не обязаны доставить Done: Desktop закрывает соответствующие requests при
 ошибке процесса. Синхронный зависший callback не прерывается входящим Close.
+`complete` подтверждает output handler, а не native validation или physical
+paint. Desktop проверяет tree отдельно; локальная ошибка root сохраняет
+request marker и не становится успешной публикацией из-за последующего Done.
 
 Это контракт учёта запросов, не контракт immutable snapshot. Он не меняет
 source/copy, не разрешает показывать промежуточную устаревшую revision и не
@@ -782,7 +792,7 @@ ack у них сохраняется. SDK API `Content` и `Extension` не из
 Проверка: `cargo test --locked -p proteus-extension`, затем собрать SDK example
 `content-render-ack-fixture` и `extension-markdown-render`. Запустить
 `python3 tests/test_content_render_ack.py --candidate /absolute/fixture
---markdown /absolute/extension-markdown-render`; `--legacy /absolute/old-fixture`
+--markdown /absolute/markdown-render`; `--legacy /absolute/old-fixture`
 добавляет реальный old-SDK/new-Desktop compatibility gate. Для portable обновлять
 Desktop и extensions совместно; не подменять pinned source непубликованным SHA.
 

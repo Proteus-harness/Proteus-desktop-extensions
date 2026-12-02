@@ -4,6 +4,30 @@ struct Fixture(&'static str);
 
 impl Extension for Fixture {
     fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
+        if self.0.starts_with("raw") {
+            // Deliberately use the public immutable low-level API, without show*.
+            let host: &Host = host;
+            let target = if self.0 == "raw-other" {
+                "content:other"
+            } else {
+                view
+            };
+            let mut message = if self.0 == "raw-error" {
+                json!({"type":"content_error", "view":target, "error":"raw failure"})
+            } else {
+                json!({"type":"view", "view":target, "root":ui::text("raw"), "keys":{"enter":"go"}})
+            };
+            message["session_dir"] = json!(host.session);
+            message["source_revision"] = json!(
+                host.content(view)
+                    .and_then(|content| content.source_revision)
+            );
+            if matches!(self.0, "raw-token" | "raw-other") {
+                message["content_render"] = json!({"request_id":"forged"});
+            }
+            host.send(message);
+            return Ok(());
+        }
         if self.0 == "none" {
             return Ok(());
         }
@@ -220,4 +244,64 @@ fn malformed_request_identity_is_a_protocol_failure_without_guessed_completion()
     }
     assert!(host.handle(&mut fixture, render(None, 7)).is_err());
     assert!(frames(&host).is_empty());
+}
+
+#[test]
+fn public_raw_send_retains_legacy_shape_and_records_modern_completion() {
+    for modern in [false, true] {
+        let mut host = Host::default();
+        let mut fixture = Fixture("raw");
+        if modern {
+            enable(&mut host, &mut fixture);
+        } else {
+            hello(&mut host, &mut fixture, false);
+        }
+        host.handle(&mut fixture, render(modern.then_some("raw-request"), 7))
+            .unwrap();
+        let sent = frames(&host);
+        assert_eq!(sent[0]["root"], ui::text("raw"));
+        assert_eq!(sent[0]["keys"], json!({"enter":"go"}));
+        assert_eq!(sent.len(), if modern { 2 } else { 1 });
+        if modern {
+            assert_eq!(sent[0]["content_render"]["request_id"], "raw-request");
+            assert_eq!(sent[1]["outcome"], "complete");
+        } else {
+            assert!(sent[0].get("content_render").is_none());
+        }
+    }
+}
+
+#[test]
+fn raw_error_and_foreign_output_use_current_causality_instead_of_caller_tokens() {
+    for (mode, outcome) in [
+        ("raw-error", "error"),
+        ("raw-token", "complete"),
+        ("raw-other", "declined"),
+    ] {
+        let mut host = Host::default();
+        let mut fixture = Fixture(mode);
+        enable(&mut host, &mut fixture);
+        host.views
+            .insert("content:other".into(), (Surface::Content, None));
+        host.handle(&mut fixture, render(Some("actual"), 7))
+            .unwrap();
+        let sent = frames(&host);
+        assert_eq!(sent.last().unwrap()["outcome"], outcome);
+        assert_eq!(sent.last().unwrap()["render_request_id"], "actual");
+        if mode == "raw-other" {
+            // changed_session also renders the other retained view. Neither
+            // that callback nor the requester's raw cross-view output owns A.
+            for foreign in sent.iter().filter(|frame| frame["view"] == "content:other") {
+                assert_eq!(foreign["content_render"], json!({"request_id":null}));
+            }
+            let declined = sent
+                .iter()
+                .find(|frame| frame["type"] == "content_error")
+                .unwrap();
+            assert_eq!(declined["view"], "content:one");
+            assert_eq!(declined["content_render"]["request_id"], "actual");
+        } else {
+            assert_eq!(sent[0]["content_render"]["request_id"], "actual");
+        }
+    }
 }
