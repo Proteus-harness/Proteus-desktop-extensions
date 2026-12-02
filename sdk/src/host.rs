@@ -774,7 +774,10 @@ pub fn run(extension: impl Extension + Default) {
         let message = incoming.take();
         let hello = message.str("type") == "hello";
         let contract_message = message.str("type") == "enable_content_render_ack"
-            || host.content_requests.enabled && message.str("type") == "render";
+            || host.content_requests.enabled
+                && message.str("type") == "render"
+                && (message.str("surface") == "content"
+                    || message.get("render_request_id").is_some());
         if let Err(error) = host.handle(&mut extension, message) {
             if hello || contract_message {
                 eprintln!("extension: {error}");

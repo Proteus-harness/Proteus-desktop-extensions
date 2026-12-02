@@ -202,6 +202,16 @@ class RenderAckTests(unittest.TestCase):
         old.send(render("one"))
         self.assertEqual(old.receive()["type"], "view")
 
+    def test_negotiated_mode_keeps_unrelated_legacy_error_recovery(self):
+        peer = self.peer()
+        self.enabled(peer)
+        # Missing context is a legacy non-Content envelope error. It must not
+        # become fatal merely because this process negotiated Content acks.
+        peer.send({"type": "render", "surface": "panel", "view": "panel"})
+        peer.send(render("one", request="after-legacy-error"))
+        self.assertEqual(peer.receive()["type"], "view")
+        self.assertEqual(peer.receive()["render_request_id"], "after-legacy-error")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
