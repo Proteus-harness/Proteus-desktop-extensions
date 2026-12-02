@@ -45,7 +45,7 @@ impl Files {
                 Ok(())
             }
             "collapse-all" => {
-                self.project.collapse_all(path);
+                self.project.clear_expanded_subtree(path);
                 Ok(())
             }
             _ => Ok(()),
@@ -157,7 +157,7 @@ impl Files {
             return Ok(());
         }
         self.write(host, "/workspace/delete", json!({"paths": [path]}))?;
-        self.project.removed(path);
+        self.project.clear_expanded_subtree(path);
         if self
             .selected
             .as_deref()

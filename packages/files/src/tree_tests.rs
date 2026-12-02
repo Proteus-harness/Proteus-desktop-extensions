@@ -105,8 +105,8 @@ fn folded_expand_all_agrees_with_ordinary_expand_and_collapse_intent() {
 
     one.expand("a/b", &mut loader(&folders));
     all.expand_all("a/b", &mut loader(&folders));
-    one.collapse_all("a/b");
-    all.collapse_all("a/b");
+    one.clear_expanded_subtree("a/b");
+    all.clear_expanded_subtree("a/b");
     assert_eq!(one.expanded, all.expanded);
     assert!(all.is_expanded("a")); // Existing collapse_all scope is unchanged.
     assert!(!all.is_expanded("a/b"));
@@ -328,10 +328,10 @@ fn expand_all_and_collapse_all_stay_below_the_folder() {
     project.expand_all("a", &mut load);
     assert!(project.expanded.contains("a/b") && !project.expanded.contains("z"));
     project.expanded.insert("z".to_owned());
-    project.collapse_all("a");
+    project.clear_expanded_subtree("a");
     assert!(!project.expanded.contains("a") && !project.expanded.contains("a/b"));
     assert!(project.expanded.contains("z"));
-    project.collapse_all("");
+    project.clear_expanded_subtree("");
     assert_eq!(project.expanded, HashSet::from([String::new()]));
 }
 
@@ -349,8 +349,6 @@ fn refresh_drops_vanished_folders_and_keeps_renamed_ones() {
 
     project.moved("b", "c");
     assert!(project.expanded.contains("c") && !project.expanded.contains("b"));
-    project.removed("c");
-    assert!(!project.expanded.contains("c"));
 }
 
 #[test]

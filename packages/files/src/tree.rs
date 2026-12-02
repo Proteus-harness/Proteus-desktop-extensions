@@ -400,8 +400,8 @@ impl Project {
         }
     }
 
-    /// Zed's `Свернуть всё`; the session folder stays open.
-    pub fn collapse_all(&mut self, path: &str) {
+    /// Forget this subtree's expanded state without closing the session root.
+    pub fn clear_expanded_subtree(&mut self, path: &str) {
         self.expanded
             .retain(|open| open.is_empty() || !paths::within(open, path));
     }
@@ -417,11 +417,6 @@ impl Project {
             false
         });
         self.expanded.extend(moved);
-    }
-
-    pub fn removed(&mut self, path: &str) {
-        self.expanded
-            .retain(|open| open.is_empty() || !paths::within(open, path));
     }
 
     /// Drops open folders that vanished from a complete listing of their parent.
