@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use indexmap::IndexSet;
-use proteus_extension::ui::{Node, button, card, note, row, select, select_owned, table};
+use proteus_extension::ui::{Node, button, card, note, row, select_owned, table};
 use proteus_extension::{Result, Value, ValueExt, bail, json};
 
 use crate::Usage;
@@ -26,18 +26,19 @@ const STATUSES: [(&str, &str); 3] = [
     ("missing", "Без данных о токенах"),
 ];
 
-fn choices(pairs: &[(&str, &str)]) -> Vec<(Value, String)> {
-    pairs
-        .iter()
-        .map(|(value, label)| (Value::from(*value), label.to_string()))
-        .collect()
-}
-
-fn named<'a>(pairs: &'a [(&str, &str)], value: &str) -> Result<&'a str> {
-    match pairs.iter().find(|(known, _)| *known == value) {
-        Some((_, label)) => Ok(label),
-        None => bail!("'{value}'"),
-    }
+fn filter(id: &str, pairs: &[(&str, &str)], value: &str) -> Result<Value> {
+    let Some((_, label)) = pairs.iter().find(|(known, _)| *known == value) else {
+        bail!("'{value}'");
+    };
+    Ok(select_owned(
+        id,
+        label,
+        pairs
+            .iter()
+            .map(|&(key, text)| (key.into(), text.to_owned())),
+        &value.into(),
+        id,
+    ))
 }
 
 /// The displayed number is the last occurrence in the original (unfiltered) snapshot.
@@ -91,20 +92,8 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
     body.push(json!({"type": "input", "id": "query", "value": state.query,
                      "placeholder": "ID запроса, хода или модель", "action": "query"}));
     body.push(row(vec![
-        select(
-            "status",
-            named(&STATUSES, &state.status)?,
-            &choices(&STATUSES),
-            &state.status.as_str().into(),
-            "status",
-        ),
-        select(
-            "order",
-            named(&ORDERS, &state.order)?,
-            &choices(&ORDERS),
-            &state.order.as_str().into(),
-            "order",
-        ),
+        filter("status", &STATUSES, &state.status)?,
+        filter("order", &ORDERS, &state.order)?,
         note(format!("Запросы: {total} из {}", scope.len())),
     ]));
     if rows.is_empty() {
