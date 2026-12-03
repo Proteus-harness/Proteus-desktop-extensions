@@ -728,7 +728,13 @@ mod select_ownership_tests {
         let label = choices[0].1.as_ptr();
         let result = select_owned("id", "Title", choices, &selected, "choose");
         assert_eq!(result.to_string(), expected.to_string());
-        assert_eq!(result["options"][0]["value"].as_str().unwrap().as_ptr(), val);
-        assert_eq!(result["options"][0]["label"].as_str().unwrap().as_ptr(), label);
+        assert_eq!(
+            result["options"][0]["value"].as_str().unwrap().as_ptr(),
+            val
+        );
+        assert_eq!(
+            result["options"][0]["label"].as_str().unwrap().as_ptr(),
+            label
+        );
     }
 }

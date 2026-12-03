@@ -814,7 +814,9 @@ pub fn run<E: Extension + Default>(extension: E) {
             let now = Instant::now();
             poll_deadline = poll
                 .and_then(|timeout| now.checked_add(timeout))
-                .map(|candidate| poll_deadline.map_or(candidate, |deadline| deadline.min(candidate)));
+                .map(|candidate| {
+                    poll_deadline.map_or(candidate, |deadline| deadline.min(candidate))
+                });
             if let Some(deadline) = poll_deadline {
                 poll = Some(deadline.saturating_duration_since(now));
             }

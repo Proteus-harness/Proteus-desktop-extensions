@@ -110,7 +110,9 @@ impl Cache {
         }) {
             return self.cached_result();
         }
-        self.lookup(key(host), event_epoch, || host.latest_tool_state("update_plan"))
+        self.lookup(key(host), event_epoch, || {
+            host.latest_tool_state("update_plan")
+        })
     }
 
     fn lookup(

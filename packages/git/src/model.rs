@@ -595,7 +595,10 @@ mod tests {
                 let selected = section_items(&entries, group, key);
                 assert_eq!(selected.len(), expected.len());
                 assert!(
-                    selected.iter().zip(expected).all(|(a, b)| std::ptr::eq(*a, *b))
+                    selected
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| std::ptr::eq(*a, *b))
                 );
             }
         }
@@ -613,14 +616,23 @@ mod tests {
             entry("src/a.rs", "modified", Some("modified"), None),
             entry("b.py", "modified", None, Some("modified")),
         ];
-        assert_eq!(suggestion(Counts::scan(&staged).1).as_deref(), Some("Обновить a.rs"));
+        assert_eq!(
+            suggestion(Counts::scan(&staged).1).as_deref(),
+            Some("Обновить a.rs")
+        );
         let tracked = [
             entry("gone.txt", "deleted", None, Some("deleted")),
             entry("new.md", "untracked", None, Some("untracked")),
         ];
-        assert_eq!(suggestion(Counts::scan(&tracked).1).as_deref(), Some("Удалить gone.txt"));
+        assert_eq!(
+            suggestion(Counts::scan(&tracked).1).as_deref(),
+            Some("Удалить gone.txt")
+        );
         let created = [entry("n.rs", "added", Some("added"), None)];
-        assert_eq!(suggestion(Counts::scan(&created).1).as_deref(), Some("Создать n.rs"));
+        assert_eq!(
+            suggestion(Counts::scan(&created).1).as_deref(),
+            Some("Создать n.rs")
+        );
         let many = [
             entry("a", "modified", None, Some("modified")),
             entry("b", "modified", None, Some("modified")),
@@ -639,7 +651,10 @@ mod tests {
             entry("b", "deleted", None, Some("deleted")),
             entry("src/c", "added", Some("added"), None),
         ];
-        assert_eq!(suggestion(Counts::scan(&entries).1).as_deref(), Some("Создать c"));
+        assert_eq!(
+            suggestion(Counts::scan(&entries).1).as_deref(),
+            Some("Создать c")
+        );
         entries.push(entry("d", "conflict", None, Some("conflict")));
         assert_eq!(suggestion(Counts::scan(&entries).1), None);
         entries.pop();
