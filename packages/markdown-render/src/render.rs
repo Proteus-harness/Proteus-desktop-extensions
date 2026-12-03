@@ -104,12 +104,13 @@ impl Document {
         let mut boundary = if prefix_matches { prefix.bytes } else { 0 };
         let policy = RenderLanguages::new(languages);
         let check_prose_start = prefix_matches && prefix.inside_prose;
-        let mut parsed = fences::parse(&source[boundary..], &policy, check_prose_start);
+        let mut parsed =
+            fences::parse(&source[boundary..], split_prose, &policy, check_prose_start);
         // A prose split depends on the next block still starting here. The
         // suffix can change from a paragraph to a table after one appended line.
         if check_prose_start && !parsed.prose_at_start {
             boundary = 0;
-            parsed = fences::parse(source, &policy, false);
+            parsed = fences::parse(source, split_prose, &policy, false);
         }
         let reuse = boundary > 0;
         let ordinal = if reuse { prefix.blocks } else { 0 };
@@ -172,8 +173,7 @@ impl Document {
                 .as_ref()
                 .map_or(source.len(), |block| boundary + block.range.start);
             while let Some(cut) = cuts.next_if(|cut| *cut < begin) {
-                if !split_prose
-                    || prose_sections >= MAX_PROSE_SECTIONS
+                if prose_sections >= MAX_PROSE_SECTIONS
                     || cut.saturating_sub(start) < fences::PROSE_SECTION_BYTES
                 {
                     continue;

@@ -26,6 +26,7 @@ pub(super) const PROSE_SECTION_BYTES: usize = 1536;
 
 pub(super) fn parse<'a>(
     text: &'a str,
+    split_prose: bool,
     languages: &RenderLanguages<'_>,
     check_prose_start: bool,
 ) -> Parsed<'a> {
@@ -64,11 +65,14 @@ pub(super) fn parse<'a>(
             .filter(|node| is_prose(node))
             .and_then(markdown::mdast::Node::position)
             .is_some_and(|position| !text[..position.start.offset].contains(['\r', '\n']));
-    let prose_breaks = root
-        .children
-        .windows(2)
-        .filter_map(|nodes| prose_break(text, &nodes[0], &nodes[1]))
-        .collect();
+    let prose_breaks = if split_prose && text.len() >= PROSE_SECTION_BYTES {
+        root.children
+            .windows(2)
+            .filter_map(|nodes| prose_break(text, &nodes[0], &nodes[1]))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let blocks = root
         .children
         .into_iter()
@@ -202,7 +206,12 @@ mod line_ending_tests {
     fn registered_fences_keep_parser_offsets_and_original_payload() {
         for separator in ["\n", "\r\n", "\r"] {
             let source = format!("```mermaid{separator}α --> β{separator}```");
-            let document = parse(&source, &RenderLanguages::new(&["mermaid".into()]), false);
+            let document = parse(
+                &source,
+                true,
+                &RenderLanguages::new(&["mermaid".into()]),
+                false,
+            );
             assert_eq!(document.blocks.len(), 1);
             let fence = &document.blocks[0];
             assert!(fence.claimed && fence.closed);
@@ -242,12 +251,32 @@ mod routing_tests {
     use super::*;
 
     #[test]
+    fn skips_only_unused_prose_boundaries() {
+        let policy = RenderLanguages::new(&["mermaid"]);
+        let long = format!(
+            "{}[^ref]\n\nЗаголовок\n\n~~~mermaid\nA-->B\n~~~\n\n[link]: https://example.test",
+            "длинный текст ".repeat(140)
+        );
+        let split = parse(&long, true, &policy, false);
+        let whole = parse(&long, false, &policy, false);
+        assert!(!split.prose_breaks.is_empty());
+        assert!(whole.prose_breaks.is_empty());
+        assert_eq!(whole.blocks, split.blocks);
+        assert_eq!(whole.definitions[0].source, split.definitions[0].source);
+
+        let short = "первый\n\nвторой\n\n~~~mermaid\nA-->B\n~~~";
+        let parsed = parse(short, true, &policy, false);
+        assert!(parsed.prose_breaks.is_empty());
+        assert_eq!(parsed.blocks.len(), 1);
+    }
+
+    #[test]
     fn retains_indented_code_both_fence_markers_math_and_nested_definitions() {
         let languages = ["mermaid", "latex"];
         for eol in ["\n", "\r", "\r\n"] {
             for indent in ["    ", "\t", "  \t"] {
                 let input = format!("before{eol}{eol}{indent}indented");
-                let result = parse(&input, &RenderLanguages::new(&languages), false);
+                let result = parse(&input, true, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1, "{input:?}");
                 assert_eq!(result.blocks[0].code, "indented");
             }
@@ -257,14 +286,14 @@ mod routing_tests {
                 ("$$", "$$", "latex"),
             ] {
                 let input = format!("   {open}{eol}α{eol}{close}{eol}");
-                let result = parse(&input, &RenderLanguages::new(&languages), false);
+                let result = parse(&input, true, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1);
                 assert_eq!(result.blocks[0].language, language);
                 assert!(result.blocks[0].claimed);
             }
             let input = format!("> [late{eol}> label]: https://example.org/x");
             assert_eq!(
-                parse(&input, &RenderLanguages::new(&languages), false)
+                parse(&input, true, &RenderLanguages::new(&languages), false)
                     .definitions
                     .len(),
                 1
