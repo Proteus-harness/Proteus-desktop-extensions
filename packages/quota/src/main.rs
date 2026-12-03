@@ -2,6 +2,7 @@ mod describe;
 mod fetch;
 mod view;
 
+use std::cell::Cell;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use describe::{BadgeSummary, credits, describe, number};
@@ -27,6 +28,7 @@ struct Quota {
     deadline: Option<Instant>,
     stale: bool,
     request: Option<fetch::Pending>,
+    completion_at_tick_start: Cell<bool>,
 }
 
 impl Extension for Quota {
@@ -43,7 +45,9 @@ impl Extension for Quota {
 
     fn poll_ready(&self) -> bool {
         if let Some(request) = &self.request {
-            return request.is_ready();
+            let completed = request.is_ready();
+            self.completion_at_tick_start.set(completed);
+            return completed;
         }
         self.stale
             || self
@@ -153,6 +157,11 @@ impl Extension for Quota {
 impl Quota {
     fn refresh(&mut self, host: &Host) {
         if let Some(request) = &self.request {
+            // The idle pass checks readiness before drawing this session's views.
+            // A popup rendered later must not consume a response the badge missed.
+            if !host.is_poll_render() || !self.completion_at_tick_start.take() {
+                return;
+            }
             let Some(result) = request.result() else {
                 return;
             };
