@@ -7,6 +7,7 @@ mod paths;
 mod tree;
 
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{Node, fill, muted, text};
@@ -35,7 +36,10 @@ struct Files {
     documents: document::Documents,
     /// Live document views in this session, shared across its windows.
     document_views: HashMap<String, String>,
-    panel_inputs: HashMap<String, PanelInputs>,
+    panel_inputs: HashMap<String, Rc<PanelInputs>>,
+    // Sibling panels of this session usually publish the same snapshot.
+    // The hint never keeps rows alive after their views release them.
+    last_panel_inputs: Weak<PanelInputs>,
     modes: HashMap<String, String>,
     legacy_git_status: bool,
 }
@@ -125,10 +129,9 @@ impl Extension for Files {
                         return Err(error);
                     }
                 };
-                if !host.is_poll_render() || self.panel_inputs.get(view) != Some(&inputs) {
-                    let root = self.panel(&inputs);
-                    host.show_with_keys(view, root, json!({"escape": "escape"}));
-                    self.panel_inputs.insert(view.to_owned(), inputs);
+                if let Some(inputs) = self.panel_snapshot(view, inputs, host.is_poll_render()) {
+                    host.show_with_keys(view, Self::panel(&inputs), json!({"escape": "escape"}));
+                    self.remember_panel(view, inputs);
                 }
             }
             Surface::Document => {
@@ -244,7 +247,31 @@ impl Files {
         })
     }
 
-    fn panel(&self, inputs: &PanelInputs) -> Value {
+    fn panel_snapshot(
+        &self,
+        view: &str,
+        inputs: PanelInputs,
+        poll: bool,
+    ) -> Option<Rc<PanelInputs>> {
+        if let Some(previous) = self.panel_inputs.get(view)
+            && previous.as_ref() == &inputs
+        {
+            return (!poll).then(|| Rc::clone(previous));
+        }
+        Some(
+            self.last_panel_inputs
+                .upgrade()
+                .filter(|last| last.as_ref() == &inputs)
+                .unwrap_or_else(|| Rc::new(inputs)),
+        )
+    }
+
+    fn remember_panel(&mut self, view: &str, inputs: Rc<PanelInputs>) {
+        self.last_panel_inputs = Rc::downgrade(&inputs);
+        self.panel_inputs.insert(view.to_owned(), inputs);
+    }
+
+    fn panel(inputs: &PanelInputs) -> Value {
         let mut children = Vec::new();
         if let Some(error) = &inputs.error {
             children.push(text(error).with("tone", "danger"));
@@ -437,6 +464,58 @@ mod tests {
             kind,
             expanded,
         }
+    }
+
+    #[test]
+    fn sibling_panels_share_equal_rows_but_keep_independent_shown_state() {
+        fn inputs(selected: Option<&str>) -> PanelInputs {
+            PanelInputs {
+                rows: (0..2048)
+                    .map(|i| {
+                        let label = format!("file-{i}");
+                        (line(&label, &label, Kind::File, None), (None, false, false))
+                    })
+                    .collect(),
+                cwd: Some("/workspace".into()),
+                error: None,
+                repository: true,
+                selected: selected.map(str::to_owned),
+                truncated: false,
+            }
+        }
+
+        fn show(
+            files: &mut Files,
+            view: &str,
+            selected: Option<&str>,
+            poll: bool,
+        ) -> Option<Rc<PanelInputs>> {
+            let snapshot = files.panel_snapshot(view, inputs(selected), poll)?;
+            files.remember_panel(view, Rc::clone(&snapshot));
+            Some(snapshot)
+        }
+
+        let mut files = Files::default();
+        let old = show(&mut files, "a", None, false).unwrap();
+        let sibling = show(&mut files, "b", None, false).unwrap();
+        assert!(Rc::ptr_eq(&old, &sibling));
+        assert!(show(&mut files, "a", None, true).is_none());
+        let explicit = show(&mut files, "a", None, false).unwrap();
+        assert!(Rc::ptr_eq(&old, &explicit));
+
+        let changed = show(&mut files, "a", Some("file-1"), true).unwrap();
+        assert!(!Rc::ptr_eq(&changed, &old));
+        assert!(Rc::ptr_eq(&files.panel_inputs["b"], &old));
+        assert!(show(&mut files, "b", None, true).is_none());
+        let sibling = show(&mut files, "b", Some("file-1"), true).unwrap();
+        assert!(Rc::ptr_eq(&changed, &sibling));
+
+        let mut host = Host::default();
+        files.closed(&mut host, "a");
+        files.closed(&mut host, "b");
+        drop(changed);
+        drop(sibling);
+        assert!(files.last_panel_inputs.upgrade().is_none());
     }
 
     #[test]
