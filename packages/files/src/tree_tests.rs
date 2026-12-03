@@ -635,7 +635,12 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
             ("visible", ".git", Kind::File, false),
         ]
     );
-    assert!(Listing::parse(json!({"entries":false})).entries.is_empty());
+    let malformed = Listing::parse(json!({
+        "entries":false,"workspace_path":"/fixture/project","truncated":true
+    }));
+    assert!(malformed.entries.is_empty());
+    assert_eq!(malformed.workspace_path.as_deref(), Some("/fixture/project"));
+    assert!(malformed.truncated);
 }
 
 #[test]

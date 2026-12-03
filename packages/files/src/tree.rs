@@ -95,32 +95,35 @@ fn take_path(entry: &mut Value) -> String {
 
 impl Listing {
     pub fn parse(mut value: Value) -> Self {
-        let entries = value
-            .get_mut("entries")
-            .and_then(Value::as_array_mut)
-            .map(Vec::as_mut_slice)
-            .unwrap_or_default()
-            .iter_mut()
-            .filter(|entry| !EXCLUDED.contains(&entry.str("name")))
-            .map(|entry| {
-                let kind = match entry.str("kind") {
-                    "directory" => Kind::Directory,
-                    "file" => Kind::File,
-                    "symlink" => Kind::Symlink,
-                    _ => Kind::Other,
-                };
-                let path = take_path(entry);
-                Entry::new(entry.str("name"), path, kind)
-            })
-            .collect();
-        Self {
-            entries,
+        let mut listing = Self {
             workspace_path: value
                 .opt_str("workspace_path")
                 .filter(|path| !path.is_empty())
                 .map(str::to_owned),
             truncated: value.bool("truncated"),
+            ..Self::default()
+        };
+        let Some(Value::Array(entries)) = value.get_mut("entries").map(Value::take) else {
+            return listing;
+        };
+        drop(value);
+        for mut entry in entries {
+            if EXCLUDED.contains(&entry.str("name")) {
+                continue;
+            }
+            let kind = match entry.str("kind") {
+                "directory" => Kind::Directory,
+                "file" => Kind::File,
+                "symlink" => Kind::Symlink,
+                _ => Kind::Other,
+            };
+            // Release the decoded object as soon as its typed row is built.
+            let path = take_path(&mut entry);
+            listing
+                .entries
+                .push(Entry::new(entry.str("name"), path, kind));
         }
+        listing
     }
 
     /// The only child when it is a folder.
