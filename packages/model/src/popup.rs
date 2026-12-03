@@ -150,17 +150,41 @@ fn grouped_models(host: &Host, selected: Option<&SelectedModel>, back: bool) -> 
                 .opt_str("label")
                 .filter(|label| !label.is_empty())
                 .unwrap_or(model);
-            groups.entry((group, provider)).or_default().push(json!({
-                "group": group,
-                "label": label,
-                "value": {"provider": provider, "model": model},
-                "selected": selected.is_some_and(|current| current.matches(provider, model)),
-            }));
+            groups
+                .entry((group, provider))
+                .or_default()
+                .push((model, label));
         }
     }
-    let options: Vec<_> = groups.into_values().flatten().collect();
+    // Keep groups borrowed and build each final option once with exact map
+    // capacity. Moving the array avoids a second serialization of the rows.
+    let mut options = Vec::with_capacity(seen.len());
+    for ((group, provider), choices) in groups {
+        for (model, label) in choices {
+            let value = Value::Object(
+                [
+                    ("provider".into(), provider.into()),
+                    ("model".into(), model.into()),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            let picked = selected.is_some_and(|current| current.matches(provider, model));
+            options.push(Value::Object(
+                [
+                    ("group".into(), group.into()),
+                    ("label".into(), label.into()),
+                    ("value".into(), value),
+                    ("selected".into(), picked.into()),
+                ]
+                .into_iter()
+                .collect(),
+            ));
+        }
+    }
     picker_header(
-        json!({"type": "picker", "id": "models", "action": "model", "options": options}),
+        json!({"type": "picker", "id": "models", "action": "model"})
+            .with("options", Value::Array(options)),
         "Model",
         back,
     )
