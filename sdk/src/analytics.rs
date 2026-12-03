@@ -11,6 +11,7 @@ use crate::{Host, ValueExt, ui, value::EncodedByteBudget};
 // all analytics paths/queries share these entry and encoded-payload budgets.
 const ENTRIES: usize = 16;
 const BYTES: usize = 8 * 1024 * 1024;
+const SESSION_ROSTER: &str = "/sessions";
 type Query = Box<[(Box<str>, Box<str>)]>;
 type Key = (String, Option<String>, Query);
 
@@ -164,12 +165,16 @@ impl Analytics {
 
     /// Drops cached answers of one path, e.g. after `run_settled`.
     pub fn forget(&mut self, path: &str) {
+        self.retain_cached(|key| key.0 != path);
+    }
+
+    fn retain_cached(&mut self, retain: impl Fn(&Key) -> bool) {
         self.cached.retain(|entry| {
-            if entry.key.0 == path {
+            if retain(&entry.key) {
+                true
+            } else {
                 self.bytes -= entry.bytes;
                 false
-            } else {
-                true
             }
         });
     }
@@ -181,7 +186,14 @@ impl Analytics {
 
     /// Select of saved sessions; sends action `session`.
     pub fn session_picker(&mut self, host: &Host) -> Result<Value> {
-        let sessions = self.fetch_shared(host, "/sessions", &[], false)?;
+        let index = self.cache_index(SESSION_ROSTER, None, &[]);
+        let sessions = match index.and_then(|index| self.touch_cached(index)) {
+            Some(sessions) => sessions,
+            None => self.remember(
+                (SESSION_ROSTER.to_owned(), None, Box::default()),
+                host.api_for(SESSION_ROSTER, &[], None)?,
+            ),
+        };
         let selected = self
             .selected_session(host)
             .map(Value::from)
@@ -197,7 +209,15 @@ impl Analytics {
         match action {
             "session" => {
                 self.chosen = value.as_str().map(str::to_owned);
-                self.clear();
+                if self.ttl.is_some() {
+                    // Core's global roster does not change when the picker
+                    // selects a different report. Keep only its existing TTL.
+                    self.retain_cached(|(path, session, query)| {
+                        path == SESSION_ROSTER && session.is_none() && query.is_empty()
+                    });
+                } else {
+                    self.clear();
+                }
                 true
             }
             "refresh" => {

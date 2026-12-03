@@ -165,3 +165,84 @@ fn ordered_query_hits_use_exact_pairs_and_keep_the_legacy_budget() {
             .is_none()
     );
 }
+
+#[test]
+fn picking_a_report_reuses_the_global_roster_until_explicit_refresh() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut host = Host::default();
+    host.server = Some(crate::Server {
+        origin,
+        token: "fixture".into(),
+    });
+    host.session = Some("/first".into());
+    let first = json!({"session_dir":"/first","preview":"First","message_count":1});
+    let second = json!({"session_dir":"/second","preview":"Second","message_count":2});
+    let roster = json!([first, second]);
+    let refreshed = json!([first, second, {"session_dir":"/third","preview":"Third"}]);
+    let exchanges = [
+        ("/sessions", roster.clone()),
+        ("/usage?session_dir=%2Ffirst", json!({"requests":[1]})),
+        ("/usage?session_dir=%2Fsecond", json!({"requests":[2]})),
+        ("/sessions", refreshed.clone()),
+        ("/usage?session_dir=%2Fsecond", json!({"requests":[3]})),
+    ];
+    let server = std::thread::spawn(move || {
+        for (expected, body) in exchanges {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            assert_eq!(line.split_ascii_whitespace().nth(1), Some(expected));
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = body.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let mut analytics = Analytics::new(Some(Duration::from_secs(5)));
+    assert_eq!(
+        analytics.session_picker(&host).unwrap(),
+        session_select(roster.as_array().unwrap(), &json!("/first"))
+    );
+    assert_eq!(
+        analytics.fetch(&host, "/usage", &[], false).unwrap()["requests"],
+        json!([1])
+    );
+    assert!(analytics.action("session", &json!("/second")));
+    assert_eq!(
+        analytics.session_picker(&host).unwrap(),
+        session_select(roster.as_array().unwrap(), &json!("/second"))
+    );
+    assert_eq!(
+        analytics.fetch(&host, "/usage", &[], false).unwrap()["requests"],
+        json!([2])
+    );
+    assert!(!analytics.action("refresh", &Value::Null));
+    assert_eq!(
+        analytics.session_picker(&host).unwrap(),
+        session_select(refreshed.as_array().unwrap(), &json!("/second"))
+    );
+    assert_eq!(
+        analytics.fetch(&host, "/usage", &[], false).unwrap()["requests"],
+        json!([3])
+    );
+    server.join().unwrap();
+}
