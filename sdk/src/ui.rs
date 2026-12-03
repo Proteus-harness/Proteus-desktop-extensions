@@ -158,32 +158,34 @@ pub fn progress(value: f64, max: f64) -> Value {
     json!({"type": "progress", "value": value, "max": max})
 }
 
+fn table_cell(cell: String) -> Value {
+    // Keep the tight payload that serialization otherwise copies.
+    Value::String(if cell.capacity() == cell.len() {
+        cell
+    } else {
+        cell.as_str().to_owned()
+    })
+}
+
+fn table_rows(columns: &[&str], rows: Vec<Value>) -> Value {
+    json!({"type": "table", "columns": columns}).with("rows", Value::Array(rows))
+}
+
 pub fn table(columns: &[&str], rows: Vec<Vec<String>>) -> Value {
-    let mut wire_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut cells = Vec::with_capacity(row.len());
-        for cell in row {
-            // Keep the tight payload that serialization otherwise copies.
-            let cell = if cell.capacity() == cell.len() {
-                cell
-            } else {
-                cell.as_str().to_owned()
-            };
-            cells.push(Value::String(cell));
-        }
-        wire_rows.push(Value::Array(cells));
-    }
-    let mut table = json!({"type": "table", "columns": columns, "rows": null});
-    *table.get_mut("rows").expect("table has rows") = Value::Array(wire_rows);
-    table
+    table_rows(
+        columns,
+        rows.into_iter()
+            .map(|row| Value::Array(row.into_iter().map(table_cell).collect()))
+            .collect(),
+    )
 }
 
 /// Key/value pairs as a two-column table.
 pub fn kv(rows: Vec<(&str, String)>) -> Value {
-    table(
+    table_rows(
         &["Параметр", "Значение"],
         rows.into_iter()
-            .map(|(key, value)| vec![key.to_owned(), value])
+            .map(|(key, value)| Value::Array(vec![key.into(), table_cell(value)]))
             .collect(),
     )
 }

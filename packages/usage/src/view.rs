@@ -269,7 +269,7 @@ fn summary((total, models): report::SummaryTotals) -> Value {
     }
     if models.len() > 1 {
         let rows = models
-            .iter()
+            .into_iter()
             .map(|(model, part)| {
                 let cost = if part.priced > 0 {
                     format!("≈ {}", money(part.cost))
@@ -277,7 +277,7 @@ fn summary((total, models): report::SummaryTotals) -> Value {
                     "—".to_owned()
                 };
                 vec![
-                    model.clone(),
+                    model,
                     part.requests.to_string(),
                     exact(Some(part.input + part.output)),
                     cost,
