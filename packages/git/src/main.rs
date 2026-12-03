@@ -260,18 +260,11 @@ impl Extension for Git {
         if action != "message" {
             self.error = None;
         }
-        let paths = |value: &Value| -> Vec<String> {
+        let paths = || -> Vec<&str> {
             match value {
-                Value::String(path) => vec![path.clone()],
-                _ => value
-                    .as_array()
-                    .map(|paths| {
-                        paths
-                            .iter()
-                            .filter_map(|path| path.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                Value::String(path) => vec![path.as_str()],
+                Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
             }
         };
         match action {
@@ -292,7 +285,7 @@ impl Extension for Git {
             "no_verify" => self.no_verify = !self.no_verify,
             "commit" => self.commit(host, value.as_str()),
             "stage" | "unstage" | "discard" => {
-                let paths = paths(value);
+                let paths = paths();
                 if !paths.is_empty() {
                     self.write(
                         host,
@@ -319,13 +312,13 @@ impl Extension for Git {
             }
             "trash" | "trash_untracked" => {
                 let paths = if action == "trash" {
-                    paths(value)
+                    paths()
                 } else {
                     self.changes
                         .list("entries")
                         .iter()
                         .filter(|entry| model::untracked(entry))
-                        .map(|entry| entry.str("path").to_owned())
+                        .map(|entry| entry.str("path"))
                         .collect()
                 };
                 if !paths.is_empty()
@@ -342,7 +335,7 @@ impl Extension for Git {
                 } else {
                     "exclude"
                 };
-                let body = json!({"paths": paths(value), "target": target});
+                let body = json!({"paths": paths(), "target": target});
                 self.write(host, "/workspace/ignore", body);
             }
             "stash" | "stash_staged" => {
