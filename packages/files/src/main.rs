@@ -229,7 +229,7 @@ impl Files {
             },
             &mut load,
             |line| {
-                let status = git.row(&line.path, line.kind == Kind::Directory);
+                let status = Self::row_status(git, &line);
                 rows.push((line, status));
             },
         )?;
@@ -313,7 +313,7 @@ impl Files {
             |_| label.to_owned(),
             load,
             |line| {
-                let status = git.row(&line.path, line.kind == Kind::Directory);
+                let status = Self::row_status(git, &line);
                 rows.push(Self::project_row(
                     line,
                     status,
@@ -335,7 +335,7 @@ impl Files {
 
     #[cfg(test)]
     fn row(&self, line: Line) -> Value {
-        let status = self.git.row(&line.path, line.kind == Kind::Directory);
+        let status = Self::row_status(&self.git, &line);
         Self::project_row(
             line,
             status,
@@ -343,6 +343,17 @@ impl Files {
             self.cwd.as_deref(),
             self.selected.as_deref(),
         )
+    }
+
+    fn row_status(git: &Git, line: &Line) -> (Option<git::Status>, bool, bool) {
+        let directory = line.kind == Kind::Directory;
+        // Open folders and the root use fixed tones, and folder menus do not
+        // expose file diff/restore actions. Only a collapsed folder needs tint.
+        if directory && (line.expanded == Some(true) || line.path.is_empty()) {
+            (None, false, false)
+        } else {
+            git.row(&line.path, directory)
+        }
     }
 
     fn project_row(
@@ -502,6 +513,28 @@ mod tests {
         drop(changed);
         drop(sibling);
         assert!(files.last_panel_inputs.upgrade().is_none());
+    }
+
+    #[test]
+    fn poll_comparison_only_tracks_git_status_used_by_rows() {
+        let git = |status| {
+            Git::parse(json!({"repository": true, "entries": [
+                {"path": "folder/a.rs", "status": status},
+            ]}))
+        };
+        let modified = git("modified");
+        let deleted = git("deleted");
+        let status = |git, path, open| {
+            let line = line(path, path, Kind::Directory, Some(open));
+            Files::row_status(git, &line)
+        };
+        for (path, open) in [("", true), ("", false), ("folder", true)] {
+            assert_eq!(status(&modified, path, open), status(&deleted, path, open));
+        }
+        assert_ne!(
+            status(&modified, "folder", false),
+            status(&deleted, "folder", false),
+        );
     }
 
     #[test]
