@@ -92,8 +92,12 @@ impl Extension for Usage {
             return Ok(());
         }
         let picker = self.analytics.session_picker(host)?;
-        let snapshot = self.analytics.fetch_shared(host, "/usage", &[], false)?;
-        let root = self.page(picker, &snapshot)?;
+        let root = {
+            let snapshot = self.analytics.fetch_shared(host, "/usage", &[], false)?;
+            self.page(picker, &snapshot)?
+        };
+        // Oversized reports have no cache owner. Drop the snapshot before
+        // the synchronous view write can block behind a slow client.
         host.show(view, root);
         Ok(())
     }
