@@ -164,7 +164,7 @@ impl Extension for Quota {
 
 impl Quota {
     fn refresh(&mut self, host: &Host) {
-        if let Some(request) = &self.request {
+        if let Some(request) = &mut self.request {
             if !host.is_poll_render() {
                 // An individual callback can request a session-wide redraw
                 // without applying the result to just one of the views.
@@ -178,7 +178,7 @@ impl Quota {
             if !self.completion_at_tick_start.take() {
                 return;
             }
-            let Some(result) = request.result() else {
+            let Some(result) = request.take_result() else {
                 return;
             };
             self.request = None;
