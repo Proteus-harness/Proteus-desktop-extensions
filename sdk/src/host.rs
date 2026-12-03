@@ -809,7 +809,13 @@ pub fn run<E: Extension + Default>(extension: E) {
             Some(Duration::ZERO) if poll_during_input => {
                 poll_deadline = None;
                 host.render_poll_ready(&mut extension);
-                continue;
+                // An extension may request another immediate tick. Also let
+                // queued input (or EOF) through after servicing this one.
+                match inbox.try_recv() {
+                    Ok(message) => message,
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
             }
             Some(timeout) => match inbox.recv_timeout(timeout) {
                 Ok(message) => message,
