@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/editor/src/items.rs (entry_git_aware_label_color)
 //! Git status of project entries and the label colour it gives them.
 
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap};
 
 use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
@@ -36,13 +36,18 @@ impl Status {
     }
 }
 
+struct FileStatus {
+    latest: Option<Status>,
+    strongest: Option<Status>,
+}
+
 #[derive(Default)]
 pub struct Git {
     pub repository: bool,
     /// A changed path remains present even when its server status has no color.
-    files: HashMap<String, Option<Status>>,
-    /// Strongest status below each folder; `""` is the session folder.
-    folders: HashMap<String, Status>,
+    files: HashMap<String, FileStatus>,
+    /// Derived only when a directory is displayed; `""` is the session folder.
+    folders: OnceCell<HashMap<String, Status>>,
 }
 
 impl Git {
@@ -82,18 +87,6 @@ impl Git {
                 continue;
             }
             let status = Status::parse(entry.str("status"));
-            if let Some(status) = status {
-                for parent in paths::parents(&path) {
-                    match git.folders.get_mut(parent) {
-                        // Ancestors already carry at least the status of this folder.
-                        Some(strongest) if *strongest >= status => break,
-                        Some(strongest) => *strongest = status,
-                        None => {
-                            git.folders.insert(parent.to_owned(), status);
-                        }
-                    }
-                }
-            }
             // Move exact-fit decoded keys, but keep the old compact capacity
             // when a caller's string owns more storage than its visible path.
             let path = if path.capacity() == path.len() {
@@ -101,18 +94,50 @@ impl Git {
             } else {
                 path.as_str().to_owned()
             };
-            git.files.insert(path, status);
+            // The last row owns file actions, but folder color uses every row.
+            git.files
+                .entry(path)
+                .and_modify(|file| {
+                    file.latest = status;
+                    file.strongest = file.strongest.max(status);
+                })
+                .or_insert(FileStatus {
+                    latest: status,
+                    strongest: status,
+                });
         }
         git
+    }
+
+    fn folder_colors(&self) -> &HashMap<String, Status> {
+        self.folders.get_or_init(|| {
+            let mut folders = HashMap::new();
+            for (path, file) in &self.files {
+                let Some(status) = file.strongest else {
+                    continue;
+                };
+                for parent in paths::parents(path) {
+                    match folders.get_mut(parent) {
+                        // Ancestors already carry at least the status of this folder.
+                        Some(strongest) if *strongest >= status => break,
+                        Some(strongest) => *strongest = status,
+                        None => {
+                            folders.insert(parent.to_owned(), status);
+                        }
+                    }
+                }
+            }
+            folders
+        })
     }
 
     /// Returns the row color, presence of a diff, and restore availability.
     pub fn row(&self, path: &str, directory: bool) -> (Option<Status>, bool, bool) {
         if directory {
-            return (self.folders.get(path).copied(), false, false);
+            return (self.folder_colors().get(path).copied(), false, false);
         }
-        let entry = self.files.get(path).copied();
-        let status = entry.flatten();
+        let entry = self.files.get(path);
+        let status = entry.and_then(|entry| entry.latest);
         let restorable = matches!(status, Some(Status::Modified | Status::Deleted));
         (status, entry.is_some(), restorable)
     }
@@ -198,7 +223,7 @@ mod tests {
                     "offset {offset}, path {path}"
                 );
             }
-            assert_eq!(git.folders, expected_folders, "offset {offset}");
+            assert_eq!(git.folder_colors(), &expected_folders, "offset {offset}");
         }
     }
 
@@ -219,10 +244,10 @@ mod tests {
         let git = Git::parse(response);
         let (owned, status) = git.files.get_key_value("folder/файл.rs").unwrap();
         assert_eq!(owned.as_ptr(), exact_ptr);
-        assert_eq!(*status, Some(Status::Modified));
+        assert_eq!(status.latest, Some(Status::Modified));
         let (owned, status) = git.files.get_key_value("folder/other.rs").unwrap();
         assert_eq!(owned.capacity(), owned.len());
-        assert_eq!(*status, Some(Status::Deleted));
+        assert_eq!(status.latest, Some(Status::Deleted));
         assert_eq!(git.row("folder", true).0, Some(Status::Deleted));
     }
 
@@ -285,6 +310,7 @@ mod tests {
             git.row("other/j", false),
             (Some(Status::Conflict), true, false)
         );
+        assert!(git.folders.get().is_none());
         assert_eq!(
             git.row("edir", true),
             (Some(Status::Conflict), false, false)
