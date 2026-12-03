@@ -9,24 +9,21 @@ use proteus_extension::{Map, Value, json};
 /// Disclosures with these suffixes start revealed.
 const OPEN: [&str; 4] = [":args", ":output", ":answer", ":summary"];
 
-pub fn label(value: impl ToString, tone: &str) -> Value {
+pub fn label(value: impl Into<String>, tone: &str) -> Value {
     styled_text(value, tone, None)
 }
 
-pub fn small(value: impl ToString, tone: &str) -> Value {
+pub fn small(value: impl Into<String>, tone: &str) -> Value {
     styled_text(value, tone, Some("small"))
 }
 
-pub fn large(value: impl ToString) -> Value {
+pub fn large(value: impl Into<String>) -> Value {
     styled_text(value, "default", Some("large"))
 }
 
-fn styled_text(value: impl ToString, tone: &str, size: Option<&str>) -> Value {
-    let mut text = value.to_string();
-    if text.capacity() != text.len() {
-        // Assignment drops the loose allocation before map construction.
-        text = text.as_str().to_owned();
-    }
+fn styled_text(value: impl Into<String>, tone: &str, size: Option<&str>) -> Value {
+    // Keep owned text without retaining spare formatting capacity in the view.
+    let text = value.into().into_boxed_str().into_string();
     // Keep the original order and avoid growing an ordered map at field four.
     let mut fields = Map::with_capacity(3 + usize::from(size.is_some()));
     fields.insert("type".into(), "text".into());
@@ -46,7 +43,7 @@ pub fn badge(value: impl ToString, tone: &str) -> Value {
     json!({"type": "badge", "label": value.to_string(), "tone": tone})
 }
 
-pub fn kv(key: &str, value: impl ToString, tone: &str) -> Value {
+pub fn kv(key: &str, value: impl Into<String>, tone: &str) -> Value {
     row(vec![label(key, "muted"), label(value, tone)])
 }
 
@@ -130,6 +127,24 @@ fn disclosure_with_text(key: &str, title: &str, text: Cow<'_, str>, wrap: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styled_text_moves_owned_labels_and_drops_spare_capacity() {
+        let value = "ошибка".repeat(128);
+        let ptr = value.as_ptr();
+        let node = kv("Причина", value, "danger");
+        let text = node["children"][1]["text"].as_str().unwrap();
+        assert_eq!(text.as_ptr(), ptr);
+
+        let mut value = String::with_capacity(4096);
+        value.push_str("таймаут");
+        let node = small(value, "muted");
+        let Value::String(text) = &node["text"] else {
+            panic!("expected a text widget");
+        };
+        assert_eq!(text, "таймаут");
+        assert_eq!(text.capacity(), text.len());
+    }
 
     #[test]
     fn disclosure_moves_a_tight_body_into_its_native_code_block() {
