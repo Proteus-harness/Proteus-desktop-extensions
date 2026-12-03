@@ -415,19 +415,26 @@ fn model_totals_keep_first_seen_ties_and_duplicate_requests() {
 
 #[test]
 fn totals_distinguish_missing_optional_counts_from_present_zero() {
-    let outside = json!({"usage": null});
-    let empty = json!({"usage": {}});
+    let outside = json!({"usage":null, "status":"timeout", "origin":"auxiliary"});
+    let empty = json!({"usage":{}, "status":"unfinished"});
     let present =
         json!({"usage": {"cached_input_tokens": "unknown", "reasoning_output_tokens": 0}});
     let (only_missing, groups) = report::summarize(&[&outside, &empty], false);
     assert!(groups.is_empty());
     assert_eq!((only_missing.reported, only_missing.cached), (1, None));
-    let (total, _) = report::summarize(&[&outside, &empty, &present, &present], false);
-    assert_eq!((total.requests, total.reported), (4, 3));
-    assert_eq!(
-        (total.cached, total.written, total.reasoning),
-        (Some(0), None, Some(0))
-    );
+    let (total, groups) = report::summarize(&[&outside, &empty, &present, &present], true);
+    assert_eq!(groups.len(), 1);
+    for totals in [&total, &groups[0].1] {
+        assert_eq!((totals.requests, totals.reported), (4, 3));
+        assert_eq!(
+            (totals.auxiliary, totals.unfinished, totals.errors),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (totals.cached, totals.written, totals.reasoning),
+            (Some(0), None, Some(0))
+        );
+    }
 }
 
 #[test]

@@ -319,32 +319,48 @@ pub struct Totals {
 }
 
 impl Totals {
-    /// Accumulate in request order, including the original sequence of floating-point additions.
-    fn add(&mut self, request: &Value, price: Option<f64>) {
-        self.requests += 1;
-        self.auxiliary += usize::from(request.str("origin") == "auxiliary");
-        match request.str("status") {
-            "unfinished" => self.unfinished += 1,
-            "error" | "canceled" | "timeout" => self.errors += 1,
-            _ => {}
-        }
+    /// Decode each row once, retaining the original accumulation order in both totals.
+    fn add(&mut self, group: Option<&mut Self>, request: &Value, price: Option<f64>) {
+        let auxiliary = usize::from(request.str("origin") == "auxiliary");
+        let (unfinished, errors) = match request.str("status") {
+            "unfinished" => (1, 0),
+            "error" | "canceled" | "timeout" => (0, 1),
+            _ => (0, 0),
+        };
         let usage = request.at("usage");
-        if !usage.is_null() {
-            self.reported += 1;
-            self.input += usage.i64("input_tokens").unwrap_or(0);
-            self.output += usage.i64("output_tokens").unwrap_or(0);
-            let add_optional = |total: &mut Option<i64>, field: &str| {
-                if !usage.at(field).is_null() {
-                    *total.get_or_insert(0) += usage.i64(field).unwrap_or(0);
-                }
-            };
-            add_optional(&mut self.cached, "cached_input_tokens");
-            add_optional(&mut self.written, "cache_creation_input_tokens");
-            add_optional(&mut self.reasoning, "reasoning_output_tokens");
-        }
-        if let Some(price) = price {
-            self.priced += 1;
-            self.cost += price;
+        let counts = (!usage.is_null()).then(|| {
+            let optional =
+                |field: &str| (!usage.at(field).is_null()).then(|| usage.i64(field).unwrap_or(0));
+            (
+                usage.i64("input_tokens").unwrap_or(0),
+                usage.i64("output_tokens").unwrap_or(0),
+                optional("cached_input_tokens"),
+                optional("cache_creation_input_tokens"),
+                optional("reasoning_output_tokens"),
+            )
+        });
+        for totals in std::iter::once(self).chain(group) {
+            totals.requests += 1;
+            totals.auxiliary += auxiliary;
+            totals.unfinished += unfinished;
+            totals.errors += errors;
+            if let Some((input, output, cached, written, reasoning)) = counts {
+                totals.reported += 1;
+                totals.input += input;
+                totals.output += output;
+                let add_optional = |total: &mut Option<i64>, count: Option<i64>| {
+                    if let Some(count) = count {
+                        *total.get_or_insert(0) += count;
+                    }
+                };
+                add_optional(&mut totals.cached, cached);
+                add_optional(&mut totals.written, written);
+                add_optional(&mut totals.reasoning, reasoning);
+            }
+            if let Some(price) = price {
+                totals.priced += 1;
+                totals.cost += price;
+            }
         }
     }
 }
@@ -357,7 +373,6 @@ pub fn summarize(requests: &[&Value], group_by_model: bool) -> (Totals, Vec<(Str
     let mut key = String::new();
     for &request in requests {
         let price = cost(request);
-        total.add(request, price);
         if group_by_model {
             // Reuse the scratch label. Only the first occurrence owns a key
             // in the table, including provider/name aliases with slashes.
@@ -366,7 +381,9 @@ pub fn summarize(requests: &[&Value], group_by_model: bool) -> (Totals, Vec<(Str
                 Some(group) => group,
                 None => parts.entry(key.as_str().to_owned()).or_default(),
             };
-            group.add(request, price);
+            total.add(Some(group), request, price);
+        } else {
+            total.add(None, request, price);
         }
     }
     let mut groups: Vec<_> = parts.into_iter().collect();
