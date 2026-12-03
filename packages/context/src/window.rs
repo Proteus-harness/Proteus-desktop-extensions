@@ -159,10 +159,13 @@ fn allocate(
             let donor = (0..counts.len())
                 .max_by_key(|donor| (counts[*donor], usize::MAX - donor))
                 .unwrap_or(0);
-            if counts[donor] > 1 {
-                counts[donor] -= 1;
-                counts[index] = 1;
+            if counts[donor] <= 1 {
+                // Even the largest segment has no spare cell. All later
+                // transfers would see the same counts and fail too.
+                break;
             }
+            counts[donor] -= 1;
+            counts[index] = 1;
         }
     }
     counts
@@ -320,6 +323,15 @@ mod tests {
                 ("история сообщений", "#5cc784", 67),
                 ("outer second", PALETTE[2], 66)
             ]
+        );
+    }
+
+    #[test]
+    fn exhausted_cell_budget_preserves_prior_donations_and_zero_segments() {
+        let values = [0., 6., 6., 1., 1., 1., 1., 0.];
+        assert_eq!(
+            allocate(values.into_iter(), 16., 4),
+            [0, 1, 1, 1, 1, 0, 0, 0]
         );
     }
 
