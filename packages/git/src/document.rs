@@ -30,7 +30,7 @@ fn diff_info(data: &Value, entry: Option<&Value>) -> Value {
 }
 
 fn patch_view(id: &str, data: &Value, entry: Option<&Value>) -> Value {
-    diff(id, data.str("patch")).with("files", json!([diff_info(data, entry)]))
+    diff(id, data.str("patch")).with("files", Value::Array(vec![diff_info(data, entry)]))
 }
 
 fn aggregate_patch(patch: String) -> Value {
@@ -141,7 +141,7 @@ impl Git {
         for entry in entries.iter().take(CHANGES_LIMIT) {
             let data = self.working_diff(host, entry.str("path"))?;
             let file = diff_info(&data, Some(entry));
-            let text = data.opt_str("patch").unwrap_or("");
+            let text = data.opt_str("patch");
             // Newline, array punctuation and conservative per-file slack.
             let overhead = (CHANGES_BYTES - bytes)
                 .checked_sub(32)
@@ -149,7 +149,7 @@ impl Git {
                 .map(|size| size + 32);
             let patch_bytes = overhead
                 .and_then(|size| (CHANGES_BYTES - bytes).checked_sub(size))
-                .and_then(|limit| crate::cache::encoded_text_bytes(text, limit));
+                .and_then(|limit| crate::cache::encoded_text_bytes(text.unwrap_or_default(), limit));
             let Some(cost) = overhead
                 .zip(patch_bytes)
                 .and_then(|(file, patch)| file.checked_add(patch))
@@ -158,7 +158,7 @@ impl Git {
             };
             bytes += cost;
             files.push(file);
-            if let Some(text) = data.opt_str("patch") {
+            if let Some(text) = text {
                 patch.push_str(text);
                 if !patch.ends_with('\n') {
                     patch.push('\n');
@@ -183,7 +183,7 @@ impl Git {
         hash: &str,
     ) -> proteus_extension::Result<Vec<Value>> {
         let commit = self.commit_details(host, hash)?;
-        let full = commit.str("hash").to_owned();
+        let full = commit.str("hash");
         let mut meta = vec![
             note(format!(
                 "{} <{}>  ·  {}",
@@ -193,7 +193,7 @@ impl Git {
             )),
             spacer(),
             text(commit.str("short")).with("mono", true),
-            icon_button("copy", "copy", full.as_str(), "Копировать хеш"),
+            icon_button("copy", "copy", full, "Копировать хеш"),
         ];
         for parent in commit.list("parents").iter().filter_map(Value::as_str) {
             let short: String = parent.chars().take(7).collect();
@@ -206,11 +206,13 @@ impl Git {
             );
         }
         let mut header = vec![text(history_data::summary(&commit)).with("size", "large")];
-        if !commit.str("body").is_empty() {
-            header.push(muted(commit.str("body")));
+        let body = commit.str("body");
+        if !body.is_empty() {
+            header.push(muted(body));
         }
         let picked = self.commit_files.get(hash).cloned();
         let files = commit.list("files");
+        let truncated = commit.bool("truncated");
         if picked.is_some() {
             meta.push(
                 button("All Files", "all_commit_files")
@@ -221,18 +223,18 @@ impl Git {
         header.push(row(meta));
         let patch = match picked {
             Some(path) => {
-                let diff = self.commit_diff(host, &full, &path)?;
+                let diff = self.commit_diff(host, full, &path)?;
                 patch_view("commit-patch", &diff, files.iter().find(|file| file.str("path") == path))
             }
             None => diff("commit-patch", commit.str("patch")).with("files", files.iter().map(|file| {
-                let message = if commit.bool("truncated") {
+                let message = if truncated {
                     Some("Выберите файл в дереве графа коммитов")
                 } else if file.at("added").is_null() { Some("Двоичный файл") } else { None };
                 json!({"path":file.str("path"), "status":file.str("status"), "message":message})
             }).collect::<Vec<_>>()),
         };
         let mut right = vec![];
-        if commit.bool("truncated") {
+        if truncated {
             right.push(row(vec![
                 note("Общий diff обрезан: выберите файл в графе"),
                 button("Commit Graph", "graph").with("variant", "ghost"),
