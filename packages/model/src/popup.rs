@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proteus_extension::ui::{
-    Node, button, disclosure, divider, muted, note, picker_from, row, select, stack, text,
+    Node, button, disclosure, divider, muted, note, picker_from, row, select_owned, stack, text,
 };
 use proteus_extension::{Host, Value, ValueExt, json};
 
@@ -91,17 +91,16 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     }
     for setting in extra {
         let id = setting.str("id");
-        let choices: Vec<(Value, String)> = setting
+        let choices = setting
             .at("control")
             .list("options")
             .iter()
-            .map(|option| (option.at("value").clone(), option.str("name").to_owned()))
-            .collect();
+            .map(|option| (option.at("value").clone(), option.str("name").to_owned()));
         let selected = host.setting_value_ref(id).unwrap_or(&Value::Null);
-        rows.push(select(
+        rows.push(select_owned(
             id,
             setting.str("name"),
-            &choices,
+            choices,
             selected,
             &format!("setting:{id}"),
         ));

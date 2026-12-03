@@ -127,6 +127,33 @@ fn new_select_settings_need_no_native_client_change() {
 }
 
 #[test]
+fn extra_select_preserves_non_string_values_and_option_order() {
+    let opaque = json!({"preset":"wide","opts":[true,null,3]});
+    let host = host(json!({"session_settings":[{
+        "id":"org.example/layout",
+        "name":"Оформление",
+        "control":{"type":"select","value":opaque,"options":[
+            {"value":null,"name":"Сбросить"},
+            {"value":opaque,"name":"Широкое"},
+            {"value":42}
+        ]}
+    }]}));
+    let popup = popup::render(&host, false);
+    let select = &popup["children"][1];
+    assert_eq!(
+        select,
+        &json!({
+            "type":"select","id":"org.example/layout","label":"Оформление",
+            "action":"setting:org.example/layout","options":[
+                {"label":"Сбросить","value":null,"selected":false},
+                {"label":"Широкое","value":opaque,"selected":true},
+                {"label":"","value":42,"selected":false}
+            ]
+        })
+    );
+}
+
+#[test]
 fn profile_effort_follows_the_model_default() {
     let mut host = fixture("_default");
     assert_eq!(badge(&host).0["text"], "astra");
