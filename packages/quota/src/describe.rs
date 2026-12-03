@@ -4,12 +4,19 @@ use proteus_extension::{Value, ValueExt, local_time};
 
 pub const INFORMATIONAL_SCOPE: &str = "Справочный лимит · применимость к модели неизвестна";
 
+/// Replace the first decimal point in an already formatted string.
+pub(crate) fn decimal_comma(mut text: String) -> String {
+    if let Some(dot) = text.find('.') {
+        text.replace_range(dot..dot + 1, ",");
+    }
+    text
+}
+
 /// One decimal without a trailing zero, with a decimal comma: `7,5`, `80`.
 pub fn number(value: f64) -> String {
-    format!("{value:.1}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .replace('.', ",")
+    let mut text = format!("{value:.1}");
+    text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());
+    decimal_comma(text)
 }
 
 pub fn remaining(used: f64) -> f64 {
@@ -201,6 +208,30 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    #[test]
+    fn decimal_display_keeps_previous_rounding_at_special_values() {
+        for value in [
+            0.,
+            -0.,
+            0.04,
+            0.05,
+            -0.05,
+            99.99,
+            127.55,
+            f64::MIN,
+            f64::MAX,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            let previous = format!("{value:.1}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .replace('.', ",");
+            assert_eq!(number(value), previous);
+        }
+    }
 
     #[test]
     fn window_formatting_and_missing_provider() {

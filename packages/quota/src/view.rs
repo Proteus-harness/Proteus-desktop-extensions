@@ -4,8 +4,8 @@ use proteus_extension::ui::{Node, card, kv, note, progress, text};
 use proteus_extension::{Value, ValueExt, local_time};
 
 use crate::describe::{
-    BucketStatus, credit_value, credits, duration, include_window, number, overage, remaining,
-    reset_label,
+    BucketStatus, credit_value, credits, decimal_comma, duration, include_window, number, overage,
+    remaining, reset_label,
 };
 
 /// Detail nodes and the enforced remainder for a preview's badge.
@@ -87,7 +87,7 @@ fn amount(value: &Value) -> Option<Vec<(&'static str, String)>> {
     let used = value.f64("used")?;
     let limit = value.f64("limit")?;
     let unit = value.opt_str("unit")?;
-    let format = |n: f64| format!("{n:.2} {unit}").replacen('.', ",", 1);
+    let format = |n: f64| decimal_comma(format!("{n:.2} {unit}"));
     Some(vec![
         ("Потрачено", format(used)),
         ("Лимит", format(limit)),
