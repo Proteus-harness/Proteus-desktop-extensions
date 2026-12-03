@@ -456,12 +456,29 @@ def exercise_plan(process, server):
     }})
     replies()
     assert READS[reads:]==[("/history/tool-state", "/session")],READS[reads:]
+
+    # Same session instance, different window preferences. Its Current badge
+    # must not discard history the Always badge and popup are still using.
+    process.send({"type":"context", "context":"other-window", "workspace":"/workspace",
+                  "session_dir":"/session", "window_visual":{"revision":1,"preferences":{}}})
+
+    def current_badge():
+        process.send({"type":"render", "context":"other-window", "surface":"badge",
+                      "view":"current-badge", "session_dir":"/session"})
+        message = process.wait(lambda message: message.get("view")=="current-badge")
+        assert message["hidden"] is True, message
+
+    current_badge()
+    assert texts(process.render("popup"))==["Historical plan outside resident window"]
+    assert READS[reads:]==[("/history/tool-state", "/session")],READS[reads:]
+
     # An idle cold cache remains visible and can recover without another event.
     server.tool_state_status=409
     unavailable=snapshot(resident)
     assert unavailable["badge"]["hidden"] is False and unavailable["badge"]["title"]=="План недоступен",unavailable
     assert any(node.get("action")=="retry_plan" for node in walk(unavailable["popup"]["root"])),unavailable
     assert "0/0" not in json.dumps(unavailable, ensure_ascii=False),unavailable
+    current_badge()
     process.render("badge")
     process.render("popup")
     assert READS[reads:]==[("/history/tool-state", "/session")]*2,READS[reads:]
@@ -471,13 +488,26 @@ def exercise_plan(process, server):
     assert recovered["popup"]["sequence"]==9 and recovered["badge"]["title"]=="План 1/1",recovered
     assert texts(recovered["popup"])==["Historical plan outside resident window"],recovered
     assert READS[reads:]==[("/history/tool-state", "/session")]*3,READS[reads:]
+
+    # Releasing one consumer preserves the result; releasing the last one
+    # must drop it even though the settings page and Current badge stay open.
+    process.send({"type":"close", "view":"badge"})
+    assert texts(process.render("popup"))==["Historical plan outside resident window"]
+    assert READS[reads:]==[("/history/tool-state", "/session")]*3,READS[reads:]
+    process.send({"type":"close", "view":"popup"})
+    server.tool_state=historical_tool_state()
+    server.tool_state["tool"]["args"]["plan"][0]["step"]="Fresh after last close"
+    assert texts(process.render("popup"))==["Fresh after last close"]
+    process.render("badge")
+    assert READS[reads:]==[("/history/tool-state", "/session")]*4,READS[reads:]
+
     process.action("page", "reset_visibility", None, sequence=8)
     process.acknowledge_visual(process.wait(lambda message: message["type"]=="set_visual_preferences"))
     reset=replies()
     assert reset["page"]["sequence"]==8 and reset["badge"]["hidden"] is True,reset
     assert "visibility" not in process.visual_values
     assert not (process.config_home/"dev.proteus.native/extension-preferences").exists()
-    assert READS[reads:]==[("/history/tool-state", "/session")]*3,READS[reads:]
+    assert READS[reads:]==[("/history/tool-state", "/session")]*4,READS[reads:]
 
 
 def exercise_metric_widget(process, identity):

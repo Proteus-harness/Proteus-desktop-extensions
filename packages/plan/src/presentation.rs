@@ -6,26 +6,29 @@ use ui::Node as _;
 use super::model::{Status, Step};
 
 /// Real details and the opt-in settings example share every rendering rule.
-pub fn details(steps: &[Step<'_>]) -> Value {
+pub fn details<'a>(steps: impl IntoIterator<Item = impl Into<Step<'a>>>) -> Value {
     ui::stack(
         steps
-            .iter()
+            .into_iter()
             .map(|step| {
-                let (icon, tone) = match step.status {
+                let Step { text, status } = step.into();
+                let (icon, tone) = match status {
                     Status::Completed => ("circle-check", "success"),
                     Status::InProgress => ("circle-dot", "warning"),
                     Status::Pending => ("minus", "muted"),
                 };
                 ui::bar(vec![
                     ui::icon(icon).with("tone", tone),
-                    ui::text(&step.text).with(
-                        "tone",
-                        if step.status == Status::Completed {
-                            "muted"
-                        } else {
-                            "default"
-                        },
-                    ),
+                    ui::text("")
+                        .with("text", Value::String(text.into_owned()))
+                        .with(
+                            "tone",
+                            if status == Status::Completed {
+                                "muted"
+                            } else {
+                                "default"
+                            },
+                        ),
                 ])
                 .with("border", false)
             })
@@ -48,3 +51,20 @@ pub const DEMO: &[Step<'static>] = &[
         status: Status::Pending,
     },
 ];
+
+#[cfg(test)]
+#[test]
+fn owned_and_borrowed_rows_match_without_copying_owned_text() {
+    let step = Step {
+        text: Cow::Owned("Проверить итог 🧪\r\n".repeat(128)),
+        status: Status::InProgress,
+    };
+    let borrowed = details([&step]);
+    let original = step.text.as_ptr();
+    let owned = details([step]);
+    assert_eq!(borrowed.to_string(), owned.to_string());
+    let text = owned["children"][0]["children"][1]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(text.as_ptr(), original);
+}

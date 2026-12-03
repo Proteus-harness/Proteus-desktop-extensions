@@ -3,6 +3,8 @@ mod model;
 mod presentation;
 mod settings;
 
+use std::collections::HashSet;
+
 use proteus_extension::{
     ApiError, Error, Extension, Host, Result, Surface, Value, ValueExt, run, ui,
 };
@@ -13,6 +15,20 @@ use model::Visibility;
 #[derive(Default)]
 struct Plan {
     always: cache::Cache,
+    // Cache ownership follows the live views, not whichever window rendered last.
+    always_views: HashSet<String>,
+}
+
+impl Plan {
+    fn set_always_view(&mut self, view: &str, always: bool) {
+        if always {
+            if !self.always_views.contains(view) {
+                self.always_views.insert(view.to_owned());
+            }
+        } else if self.always_views.remove(view) && self.always_views.is_empty() {
+            self.always.clear();
+        }
+    }
 }
 
 const UNAVAILABLE: &str = "План недоступен";
@@ -53,34 +69,39 @@ fn show_badge(host: &mut Host, view: &str, title: Option<String>) {
 impl Extension for Plan {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         if surface == Surface::Preview {
+            self.set_always_view(view, false);
             // The host opens this only on demand. It owns no retained data and
             // never reads entries, session state, preferences, or the server.
             host.show(view, presentation::details(presentation::DEMO));
             return Ok(());
         }
         let visibility = settings::visibility(host.preferences());
+        self.set_always_view(
+            view,
+            visibility == Visibility::Always && matches!(surface, Surface::Badge | Surface::Popup),
+        );
         match surface {
             Surface::Page => {
                 host.show(view, settings::page(visibility));
             }
             Surface::Badge | Surface::Popup => {
-                let current;
-                let snapshot = if visibility == Visibility::Always {
-                    self.always.always(host)
-                } else {
-                    self.always.clear();
+                if visibility != Visibility::Always {
                     let running = host
                         .state
                         .as_ref()
                         .is_some_and(|state| !state.at("execution").at("active").is_null());
                     if surface == Surface::Badge {
                         show_badge(host, view, model::current_summary(&host.entries, running));
-                        return Ok(());
+                    } else {
+                        let root = model::current_turn(&host.entries, running).map_or_else(
+                            || ui::stack(Vec::new()),
+                            |plan| presentation::details(plan.steps),
+                        );
+                        host.show(view, root);
                     }
-                    current = model::current_turn(&host.entries, running);
-                    Ok(current.as_ref())
-                };
-                let snapshot = match snapshot {
+                    return Ok(());
+                }
+                let snapshot = match self.always.always(host) {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         let message = unavailable_message(&error);
@@ -114,6 +135,10 @@ impl Extension for Plan {
 
     fn session_changed(&mut self, _: &mut Host) {
         self.always.clear();
+    }
+
+    fn closed(&mut self, _: &mut Host, view: &str) {
+        self.set_always_view(view, false);
     }
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {

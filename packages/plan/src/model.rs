@@ -49,6 +49,15 @@ pub struct Step<'a> {
     pub status: Status,
 }
 
+impl<'a> From<&'a Step<'_>> for Step<'a> {
+    fn from(step: &'a Step<'_>) -> Self {
+        Self {
+            text: Cow::Borrowed(&step.text),
+            status: step.status,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Snapshot<'a> {
     pub steps: Vec<Step<'a>>,
