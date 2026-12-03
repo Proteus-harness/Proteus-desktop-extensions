@@ -1,8 +1,8 @@
 """Real ordered NDJSON, including an optional unmodified protocol-4 SDK peer.
 
-Build `cargo build --locked -p proteus-extension --example content-render-ack-fixture`
-and `cargo build --locked -p extension-markdown-render` first. This script never
-builds or downloads. --legacy is the same fixture linked to the unmodified SDK.
+Discovery builds both current peers once in a locked release Cargo invocation.
+Pass --candidate and --markdown to use prebuilt peers without invoking Cargo.
+--legacy is the same fixture linked to the unmodified SDK.
 """
 import argparse
 import json
@@ -14,6 +14,37 @@ import unittest
 
 FEATURE = "surfaces.content.render_ack.v1"
 BINARIES = {}
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def build_peers():
+    expected = {
+        (ROOT / "sdk/Cargo.toml", "content-render-ack-fixture", ("example",)): "candidate",
+        (ROOT / "packages/markdown-render/Cargo.toml", "markdown-render", ("bin",)): "markdown",
+    }
+    build = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "-p", "proteus-extension",
+         "-p", "extension-markdown-render", "--example", "content-render-ack-fixture",
+         "--bin", "markdown-render", "--message-format=json-render-diagnostics"],
+        cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True,
+    )
+    binaries = {}
+    for line in build.stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        event = json.loads(line)
+        if event.get("reason") != "compiler-artifact" or not event.get("executable"):
+            continue
+        target = event["target"]
+        name = expected.get((Path(event["manifest_path"]), target["name"], tuple(target["kind"])))
+        if name is not None:
+            path = Path(event["executable"])
+            if name in binaries or not path.is_absolute() or not path.is_file():
+                raise RuntimeError(f"invalid or duplicate Cargo executable for {name}: {path}")
+            binaries[name] = path
+    if len(binaries) != len(expected):
+        raise RuntimeError(f"Cargo did not report both render-ack executables: {sorted(binaries)}")
+    return binaries
 
 
 class Peer:
@@ -70,8 +101,12 @@ def render(source, request=None, revision=7):
 
 
 class RenderAckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binaries = BINARIES or build_peers()
+
     def peer(self, name="candidate"):
-        peer = Peer(BINARIES[name])
+        peer = Peer(self.binaries[name])
         self.addCleanup(peer.close)
         return peer
 
@@ -91,7 +126,7 @@ class RenderAckTests(unittest.TestCase):
             self.assertNotIn("content_render", frame)
 
     def test_old_sdk_with_new_desktop_ignores_unknown_feature_and_renders(self):
-        if "legacy" not in BINARIES:
+        if "legacy" not in self.binaries:
             self.skipTest("unmodified SDK fixture not provided")
         peer = self.peer("legacy")
         peer.send(hello(True))
@@ -144,7 +179,7 @@ class RenderAckTests(unittest.TestCase):
         self.assertEqual(peer.receive()["render_request_id"], "next")
 
     def test_real_markdown_preserves_roots_in_both_modes_and_finishes_each_request(self):
-        if "markdown" not in BINARIES:
+        if "markdown" not in self.binaries:
             self.skipTest("Markdown binary not provided")
         old = self.peer("markdown")
         new = self.peer("markdown")

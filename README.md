@@ -151,6 +151,18 @@ Python `bytes` размером с каждый бинарник не созда
 самого пакета. Выборочная упаковка адаптирована из `build-speed/extensions`
 репозитория `Qweasd123tg/proteus-modules-dot` (ревизия `ea7409b`).
 
+Обычный Python discovery один раз собирает SDK fixture и Markdown для
+нативных проверок подтверждений рендера. С готовыми бинарниками можно
+повторить только этот набор без Cargo:
+
+```bash
+python3 tests/test_content_render_ack.py \
+  --candidate /путь/к/content-render-ack-fixture \
+  --markdown /путь/к/markdown-render
+```
+
+Для проверки со старым SDK добавьте `--legacy /путь/к/старому-fixture`.
+
 Тесты запускают реальные процессы и локальный HTTP-сервер с синтетическими
 данными. `tests/wire.py --wire` отдаёт реальные ответы всех пакетов для
 проверки парсером Rust-клиента; `--packages <папка>` проверяет готовую поставку.
