@@ -28,15 +28,11 @@ impl Extension for Mode {
             host.show(view, badge_preview(host, face, body));
             return Ok(());
         }
-        let permission = host.setting("mode");
-        let options = permission
-            .map(|control| control.list("options"))
-            .unwrap_or(&[]);
-        let current = host.setting_value_ref("mode").unwrap_or(&Value::Null);
-        let behavior = behavior_control(host);
-        let behavior_current = host
-            .setting_value_ref("behavior_mode")
-            .unwrap_or(&Value::Null);
+        let (permission, behavior_setting) = controls(host);
+        let options = permission.map_or(&[][..], |control| control.list("options"));
+        let current = displayed_value(host, "mode", permission);
+        let behavior = behavior_control(behavior_setting);
+        let behavior_current = displayed_value(host, "behavior_mode", behavior_setting);
         match surface {
             Surface::Badge => {
                 let (text, lines) = match behavior {
@@ -105,10 +101,39 @@ fn options_for<'a>(host: &'a Host, id: &str) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
+/// Both display controls come from the first matching select, as in Host::setting.
+fn controls(host: &Host) -> (Option<&Value>, Option<&Value>) {
+    let mut permission = None;
+    let mut behavior = None;
+    for setting in host.iter_session_settings() {
+        match setting.str("id") {
+            "mode" => {
+                permission.get_or_insert_with(|| setting.at("control"));
+            }
+            "behavior_mode" => {
+                behavior.get_or_insert_with(|| setting.at("control"));
+            }
+            _ => {}
+        }
+        if permission.is_some() && behavior.is_some() {
+            break;
+        }
+    }
+    (permission, behavior)
+}
+
+fn displayed_value<'a>(host: &'a Host, id: &str, control: Option<&'a Value>) -> &'a Value {
+    // Display treats absent and null alike, but a pending null still overrides
+    // a configured choice.
+    host.pending_setting(id)
+        .or_else(|| control.map(|control| control.at("value")))
+        .unwrap_or(&Value::Null)
+}
+
 /// A single baseline option needs no second selector. Clients expose no
 /// package-specific behavior; this extension consumes the generic setting ID.
-fn behavior_control(host: &Host) -> Option<&[Value]> {
-    let options = options_for(host, "behavior_mode");
+fn behavior_control(control: Option<&Value>) -> Option<&[Value]> {
+    let options = control?.list("options");
     options
         .iter()
         .any(|option| {
@@ -206,9 +231,9 @@ mod tests {
     #[test]
     fn baseline_only_hides_behavior_but_keeps_permission_and_named_modes_use_distinct_actions() {
         let baseline = host(vec![behavior_preview().remove(0)]);
-        assert!(behavior_control(&baseline).is_none());
+        assert!(behavior_control(controls(&baseline).1).is_none());
         let host = host(behavior_preview());
-        let options = behavior_control(&host).unwrap();
+        let options = behavior_control(controls(&host).1).unwrap();
         let root = popup(
             options_for(&host, "mode"),
             &json!("normal"),
@@ -219,6 +244,41 @@ mod tests {
         assert_eq!(children[0].str("action"), "behavior_mode");
         assert_eq!(children[1].str("action"), "mode");
     }
+    #[test]
+    fn display_controls_keep_first_select_and_pending_values() {
+        let mut host = host(behavior_preview());
+        host.session = Some("/synthetic/current-chat".into());
+        host.features.insert("session.settings.v1".into());
+        let settings = host.state.as_mut().unwrap()["config"]["session_settings"]
+            .as_array_mut()
+            .unwrap();
+        settings.insert(
+            0,
+            json!({"id":"mode","control":{"type":"slider","value":9}}),
+        );
+        settings.push(json!({"id":"mode","control":{"type":"select","value":"duplicate"}}));
+        for (id, control) in [
+            ("mode", controls(&host).0),
+            ("behavior_mode", controls(&host).1),
+        ] {
+            assert!(std::ptr::eq(control.unwrap(), host.setting(id).unwrap()));
+            assert_eq!(
+                displayed_value(&host, id, control),
+                host.setting_value_ref(id).unwrap()
+            );
+        }
+        host.set_session("mode", Value::Null).unwrap();
+        assert_eq!(
+            displayed_value(&host, "mode", controls(&host).0),
+            &Value::Null
+        );
+        host.set_session("behavior_mode", json!("review")).unwrap();
+        assert_eq!(
+            displayed_value(&host, "behavior_mode", controls(&host).1),
+            &json!("review")
+        );
+    }
+
     #[test]
     fn changing_behavior_updates_only_that_session_setting_and_rejects_stale_unknown_choices() {
         let mut host = host(behavior_preview());
