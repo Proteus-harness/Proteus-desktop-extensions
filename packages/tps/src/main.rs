@@ -13,16 +13,26 @@ use sample::{EXPLANATION, Model, Sample, decimal};
 const POLL: Duration = Duration::from_secs(2);
 const HIDE_BY_DEFAULT: bool = true;
 
-enum Issue {
+#[derive(Default)]
+enum Measurement {
+    #[default]
+    Loading,
+    Loaded(Option<Sample>),
     Unmeasured(&'static str),
     FetchFailed(String),
 }
 
-impl Issue {
-    fn message(&self) -> &str {
+impl Measurement {
+    fn display(&self) -> (Option<&Sample>, Option<&str>) {
         match self {
-            Self::Unmeasured(message) => message,
-            Self::FetchFailed(message) => message,
+            Self::Loading => (None, Some("Загрузка…")),
+            Self::Loaded(None) => (
+                None,
+                Some("Появится после завершённого запроса выбранной модели."),
+            ),
+            Self::Loaded(Some(sample)) => (Some(sample), None),
+            Self::Unmeasured(message) => (None, Some(message)),
+            Self::FetchFailed(message) => (None, Some(message)),
         }
     }
 }
@@ -31,9 +41,7 @@ impl Issue {
 struct Tps {
     session: Option<String>,
     model: Option<Model>,
-    sample: Option<Sample>,
-    issue: Option<Issue>,
-    loaded: bool,
+    measurement: Measurement,
     stale: bool,
     running: bool,
     deadline: Option<Instant>,
@@ -83,7 +91,7 @@ impl Extension for Tps {
                 .at("activity")
                 .i64("running_runs")
                 .is_some_and(|count| count > 0);
-        let due = !self.loaded
+        let due = matches!(self.measurement, Measurement::Loading)
             || self.stale
             || self.running
                 && self
@@ -91,42 +99,24 @@ impl Extension for Tps {
                     .is_none_or(|deadline| Instant::now() >= deadline);
         if due && self.session.is_some() && host.server.is_some() {
             self.stale = false;
-            let result = self
-                .usage(host)
-                .map_err(|error| {
-                    Issue::FetchFailed(format!("Не удалось получить скорость: {error}"))
-                })
-                .and_then(|snapshot| {
-                    sample::latest(&snapshot, self.model.as_ref()).map_err(Issue::Unmeasured)
-                });
-            match result {
-                Ok(sample) => {
-                    self.sample = sample;
-                    self.issue = None;
+            self.measurement = match self.usage(host) {
+                Ok(snapshot) => sample::latest(&snapshot, self.model.as_ref())
+                    .map_or_else(Measurement::Unmeasured, Measurement::Loaded),
+                Err(error) => {
+                    Measurement::FetchFailed(format!("Не удалось получить скорость: {error}"))
                 }
-                Err(issue) => {
-                    self.sample = None;
-                    self.issue = Some(issue);
-                }
-            }
-            self.loaded = true;
+            };
             self.deadline = Some(Instant::now() + POLL);
         }
-        let status = if self.session.is_none() {
-            Some("Нет активной сессии.")
-        } else if let Some(issue) = &self.issue {
-            Some(issue.message())
-        } else if !self.loaded {
-            Some("Загрузка…")
-        } else if self.sample.is_none() {
-            Some("Появится после завершённого запроса выбранной модели.")
+        let (sample, status) = if self.session.is_none() {
+            (None, Some("Нет активной сессии."))
         } else {
-            None
+            self.measurement.display()
         };
         if surface == Surface::Popup {
-            host.show(view, popup(self.sample.as_ref(), status));
+            host.show(view, popup(sample, status));
         } else {
-            let lines = match self.sample.as_ref() {
+            let lines = match sample {
                 Some(sample) => vec![
                     "Последний завершённый запрос выбранной модели.".into(),
                     sample.model.label(),
@@ -139,14 +129,14 @@ impl Extension for Tps {
                 ],
                 None => vec![status.unwrap_or_default().into()],
             };
-            let hidden = self.sample.is_none()
-                && !matches!(&self.issue, Some(Issue::FetchFailed(_)))
+            let hidden = sample.is_none()
+                && !matches!(self.measurement, Measurement::FetchFailed(_))
                 && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT);
             host.send_badge(
                 view,
                 "Средний TPS модели",
                 lines,
-                Some(badge_face(self.sample.as_ref())),
+                Some(badge_face(sample)),
                 hidden,
             );
         }
