@@ -208,7 +208,10 @@ mod tests {
         cache.insert("unrelated".into(), "right", Arc::new(json!("unrelated")));
 
         for _ in 0..2 {
-            assert!(Arc::ptr_eq(&cache.get("shared", "moving").unwrap(), &shared));
+            assert!(Arc::ptr_eq(
+                &cache.get("shared", "moving").unwrap(),
+                &shared
+            ));
             assert_eq!(
                 cache
                     .entries

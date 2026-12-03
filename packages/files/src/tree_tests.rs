@@ -639,7 +639,10 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
         "entries":false,"workspace_path":"/fixture/project","truncated":true
     }));
     assert!(malformed.entries.is_empty());
-    assert_eq!(malformed.workspace_path.as_deref(), Some("/fixture/project"));
+    assert_eq!(
+        malformed.workspace_path.as_deref(),
+        Some("/fixture/project")
+    );
     assert!(malformed.truncated);
 }
 

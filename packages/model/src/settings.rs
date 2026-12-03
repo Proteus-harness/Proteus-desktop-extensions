@@ -138,7 +138,11 @@ pub fn by_profile(host: &Host) -> bool {
         == Some(DEFAULT)
 }
 
-pub fn effort_position(host: &Host, efforts: &[&Value], model: Option<&SelectedModel<'_>>) -> usize {
+pub fn effort_position(
+    host: &Host,
+    efforts: &[&Value],
+    model: Option<&SelectedModel<'_>>,
+) -> usize {
     let effort = host
         .setting_value_ref("reasoning_effort")
         .unwrap_or(&Value::Null);

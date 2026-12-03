@@ -472,7 +472,10 @@ fn selected_identity_and_plain_badge_label_borrow_current_or_pending_state() {
     let selected = settings::selected_model(&host).unwrap();
     let name = host.setting_value_ref("model").unwrap().as_str().unwrap();
     assert!(std::ptr::eq(selected.name, name));
-    assert!(std::ptr::eq(selected.provider.unwrap(), confirmed.str("provider")));
+    assert!(std::ptr::eq(
+        selected.provider.unwrap(),
+        confirmed.str("provider")
+    ));
     let (text, _) = badge_label(&host, Some(selected), false);
     assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, name)));
 
@@ -481,7 +484,10 @@ fn selected_identity_and_plain_badge_label_borrow_current_or_pending_state() {
     let pending = host.pending_setting("model").unwrap();
     let selected = settings::selected_model(&host).unwrap();
     assert!(std::ptr::eq(selected.name, pending.str("model")));
-    assert!(std::ptr::eq(selected.provider.unwrap(), pending.str("provider")));
+    assert!(std::ptr::eq(
+        selected.provider.unwrap(),
+        pending.str("provider")
+    ));
     let (text, _) = badge_label(&host, Some(selected), true);
     assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, pending.str("model"))));
 }

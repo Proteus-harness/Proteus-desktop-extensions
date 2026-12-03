@@ -149,7 +149,9 @@ impl Git {
                 .map(|size| size + 32);
             let patch_bytes = overhead
                 .and_then(|size| (CHANGES_BYTES - bytes).checked_sub(size))
-                .and_then(|limit| crate::cache::encoded_text_bytes(text.unwrap_or_default(), limit));
+                .and_then(|limit| {
+                    crate::cache::encoded_text_bytes(text.unwrap_or_default(), limit)
+                });
             let Some(cost) = overhead
                 .zip(patch_bytes)
                 .and_then(|(file, patch)| file.checked_add(patch))

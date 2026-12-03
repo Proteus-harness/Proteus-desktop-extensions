@@ -495,7 +495,9 @@ mod tests {
 
     #[test]
     fn cells_move_segments_and_keep_exact_wire_order() {
-        let segments = vec![json!({"label":"Кэш 🧪","cells":20,"color":"#ff0044","value":"120","detail":"10%"})];
+        let segments = vec![
+            json!({"label":"Кэш 🧪","cells":20,"color":"#ff0044","value":"120","detail":"10%"}),
+        ];
         let expected = json!({"type":"cells","segments":segments}).to_string();
         let ptr = segments.as_ptr();
         let node = cells(segments);
