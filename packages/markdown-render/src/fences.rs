@@ -29,11 +29,15 @@ pub(super) fn parse<'a>(
     languages: &RenderLanguages<'_>,
     check_prose_start: bool,
 ) -> Parsed<'a> {
+    // A link definition needs a literal colon immediately after the closing
+    // label bracket, even when the label itself spans multiple lines.
+    let has_definition_marker = text.contains("]:");
     // This tree only supplies code/display-math blocks and reference definitions.
     // Skip it only if none can occur; ordinary GFM HTML is still parsed normally.
     if !check_prose_start
         && !(text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
-        && !["```", "~~~", "$$", "    ", "\t", "]:"]
+        && !has_definition_marker
+        && !["```", "~~~", "$$", "    ", "\t"]
             .iter()
             .any(|marker| text.contains(marker))
     {
@@ -45,7 +49,11 @@ pub(super) fn parse<'a>(
     let Ok(root) = markdown::to_mdast(text, &options) else {
         return Parsed::default();
     };
-    let definitions = super::references::collect(&root);
+    let definitions = if has_definition_marker {
+        super::references::collect(&root)
+    } else {
+        Vec::new()
+    };
     let markdown::mdast::Node::Root(root) = root else {
         return Parsed::default();
     };
