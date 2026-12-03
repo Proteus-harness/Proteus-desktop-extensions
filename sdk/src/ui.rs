@@ -200,6 +200,33 @@ pub fn prompt(title: &str) -> Value {
     json!({"title": title})
 }
 
+/// Moves an already-built menu into a compact retained value without
+/// serializing its nested action descriptors and strings again.
+pub fn compact_menu(items: Vec<Value>) -> Value {
+    fn compact(value: Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let mut compacted = Map::with_capacity(fields.len());
+                for (key, value) in fields {
+                    compacted.insert(key, compact(value));
+                }
+                Value::Object(compacted)
+            }
+            Value::Array(items) => {
+                let mut items = items.into_boxed_slice();
+                for value in &mut *items {
+                    *value = compact(value.take());
+                }
+                Value::Array(items.into_vec())
+            }
+            Value::String(text) => Value::String(String::from(text.into_boxed_str())),
+            other => other,
+        }
+    }
+
+    compact(Value::Array(items))
+}
+
 /// One entry of a `menu` node, a split button or a row's context menu.
 /// Options: `checked`, `disabled`, `danger`, `separated`, `confirm`, `prompt`.
 pub fn item(label: &str, action: &str) -> Value {

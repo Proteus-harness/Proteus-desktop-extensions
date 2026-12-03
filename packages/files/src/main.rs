@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use proteus_extension::ui::{Node, fill, muted, text};
-use proteus_extension::{Extension, Host, Map, Result, Surface, Value, ValueExt, json, run};
+use proteus_extension::ui::{Node, compact_menu, fill, muted, text};
+use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
 use git::Git;
 use tree::{Kind, Line, Project};
@@ -396,7 +396,7 @@ impl Files {
         };
         row["label"] = tight_text(line.label);
         row["hint"] = tight_text(absolute);
-        row["menu"] = compact_menu(Value::Array(items));
+        row["menu"] = compact_menu(items);
         row
     }
 
@@ -432,27 +432,6 @@ fn workspace_listing(host: &Host) -> impl FnMut(&str) -> Result<tree::Listing> +
 
 fn tight_text(value: String) -> Value {
     Value::String(String::from(value.into_boxed_str()))
-}
-
-fn compact_menu(value: Value) -> Value {
-    match value {
-        Value::Object(fields) => {
-            let mut compact = Map::with_capacity(fields.len());
-            for (key, value) in fields {
-                compact.insert(key, compact_menu(value));
-            }
-            Value::Object(compact)
-        }
-        Value::Array(items) => {
-            let mut items = items.into_boxed_slice();
-            for value in &mut *items {
-                *value = compact_menu(value.take());
-            }
-            Value::Array(items.into_vec())
-        }
-        Value::String(text) => tight_text(text),
-        other => other,
-    }
 }
 
 fn main() {

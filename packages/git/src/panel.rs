@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use proteus_extension::ui::{
-    Node, bar, button, confirm, empty, fill, icon, input, item, menu, menu_header, muted, note,
-    panel_editor, prompt, spacer, split_button, stats, text, tree,
+    Node, bar, button, compact_menu, confirm, empty, fill, icon, input, item, menu, menu_header,
+    muted, note, panel_editor, prompt, spacer, split_button, stats, text, tree,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
@@ -55,7 +55,7 @@ fn row_id(section: Section, path: &str) -> String {
 }
 
 /// Zed's entry context menu.
-pub fn entry_menu(entry: &Value) -> Vec<Value> {
+fn entry_menu(entry: &Value) -> Vec<Value> {
     let path = entry.str("path");
     let file = model::name(path);
     let created = model::untracked(entry);
@@ -163,8 +163,11 @@ pub fn change_rows(
             let mut row = json!({"id": id, "label": model::name(path), "detail": detail, "depth": 1,
                                  "expanded": null, "icon": icon, "icon_tone": tone,
                                  "selected": selected == Some(id.as_str()) || selected == Some(path), "checked": checked,
-                                 "strike": status == "deleted", "menu": entry_menu(entry),
+                                 "strike": status == "deleted", "menu": null,
                                  "hint": format!("{path} — {}", status_label(status))});
+            // Move the already-built menu into the reserved field. Putting it
+            // inside json! would serialize every nested action a second time.
+            row["menu"] = compact_menu(entry_menu(entry));
             if let (Some(added), Some(deleted)) =
                 (entry.at("added").as_u64(), entry.at("deleted").as_u64())
             {
