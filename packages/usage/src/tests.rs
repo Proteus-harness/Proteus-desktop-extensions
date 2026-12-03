@@ -451,6 +451,47 @@ fn turn_ids_keep_first_seen_order_and_ignore_outside_turns() {
 }
 
 #[test]
+fn oldest_filtered_pages_keep_order_and_clamp_to_the_last_match() {
+    let entries: Vec<_> = (0..15)
+        .map(|i| json!({
+            "exchange_id": format!("request-{i}"),
+            "status": if i % 2 == 0 { "error" } else { "completed" },
+        }))
+        .collect();
+    let requests: Vec<_> = entries.iter().collect();
+
+    for (requested, clamped, expected) in [
+        (-1, -1, &["request-0", "request-2", "request-4"][..]),
+        (0, 0, &["request-0", "request-2", "request-4"][..]),
+        (1, 1, &["request-6", "request-8", "request-10"][..]),
+        (2, 2, &["request-12", "request-14"][..]),
+        (5, 2, &["request-12", "request-14"][..]),
+        (i64::MAX, 2, &["request-12", "request-14"][..]),
+    ] {
+        let mut page = requested;
+        let result =
+            report::filtered_page(&requests, "problems", "request", "oldest", &mut page, 3)
+                .unwrap();
+        assert_eq!((page, result.total, result.pages), (clamped, 8, 3));
+        assert_eq!(ids(&result.rows), expected);
+    }
+
+    let mut page = i64::MAX;
+    let result =
+        report::filtered_page(&requests[3..], "problems", "", "oldest", &mut page, 3)
+            .unwrap();
+    assert_eq!((page, result.total, result.pages), (1, 6, 2));
+    assert_eq!(ids(&result.rows), ["request-10", "request-12", "request-14"]);
+
+    let mut page = 2;
+    let result =
+        report::filtered_page(&requests, "problems", "absent", "oldest", &mut page, 3)
+            .unwrap();
+    assert_eq!((page, result.total, result.pages), (0, 0, 1));
+    assert!(result.rows.is_empty());
+}
+
+#[test]
 fn ranked_pages_preserve_ties_and_clamp_before_selecting_the_window() {
     let data: Vec<_> = (0..125)
         .map(|i| json!({"exchange_id": i.to_string(), "started_at_ms": if i % 5 == 0 { None } else { Some(7) }}))

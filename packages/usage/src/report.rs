@@ -246,11 +246,26 @@ pub fn filtered_page<'s, 'a>(
         });
     let key: fn(&Value) -> Option<f64> = match order {
         "oldest" => {
-            let eligible: Vec<_> = eligible.map(|(_, request)| request).collect();
-            let total = eligible.len();
-            let (start, end, pages) = page_bounds(total, page, size);
+            let limit = usize::try_from((*page).max(0))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1)
+                .saturating_mul(size);
+            let mut eligible = eligible;
+            let mut rows = Vec::new();
+            let mut total = 0;
+            // Reuse the last page until the requested one arrives. If it
+            // does not, this is already the page we will clamp to.
+            for (_, request) in eligible.by_ref().take(limit) {
+                if rows.len() == size {
+                    rows.clear();
+                }
+                rows.push(request);
+                total += 1;
+            }
+            total += eligible.count();
+            let (_, _, pages) = page_bounds(total, page, size);
             return Ok(RequestPage {
-                rows: Cow::Owned(eligible[start..end].to_vec()),
+                rows: Cow::Owned(rows),
                 total,
                 pages,
             });
