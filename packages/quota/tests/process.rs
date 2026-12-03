@@ -6,7 +6,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -345,6 +345,42 @@ fn newer_model_renders_and_fetches_while_previous_quota_is_blocked() {
             .try_iter()
             .all(|v| v["face"]["percent"].as_f64() != Some(37.))
     );
+}
+
+#[test]
+fn quota_replies_publish_while_session_updates_keep_arriving() {
+    let (origin, requests) = controlled_server();
+    let mut process = Process::start(&origin);
+    process.send(json!({"type":"render","context":"fixture","view":"badge","surface":"badge","session_dir":"/a"}));
+    let pending = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    process.badge(|value| value["type"] == "badge" && has_line(value, "Загрузка"));
+    process.send(json!({"type":"render","context":"fixture","view":"popup","surface":"popup","session_dir":"/a"}));
+    process.badge(|value| value["view"] == "popup");
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut pending = Some(pending);
+    let (mut badge, mut popup) = (false, false);
+    let mut used = 0;
+    while Instant::now() < deadline && !(badge && popup) {
+        process.send(
+            json!({"type":"session_update","context":"fixture","session_dir":"/a",
+            "update":{"type":"state","state":{"context":{"used":used,"max":5000}}}}),
+        );
+        if let Some(stream) = pending.take() {
+            reply(stream, 20);
+        }
+        for message in process.messages.try_iter() {
+            badge |= message["view"] == "badge" && message["face"]["percent"].as_f64() == Some(80.);
+            popup |= message["view"] == "popup" && message.to_string().contains("осталось 80%");
+        }
+        used += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(badge && popup, "quota update must not wait for quiet input");
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_millis(120)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
 
 #[test]

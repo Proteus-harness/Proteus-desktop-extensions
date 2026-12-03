@@ -66,6 +66,15 @@ pub trait Extension {
         None
     }
 
+    /// Keep the polling deadline when input arrives, for background work
+    /// whose result should be published without waiting for input to go idle.
+    fn poll_during_input() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether a timer tick should redraw, for example after background IO completes.
     fn poll_ready(&self) -> bool {
         true

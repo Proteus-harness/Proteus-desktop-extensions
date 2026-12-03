@@ -32,6 +32,10 @@ struct Quota {
 }
 
 impl Extension for Quota {
+    fn poll_during_input() -> bool {
+        true
+    }
+
     fn poll(&self) -> Option<Duration> {
         self.session.as_ref()?;
         if self.request.is_some() {

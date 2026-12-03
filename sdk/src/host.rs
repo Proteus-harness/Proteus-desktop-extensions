@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use serde::Serialize;
@@ -786,16 +786,35 @@ fn take_entries(message: &mut Value) -> Vec<Value> {
 }
 
 /// Runs the protocol loop until the client closes stdin.
-pub fn run(extension: impl Extension + Default) {
+pub fn run<E: Extension + Default>(extension: E) {
     let mut extension = instances::Instances::new(extension);
     let inbox = inbox::start();
     let mut host = Host::default();
+    let poll_during_input = E::poll_during_input();
+    let mut poll_deadline: Option<Instant> = None;
     loop {
-        let poll = host.poll(&extension);
+        let mut poll = host.poll(&extension);
+        if poll_during_input {
+            let now = Instant::now();
+            poll_deadline = poll
+                .and_then(|timeout| now.checked_add(timeout))
+                .map(|candidate| poll_deadline.map_or(candidate, |deadline| deadline.min(candidate)));
+            if let Some(deadline) = poll_deadline {
+                poll = Some(deadline.saturating_duration_since(now));
+            }
+        }
         let mut incoming = match poll {
+            // recv_timeout(0) still prioritizes queued input. Once a deadline
+            // is due, check visible sessions before reading another message.
+            Some(Duration::ZERO) if poll_during_input => {
+                poll_deadline = None;
+                host.render_poll_ready(&mut extension);
+                continue;
+            }
             Some(timeout) => match inbox.recv_timeout(timeout) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    poll_deadline = None;
                     host.render_poll_ready(&mut extension);
                     continue;
                 }
