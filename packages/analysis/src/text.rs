@@ -82,6 +82,38 @@ fn dumps_preserves_order_and_spaces_outside_escaped_strings() {
     );
 }
 
+/// Keep recorded name order, including empty or malformed historical values.
+pub fn tool_names(items: &[Value], separator: &str) -> String {
+    items
+        .iter()
+        .map(|item| {
+            item.get("name")
+                .map(plain_ref)
+                .unwrap_or(Cow::Borrowed("?"))
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+#[cfg(test)]
+#[test]
+fn tool_names_distinguish_missing_values_from_empty_or_recorded_json() {
+    let items = serde_json::json!([
+        {"name":"прочитать🧪"}, {"name":""}, {}, {"name":null},
+        {"name":{"nested":[true,null]}}, {"name":"прочитать🧪"}
+    ]);
+    let items = items.as_array().unwrap();
+    assert_eq!(
+        tool_names(items, ", "),
+        r#"прочитать🧪, , ?, None, {"nested": [true, null]}, прочитать🧪"#
+    );
+    assert_eq!(
+        tool_names(items, "\n"),
+        "прочитать🧪\n\n?\nNone\n{\"nested\": [true, null]}\nпрочитать🧪"
+    );
+    assert!(tool_names(&[], "\n").is_empty());
+}
+
 pub fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }

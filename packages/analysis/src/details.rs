@@ -45,13 +45,13 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
             text::finish_text(response),
             "default",
         ));
-        let calls: Vec<String> = response
-            .list("tool_calls")
-            .iter()
-            .map(|call| get(call, "name", "?"))
-            .collect();
+        let calls = response.list("tool_calls");
         if !calls.is_empty() {
-            nodes.push(kv("Вызовы инструментов", calls.join(", "), "default"));
+            nodes.push(kv(
+                "Вызовы инструментов",
+                text::tool_names(calls, ", "),
+                "default",
+            ));
         }
     }
     nodes.push(kv("exchange", get(data, "exchange_id", "—"), "default"));
@@ -86,13 +86,13 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
             body,
         ));
     }
-    let tools: Vec<String> = request
-        .list("tools")
-        .iter()
-        .map(|tool| get(tool, "name", "?"))
-        .collect();
+    let tools = request.list("tools");
     let title = format!("Доступные инструменты · {}", tools.len());
-    nodes.push(disclosure_text(&key("tools"), &title, tools.join("\n")));
+    nodes.push(disclosure_text(
+        &key("tools"),
+        &title,
+        text::tool_names(tools, "\n"),
+    ));
     let answer = if response.truthy() {
         response.list("messages")
     } else if data.at("messages").truthy() {
