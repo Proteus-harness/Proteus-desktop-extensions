@@ -43,6 +43,14 @@ impl Extension for Context {
         Ok(())
     }
 
+    fn event(&mut self, _: &mut Host, event: &str) {
+        if event == "run_settled" {
+            // History, tool results and provider cache details can change
+            // even when the composer badge's window counters are identical.
+            self.popup_root = None;
+        }
+    }
+
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Page) {
             metric_badge::action(host, action, value, HIDE_BY_DEFAULT, true)?;

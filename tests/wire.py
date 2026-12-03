@@ -490,6 +490,14 @@ def exercise_metric_widget(process, identity):
         return process.wait(lambda message: message["type"] == "badge"
                             and message.get("session_dir") == session and predicate(message))
 
+    if identity == "context":
+        # Equal badge counters do not imply an equal detailed report after a turn.
+        start = len(READS)
+        for event in ("navigation_changed", "run_settled"):
+            process.send({"type": "event", "event": event, "session_dir": "/session"})
+            process.wait(lambda message: message.get("type") == "view" and message.get("view") == "popup")
+        assert READS[start:] == [("/context", "/session")], READS[start:]
+
     if identity == "tps":
         regular = next(message for message in process.wire if message.get("type") == "badge")
         assert regular["face"]["text"] == "1000,0 TPS", regular
