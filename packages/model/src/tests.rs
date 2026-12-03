@@ -254,9 +254,7 @@ fn model_list_opens_and_closes() {
         .unwrap();
     assert!(!model.models_open);
     assert_eq!(
-        settings::selected_model(&host)
-            .as_ref()
-            .map(|model| model.name.as_str()),
+        settings::selected_model(&host).map(|model| model.name),
         Some("nova")
     );
 }
@@ -465,6 +463,27 @@ fn pending_model_without_advertised_effort_has_no_guess_from_the_previous_provid
     let tree = popup::render(&host, false).to_string();
     assert!(tree.contains("Переключаем модель"));
     assert!(!tree.contains("high"));
+}
+
+#[test]
+fn selected_identity_and_plain_badge_label_borrow_current_or_pending_state() {
+    let mut host = fixture("_default");
+    let confirmed = settings::config(&host).at("model");
+    let selected = settings::selected_model(&host).unwrap();
+    let name = host.setting_value_ref("model").unwrap().as_str().unwrap();
+    assert!(std::ptr::eq(selected.name, name));
+    assert!(std::ptr::eq(selected.provider.unwrap(), confirmed.str("provider")));
+    let (text, _) = badge_label(&host, Some(selected), false);
+    assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, name)));
+
+    host.set_session("model", json!({"provider":"second","model":"Юникод 🧪"}))
+        .unwrap();
+    let pending = host.pending_setting("model").unwrap();
+    let selected = settings::selected_model(&host).unwrap();
+    assert!(std::ptr::eq(selected.name, pending.str("model")));
+    assert!(std::ptr::eq(selected.provider.unwrap(), pending.str("provider")));
+    let (text, _) = badge_label(&host, Some(selected), true);
+    assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, pending.str("model"))));
 }
 
 #[test]

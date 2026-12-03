@@ -20,19 +20,19 @@ pub fn catalog_error(host: &Host) -> Option<&str> {
         .filter(|error| !error.trim().is_empty())
 }
 
-pub struct SelectedModel {
-    pub provider: Option<String>,
-    pub name: String,
+pub struct SelectedModel<'a> {
+    pub provider: Option<&'a str>,
+    pub name: &'a str,
 }
 
-impl SelectedModel {
+impl SelectedModel<'_> {
     pub fn matches(&self, provider: &str, model: &str) -> bool {
-        self.provider.as_deref() == Some(provider) && self.name == model
+        self.provider == Some(provider) && self.name == model
     }
 }
 
 /// A pending qualified choice carries its own provider until Core acknowledges it.
-pub fn selected_model(host: &Host) -> Option<SelectedModel> {
+pub fn selected_model(host: &Host) -> Option<SelectedModel<'_>> {
     let chosen = host.setting_value_ref("model").unwrap_or(&Value::Null);
     let confirmed = config(host).at("model");
     let name = chosen
@@ -43,19 +43,15 @@ pub fn selected_model(host: &Host) -> Option<SelectedModel> {
     let provider = chosen
         .opt_str("provider")
         .or_else(|| confirmed.opt_str("provider"))
-        .filter(|provider| !provider.is_empty())
-        .map(str::to_owned);
-    Some(SelectedModel {
-        provider,
-        name: name.to_owned(),
-    })
+        .filter(|provider| !provider.is_empty());
+    Some(SelectedModel { provider, name })
 }
 
 pub struct CatalogEfforts<'a>(&'a Value);
 
 /// A pending switch can only preview the target's advertised capabilities.
 /// Core may apply an explicit effort from that provider's profile on success.
-pub fn catalog_efforts<'a>(host: &'a Host, model: &SelectedModel) -> CatalogEfforts<'a> {
+pub fn catalog_efforts<'a>(host: &'a Host, model: &SelectedModel<'_>) -> CatalogEfforts<'a> {
     CatalogEfforts(if model.provider.is_some() {
         model_option(host, model)
     } else {
@@ -111,7 +107,7 @@ pub fn changed_model_value(host: &Host, value: &Value) -> Option<Value> {
         return Some(value.clone());
     }
     let name = value.as_str()?;
-    (selected.as_ref().map(|model| model.name.as_str()) != Some(name)).then(|| value.clone())
+    (selected.map(|model| model.name) != Some(name)).then(|| value.clone())
 }
 
 /// Unique explicit efforts in provider order; the profile default is the reset button.
@@ -142,7 +138,7 @@ pub fn by_profile(host: &Host) -> bool {
         == Some(DEFAULT)
 }
 
-pub fn effort_position(host: &Host, efforts: &[&Value], model: Option<&SelectedModel>) -> usize {
+pub fn effort_position(host: &Host, efforts: &[&Value], model: Option<&SelectedModel<'_>>) -> usize {
     let effort = host
         .setting_value_ref("reasoning_effort")
         .unwrap_or(&Value::Null);
@@ -165,15 +161,14 @@ pub fn effort_position(host: &Host, efforts: &[&Value], model: Option<&SelectedM
         .unwrap_or(0)
 }
 
-fn model_option<'a>(host: &'a Host, model: &SelectedModel) -> &'a Value {
+fn model_option<'a>(host: &'a Host, model: &SelectedModel<'_>) -> &'a Value {
     config(host)
         .list("model_options")
         .iter()
         .find(|option| {
-            option.opt_str("name") == Some(model.name.as_str())
+            option.opt_str("name") == Some(model.name)
                 && model
                     .provider
-                    .as_deref()
                     .is_none_or(|provider| option.opt_str("provider") == Some(provider))
         })
         .unwrap_or(&Value::Null)

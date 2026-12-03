@@ -1,6 +1,8 @@
 mod popup;
 mod settings;
 
+use std::borrow::Cow;
+
 use proteus_extension::ui::badge_preview;
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
@@ -23,7 +25,7 @@ impl Extension for Model {
                 let body = popup::render(sample, self.models_open);
                 let selected = settings::selected_model(sample);
                 let (text, _) = badge_label(sample, selected, false);
-                host.show(view, badge_preview(host, badge_face(text, false), body));
+                host.show(view, badge_preview(host, badge_face(&text, false), body));
             }
             Surface::Badge => {
                 let (face, lines, hidden) = badge(host);
@@ -137,7 +139,7 @@ impl Extension for Model {
     }
 }
 
-fn badge_face(text: String, error: bool) -> Value {
+fn badge_face(text: &str, error: bool) -> Value {
     json!({"type":"text", "caret":true, "text":text, "tone":if error { "warning" } else { "muted" }})
 }
 
@@ -200,24 +202,24 @@ fn badge(host: &Host) -> (Value, Vec<String>, bool) {
     if let Some(notice) = catalog_notice {
         lines.push(notice.into());
     }
-    (badge_face(text, error), lines, hidden)
+    (badge_face(&text, error), lines, hidden)
 }
 
 /// Use the target's advertised default both on the badge and in its tooltip.
 fn badge_label<'a>(
     host: &'a Host,
-    selected: Option<settings::SelectedModel>,
+    selected: Option<settings::SelectedModel<'a>>,
     pending: bool,
-) -> (String, Option<&'a str>) {
+) -> (Cow<'a, str>, Option<&'a str>) {
     let Some(model) = selected else {
-        return ("Model".to_owned(), None);
+        return ("Model".into(), None);
     };
     if pending {
         let default = settings::catalog_efforts(host, &model).default();
         let name = model.name;
         let text = match default {
-            Some(default) => format!("{name} · {default}"),
-            None => name,
+            Some(default) => format!("{name} · {default}").into(),
+            None => name.into(),
         };
         return (text, default);
     }
@@ -226,12 +228,12 @@ fn badge_label<'a>(
         if !efforts.is_empty() {
             let position = settings::effort_position(host, &efforts, Some(&model));
             return (
-                format!("{} · {}", model.name, efforts[position].str("name")),
+                format!("{} · {}", model.name, efforts[position].str("name")).into(),
                 None,
             );
         }
     }
-    (model.name, None)
+    (model.name.into(), None)
 }
 
 fn main() {

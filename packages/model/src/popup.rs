@@ -12,9 +12,7 @@ use crate::settings::{self, GROUPED_PICKER, SelectedModel};
 
 pub fn render(host: &Host, models_open: bool) -> Value {
     let selected = settings::selected_model(host);
-    let name = selected
-        .as_ref()
-        .map_or("Model", |model| model.name.as_str());
+    let name = selected.as_ref().map_or("Model", |model| model.name);
     let grouped = has_groups(host, selected.as_ref());
     let error = settings::catalog_error(host);
     if let Some(error) = error
@@ -112,13 +110,13 @@ fn error_details(title: &str, error: &str) -> Value {
     disclosure("model-catalog-error", title, vec![note(error)])
 }
 
-pub fn has_groups(host: &Host, selected: Option<&SelectedModel>) -> bool {
+pub fn has_groups(host: &Host, selected: Option<&SelectedModel<'_>>) -> bool {
     host.has_feature(GROUPED_PICKER) && catalog_routes(host, selected).next().is_some()
 }
 
 fn catalog_routes<'a>(
     host: &'a Host,
-    selected: Option<&'a SelectedModel>,
+    selected: Option<&'a SelectedModel<'a>>,
 ) -> impl Iterator<Item = (&'a str, &'a str, &'a Value)> {
     settings::config(host)
         .list("model_options")
@@ -139,7 +137,7 @@ fn provider_title(provider: &str) -> &str {
     }
 }
 
-fn grouped_models(host: &Host, selected: Option<&SelectedModel>, back: bool) -> Value {
+fn grouped_models(host: &Host, selected: Option<&SelectedModel<'_>>, back: bool) -> Value {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut seen = BTreeSet::new();
     for (provider, model, entry) in catalog_routes(host, selected) {
