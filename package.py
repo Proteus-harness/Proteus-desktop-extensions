@@ -137,6 +137,16 @@ def selected_binary(package):
     return built_binaries([package], command)[package]
 
 
+def cargo_lines(output):
+    """Split Cargo NDJSON on LF without collecting the whole line list."""
+    start = 0
+    while (end := output.find("\n", start)) != -1:
+        yield output[start:end]
+        start = end + 1
+    if start < len(output):
+        yield output[start:]
+
+
 def built_binaries(packages, command):
     """Resolve every requested executable from one successful Cargo invocation."""
     name = ", ".join(package.name for package in packages)
@@ -146,7 +156,7 @@ def built_binaries(packages, command):
         cwd=ROOT, check=False, stdout=subprocess.PIPE, text=True)
     finished = []
     invalid_json = False
-    for line in result.stdout.splitlines():
+    for line in cargo_lines(result.stdout):
         # Cargo permits unrelated tool output. JSON-looking damaged records
         # are not treated as harmless log lines or replaced by stale files.
         if not line.lstrip().startswith("{"):

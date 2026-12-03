@@ -310,6 +310,18 @@ class SelectedPackageReview(unittest.TestCase):
         self.assert_selection_failure(raw=raw)
         self.assertIn("warning: fixture diagnostic\n", self.stderr.getvalue())
 
+    def test_cargo_ndjson_keeps_unicode_separators_inside_paths_and_diagnostics(self):
+        self.binary = self.binary.rename(self.binary.with_name("target\u2028\u2029plan"))
+        self.event["executable"] = str(self.binary)
+        rendered = "warning: " + "x" * (192 * 1024) + "\u2028\u2029end\n"
+        diagnostic = {"reason": "compiler-message", "message": {"rendered": rendered}}
+        raw = "\r\n".join(json.dumps(event, ensure_ascii=False)
+                          for event in (diagnostic, self.event, self.finished))
+        self.invoke("--package", "plan", "--dev", raw=raw)
+        self.assertEqual(self.stderr.getvalue(), rendered)
+        self.assertEqual((self.package / "bin/plan").read_bytes(), self.binary.read_bytes())
+        self.assert_untouched()
+
     def test_non_json_tool_log_does_not_break_valid_build(self):
         raw = "unstructured build-tool log\n" + "\n".join(json.dumps(e) for e in (self.event, self.finished))
         self.invoke("--package", "plan", "--dev", raw=raw)
