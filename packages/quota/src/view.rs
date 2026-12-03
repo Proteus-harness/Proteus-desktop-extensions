@@ -67,20 +67,25 @@ pub fn render(
 }
 
 pub fn metadata(snapshot: &Value, model: Option<&str>) -> Option<Value> {
-    let mut parts = Vec::with_capacity(3);
-    if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
-        parts.push(model.to_owned());
+    let populated = |part: &&str| !part.trim().is_empty();
+    let model = model.filter(populated);
+    let plan = snapshot.opt_str("plan").filter(populated);
+    let observed = snapshot.f64("observed_at").map(local_time);
+
+    let mut line = String::new();
+    for (prefix, part) in [
+        ("", model),
+        ("Тариф ", plan),
+        ("Данные на ", observed.as_deref()),
+    ] {
+        let Some(part) = part else { continue };
+        let separator = if line.is_empty() { "" } else { " · " };
+        line.reserve(separator.len() + prefix.len() + part.len());
+        line.push_str(separator);
+        line.push_str(prefix);
+        line.push_str(part);
     }
-    if let Some(plan) = snapshot
-        .opt_str("plan")
-        .filter(|plan| !plan.trim().is_empty())
-    {
-        parts.push(format!("Тариф {plan}"));
-    }
-    if let Some(timestamp) = snapshot.f64("observed_at") {
-        parts.push(format!("Данные на {}", local_time(timestamp)));
-    }
-    (!parts.is_empty()).then(|| note(parts.join(" · ")))
+    (!line.is_empty()).then(|| note(line))
 }
 
 fn amount(value: &Value) -> Option<Vec<(&'static str, String)>> {
@@ -206,6 +211,41 @@ mod tests {
                 children[0]["text"],
                 format!("7 дн. · осталось {expected} · Время сброса не указано")
             );
+        }
+    }
+
+    #[test]
+    fn metadata_joins_only_the_available_labels_without_trimming_them() {
+        let date = local_time(1_700_000_000.);
+        for (model, snapshot, expected) in [
+            (
+                Some(" \t"),
+                json!({"plan": "  ", "observed_at": "invalid"}),
+                None,
+            ),
+            (Some(" модель "), Value::Null, Some(" модель ".to_owned())),
+            (
+                None,
+                json!({"plan": " pro "}),
+                Some("Тариф  pro ".to_owned()),
+            ),
+            (
+                None,
+                json!({"observed_at": 1_700_000_000}),
+                Some(format!("Данные на {date}")),
+            ),
+            (
+                Some("Модель β"),
+                json!({"plan": " ", "observed_at": 1_700_000_000}),
+                Some(format!("Модель β · Данные на {date}")),
+            ),
+            (
+                Some("Модель β"),
+                json!({"plan": "pro", "observed_at": 1_700_000_000}),
+                Some(format!("Модель β · Тариф pro · Данные на {date}")),
+            ),
+        ] {
+            assert_eq!(metadata(&snapshot, model), expected.map(note));
         }
     }
 
