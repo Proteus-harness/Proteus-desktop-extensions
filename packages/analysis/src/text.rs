@@ -11,7 +11,7 @@ pub fn plain(value: &Value) -> String {
     plain_ref(value).into_owned()
 }
 
-fn plain_ref(value: &Value) -> Cow<'_, str> {
+pub(super) fn plain_ref(value: &Value) -> Cow<'_, str> {
     match value {
         Value::String(text) => Cow::Borrowed(text),
         Value::Null => Cow::Borrowed("None"),

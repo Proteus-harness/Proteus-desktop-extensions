@@ -5,7 +5,7 @@ use proteus_extension::{Value, ValueExt, json};
 
 use crate::facts;
 use crate::nodes::{badge, card, column, disclosure, ghost, kv, label, row, small};
-use crate::text::{plain, preview};
+use crate::text::{plain, plain_ref, preview};
 
 const RECENT: usize = 8;
 const LONGEST: usize = 200;
@@ -41,9 +41,9 @@ pub fn turn_list(turns: &[Value], selected: &Value, show_all: bool) -> Value {
         let status_text = status
             .as_str()
             .and_then(facts::turn_status)
-            .map(str::to_owned)
-            .unwrap_or_else(|| plain(status));
-        let prompt = preview(&plain(turn.at("prompt_preview")), 180);
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| plain_ref(status));
+        let prompt = preview(&plain_ref(turn.at("prompt_preview")), 180);
         let prompt = if prompt.is_empty() {
             "Пустая задача".to_owned()
         } else {
