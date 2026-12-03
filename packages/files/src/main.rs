@@ -8,6 +8,7 @@ mod tree;
 
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Weak as WeakRoot};
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{Node, compact_menu, fill, muted, text};
@@ -40,6 +41,7 @@ struct Files {
     // Sibling panels of this session usually publish the same snapshot.
     // The hint never keeps rows alive after their views release them.
     last_panel_inputs: Weak<PanelInputs>,
+    last_panel_root: WeakRoot<Value>,
     modes: HashMap<String, String>,
     legacy_git_status: bool,
 }
@@ -130,8 +132,8 @@ impl Extension for Files {
                     }
                 };
                 if let Some(inputs) = self.panel_snapshot(view, inputs, host.is_poll_render()) {
-                    host.show_with_keys(view, Self::panel(&inputs), json!({"escape": "escape"}));
-                    self.remember_panel(view, inputs);
+                    let root = self.share_panel(view, inputs);
+                    host.show_shared_root_with_keys(view, root, json!({"escape": "escape"}));
                 }
             }
             Surface::Document => {
@@ -268,9 +270,21 @@ impl Files {
         )
     }
 
-    fn remember_panel(&mut self, view: &str, inputs: Rc<PanelInputs>) {
-        self.last_panel_inputs = Rc::downgrade(&inputs);
+    fn share_panel(&mut self, view: &str, inputs: Rc<PanelInputs>) -> Arc<Value> {
+        let hint = Rc::downgrade(&inputs);
+        // Share only the root emitted from these exact inputs. The SDK owns
+        // it while shown; close or rebind must not keep a hidden tree alive.
+        let root = if hint.ptr_eq(&self.last_panel_inputs)
+            && let Some(root) = self.last_panel_root.upgrade()
+        {
+            root
+        } else {
+            Arc::new(Self::panel(&inputs))
+        };
+        self.last_panel_inputs = hint;
+        self.last_panel_root = Arc::downgrade(&root);
         self.panel_inputs.insert(view.to_owned(), inputs);
+        root
     }
 
     fn panel(inputs: &PanelInputs) -> Value {
@@ -485,25 +499,35 @@ mod tests {
             view: &str,
             selected: Option<&str>,
             poll: bool,
-        ) -> Option<Rc<PanelInputs>> {
+        ) -> Option<(Rc<PanelInputs>, Arc<Value>)> {
             let snapshot = files.panel_snapshot(view, inputs(selected), poll)?;
-            files.remember_panel(view, Rc::clone(&snapshot));
-            Some(snapshot)
+            let root = files.share_panel(view, Rc::clone(&snapshot));
+            Some((snapshot, root))
         }
 
         let mut files = Files::default();
-        let old = show(&mut files, "a", None, false).unwrap();
-        let sibling = show(&mut files, "b", None, false).unwrap();
+        let (old, original_root) = show(&mut files, "a", None, false).unwrap();
+        let (sibling, sibling_root) = show(&mut files, "b", None, false).unwrap();
+        assert!(Arc::ptr_eq(&original_root, &sibling_root));
         assert!(Rc::ptr_eq(&old, &sibling));
         assert!(show(&mut files, "a", None, true).is_none());
-        let explicit = show(&mut files, "a", None, false).unwrap();
+        let (explicit, explicit_root) = show(&mut files, "a", None, false).unwrap();
         assert!(Rc::ptr_eq(&old, &explicit));
+        assert!(Arc::ptr_eq(&original_root, &explicit_root));
+        let released = Arc::downgrade(&original_root);
+        drop((original_root, sibling_root, explicit_root));
+        // Inputs can outlive the SDK root when a view is rebound.
+        assert!(released.upgrade().is_none());
+        let (rebuilt, rebuilt_root) = show(&mut files, "a", None, false).unwrap();
+        assert!(Rc::ptr_eq(&rebuilt, &old));
 
-        let changed = show(&mut files, "a", Some("file-1"), true).unwrap();
+        let (changed, changed_root) = show(&mut files, "a", Some("file-1"), true).unwrap();
         assert!(!Rc::ptr_eq(&changed, &old));
+        assert!(!Arc::ptr_eq(&changed_root, &rebuilt_root));
         assert!(Rc::ptr_eq(&files.panel_inputs["b"], &old));
         assert!(show(&mut files, "b", None, true).is_none());
-        let sibling = show(&mut files, "b", Some("file-1"), true).unwrap();
+        let (sibling, sibling_root) = show(&mut files, "b", Some("file-1"), true).unwrap();
+        assert!(Arc::ptr_eq(&changed_root, &sibling_root));
         assert!(Rc::ptr_eq(&changed, &sibling));
 
         let mut host = Host::default();

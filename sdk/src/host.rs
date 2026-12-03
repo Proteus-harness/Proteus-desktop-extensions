@@ -303,7 +303,12 @@ impl Host {
 
     /// Show one immutable root shared with a render cache or another view.
     pub fn show_shared_root(&mut self, view: &str, root: Arc<Value>) {
-        self.show_root(view, Shown::Shared(root), None, Some(json!({})));
+        self.show_shared_root_with_keys(view, root, json!({}));
+    }
+
+    /// Show an immutable root with this view's own key bindings.
+    pub fn show_shared_root_with_keys(&mut self, view: &str, root: Arc<Value>, keys: Value) {
+        self.show_root(view, Shown::Shared(root), None, Some(keys));
     }
 
     /// Show an immutable column backed by the widgets of a render cache.
