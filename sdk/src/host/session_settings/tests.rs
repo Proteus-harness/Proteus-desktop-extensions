@@ -1,0 +1,193 @@
+use super::*;
+use crate::host::scopes::Scope;
+
+fn owners(host: &Host) -> impl Iterator<Item = &PendingSettings> {
+    std::iter::once(&host.pending).chain(host.sessions.values().map(SessionContext::pending))
+}
+
+// The previous admission path is the oracle: serialize every queued tuple,
+// including the slice punctuation of each empty or parked session.
+fn previous_budget(host: &Host, kind: &str, value: &Value) -> io::Result<usize> {
+    let mut counter =
+        EncodedByteBudget::new(64, 1024 * 1024, "pending session settings exceed 1 MiB");
+    let mut count = 0usize;
+    for pending in owners(host) {
+        count = count.saturating_add(pending.len());
+        if count >= 128 {
+            return Err(io::Error::other("too many pending session settings"));
+        }
+        let requests: Vec<_> = pending.iter().collect();
+        assert_eq!(
+            pending.encoded_bytes(),
+            serde_json::to_vec(&requests).unwrap().len(),
+        );
+        serde_json::to_writer(&mut counter, &requests)?;
+    }
+    let before = counter.bytes();
+    serde_json::to_writer(&mut counter, &(kind, value))?;
+    Ok(counter.bytes() - before)
+}
+
+fn verify(host: &Host, kind: &str, value: &Value) {
+    assert_eq!(
+        settings_budget(owners(host), kind, value).map_err(|error| error.to_string()),
+        previous_budget(host, kind, value).map_err(|error| error.to_string()),
+    );
+}
+
+fn fixture() -> Host {
+    let mut host = Host::default();
+    host.features.insert("session.settings.v1".into());
+    host.session = Some("/one".into());
+    host
+}
+
+#[test]
+fn cached_sizes_follow_acks_session_moves_and_pruned_owners() {
+    let mut host = fixture();
+    let probe = json!({"unknown":[null, true, u64::MAX, -0.0, "\u{0}\n\\\"Ж🦀"]});
+    let mut ids = Vec::new();
+    for (session, sequence) in [("/one", 9), ("/two", 99), ("/three", 999)] {
+        host.activate_session(Some(session.into()));
+        host.counter = sequence;
+        host.contexts.insert(
+            session.into(),
+            Scope {
+                session: Some(session.into()),
+                ..Scope::default()
+            },
+        );
+        for index in 0..12 {
+            verify(&host, "key\n\"🦀", &probe);
+            host.set_session("key\n\"🦀", json!({"index":index,"value":probe}))
+                .unwrap();
+            ids.push((session, format!("setting-{}", host.counter)));
+            verify(&host, "next", &probe);
+        }
+    }
+
+    // A result for another session cannot free this request. Active and parked
+    // owners release the same exact bytes, including duplicate/late results.
+    host.acknowledge(Some("/three"), &ids[0].1);
+    verify(&host, "next", &probe);
+    for (session, id) in ids.iter().step_by(2) {
+        host.acknowledge(Some(session), id);
+        verify(&host, "next", &probe);
+        host.acknowledge(Some(session), id);
+        verify(&host, "next", &probe);
+    }
+    for session in ["/one", "/two", "/three", "/one"] {
+        host.activate_session(Some(session.into()));
+        verify(&host, "next", &probe);
+    }
+    host.close_context("/two");
+    host.prune_sessions();
+    assert!(!host.sessions.contains_key(&Some("/two".into())));
+    verify(&host, "next", &probe);
+
+    // Closing every owner drops both the requests and their accounting. There
+    // is no separate global total left behind by an aborted host/session.
+    host.close_context("/one");
+    host.close_context("/three");
+    host.prune_sessions();
+    assert!(host.pending.is_empty());
+    assert!(host.sessions.is_empty());
+    verify(&host, "next", &probe);
+}
+
+#[test]
+fn exact_byte_and_count_boundaries_match_previous_admission_without_side_effects() {
+    for parked in [false, true] {
+        let mut host = fixture();
+        if parked {
+            host.set_session("first", json!(["\n\u{0}Ж🦀", false]))
+                .unwrap();
+            host.activate_session(Some("/two".into()));
+            host.set_session("second", json!({"value":u64::MAX}))
+                .unwrap();
+            // Retain a third empty owner's [] in the old budget formula.
+            host.activate_session(Some("/three".into()));
+        }
+        let kind = "\"boundary\n";
+        let body = |padding: usize| json!({"escaped":"\u{0}\\Ж🦀", "padding":"x".repeat(padding)});
+        let queued: usize = owners(&host)
+            .map(|pending| {
+                serde_json::to_vec(&pending.iter().collect::<Vec<_>>())
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        let fixed = serde_json::to_vec(&(kind, body(0))).unwrap().len();
+        let remaining = 1024 * 1024 - 64 - queued - fixed;
+        let accepted = body(remaining);
+        let rejected = body(remaining + 1);
+        verify(&host, kind, &accepted);
+        verify(&host, kind, &rejected);
+        assert!(settings_budget(owners(&host), kind, &accepted).is_ok());
+        let before = (host.counter, host.sent.borrow().len(), host.pending.len());
+        host.command_error = Some("previous result".into());
+        assert!(host.set_session(kind, rejected).is_err());
+        assert_eq!(
+            before,
+            (host.counter, host.sent.borrow().len(), host.pending.len())
+        );
+        assert_eq!(host.command_error.as_deref(), Some("previous result"));
+        host.set_session(kind, accepted).unwrap();
+        verify(&host, "next", &Value::Null);
+        let id = format!("setting-{}", host.counter);
+        let session = host.session.clone();
+        host.acknowledge(session.as_deref(), &id);
+        verify(&host, "next", &Value::Null);
+    }
+
+    let mut host = fixture();
+    for _ in 0..128 {
+        verify(&host, "mode", &json!("plan"));
+        host.set_session("mode", json!("plan")).unwrap();
+    }
+    verify(&host, "mode", &json!("normal"));
+    assert!(host.set_session("mode", json!("normal")).is_err());
+    host.acknowledge(Some("/one"), "setting-1");
+    verify(&host, "mode", &json!("normal"));
+    host.set_session("mode", json!("normal")).unwrap();
+}
+
+#[test]
+fn failed_command_results_release_only_the_addressed_requests() {
+    struct Idle;
+    impl crate::Extension for Idle {
+        fn render(&mut self, _: &mut Host, _: &str, _: crate::Surface, _: Option<&str>) -> Result {
+            Ok(())
+        }
+    }
+    let mut host = fixture();
+    let mut extension = Idle;
+    for session in ["/one", "/two"] {
+        host.handle(
+            &mut extension,
+            json!({"type":"context", "context":session, "session_dir":session}),
+        )
+        .unwrap();
+        host.set_session("mode", json!(session)).unwrap();
+    }
+    // The first session is parked. Its rejected/cancelled command must release
+    // accounting just as a successful result would, leaving the other intact.
+    host.handle(
+        &mut extension,
+        json!({"type":"command_result", "context":"/two", "session_dir":"/one",
+            "id":"setting-1", "error":"cancelled fixture request"}),
+    )
+    .unwrap();
+    assert_eq!(host.pending.len(), 1);
+    assert!(host.command_error.is_none());
+    verify(&host, "next", &Value::Null);
+    host.handle(
+        &mut extension,
+        json!({"type":"command_result", "context":"/two", "session_dir":"/two",
+            "id":"setting-2", "error":"fixture failure"}),
+    )
+    .unwrap();
+    assert!(host.pending.is_empty());
+    assert_eq!(host.command_error.as_deref(), Some("fixture failure"));
+    verify(&host, "next", &Value::Null);
+}

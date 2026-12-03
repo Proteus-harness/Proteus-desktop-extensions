@@ -83,7 +83,6 @@ impl EncodedByteBudget {
         }
     }
 
-    #[cfg(feature = "http-api")]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }

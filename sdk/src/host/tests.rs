@@ -147,23 +147,23 @@ fn newest_pending_null_is_distinct_from_absent_configured_value() {
     host.state = Some(json!({"config":{"session_settings":[
         {"id":"fixture","control":{"type":"select","value":"configured"}}
     ]}}));
-    host.pending = vec![
-        ("earlier".into(), "fixture".into(), json!("first pending")),
-        ("latest".into(), "fixture".into(), Value::Null),
-        ("other".into(), "unrelated".into(), json!(true)),
-    ];
+    host.features.insert("session.settings.v1".into());
+    host.session = Some("/fixture".into());
+    host.set_session("fixture", json!("first pending")).unwrap();
+    host.set_session("fixture", Value::Null).unwrap();
+    host.set_session("unrelated", json!(true)).unwrap();
     assert!(std::ptr::eq(
         host.setting_value_ref("fixture").unwrap(),
-        &host.pending[1].2,
+        &host.pending.iter().nth(1).unwrap().2,
     ));
     assert_eq!(host.setting_value("fixture"), Some(Value::Null));
-    host.pending.retain(|(id, _, _)| id != "latest");
+    host.acknowledge(Some("/fixture"), "setting-2");
     assert!(std::ptr::eq(
         host.setting_value_ref("fixture").unwrap(),
-        &host.pending[0].2,
+        &host.pending.iter().next().unwrap().2,
     ));
     assert_eq!(host.setting_value("fixture"), Some(json!("first pending")));
-    host.pending.clear();
+    host.pending = PendingSettings::default();
     assert!(std::ptr::eq(
         host.setting_value_ref("fixture").unwrap(),
         host.setting("fixture").unwrap().at("value"),
@@ -252,7 +252,7 @@ fn session_setting_admission_bounds_outstanding_requests_and_values() {
     }
     assert!(host.set_session("mode", json!("normal")).is_err());
     assert_eq!(host.pending.len(), 128);
-    host.pending.remove(0);
+    host.acknowledge(Some("/one"), "setting-1");
     host.set_session("mode", json!("normal")).unwrap();
 }
 
@@ -267,7 +267,7 @@ fn session_setting_sends_large_values_but_keeps_compact_pending_storage() {
     host.set_session("fixture", Value::String(reserved))
         .unwrap();
     assert_eq!(last(&host)["setting"], json!({"id":"fixture","value":text}));
-    let Value::String(pending) = &host.pending[0].2 else {
+    let Value::String(pending) = &host.pending.iter().next().unwrap().2 else {
         panic!("expected a string value");
     };
     assert_eq!(pending, &text);
@@ -382,8 +382,9 @@ fn a_session_switch_via_render_clears_stale_views_and_prioritizes_the_requester(
     let (mut host, mut extension) = retained();
     host.state = Some(json!({"profile":"old"}));
     host.entries = vec![json!({"text":"old fixture entry"})];
-    host.pending
-        .push(("old-id".into(), "model".into(), json!("old")));
+    host.features.insert("session.settings.v1".into());
+    host.set_session("model", json!("old")).unwrap();
+    host.sent.borrow_mut().clear();
     host.command_error = Some("old command".into());
     host.shown
         .insert("panel".into(), Shown::Owned(ui::text("old fixture view")));
@@ -1366,7 +1367,7 @@ fn command_result_moves_the_addressed_config_and_keeps_existing_reply_semantics(
         .unwrap();
     assert!(host.command_error.is_none());
     assert_eq!(host.pending.len(), 1);
-    assert_eq!(host.pending[0].0, waiting);
+    assert_eq!(host.pending.iter().next().unwrap().0, waiting);
     let active = host.state.as_ref().unwrap();
     assert_eq!(active["config"].to_string(), expected);
     assert_eq!(

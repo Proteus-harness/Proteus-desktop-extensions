@@ -38,6 +38,7 @@ mod session_settings;
 mod views;
 mod visual_preferences;
 use scopes::{Scope, SessionContext};
+use session_settings::PendingSettings;
 use views::{Fill, Shown};
 
 /// Адрес и токен HTTP API сервера из `hello`.
@@ -102,7 +103,7 @@ pub struct Host {
     content: HashMap<String, Content>,
     content_requests: content_requests::ContentRequests,
     sequences: HashMap<String, u64>,
-    pending: Vec<(String, String, Value)>,
+    pending: PendingSettings,
     counter: u64,
     #[cfg(feature = "http-api")]
     agent: ureq::Agent,
@@ -145,7 +146,7 @@ impl Default for Host {
             content: HashMap::new(),
             content_requests: content_requests::ContentRequests::default(),
             sequences: HashMap::new(),
-            pending: Vec::new(),
+            pending: PendingSettings::default(),
             counter: 0,
             #[cfg(feature = "http-api")]
             agent,

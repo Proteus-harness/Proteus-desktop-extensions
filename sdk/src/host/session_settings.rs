@@ -8,6 +8,61 @@ use serde_json::{Value, json};
 use super::{Host, scopes::SessionContext};
 use crate::{Result, value::EncodedByteBudget};
 
+type Request = (String, String, Value);
+
+struct PendingRequest {
+    request: Request,
+    bytes: usize,
+}
+
+/// Values are immutable after admission. Keep their encoded sizes with their
+/// owner so parking, acknowledgement and pruning cannot leave stale accounting.
+#[derive(Default)]
+pub(super) struct PendingSettings {
+    requests: Vec<PendingRequest>,
+    request_bytes: usize,
+}
+
+impl PendingSettings {
+    pub(super) fn len(&self) -> usize {
+        self.requests.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Request> {
+        self.requests.iter().map(|pending| &pending.request)
+    }
+
+    fn encoded_bytes(&self) -> usize {
+        // Exactly the previous serialization of a slice: brackets, request
+        // tuples and the commas between them, including [] for an empty owner.
+        2 + self.request_bytes + self.len().saturating_sub(1)
+    }
+
+    fn push(&mut self, request: Request, pair_bytes: usize) {
+        // Generated setting-N ids contain no escaped bytes. A triple adds the
+        // quoted id and a comma to the already counted [kind, value] pair.
+        let bytes = pair_bytes + request.0.len() + 3;
+        self.request_bytes += bytes;
+        self.requests.push(PendingRequest { request, bytes });
+    }
+
+    pub(super) fn acknowledge(&mut self, id: &str) {
+        self.requests.retain(|pending| {
+            if pending.request.0 == id {
+                self.request_bytes -= pending.bytes;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 impl Host {
     /// Меняет настройку сессии (`session.settings.v1`); ответ придёт как `command_result`.
     pub fn set_session(&mut self, kind: &str, value: Value) -> Result {
@@ -17,8 +72,8 @@ impl Host {
         let Some(session) = self.session.as_deref() else {
             return Ok(());
         };
-        settings_budget(
-            std::iter::once(self.pending.as_slice())
+        let pair_bytes = settings_budget(
+            std::iter::once(&self.pending)
                 .chain(self.sessions.values().map(SessionContext::pending)),
             kind,
             &value,
@@ -26,7 +81,7 @@ impl Host {
         self.counter += 1;
         let id = format!("setting-{}", self.counter);
         self.pending
-            .push((id.clone(), kind.to_owned(), value.clone()));
+            .push((id.clone(), kind.to_owned(), value.clone()), pair_bytes);
         self.command_error = None;
         let mut message = json!({
             "type": "set_session", "context": self.current_context, "view": self.current_view,
@@ -43,21 +98,29 @@ impl Host {
 /// Outstanding requests remain ordered until command_result. Reject new work
 /// at admission instead of retaining arbitrary values while the backend stalls.
 fn settings_budget<'a>(
-    pending: impl IntoIterator<Item = &'a [(String, String, Value)]>,
+    pending: impl IntoIterator<Item = &'a PendingSettings>,
     kind: &str,
     value: &Value,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     // Reserve the next generated id and tuple punctuation as well as values.
-    let mut counter =
-        EncodedByteBudget::new(64, 1024 * 1024, "pending session settings exceed 1 MiB");
+    const LIMIT: usize = 1024 * 1024;
+    const MESSAGE: &str = "pending session settings exceed 1 MiB";
+    let mut bytes = 64usize;
     let mut count = 0usize;
     for session in pending {
         count = count.saturating_add(session.len());
         if count >= 128 {
             return Err(io::Error::other("too many pending session settings"));
         }
-        serde_json::to_writer(&mut counter, session)?;
+        bytes = bytes
+            .checked_add(session.encoded_bytes())
+            .filter(|bytes| *bytes <= LIMIT)
+            .ok_or_else(|| io::Error::other(MESSAGE))?;
     }
+    let mut counter = EncodedByteBudget::new(bytes, LIMIT, MESSAGE);
     serde_json::to_writer(&mut counter, &(kind, value))?;
-    Ok(())
+    Ok(counter.bytes() - bytes)
 }
+
+#[cfg(test)]
+mod tests;

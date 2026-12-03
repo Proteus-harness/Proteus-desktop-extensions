@@ -18,11 +18,11 @@ pub(super) struct SessionContext {
     entries: Vec<Value>,
     awaiting_snapshot: bool,
     command_error: Option<String>,
-    pending: Vec<(String, String, Value)>,
+    pending: PendingSettings,
 }
 
 impl SessionContext {
-    pub(super) fn pending(&self) -> &[(String, String, Value)] {
+    pub(super) fn pending(&self) -> &PendingSettings {
         &self.pending
     }
 
@@ -186,9 +186,9 @@ impl Host {
 
     pub(super) fn acknowledge(&mut self, session: Option<&str>, id: &str) {
         if self.session.as_deref() == session {
-            self.pending.retain(|(pending, _, _)| pending != id);
+            self.pending.acknowledge(id);
         } else if let Some(state) = self.sessions.get_mut(&session.map(str::to_owned)) {
-            state.pending.retain(|(pending, _, _)| pending != id);
+            state.pending.acknowledge(id);
         }
     }
 
