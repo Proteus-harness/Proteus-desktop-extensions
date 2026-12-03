@@ -1,12 +1,10 @@
 """Wire fixtures isolate preferences and expose compact tool-state input."""
-import contextlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.request
 from unittest.mock import patch
@@ -103,11 +101,7 @@ for line in sys.stdin:
 
     def test_api_compact_tool_fixture_has_explicit_revision_and_exact_name(self):
         reads, queries = len(wire.READS), len(wire.TOOL_QUERIES)
-        with contextlib.ExitStack() as stack:
-            server = wire.http.server.ThreadingHTTPServer(("127.0.0.1", 0), wire.Api)
-            stack.callback(server.server_close)
-            stack.callback(server.shutdown)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+        with wire.api_server() as server:
             server.tool_state = wire.historical_tool_state()
             query = wire.urllib.parse.urlencode({"session_dir":"/synthetic chat", "name":"update_plan"})
             request = urllib.request.Request(

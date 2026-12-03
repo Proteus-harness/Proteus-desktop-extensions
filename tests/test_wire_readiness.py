@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -46,6 +47,48 @@ class ReadinessTests(unittest.TestCase):
             wire.require_ready(self.packages)
         binary.chmod(0o755)
         wire.require_ready(self.packages)
+
+    def test_regular_and_preview_use_one_checked_manifest(self):
+        manifest = self.package / "extension.json"
+        fixture = self.package / "fixture.py"
+        fixture.write_text("""import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["type"] == "hello":
+        reply = {"type": "fixture_hello", "protocol": message["protocol"],
+                 "preview": not bool(message["server"]["token"])}
+    elif message["type"] == "render":
+        reply = {"type": "view", "view": message["view"], "session_dir": None,
+                 "root": {"type": "text", "text": "synthetic preview"}}
+    else:
+        continue
+    print(json.dumps(reply), flush=True)
+""")
+        manifest.write_text(json.dumps({
+            "id": "sample", "protocol": 4, "command": [sys.executable, str(fixture)],
+            "surfaces": {"preview": {}},
+        }))
+        reads = []
+        read_text = Path.read_text
+
+        def track(path, *args, **kwargs):
+            if path == manifest:
+                reads.append(path)
+            return read_text(path, *args, **kwargs)
+
+        with (patch.object(Path, "read_text", track),
+              patch.object(wire, "TEST_WIRE", self.root / "wire"),
+              patch.dict(wire.os.environ, {"HOME": str(self.root)}, clear=True),
+              patch.object(wire.http.server, "ThreadingHTTPServer")):
+            messages = wire.exercise(self.packages)
+
+        self.assertEqual(messages, [
+            {"type": "fixture_hello", "protocol": 4, "preview": False},
+            {"type": "fixture_hello", "protocol": 4, "preview": True},
+            {"type": "view", "view": "preview", "session_dir": None,
+             "root": {"type": "text", "text": "synthetic preview"}},
+        ])
+        self.assertEqual(reads, [manifest])
 
     def test_cli_wire_without_build_is_read_only(self):
         with patch.object(wire, "exercise", return_value=[{"type": "fixture"}]) as exercise, patch.object(wire.subprocess, "run") as build, contextlib.redirect_stdout(io.StringIO()) as output:

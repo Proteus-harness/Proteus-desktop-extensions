@@ -288,8 +288,9 @@ def hello_contract(manifest, supplied):
 
 
 class Process:
-    def __init__(self,package,origin,preview=False):
-        self.manifest=json.loads((package/"extension.json").read_text())
+    def __init__(self,package,origin,preview=False,*,manifest=None):
+        self.manifest = (json.loads((package/"extension.json").read_text())
+                         if manifest is None else manifest)
         environment=os.environ.copy()
         contract=hello_contract(self.manifest, environment.pop("PROTEUS_TEST_EXTENSION_HELLO", None))
         TEST_WIRE.mkdir(parents=True, exist_ok=True)
@@ -676,13 +677,15 @@ def exercise_badge_preview(preview, response, identity):
 
 
 def require_ready(packages):
-    """Exercise is read-only: missing executables never trigger a build."""
+    """Capture the checked manifests without triggering a build."""
     manifests = sorted(Path(packages).glob("*/extension.json"))
     if not manifests:
         raise SystemExit(f"No extension manifests in {packages}; prepare them with python3 tests/wire.py --build")
+    prepared = []
     for manifest in manifests:
         try:
-            command = json.loads(manifest.read_text())["command"]
+            spec = json.loads(manifest.read_text())
+            command = spec["command"]
             if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
                 raise ValueError("command must be a nonempty string array")
             program = Path(command[0])
@@ -695,27 +698,39 @@ def require_ready(packages):
                 raise ValueError(f"missing executable {command[0]}")
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise SystemExit(f"Extension {manifest.parent.name}: {error}; prepare explicitly with python3 tests/wire.py --build") from error
+        prepared.append((manifest.parent, spec))
+    return prepared
+
+
+@contextlib.contextmanager
+def api_server():
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
+        # Only the local fixture needs to stop promptly; the stdlib
+        # default can leave each exercise waiting up to half a second.
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def exercise(packages=PACKAGES):
-    packages = Path(packages)
-    require_ready(packages)
+    prepared = require_ready(packages)
     wire=[]
-    with contextlib.ExitStack() as stack:
-        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Api)
-        threading.Thread(target=server.serve_forever,daemon=True).start()
-        stack.callback(server.server_close);stack.callback(server.shutdown)
-        for package in sorted(packages.iterdir()):
-            if not (package/"extension.json").exists():continue
+    with api_server() as server:
+        for package, manifest in prepared:
             read_start=len(READS)
-            process=Process(package,f"http://127.0.0.1:{server.server_port}")
+            process=Process(package,f"http://127.0.0.1:{server.server_port}",manifest=manifest)
             try:
                 identity=package.name
                 surfaces=process.manifest["surfaces"]
                 if identity=="git":
                     # A new commit tab needs the object, not a live worktree
                     # snapshot. A later working-tree view still loads status.
-                    independent=Process(package,f"http://127.0.0.1:{server.server_port}")
+                    independent=Process(package,f"http://127.0.0.1:{server.server_port}",manifest=manifest)
                     try:
                         start=len(READS)
                         independent.send({"type":"render","surface":"document","view":"cold-commit",
@@ -897,7 +912,7 @@ def exercise(packages=PACKAGES):
                 # A separate process matches the on-demand host lifecycle and
                 # has no token, active session, snapshots or subscription events.
                 reads, writes = len(READS), len(WRITES)
-                preview = Process(package, "", preview=True)
+                preview = Process(package, "", preview=True, manifest=manifest)
                 try:
                     preview.send({"type":"context","workspace":"","session_dir":None})
                     preview.send({"type":"render","surface":"preview","view":"preview","session_dir":None,
