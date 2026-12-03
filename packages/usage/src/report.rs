@@ -189,24 +189,45 @@ fn matches(request: &Value, mut terms: std::str::SplitWhitespace<'_>) -> bool {
     terms.all(|term| haystack.contains(term))
 }
 
-pub fn filtered<'s, 'a>(
+pub struct RequestPage<'s, 'a> {
+    pub rows: Cow<'s, [&'a Value]>,
+    pub total: usize,
+    pub pages: i64,
+}
+
+fn page_bounds(total: usize, page: &mut i64, size: usize) -> (usize, usize, i64) {
+    let pages = total.div_ceil(size).max(1) as i64;
+    *page = (*page).min(pages - 1);
+    let start = (*page).max(0) as usize * size;
+    (start, start.saturating_add(size).min(total), pages)
+}
+
+pub fn filtered_page<'s, 'a>(
     requests: &'s [&'a Value],
     status: &str,
     query: &str,
     order: &str,
-) -> Result<Cow<'s, [&'a Value]>> {
+    page: &mut i64,
+    size: usize,
+) -> Result<RequestPage<'s, 'a>> {
     let blank_query = query.trim().is_empty();
     if order == "oldest" && status == "all" && blank_query {
-        // The default view only reads the already ordered scope.
-        return Ok(Cow::Borrowed(requests));
+        let total = requests.len();
+        let (start, end, pages) = page_bounds(total, page, size);
+        return Ok(RequestPage {
+            rows: Cow::Borrowed(&requests[start..end]),
+            total,
+            pages,
+        });
     }
     let mut lowered = None;
     let eligible = requests
         .iter()
         .copied()
-        .filter(|request| status != "problems" || request.str("status") != "completed")
-        .filter(|request| status != "missing" || request.at("usage").is_null())
-        .filter(|request| {
+        .enumerate()
+        .filter(|&(_, request)| status != "problems" || request.str("status") != "completed")
+        .filter(|&(_, request)| status != "missing" || request.at("usage").is_null())
+        .filter(|&(_, request)| {
             // The unfiltered page does not need to assemble any search text.
             blank_query || {
                 let query = lowered.get_or_insert_with(|| query.to_lowercase());
@@ -214,7 +235,16 @@ pub fn filtered<'s, 'a>(
             }
         });
     let key: fn(&Value) -> Option<f64> = match order {
-        "oldest" => return Ok(Cow::Owned(eligible.collect())),
+        "oldest" => {
+            let eligible: Vec<_> = eligible.map(|(_, request)| request).collect();
+            let total = eligible.len();
+            let (start, end, pages) = page_bounds(total, page, size);
+            return Ok(RequestPage {
+                rows: Cow::Owned(eligible[start..end].to_vec()),
+                total,
+                pages,
+            });
+        }
         "newest" => |request| request.f64("started_at_ms"),
         "longest" => |request| {
             request
@@ -226,18 +256,40 @@ pub fn filtered<'s, 'a>(
         "cost" => cost,
         other => bail!("'{other}'"),
     };
-    // Interpret a request's metric once, then sort the result without
-    // re-reading JSON fields or looking up model tariffs in comparisons.
-    let mut ranked: Vec<_> = eligible.map(|request| (key(request), request)).collect();
-    ranked.sort_by(|(a, _), (b, _)| match (a, b) {
-        (Some(a), Some(b)) => b.total_cmp(a),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+    // Compute each metric once. The input position supplies the same tie
+    // breaker as a stable sort while we select and sort just one page.
+    let mut ranked = Vec::with_capacity(if status == "all" && blank_query {
+        requests.len()
+    } else {
+        0
     });
-    Ok(Cow::Owned(
-        ranked.into_iter().map(|(_, request)| request).collect(),
-    ))
+    ranked.extend(eligible.map(|(position, request)| (key(request), position)));
+    let total = ranked.len();
+    let (start, end, pages) = page_bounds(total, page, size);
+    let compare = |(a, ai): &(Option<f64>, usize), (b, bi): &(Option<f64>, usize)| {
+        (match (a, b) {
+            (Some(a), Some(b)) => b.total_cmp(a),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        .then_with(|| ai.cmp(bi))
+    };
+    if start != 0 {
+        ranked.select_nth_unstable_by(start, compare);
+    }
+    let tail = &mut ranked[start..];
+    let width = end - start;
+    if width < tail.len() {
+        tail.select_nth_unstable_by(width, compare);
+    }
+    let shown = &mut tail[..width];
+    shown.sort_unstable_by(compare);
+    Ok(RequestPage {
+        rows: Cow::Owned(shown.iter().map(|(_, index)| requests[*index]).collect()),
+        total,
+        pages,
+    })
 }
 
 #[derive(Debug, Default)]

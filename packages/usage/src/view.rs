@@ -74,9 +74,14 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
         state.model = None;
     }
     let scope = report::scoped(snapshot, &state.period, state.model.as_deref());
-    let rows = report::filtered(&scope, &state.status, &state.query, &state.order)?;
-    let pages = rows.len().div_ceil(PAGE).max(1) as i64;
-    state.page = state.page.min(pages - 1);
+    let report::RequestPage { rows, total, pages } = report::filtered_page(
+        &scope,
+        &state.status,
+        &state.query,
+        &state.order,
+        &mut state.page,
+        PAGE,
+    )?;
     // The scope can only contain picker keys, and an explicit model fixes that key.
     let may_show_model_table = models.len() > 1 && state.model.is_none() && scope.len() > 1;
     let mut body = vec![
@@ -100,7 +105,7 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
             &state.order.as_str().into(),
             "order",
         ),
-        note(format!("Запросы: {} из {}", rows.len(), scope.len())),
+        note(format!("Запросы: {total} из {}", scope.len())),
     ]));
     if rows.is_empty() {
         let text = if requests.is_empty() {
@@ -110,10 +115,8 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
         };
         body.push(label(text, "muted"));
     }
-    let start = state.page.max(0) as usize * PAGE;
-    let page = &rows[start..(start + PAGE).min(rows.len())];
-    let numbers = page_numbers(requests, page);
-    for request in page {
+    let numbers = page_numbers(requests, &rows);
+    for request in rows.iter() {
         let id = request.str("exchange_id");
         body.push(entry(
             request,

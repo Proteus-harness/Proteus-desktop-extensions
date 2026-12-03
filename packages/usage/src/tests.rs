@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use proteus_extension::{Host, Value, ValueExt, json};
 
-use crate::report::{self, cost, filtered, money, price, summarize};
+use crate::report::{self, cost, money, price, summarize};
 use crate::{Extension, Usage};
 
 #[test]
@@ -76,6 +76,15 @@ fn view(usage: &mut Usage, snapshot: &Value) -> String {
     let root = usage.page(json!({"type": "select", "id": "session", "label": "s", "options": [], "action": "session"}), snapshot).unwrap();
     check(&root);
     serde_json::to_string(&root).unwrap()
+}
+
+fn filtered<'s, 'a>(
+    requests: &'s [&'a Value],
+    status: &str,
+    query: &str,
+    order: &str,
+) -> proteus_extension::Result<std::borrow::Cow<'s, [&'a Value]>> {
+    Ok(report::filtered_page(requests, status, query, order, &mut 0, usize::MAX)?.rows)
 }
 
 fn ids(rows: &[&Value]) -> Vec<String> {
@@ -432,4 +441,24 @@ fn turn_ids_keep_first_seen_order_and_ignore_outside_turns() {
     assert_eq!(turns.get_index_of("β"), Some(0));
     assert_eq!(turns.get_index_of("α"), Some(1));
     assert_eq!(turns.get_index_of(""), None);
+}
+
+#[test]
+fn ranked_pages_preserve_ties_and_clamp_before_selecting_the_window() {
+    let data: Vec<_> = (0..125)
+        .map(|i| json!({"exchange_id": i.to_string(), "started_at_ms": if i % 5 == 0 { None } else { Some(7) }}))
+        .collect();
+    let rows: Vec<_> = data.iter().collect();
+    let mut page = 1;
+    let middle = report::filtered_page(&rows, "all", "", "newest", &mut page, 20).unwrap();
+    let expected: Vec<_> = (26..50)
+        .filter(|i| i % 5 != 0)
+        .map(|i| i.to_string())
+        .collect();
+    assert_eq!(ids(&middle.rows), expected);
+    assert_eq!((middle.total, middle.pages, page), (125, 7, 1));
+    let mut page = i64::MAX;
+    let tail = report::filtered_page(&rows, "all", "", "newest", &mut page, 20).unwrap();
+    assert_eq!(page, 6);
+    assert_eq!(ids(&tail.rows), ["100", "105", "110", "115", "120"]);
 }
