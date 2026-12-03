@@ -1,6 +1,7 @@
 mod view;
 mod window;
 
+use std::io;
 use std::sync::Arc;
 
 use proteus_extension::ui::{Node, badge_preview, metric_badge, muted, stack};
@@ -116,30 +117,55 @@ impl Context {
         };
         // The view follows the window usage the session reports. Unchanged
         // mounted popups share the rendered root rather than rebuilding it.
-        let usage = host
-            .state
-            .as_ref()
-            .map(|state| state.at("context").to_string())
-            .unwrap_or_default();
+        let usage = host.state.as_ref().map(|state| state.at("context"));
         if host.is_shown(view)
             && let Some((known, root)) = &self.popup_root
-            && key_matches(known, session, &usage)
+            && key_matches(known, session, usage)
         {
             return Ok(Arc::clone(root));
         }
         // A new view still fetches, even if a previous popup used the same key.
         let snapshot = host.api("/context", &[])?;
         let root = Arc::new(stack(view::render(&snapshot)).with("gap", "medium"));
-        self.popup_root = Some((format!("{session}\n{usage}"), Arc::clone(&root)));
+        let key = match usage {
+            Some(usage) => format!("{session}\n{usage}"),
+            None => format!("{session}\n"),
+        };
+        self.popup_root = Some((key, Arc::clone(&root)));
         Ok(root)
     }
 }
 
-fn key_matches(known: &str, session: &str, usage: &str) -> bool {
-    known
+fn key_matches(known: &str, session: &str, usage: Option<&Value>) -> bool {
+    let Some(saved_usage) = known
         .strip_prefix(session)
         .and_then(|suffix| suffix.strip_prefix('\n'))
-        == Some(usage)
+    else {
+        return false;
+    };
+    let Some(usage) = usage else {
+        return saved_usage.is_empty();
+    };
+    // Use the same compact JSON as the stored key, including field order and
+    // the distinction between absent state and a present null context.
+    let mut key = KeySuffix(saved_usage.as_bytes());
+    serde_json::to_writer(&mut key, usage).is_ok() && key.0.is_empty()
+}
+
+struct KeySuffix<'a>(&'a [u8]);
+
+impl io::Write for KeySuffix<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .strip_prefix(bytes)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -149,9 +175,33 @@ mod popup_tests {
     #[test]
     fn borrowed_key_requires_exact_delimiter_and_usage() {
         let stored = "/путь\nchild\nnull";
-        assert!(key_matches(stored, "/путь\nchild", "null"));
-        assert!(!key_matches(stored, "/путь", "null"));
-        assert!(!key_matches(stored, "/путь\nchild", ""));
+        assert!(key_matches(stored, "/путь\nchild", Some(&Value::Null)));
+        assert!(!key_matches(stored, "/путь", Some(&Value::Null)));
+        assert!(!key_matches(stored, "/путь\nchild", None));
+        assert!(key_matches("/путь\nchild\n", "/путь\nchild", None));
+    }
+
+    #[test]
+    fn borrowed_key_keeps_compact_json_identity() {
+        let session = "/saved/session";
+        let candidates = [
+            Value::Null,
+            json!({"used":0.0,"max":100,"unknown":["☕\n",null,{"nested":1}]}),
+            json!({"used":-0.0,"max":100,"unknown":["☕\n",null,{"nested":1}]}),
+            json!({"max":100,"used":0.0,"unknown":["☕\n",null,{"nested":1}]}),
+            json!({}),
+            json!(""),
+        ];
+        for stored in &candidates {
+            let key = format!("{session}\n{stored}");
+            for usage in &candidates {
+                assert_eq!(
+                    key_matches(&key, session, Some(usage)),
+                    stored.to_string() == usage.to_string(),
+                );
+            }
+            assert!(!key_matches(&format!("{key} "), session, Some(stored)));
+        }
     }
 }
 
