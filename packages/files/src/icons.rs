@@ -3,61 +3,20 @@
 
 use proteus_extension::file_icon;
 
-/// Whole file names with their own icon.
-const STEMS: &[(&str, &str)] = &[
-    ("container", "Containerfile Dockerfile .dockerignore"),
-    (
-        "file-terminal",
-        "Makefile GNUmakefile justfile Justfile Procfile .bashrc .zshrc .profile .bash_profile .zprofile .zshenv",
-    ),
-    (
-        "file-lock",
-        "Cargo.lock package-lock.json yarn.lock poetry.lock uv.lock pnpm-lock.yaml Gemfile.lock bun.lockb",
-    ),
-    (
-        "file-cog",
-        ".gitignore .gitattributes .gitmodules .gitkeep .editorconfig .prettierrc .eslintrc",
-    ),
-    (
-        "file-text",
-        "LICENSE LICENCE COPYING README AUTHORS CHANGELOG",
-    ),
-];
-
-const SUFFIXES: &[(&str, &str)] = &[
-    (
-        "file-code",
-        "rs py pyi js mjs cjs jsx ts mts cts tsx c h cc cpp cxx c++ h++ hpp hh hxx inl ixx cppm go java kt kts \
-         swift rb php lua luau zig css pcss scss sass less html htm vue svelte astro cs fs dart ex exs eex heex \
-         elm erl hrl hs jl ml mli nim nix odin r scala sc sol tcl v wgsl metal gleam cr coffee graphql gql \
-         prisma rkt scm clj cljs groovy pl pm vy ipynb",
-    ),
-    ("file-braces", "json jsonc json5 jsonl"),
-    (
-        "file-cog",
-        "toml yaml yml ini cfg conf properties env editorconfig tf tfvars hcl",
-    ),
-    (
-        "file-text",
-        "md markdown mdx txt rst adoc doc docx odt rtf pdf",
-    ),
-    ("file-terminal", "sh bash zsh fish nu ps1 bat cmd"),
-    (
-        "file-image",
-        "png jpg jpeg gif svg webp ico bmp avif heic heif tiff psd jxl qoi",
-    ),
-    ("file-music", "aac flac m4a mka mp3 ogg opus wav wma wv"),
-    ("file-video-camera", "avi m4v mkv mov mp4 webm wmv"),
-    ("file-type", "otf ttf woff woff2"),
-    ("file-archive", "zip tar gz tgz xz bz2 7z zst rar jar"),
-    ("file-spreadsheet", "csv tsv xls xlsx ods psv ssv"),
-    ("database", "sql sqlite sqlite3 db mdb accdb"),
-    ("file-diff", "diff patch"),
-    ("file-lock", "lock lockb"),
-    ("file-key", "pem key crt cer p12 pfx gpg asc"),
-    ("file-clock", "log bak"),
-    ("file-code-corner", "xml plist hbs"),
-];
+/// Whole file names override the suffix, with exact casing.
+fn stem_icon(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Containerfile" | "Dockerfile" | ".dockerignore" => "container",
+        "Makefile" | "GNUmakefile" | "justfile" | "Justfile" | "Procfile" | ".bashrc"
+        | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".zshenv" => "file-terminal",
+        "Cargo.lock" | "package-lock.json" | "yarn.lock" | "poetry.lock" | "uv.lock"
+        | "pnpm-lock.yaml" | "Gemfile.lock" | "bun.lockb" => "file-lock",
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitkeep" | ".editorconfig"
+        | ".prettierrc" | ".eslintrc" => "file-cog",
+        "LICENSE" | "LICENCE" | "COPYING" | "README" | "AUTHORS" | "CHANGELOG" => "file-text",
+        _ => return None,
+    })
+}
 
 /// Icon of a file or a symlink by its name and extension.
 pub fn file(path: &str, symlink: bool) -> &'static str {
@@ -65,17 +24,22 @@ pub fn file(path: &str, symlink: bool) -> &'static str {
         return "file-symlink";
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    if let Some((icon, _)) = STEMS
-        .iter()
-        .find(|(_, names)| names.split(' ').any(|stem| stem == name))
-    {
+    if let Some(icon) = stem_icon(name) {
         return icon;
     }
     let Some((stem, ext)) = name.rsplit_once('.').filter(|(_, ext)| !ext.is_empty()) else {
         return file_icon(path);
     };
-    let suffix = ext.to_lowercase();
-    if matches!(suffix.as_str(), "yaml" | "yml")
+    // Most extensions already have their final ASCII spelling. Non-ASCII
+    // still goes through the same Unicode lowercase mapping as before.
+    let normalized;
+    let suffix = if ext.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        ext
+    } else {
+        normalized = ext.to_lowercase();
+        &normalized
+    };
+    if matches!(suffix, "yaml" | "yml")
         && (name.starts_with("docker-compose.")
             || matches!(
                 stem,
@@ -84,11 +48,41 @@ pub fn file(path: &str, symlink: bool) -> &'static str {
     {
         return "container";
     }
-    SUFFIXES
-        .iter()
-        .find(|(_, suffixes)| suffixes.split_whitespace().any(|known| known == suffix))
-        .map(|(icon, _)| *icon)
-        .unwrap_or_else(|| file_icon(path))
+    match suffix {
+        "rs" | "py" | "pyi" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "c"
+        | "h" | "cc" | "cpp" | "cxx" | "c++" | "h++" | "hpp" | "hh" | "hxx" | "inl" | "ixx"
+        | "cppm" | "go" | "java" | "kt" | "kts" | "swift" | "rb" | "php" | "lua" | "luau"
+        | "zig" | "css" | "pcss" | "scss" | "sass" | "less" | "html" | "htm" | "vue" | "svelte"
+        | "astro" | "cs" | "fs" | "dart" | "ex" | "exs" | "eex" | "heex" | "elm" | "erl"
+        | "hrl" | "hs" | "jl" | "ml" | "mli" | "nim" | "nix" | "odin" | "r" | "scala" | "sc"
+        | "sol" | "tcl" | "v" | "wgsl" | "metal" | "gleam" | "cr" | "coffee" | "graphql"
+        | "gql" | "prisma" | "rkt" | "scm" | "clj" | "cljs" | "groovy" | "pl" | "pm" | "vy"
+        | "ipynb" => "file-code",
+        "json" | "jsonc" | "json5" | "jsonl" => "file-braces",
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "properties" | "env"
+        | "editorconfig" | "tf" | "tfvars" | "hcl" => "file-cog",
+        "md" | "markdown" | "mdx" | "txt" | "rst" | "adoc" | "doc" | "docx" | "odt" | "rtf"
+        | "pdf" => "file-text",
+        "sh" | "bash" | "zsh" | "fish" | "nu" | "ps1" | "bat" | "cmd" => "file-terminal",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "bmp" | "avif" | "heic"
+        | "heif" | "tiff" | "psd" | "jxl" | "qoi" => "file-image",
+        "aac" | "flac" | "m4a" | "mka" | "mp3" | "ogg" | "opus" | "wav" | "wma" | "wv" => {
+            "file-music"
+        }
+        "avi" | "m4v" | "mkv" | "mov" | "mp4" | "webm" | "wmv" => "file-video-camera",
+        "otf" | "ttf" | "woff" | "woff2" => "file-type",
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "zst" | "rar" | "jar" => {
+            "file-archive"
+        }
+        "csv" | "tsv" | "xls" | "xlsx" | "ods" | "psv" | "ssv" => "file-spreadsheet",
+        "sql" | "sqlite" | "sqlite3" | "db" | "mdb" | "accdb" => "database",
+        "diff" | "patch" => "file-diff",
+        "lock" | "lockb" => "file-lock",
+        "pem" | "key" | "crt" | "cer" | "p12" | "pfx" | "gpg" | "asc" => "file-key",
+        "log" | "bak" => "file-clock",
+        "xml" | "plist" | "hbs" => "file-code-corner",
+        _ => file_icon(path),
+    }
 }
 
 pub fn folder(expanded: bool) -> &'static str {
@@ -110,6 +104,8 @@ mod tests {
             ("README.md", "file-text"),
             ("Cargo.lock", "file-lock"),
             ("logo.PNG", "file-image"),
+            ("tests/App.KT", "file-code"),
+            ("certs/data.KEY", "file-key"),
             ("run.sh", "file-terminal"),
             ("Dockerfile", "container"),
             (".gitignore", "file-cog"),
