@@ -20,10 +20,16 @@ pub(super) fn render(language: &str, source: &str, table_filters: bool) -> Resul
         "json-render" => {
             let mut root: Value =
                 serde_json::from_str(source).context("invalid json-render source")?;
-            if root.get("elements").is_some() {
+            let named_elements = root.get("elements").is_some();
+            if named_elements {
                 root = element_tree::resolve(root)?;
             }
-            check(&mut root, 0, &mut 0, table_filters)?;
+            let mut validation = Validation {
+                count: 0,
+                table_filters,
+                named_elements,
+            };
+            check(&mut root, 0, &mut validation)?;
             Ok(root)
         }
         // The package only chooses the preferred viewport. SVG validation,
@@ -95,29 +101,44 @@ fn tone(map: &Map<String, Value>) -> Result<()> {
     bail!("tone must be a semantic name or #rrggbb");
 }
 
-fn children(
-    map: &mut Map<String, Value>,
-    depth: usize,
-    count: &mut usize,
+struct Validation {
+    count: usize,
     table_filters: bool,
-) -> Result<()> {
+    named_elements: bool,
+}
+
+impl Validation {
+    // Only root/elements lets these display fields contain numbers or booleans.
+    fn display_string(&self, value: &mut Value) -> bool {
+        match value {
+            Value::String(_) => true,
+            Value::Number(_) | Value::Bool(_) if self.named_elements => {
+                *value = Value::String(value.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn children(map: &mut Map<String, Value>, depth: usize, validation: &mut Validation) -> Result<()> {
     if let Some(children) = map.get_mut("children") {
         for child in children
             .as_array_mut()
             .context("children must be an array")?
         {
-            check(child, depth + 1, count, table_filters)?;
+            check(child, depth + 1, validation)?;
         }
     }
     Ok(())
 }
 
-fn check(value: &mut Value, depth: usize, count: &mut usize, table_filters: bool) -> Result<()> {
+fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result<()> {
     if depth > MAX_DEPTH {
         bail!("visualization exceeds {MAX_DEPTH} levels");
     }
-    *count += 1;
-    if *count > MAX_NODES {
+    validation.count += 1;
+    if validation.count > MAX_NODES {
         bail!("visualization exceeds {MAX_NODES} widgets");
     }
     let map = value
@@ -132,12 +153,12 @@ fn check(value: &mut Value, depth: usize, count: &mut usize, table_filters: bool
             validate_fields(map, &["type", "direction", "gap", "children"])?;
             choice(map, "direction", &["column", "row"])?;
             choice(map, "gap", &["none", "small", "medium", "large"])?;
-            children(map, depth, count, table_filters)?;
+            children(map, depth, validation)?;
         }
         "card" => {
             validate_fields(map, &["type", "title", "children"])?;
             optional_string(map, "title")?;
-            children(map, depth, count, table_filters)?;
+            children(map, depth, validation)?;
         }
         "text" => {
             validate_fields(
@@ -156,7 +177,12 @@ fn check(value: &mut Value, depth: usize, count: &mut usize, table_filters: bool
         "metric" => {
             validate_fields(map, &["type", "label", "value", "detail", "tone"])?;
             string(map, "label")?;
-            string(map, "value")?;
+            if !map
+                .get_mut("value")
+                .is_some_and(|value| validation.display_string(value))
+            {
+                bail!("value must be a string");
+            }
             optional_string(map, "detail")?;
             tone(map)?;
         }
@@ -172,15 +198,19 @@ fn check(value: &mut Value, depth: usize, count: &mut usize, table_filters: bool
             if columns.iter().any(|v| !v.is_string()) {
                 bail!("table columns must be strings");
             }
-            for row in array(map, "rows")? {
-                let row = row
-                    .as_array()
-                    .ok_or_else(|| anyhow!("table row must be an array"))?;
-                if row.len() != columns.len() || row.iter().any(|v| !v.is_string()) {
+            let width = columns.len();
+            let rows = map
+                .get_mut("rows")
+                .and_then(Value::as_array_mut)
+                .context("rows must be an array")?;
+            for row in rows {
+                let row = row.as_array_mut().context("table row must be an array")?;
+                if row.len() != width || row.iter_mut().any(|cell| !validation.display_string(cell))
+                {
                     bail!("table rows must contain one string per column");
                 }
             }
-            if !table_filters {
+            if !validation.table_filters {
                 map.remove("filterable");
             }
         }
@@ -218,7 +248,7 @@ fn check(value: &mut Value, depth: usize, count: &mut usize, table_filters: bool
                 {
                     bail!("tab count must be a non-negative integer or null");
                 }
-                children(tab, depth, count, table_filters)?;
+                children(tab, depth, validation)?;
             }
         }
         "svg" => {

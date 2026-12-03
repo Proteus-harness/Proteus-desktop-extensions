@@ -93,26 +93,8 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
             props.insert("tabs".into(), Value::Array(tabs));
         }
         _ if !children.is_empty() => bail!("widget {kind:?} cannot have children"),
-        "metric" => {
-            if let Some(value) = props.get_mut("value") {
-                display_scalar(value);
-            }
-        }
-        "table" => {
-            if let Some(Value::Array(rows)) = props.get_mut("rows") {
-                for row in rows.iter_mut().filter_map(Value::as_array_mut) {
-                    row.iter_mut().for_each(display_scalar);
-                }
-            }
-        }
         _ => {}
     }
     props.insert("type".into(), Value::String(kind.into()));
     Ok(Value::Object(props))
-}
-
-fn display_scalar(value: &mut Value) {
-    if value.is_number() || value.is_boolean() {
-        *value = Value::String(value.to_string());
-    }
 }

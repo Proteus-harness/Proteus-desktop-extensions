@@ -53,6 +53,84 @@ fn resolves_named_elements_tabs_and_scalar_display_values() {
 }
 
 #[test]
+fn only_named_metric_values_and_table_cells_accept_display_scalars() {
+    let named = |kind: &str, props: Value| {
+        json!({"root":"r","elements":{"r":{"type":kind,"props":props}}}).to_string()
+    };
+    let cells = json!([true, false, -1, 1.25, ""]);
+    let props = json!({"columns":["A","B","C","D","E"],"rows":[cells],"filterable":true});
+    for filterable in [true, false] {
+        let table = render("json-render", &named("Table", props.clone()), filterable).unwrap();
+        assert_eq!(table["rows"], json!([["true", "false", "-1", "1.25", ""]]));
+        assert_eq!(table.get("filterable").is_some(), filterable);
+        let native = json!({
+            "type":"table","columns":props["columns"],"rows":props["rows"],"filterable":true
+        });
+        assert_eq!(
+            render("json-render", &native.to_string(), filterable)
+                .unwrap_err()
+                .to_string(),
+            "table rows must contain one string per column"
+        );
+    }
+    for (kind, props, error) in [
+        (
+            "Table",
+            json!({"columns":[1],"rows":[[1]]}),
+            "table columns must be strings",
+        ),
+        (
+            "Table",
+            json!({"columns":["A"],"rows":[[null]]}),
+            "table rows must contain one string per column",
+        ),
+        (
+            "Table",
+            json!({"columns":["A"],"rows":[[[]]]}),
+            "table rows must contain one string per column",
+        ),
+        (
+            "Table",
+            json!({"columns":["A"],"rows":[[1, true]]}),
+            "table rows must contain one string per column",
+        ),
+        (
+            "Table",
+            json!({"columns":["A"],"rows":[true]}),
+            "table row must be an array",
+        ),
+        (
+            "Metric",
+            json!({"label":true,"value":0}),
+            "label must be a string",
+        ),
+        (
+            "Metric",
+            json!({"label":"A","value":{}}),
+            "value must be a string",
+        ),
+        ("Metric", json!({"label":"A"}), "value must be a string"),
+    ] {
+        assert_eq!(
+            render("json-render", &named(kind, props), true)
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+    }
+    assert_eq!(
+        render(
+            "json-render",
+            r#"{"type":"metric","label":"A","value":5}"#,
+            true
+        )
+        .unwrap_err()
+        .to_string(),
+        "value must be a string"
+    );
+}
+
+#[test]
 fn named_elements_reject_invalid_references_and_use_the_same_closed_catalog() {
     for elements in [
         json!({"r":{"type":"Stack","children":["missing"]}}),
