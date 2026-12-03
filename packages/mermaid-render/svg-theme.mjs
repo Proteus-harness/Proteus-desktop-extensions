@@ -115,16 +115,6 @@ function encodeAttribute(key, value) {
 
 const NO_DECLARATIONS = Object.freeze([]);
 
-function declarations(style) {
-  if (style === '') return NO_DECLARATIONS;
-  const entries = [];
-  for (const declaration of style.split(';')) {
-    const separator = declaration.indexOf(':');
-    if (separator >= 0) entries.push([declaration.slice(0, separator).trim(), declaration.slice(separator + 1).trim()]);
-  }
-  return entries;
-}
-
 /** Prepare the wire render from single, validated values, not caller-owned state. */
 export function prepareRenderTheme(theme) {
   requireTheme(theme);
@@ -167,17 +157,22 @@ function materializeWithTheme(svg, variables, color) {
       if (key === 'style') inlineStyle ??= value;
       else if (key === 'color') inlineColor ??= value;
     }
-    const style = declarations(inlineStyle ?? '');
     let variables = parent.variables;
     let declaredColor;
-    for (const [key, value] of style) {
-      if (!key.startsWith('--')) {
+    let properties;
+    for (const declaration of inlineStyle ? inlineStyle.split(';') : NO_DECLARATIONS) {
+      const separator = declaration.indexOf(':');
+      if (separator < 0) continue;
+      const key = declaration.slice(0, separator).trim();
+      const value = declaration.slice(separator + 1).trim();
+      if (key.startsWith('--')) {
+        // Inherited values are read-only until this element introduces its own.
+        if (variables === parent.variables) variables = new Map(variables);
+        variables.set(key, value);
+      } else {
         if (key === 'color') declaredColor ??= value;
-        continue;
+        (properties ??= []).push(key, value);
       }
-      // Inherited values are read-only until this element introduces its own.
-      if (variables === parent.variables) variables = new Map(variables);
-      variables.set(key, value);
     }
     let color = parent.color;
     declaredColor ??= inlineColor;
@@ -189,9 +184,11 @@ function materializeWithTheme(svg, variables, color) {
     // declarations that actually survive alias resolution.
     let extra;
     let css;
-    for (const [key, value] of style) {
-      if (key.startsWith('--')) continue;
-      const resolved = resolve(value);
+    // Output can depend on a variable declared later in the same style.
+    const declarations = properties ?? NO_DECLARATIONS;
+    for (let index = 0; index < declarations.length; index += 2) {
+      const key = declarations[index];
+      const resolved = resolve(declarations[index + 1]);
       if (key === 'rx' || key === 'ry') (extra ??= new Map()).set(key, resolved);
       else if (key === 'font') {
         // resvg need not implement the CSS font shorthand to draw Pele labels.

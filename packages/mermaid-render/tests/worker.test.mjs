@@ -127,6 +127,15 @@ test('a nested variable override does not mutate siblings or inherited definitio
   assert.deepEqual(fills, ['#123456', '#abcdef', '#123456', '#123456']);
 });
 
+test('style materialization keeps forward aliases, declaration order and geometry overrides', () => {
+  const input = '<svg style="fill:var(--paint);font:16px sans-serif;color:var(--paint);--paint:#102030">'
+    + '<rect style="rx:var(--round);ry:2;--round:3;rx:4" fill="currentColor" rx="1"/></svg>';
+  assert.equal(
+    materializeSvg(input, theme),
+    '<svg style="fill:#102030;color:#102030" font-size="16px"><rect fill="#102030" rx="4" ry="2"/></svg>',
+  );
+});
+
 test('one worker handles multiple wire requests and exits when its pipe closes', { timeout: 5000 }, async t => {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../worker.mjs', import.meta.url))], { stdio: ['pipe', 'pipe', 'pipe'] });
   t.after(() => { child.kill(); });
