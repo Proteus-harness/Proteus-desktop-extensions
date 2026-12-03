@@ -166,19 +166,37 @@ impl Default for Host {
 }
 
 impl Host {
-    /// Preview processes are entirely demand-driven, even if a package has a
-    /// production refresh timer. Closing the last view also disables polling.
-    fn poll(&self, extension: &dyn Extension) -> Option<Duration> {
+    fn poll_views(&self) -> impl Iterator<Item = &String> {
+        self.views
+            .iter()
+            .filter(|(view, (surface, _))| {
+                *surface != Surface::Preview && !self.hidden_panels.contains(*view)
+            })
+            .map(|(view, _)| view)
+    }
+
+    /// Only sessions that can render on a timer contribute a deadline.
+    fn poll<E: Extension + Default>(
+        &self,
+        extension: &instances::Instances<E>,
+    ) -> Option<Duration> {
         // Isolated trees may contain ordinary Content surfaces. Their Hello
         // has no server, so children cannot start production refresh timers.
         self.server.as_ref()?;
-        self.views
-            .iter()
-            .any(|(view, (surface, _))| {
-                *surface != Surface::Preview && !self.hidden_panels.contains(view)
-            })
-            .then(|| extension.poll())
-            .flatten()
+        let mut sessions = self.poll_views().map(|view| self.view_session_key(view));
+        let first = sessions.next()?;
+        let first_timeout = extension.session_poll(first);
+        if self.contexts.len() <= 1 {
+            return first_timeout;
+        }
+        // Query each instance once: poll() may consume a one-shot wake.
+        // Multiple views of the first session need no set allocation.
+        let mut others = HashSet::new();
+        sessions
+            .filter(|session| *session != first && others.insert(*session))
+            .filter_map(|session| extension.session_poll(session))
+            .chain(first_timeout)
+            .min()
     }
 
     fn render_poll_ready<E: Extension + Default>(
@@ -187,18 +205,14 @@ impl Host {
     ) {
         let mut readiness = HashMap::new();
         let mut views: Vec<_> = self
-            .views
-            .iter()
-            .filter(|(view, (surface, _))| {
-                if *surface == Surface::Preview || self.hidden_panels.contains(*view) {
-                    return false;
-                }
+            .poll_views()
+            .filter(|view| {
                 let session = self.view_session_key(view);
                 *readiness
                     .entry(session)
                     .or_insert_with(|| extension.session_poll_ready(session))
             })
-            .map(|(view, _)| view.clone())
+            .cloned()
             .collect();
         if E::poll_badges_last() {
             views.sort_by_key(|view| self.surface(view) == Some(Surface::Badge));

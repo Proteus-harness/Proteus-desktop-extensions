@@ -489,9 +489,11 @@ struct ContentProbe {
 
 #[test]
 fn preview_is_sessionless_demand_driven_and_releases_its_retained_source() {
+    use std::{cell::RefCell, rc::Rc};
+
     #[derive(Default)]
     struct PreviewProbe {
-        closed: Vec<String>,
+        closed: Rc<RefCell<Vec<String>>>,
     }
     impl Extension for PreviewProbe {
         fn poll(&self) -> Option<Duration> {
@@ -517,10 +519,13 @@ fn preview_is_sessionless_demand_driven_and_releases_its_retained_source() {
             Ok(())
         }
         fn closed(&mut self, _: &mut Host, view: &str) {
-            self.closed.push(view.into());
+            self.closed.borrow_mut().push(view.into());
         }
     }
-    let (mut host, mut extension) = (Host::default(), PreviewProbe::default());
+    let probe = PreviewProbe::default();
+    let closed = probe.closed.clone();
+    let mut extension = instances::Instances::new(probe);
+    let mut host = Host::default();
     host.handle(
         &mut extension,
         json!({"type":"hello","protocol":4,"workspace":"","server":{"origin":"","token":""}}),
@@ -558,7 +563,7 @@ fn preview_is_sessionless_demand_driven_and_releases_its_retained_source() {
     assert!(host.content("nested-content").is_none());
     host.handle(&mut extension, json!({"type":"close","view":"preview"}))
         .unwrap();
-    assert_eq!(extension.closed, ["nested-content", "preview"]);
+    assert_eq!(closed.borrow().as_slice(), ["nested-content", "preview"]);
     assert!(host.content("preview").is_none());
     assert!(host.shown.is_empty());
     assert!(host.poll(&extension).is_none());
@@ -968,11 +973,20 @@ fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
     #[derive(Default)]
     struct TimerProbe {
         mode: String,
+        poll_checks: std::cell::Cell<usize>,
         ready_checks: std::cell::Cell<usize>,
     }
     impl Extension for TimerProbe {
         fn poll(&self) -> Option<Duration> {
-            (self.mode != "/off").then_some(Duration::from_millis(10))
+            let prior = self.poll_checks.get();
+            self.poll_checks.set(prior + 1);
+            match self.mode.as_str() {
+                "/off" => None,
+                "/hidden" if prior == 0 => Some(Duration::ZERO),
+                "/hidden" | "/preview" | "/parked" => Some(Duration::from_millis(50)),
+                "/waiting" => Some(Duration::from_secs(60)),
+                _ => Some(Duration::from_secs(30)),
+            }
         }
         fn poll_ready(&self) -> bool {
             self.ready_checks.set(self.ready_checks.get() + 1);
@@ -981,6 +995,7 @@ fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
         fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
             self.mode = host.session.clone().unwrap_or_default();
             host.send(json!({"view": view, "session_dir": self.mode,
+                             "poll_checks": self.poll_checks.get(),
                              "ready_checks": self.ready_checks.get()}));
             Ok(())
         }
@@ -998,7 +1013,9 @@ fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
         ("b", "/one", "panel"),
         ("waiting", "/waiting", "page"),
         ("off", "/off", "page"),
+        ("hidden", "/hidden", "panel"),
         ("preview", "/preview", "preview"),
+        ("parked", "/parked", "popup"),
     ] {
         scoped_message(
             &mut host,
@@ -1010,18 +1027,37 @@ fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
         );
     }
 
-    assert_eq!(host.poll(&extension), Some(Duration::from_millis(10)));
+    let mut hidden = json!({"type":"render", "context":"hidden", "view":"hidden",
+                            "surface":"panel", "session_dir":"/hidden", "hidden":true});
+    scoped_message(&mut host, &mut extension, hidden.clone());
+    // Closing just the popup keeps the session instance alive.
+    scoped_message(
+        &mut host,
+        &mut extension,
+        json!({"type":"close", "view":"parked"}),
+    );
+    extension.prune(&host);
+    assert_eq!(extension.count(), 6);
+
+    assert_eq!(host.poll(&extension), Some(Duration::from_secs(30)));
     host.sent.borrow_mut().clear();
     host.render_poll_ready(&mut extension);
     assert_eq!(
         *host.sent.borrow(),
         [
-            json!({"view":"a","session_dir":"/one","ready_checks":1}),
-            json!({"view":"b","session_dir":"/one","ready_checks":1}),
+            json!({"view":"a","session_dir":"/one","poll_checks":2,"ready_checks":1}),
+            json!({"view":"b","session_dir":"/one","poll_checks":2,"ready_checks":1}),
         ]
     );
 
-    for view in ["a", "b"] {
+    hidden["hidden"] = json!(false);
+    scoped_message(&mut host, &mut extension, hidden.clone());
+    // The hidden session's one-shot wake wasn't consumed by another view.
+    assert_eq!(host.poll(&extension), Some(Duration::ZERO));
+    assert_eq!(host.poll(&extension), Some(Duration::from_millis(50)));
+    hidden["hidden"] = json!(true);
+    scoped_message(&mut host, &mut extension, hidden);
+    for view in ["a", "b", "waiting", "off"] {
         scoped_message(
             &mut host,
             &mut extension,
@@ -1034,6 +1070,7 @@ fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
         );
         extension.prune(&host);
     }
+    assert_eq!(host.poll(&extension), None);
     host.sent.borrow_mut().clear();
     host.render_poll_ready(&mut extension);
     assert!(host.sent.borrow().is_empty());

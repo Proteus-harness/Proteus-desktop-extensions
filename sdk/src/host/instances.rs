@@ -22,6 +22,11 @@ impl<E: Extension + Default> Instances<E> {
             .entry(host.session.clone())
             .or_insert_with(|| initial.take().unwrap_or_default())
     }
+
+    pub(super) fn session_poll(&self, session: &Option<String>) -> Option<Duration> {
+        self.sessions.get(session)?.poll()
+    }
+
     pub(super) fn session_poll_ready(&self, session: &Option<String>) -> bool {
         self.sessions
             .get(session)
@@ -38,13 +43,6 @@ impl<E: Extension + Default> Instances<E> {
 }
 
 impl<E: Extension + Default> Extension for Instances<E> {
-    fn poll(&self) -> Option<Duration> {
-        self.initial
-            .iter()
-            .chain(self.sessions.values())
-            .filter_map(Extension::poll)
-            .min()
-    }
     fn render(
         &mut self,
         host: &mut Host,
