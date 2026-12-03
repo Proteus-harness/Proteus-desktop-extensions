@@ -203,7 +203,7 @@ fn part_text(part: &Value) -> Cow<'_, str> {
 }
 
 /// Presentation text of a canonical message without reasoning; raw JSON when it has none.
-pub fn message_text(message: &Value) -> String {
+pub fn message_text(message: &Value) -> Cow<'_, str> {
     let parts = message.list("parts");
     if let [part] = parts
         && let Some(payload) = part.at("payload").as_object()
@@ -212,9 +212,9 @@ pub fn message_text(message: &Value) -> String {
     {
         let text = text.trim();
         return if text.is_empty() {
-            pretty(message)
+            Cow::Owned(pretty(message))
         } else {
-            text.to_owned()
+            Cow::Borrowed(text)
         };
     }
     // Canonical text parts can borrow the report until the final join.
@@ -223,7 +223,7 @@ pub fn message_text(message: &Value) -> String {
         .map(|part| part_text(part.at("payload")))
         .filter(|text| !text.is_empty())
         .collect();
-    join_visible(parts).unwrap_or_else(|| pretty(message))
+    Cow::Owned(join_visible(parts).unwrap_or_else(|| pretty(message)))
 }
 
 fn join_visible(mut parts: Vec<Cow<'_, str>>) -> Option<String> {
@@ -239,7 +239,8 @@ fn join_visible(mut parts: Vec<Cow<'_, str>>) -> Option<String> {
 fn single_text_part_preserves_trim_and_empty_fallback() {
     let mut message =
         serde_json::json!({"parts": [{"payload": {"Text": {"text": "\u{2003}🧪 e\u{0301}\r\n"}}}]});
-    assert_eq!(message_text(&message), "🧪 e\u{0301}");
+    let text = message_text(&message);
+    assert!(matches!(text, Cow::Borrowed("🧪 e\u{0301}")));
     message["parts"][0]["payload"]["Text"]["text"] = serde_json::json!("\u{2003}\t");
     assert_eq!(message_text(&message), pretty(&message));
 }

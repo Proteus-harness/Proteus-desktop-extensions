@@ -78,7 +78,7 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
         "muted",
     ));
     for (index, message) in messages.iter().enumerate() {
-        let body = text::message_text(message);
+        let body = text::message_text(message).into_owned();
         let title = format!("{} · {}", text::role(message), text::preview(&body, 90));
         nodes.push(disclosure_text(
             &key(&format!("message-{index}")),
@@ -101,7 +101,7 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
         failure.list("completed_messages")
     };
     let answer = match answer {
-        [message] => text::message_text(message),
+        [message] => text::message_text(message).into_owned(),
         messages => messages
             .iter()
             .map(text::message_text)
