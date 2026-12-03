@@ -45,11 +45,10 @@ pub fn entry(request: &Value, number: usize, turn_number: Option<usize>, open: b
     if request.str("origin") == "auxiliary" {
         head.push(badge("Вспомогательный", "accent"));
     }
-    head.push(note(format!(
-        "{place} · {} · {}",
-        report::seconds(request),
-        proteus_extension::local_timestamp_millis(request.f64("started_at_ms"))
-    )));
+    let elapsed = report::seconds(request);
+    let started = proteus_extension::local_timestamp_millis(request.f64("started_at_ms"));
+    head.push(note(format!("{place} · {elapsed} · {started}")));
+    let detail_timing = open.then_some((started, elapsed));
     head.push(label(
         if reported {
             format!("Токены: {}", exact(report::used(request)))
@@ -58,22 +57,28 @@ pub fn entry(request: &Value, number: usize, turn_number: Option<usize>, open: b
         },
         "default",
     ));
-    head.push(note(match report::cost(request) {
-        Some(price) => format!("≈ {}", money(price)),
-        None => "—".to_owned(),
+    let price = report::price(request);
+    head.push(note(match &price {
+        Ok(price) => format!("≈ {}", money(price.input + price.output)),
+        Err(_) => "—".to_owned(),
     }));
     let cells = FIELDS.iter().map(|field| exact(usage.i64(field))).collect();
     let mut children = vec![
         row(head),
         table(&["Вход", "Кэш", "Запись", "Выход", "Мысли"], vec![cells]),
     ];
-    if open {
-        children.extend(details(request));
+    if let Some((started, elapsed)) = detail_timing {
+        children.extend(details(request, started, elapsed, price));
     }
     card(None, children)
 }
 
-fn details(request: &Value) -> Vec<Value> {
+fn details(
+    request: &Value,
+    started: String,
+    elapsed: String,
+    price: std::result::Result<report::Price, &'static str>,
+) -> Vec<Value> {
     let auxiliary = request.str("origin") == "auxiliary";
     let mut rows = vec![
         ("Provider", request.at("model").str("provider").to_owned()),
@@ -86,11 +91,8 @@ fn details(request: &Value) -> Vec<Value> {
             }
             .to_owned(),
         ),
-        (
-            "Начало",
-            proteus_extension::local_timestamp_millis(request.f64("started_at_ms")),
-        ),
-        ("Длительность", report::seconds(request)),
+        ("Начало", started),
+        ("Длительность", elapsed),
         ("Сообщений на входе", plain(request.at("message_count"))),
         ("Доступных инструментов", plain(request.at("tool_count"))),
     ];
@@ -109,7 +111,7 @@ fn details(request: &Value) -> Vec<Value> {
             report::finish(&reason).map(str::to_owned).unwrap_or(reason),
         ));
     }
-    match report::price(request) {
+    match price {
         Err(reason) => rows.push(("Стоимость", reason.to_owned())),
         Ok(price) => {
             rows.push(("Стоимость входа", money(price.input)));
