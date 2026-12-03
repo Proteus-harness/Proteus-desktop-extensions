@@ -333,6 +333,15 @@ impl Host {
         self.views.get(view).map(|(surface, _)| *surface)
     }
 
+    /// Whether a visible surface in the active session matches this predicate.
+    pub fn has_session_view(&self, matches: impl Fn(Surface, Option<&str>) -> bool) -> bool {
+        self.views.iter().any(|(view, (surface, argument))| {
+            !self.hidden_panels.contains(view)
+                && self.view_session(view) == self.session.as_deref()
+                && matches(*surface, argument.as_deref())
+        })
+    }
+
     pub fn argument(&self, view: &str) -> Option<&str> {
         self.views.get(view)?.1.as_deref()
     }

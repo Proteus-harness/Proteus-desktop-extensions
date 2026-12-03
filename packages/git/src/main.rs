@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{badge_preview, muted, tree};
-use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
+use proteus_extension::{ApiError, Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
 use history_data::Log;
 use model::{Document, Group};
@@ -38,6 +38,9 @@ pub struct Git {
     /// History of the current branch and, for the graph document, of every ref.
     log: Option<Log>,
     graph: Option<Log>,
+    graph_revision: Option<String>,
+    graph_deadline: Option<Instant>,
+    legacy_graph_poll: bool,
     /// Whether HEAD has a parent to uncommit to, by HEAD's short hash.
     head_parent: Option<(String, bool)>,
     /// Even a null or partial reply establishes the first detailed baseline.
@@ -146,6 +149,7 @@ impl Extension for Git {
     fn event(&mut self, _: &mut Host, event: &str) {
         if matches!(event, "session_opened" | "run_settled") {
             self.deadline = None;
+            self.graph_deadline = None;
             self.branches = None;
         }
     }
@@ -226,10 +230,10 @@ impl Extension for Git {
             }
             Surface::Document => {
                 let document = Document::parse(argument.unwrap_or(""));
-                // A commit document resolves its own object and optional file
-                // patch; only the other views depend on live status or refs.
-                if !matches!(&document, Document::Commit(_)) {
-                    self.refresh(host)?;
+                match &document {
+                    Document::Commit(_) => {}
+                    Document::Graph => self.refresh_graph(host)?,
+                    Document::Changes | Document::Diff(_) => self.refresh(host)?,
                 }
                 let title = match &document {
                     Document::Commit(hash) => format!("Commit {hash}"),
@@ -493,6 +497,53 @@ impl Git {
         Ok(())
     }
 
+    fn refresh_graph(&mut self, host: &Host) -> Result {
+        if self.legacy_graph_poll
+            || host.has_session_view(|surface, argument| match surface {
+                Surface::Panel => true,
+                Surface::Document => matches!(
+                    Document::parse(argument.unwrap_or("")),
+                    Document::Changes | Document::Diff(_)
+                ),
+                _ => false,
+            })
+        {
+            // A visible file view in this session needs full status anyway.
+            return self.refresh(host);
+        }
+        if self
+            .graph_deadline
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return Ok(());
+        }
+        match host.api("/workspace/changes/refs", &[]) {
+            Ok(reply) => match reply.get("refs_revision") {
+                Some(Value::String(revision)) => self.observe_graph_refs(Some(revision)),
+                Some(Value::Null) => self.observe_graph_refs(None),
+                _ => proteus_extension::bail!("invalid Git refs revision"),
+            },
+            Err(error)
+                if error.downcast_ref::<ApiError>().is_some_and(|error| {
+                    error.status == 404 && error.message == "unknown app-server HTTP endpoint"
+                }) =>
+            {
+                self.legacy_graph_poll = true;
+                return self.refresh(host);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn observe_graph_refs(&mut self, revision: Option<&str>) {
+        if self.graph_revision.as_deref() != revision {
+            self.graph = None;
+            self.graph_revision = revision.map(str::to_owned);
+        }
+        self.graph_deadline = Some(Instant::now() + POLL);
+    }
+
     fn update(&mut self, changes: Value) {
         // A status/count snapshot is not a content revision: a same-size
         // edit can retain both the status and +N/−M. Keep only patches whose
@@ -512,9 +563,21 @@ impl Git {
             } else {
                 None
             };
-            self.invalidate_refs();
+            self.log = None;
             self.branches = picker;
+            // Older full replies cannot use the shared token; retain their
+            // existing branch/HEAD invalidation rule.
+            if current_refs.2.as_str().is_none() {
+                self.graph = None;
+            }
             self.has_detailed_snapshot = true;
+        }
+        if let Some(revision) = current_refs.2.as_str() {
+            self.observe_graph_refs(Some(revision));
+        } else if changes.get("repository") == Some(&Value::Bool(false)) {
+            self.observe_graph_refs(None);
+        } else {
+            self.graph_deadline = None;
         }
         self.changes = Rc::new(changes);
         self.badge_summary = None;
@@ -525,6 +588,7 @@ impl Git {
         self.branches = None;
         self.log = None;
         self.graph = None;
+        self.graph_deadline = None;
     }
 
     /// Sends a git operation; a failure is kept for the views instead of an error.
