@@ -84,10 +84,14 @@ impl Analysis {
             .find(|turn| turn.at("turn_id") == selected.at("turn_id"))
             .unwrap_or(&Value::Null);
         let steps = selected.list("steps");
-        if self.step != Some(-1) && !steps.iter().any(|step| step.i64("sequence") == self.step) {
+        let find_sequence = |sequence| steps.iter().find(|step| step.i64("sequence") == sequence);
+        let current = find_sequence(self.step).or_else(|| {
+            if self.step == Some(-1) {
+                return None;
+            }
             self.step = facts::default_step(steps);
-        }
-        let current = steps.iter().find(|step| step.i64("sequence") == self.step);
+            find_sequence(self.step)
+        });
         let (step_list, metrics) = self.step_list(steps);
         let mut details = vec![summary::turn_summary(
             selected,
