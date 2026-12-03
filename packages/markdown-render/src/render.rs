@@ -29,7 +29,8 @@ struct Prefix {
 struct Segment {
     id: String,
     source: Option<String>,
-    node: Arc<Value>,
+    // Empty prose must keep its source and ordinal, but emits no child or gap.
+    node: Option<Arc<Value>>,
 }
 
 /// References are read in source order across the retained prefix and the
@@ -144,7 +145,7 @@ impl Document {
                     .as_deref()
                     .filter(|source| source.contains('['))
                 {
-                    piece.node = Arc::new(prose(&piece.id, source, &definitions, policy.math)?);
+                    piece.node = prose_node(&piece.id, source, &definitions, policy.math)?;
                 }
             }
         }
@@ -216,7 +217,7 @@ impl Document {
             pieces.push(Segment {
                 id,
                 source: None,
-                node: Arc::new(node),
+                node: Some(Arc::new(node)),
             });
             start = end;
             blocks = index + 1;
@@ -260,15 +261,8 @@ impl Document {
         let children = self
             .segments
             .iter()
-            // Keep retained segments (and streaming prefix indices) intact;
-            // invisible prose must not introduce another stack gap.
-            .filter(|segment| {
-                !(segment.node["type"] == "rich_text"
-                    && segment.node["html"]
-                        .as_str()
-                        .is_some_and(|html| html.trim().is_empty()))
-            })
-            .map(|segment| Arc::clone(&segment.node))
+            .filter_map(|segment| segment.node.as_ref())
+            .cloned()
             .collect();
         ui::SharedColumn::new("medium", children)
     }
@@ -298,26 +292,31 @@ fn segment(
             return Ok(previous);
         }
     }
-    let node = prose(&id, source, definitions, math_language)?;
+    let node = prose_node(&id, source, definitions, math_language)?;
     Ok(Segment {
         id,
         source: Some(source.into()),
-        node: Arc::new(node),
+        node,
     })
 }
 
-fn prose(
+fn prose_node(
     id: &str,
     source: &str,
     definitions: &Definitions<'_>,
     math_language: Option<&str>,
-) -> Result<Value> {
+) -> Result<Option<Arc<Value>>> {
     // Definitions emit no HTML. Prepending the document's source-ordered
     // table also preserves first-definition-wins across separate segments.
     // Ordinary prose incurs no extra buffer or parse work for this table.
     let use_definitions = definitions.len() != 0 && source.contains('[');
     let resolved = use_definitions.then(|| resolved_prose(definitions, source));
-    super::inlines::render(id, resolved.as_deref().unwrap_or(source), math_language)
+    let node = super::inlines::render(id, resolved.as_deref().unwrap_or(source), math_language)?;
+    let invisible = node["type"] == "rich_text"
+        && node["html"]
+            .as_str()
+            .is_some_and(|html| html.trim().is_empty());
+    Ok((!invisible).then(|| Arc::new(node)))
 }
 
 fn resolved_prose(definitions: &Definitions<'_>, source: &str) -> String {
@@ -370,10 +369,13 @@ mod tests {
             let source = format!("{first}### Второй раздел{eol}{eol}Хвост");
             let mut document = Document::default();
             document.render(&source, &[]).unwrap();
-            let finished = Arc::clone(&document.segments[0].node);
+            let finished = Arc::clone(document.segments[0].node.as_ref().unwrap());
             let extended = format!("{source} ещё немного");
             let result = document.render(&extended, &[]).unwrap();
-            assert!(Arc::ptr_eq(&finished, &document.segments[0].node));
+            assert!(Arc::ptr_eq(
+                &finished,
+                document.segments[0].node.as_ref().unwrap()
+            ));
             assert_eq!(document.parsed_bytes, extended.len() - first.len());
             assert_eq!(result, Document::default().render(&extended, &[]).unwrap());
 
@@ -435,7 +437,7 @@ mod tests {
         let source = "```mermaid\nA-->B\n```\n\nПривет **мир**";
         let languages = vec!["mermaid".into()];
         let mut root = document.render(source, &languages).unwrap();
-        let retained = document.segments[0].node["source"]
+        let retained = document.segments[0].node.as_deref().unwrap()["source"]
             .as_str()
             .unwrap()
             .as_ptr();
@@ -447,7 +449,7 @@ mod tests {
         let intact = document.render(source, &languages).unwrap();
         assert_eq!(intact["children"][0]["source"], "A-->B\n");
         assert_eq!(
-            document.segments[0].node["source"]
+            document.segments[0].node.as_deref().unwrap()["source"]
                 .as_str()
                 .unwrap()
                 .as_ptr(),
@@ -460,7 +462,7 @@ mod tests {
         assert!(all_html(&appended).contains("и дальше"));
         assert_eq!(intact.to_string(), snapshot);
         assert_eq!(
-            document.segments[0].node["source"]
+            document.segments[0].node.as_deref().unwrap()["source"]
                 .as_str()
                 .unwrap()
                 .as_ptr(),
@@ -803,6 +805,7 @@ mod tests {
             assert_eq!(first["children"], json!([]));
             assert_eq!(document.segments.len(), 1);
             assert_eq!(document.segments[0].source.as_deref(), Some(source));
+            assert!(document.segments[0].node.is_none());
             assert_eq!(document.render(source, &[]).unwrap(), first);
             assert_eq!(document.parsed_bytes, 0);
         }
