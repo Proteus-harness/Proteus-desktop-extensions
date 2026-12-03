@@ -99,8 +99,18 @@ fn model_parts(request: &Value) -> (&str, &str) {
 }
 
 pub fn model_key(request: &Value) -> String {
+    let mut key = String::new();
+    write_model_key(&mut key, request);
+    key
+}
+
+fn write_model_key(key: &mut String, request: &Value) {
     let (provider, name) = model_parts(request);
-    format!("{provider}/{name}")
+    key.clear();
+    key.reserve(provider.len() + 1 + name.len());
+    key.push_str(provider);
+    key.push('/');
+    key.push_str(name);
 }
 
 /// Compare the display key exactly, including aliases that contain slashes.
@@ -344,14 +354,19 @@ pub fn summarize(requests: &[&Value], group_by_model: bool) -> (Totals, Vec<(Str
     let mut total = Totals::default();
     // Insertion order is the tie-breaker when two models use the same number of tokens.
     let mut parts: IndexMap<String, Totals> = IndexMap::new();
+    let mut key = String::new();
     for &request in requests {
         let price = cost(request);
         total.add(request, price);
         if group_by_model {
-            parts
-                .entry(model_key(request))
-                .or_default()
-                .add(request, price);
+            // Reuse the scratch label. Only the first occurrence owns a key
+            // in the table, including provider/name aliases with slashes.
+            write_model_key(&mut key, request);
+            let group = match parts.get_mut(key.as_str()) {
+                Some(group) => group,
+                None => parts.entry(key.as_str().to_owned()).or_default(),
+            };
+            group.add(request, price);
         }
     }
     let mut groups: Vec<_> = parts.into_iter().collect();
