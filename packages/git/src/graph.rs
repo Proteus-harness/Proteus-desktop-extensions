@@ -162,10 +162,15 @@ impl Lane {
     }
 }
 
+struct LaneSlot {
+    active: Lane,
+    // Palette color survives the active line and belongs to this lane index.
+    palette: Option<usize>,
+}
+
 #[derive(Default)]
 struct Graph<'a> {
-    lanes: Vec<Lane>,
-    lane_colors: HashMap<usize, usize>,
+    lanes: Vec<LaneSlot>,
     parent_to_lanes: HashMap<&'a str, Vec<usize>>,
     next_color: usize,
     /// Lane of every commit row.
@@ -177,15 +182,18 @@ impl<'a> Graph<'a> {
     fn first_empty_lane(&mut self) -> usize {
         self.lanes
             .iter()
-            .position(|lane| matches!(lane, Lane::Empty))
+            .position(|slot| matches!(slot.active, Lane::Empty))
             .unwrap_or_else(|| {
-                self.lanes.push(Lane::Empty);
+                self.lanes.push(LaneSlot {
+                    active: Lane::Empty,
+                    palette: None,
+                });
                 self.lanes.len() - 1
             })
     }
 
     fn lane_color(&mut self, lane: usize) -> usize {
-        *self.lane_colors.entry(lane).or_insert_with(|| {
+        *self.lanes[lane].palette.get_or_insert_with(|| {
             let color = self.next_color;
             self.next_color = (self.next_color + 1) % COLORS;
             color
@@ -194,14 +202,15 @@ impl<'a> Graph<'a> {
 
     fn add(&mut self, hash: &'a str, parents: impl IntoIterator<Item = &'a str>) {
         let row = self.commits.len();
-        let lane = self
-            .parent_to_lanes
-            .get(hash)
-            .and_then(|lanes| lanes.iter().min().copied())
+        let incoming = self.parent_to_lanes.remove(hash).unwrap_or_default();
+        let lane = incoming
+            .iter()
+            .min()
+            .copied()
             .unwrap_or_else(|| self.first_empty_lane());
         let color = self.lane_color(lane);
-        for column in self.parent_to_lanes.remove(hash).unwrap_or_default() {
-            let state = &mut self.lanes[column];
+        for column in incoming {
+            let state = &mut self.lanes[column].active;
             if let Lane::Active {
                 starting_row,
                 pieces,
@@ -239,7 +248,7 @@ impl<'a> Graph<'a> {
                 };
                 (self.first_empty_lane(), None, merge)
             };
-            self.lanes[column] = Lane::Active {
+            self.lanes[column].active = Lane::Active {
                 color,
                 starting_row: row,
                 starting_col: lane,
@@ -254,11 +263,11 @@ impl<'a> Graph<'a> {
     fn finish(&mut self) {
         let end = self.commits.len();
         for column in 0..self.lanes.len() {
-            if matches!(self.lanes[column], Lane::Empty) {
+            if matches!(self.lanes[column].active, Lane::Empty) {
                 continue;
             }
             let color = self.lane_color(column);
-            if let Some(line) = self.lanes[column].close(end, column, column, color) {
+            if let Some(line) = self.lanes[column].active.close(end, column, column, color) {
                 self.lines.push(line);
             }
         }
@@ -439,6 +448,18 @@ mod tests {
         assert!(rows[3].up.contains(&segment(1, 0, 1)));
         assert!(rows[3].up.contains(&segment(0, 0, 0)));
         assert_eq!(rows[3].down, []);
+    }
+
+    #[test]
+    fn reopened_lane_keeps_its_palette_color_after_an_unrelated_commit() {
+        let rows = layout([
+            ("m", vec!["left", "right"]),
+            ("left", vec![]),
+            ("right", vec![]),
+            ("unrelated", vec![]),
+        ]);
+        let dots: Vec<_> = rows.iter().map(|row| (row.lane, row.color)).collect();
+        assert_eq!(dots, [(0, 0), (0, 0), (1, 1), (0, 0)]);
     }
 
     #[test]
