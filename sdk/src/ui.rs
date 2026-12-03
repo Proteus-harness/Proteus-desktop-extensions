@@ -307,18 +307,29 @@ pub fn select_owned(
     let mut options = Vec::with_capacity(if upper == Some(lower) { lower } else { 0 });
     for (value, label) in choices {
         let selected = &value == selected;
-        // Match the borrowed builder's map allocation and insertion order.
-        let mut option = Map::new();
-        option.insert("label".to_owned(), Value::String(label));
-        option.insert("value".to_owned(), value);
-        option.insert("selected".to_owned(), Value::Bool(selected));
-        options.push(Value::Object(option));
+        options.push(select_option(value, label, selected));
     }
     select_options(id, label, options, action)
 }
 
-fn select_options(id: &str, label: &str, options: Vec<Value>, action: &str) -> Value {
-    json!({"type": "select", "id": id, "label": label, "action": action})
+pub(crate) fn select_option(value: Value, label: String, selected: bool) -> Value {
+    // Match the borrowed builder's map allocation and insertion order.
+    let mut option = Map::new();
+    option.insert("label".to_owned(), Value::String(label));
+    option.insert("value".to_owned(), value);
+    option.insert("selected".to_owned(), Value::Bool(selected));
+    Value::Object(option)
+}
+
+pub(crate) fn select_options(
+    id: &str,
+    label: impl Into<String>,
+    options: Vec<Value>,
+    action: &str,
+) -> Value {
+    json!({"type": "select", "id": id})
+        .with("label", Value::String(label.into()))
+        .with("action", action)
         .with("options", Value::Array(options))
 }
 

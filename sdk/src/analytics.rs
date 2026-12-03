@@ -218,15 +218,25 @@ fn session_label(session: &Value) -> String {
 }
 
 fn session_select(sessions: &[Value], selected: &Value) -> Value {
-    let title = sessions
+    let mut title = None;
+    let options = sessions
         .iter()
-        .find(|session| session.at("session_dir") == selected)
-        .map(session_label)
-        .unwrap_or_else(|| "Сохранённая сессия".to_owned());
-    let choices = sessions
-        .iter()
-        .map(|session| (session.at("session_dir").clone(), session_label(session)));
-    ui::select_owned("session", &title, choices, selected, "session")
+        .map(|session| {
+            let value = session.at("session_dir");
+            let selected = value == selected;
+            let label = session_label(session);
+            if selected && title.is_none() {
+                title = Some(label.clone());
+            }
+            ui::select_option(value.clone(), label, selected)
+        })
+        .collect();
+    ui::select_options(
+        "session",
+        title.unwrap_or_else(|| "Сохранённая сессия".to_owned()),
+        options,
+        "session",
+    )
 }
 
 fn session_preview(session: &Value) -> &str {
