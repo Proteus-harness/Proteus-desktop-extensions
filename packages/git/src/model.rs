@@ -168,23 +168,55 @@ impl Group {
     }
 }
 
-/// Sections with their files in display order; a partially staged file is
-/// listed in both staging sections.
-pub fn sections(entries: &[Value], group: Group) -> Vec<(Section, Vec<&Value>)> {
-    let mut buckets: [Vec<&Value>; 3] = Default::default();
+/// A heading keeps its counts and check state even when its rows are hidden.
+pub struct SectionRows<'a> {
+    pub section: Section,
+    pub open: bool,
+    pub count: usize,
+    pub checked: Staging,
+    pub items: Vec<&'a Value>,
+}
+
+/// Sections with their visible files in display order. A partially staged
+/// file belongs to both staging sections, whether or not either is open.
+pub fn sections(
+    entries: &[Value],
+    group: Group,
+    is_open: impl Fn(Section) -> bool,
+) -> impl Iterator<Item = SectionRows<'_>> {
+    let mut buckets = group.section_order().map(|section| SectionRows {
+        section,
+        open: is_open(section),
+        count: 0,
+        checked: if section == Section::Staged {
+            Staging::Staged
+        } else {
+            Staging::Unstaged
+        },
+        items: Vec::new(),
+    });
     for entry in entries {
         for (bucket, member) in buckets.iter_mut().zip(group.membership(entry)) {
-            if member {
-                bucket.push(entry);
+            if !member {
+                continue;
+            }
+            if !matches!(bucket.section, Section::Staged | Section::Unstaged)
+                && bucket.checked != Staging::Partial
+            {
+                let next = staging(entry);
+                if bucket.count == 0 {
+                    bucket.checked = next;
+                } else if bucket.checked != next {
+                    bucket.checked = Staging::Partial;
+                }
+            }
+            bucket.count += 1;
+            if bucket.open {
+                bucket.items.push(entry);
             }
         }
     }
-    group
-        .section_order()
-        .into_iter()
-        .zip(buckets)
-        .filter(|(_, items)| !items.is_empty())
-        .collect()
+    buckets.into_iter().filter(|bucket| bucket.count != 0)
 }
 
 /// An action on one header does not need the unrelated sections.
@@ -460,12 +492,11 @@ mod tests {
     }
 
     fn keys(entries: &[Value], group: Group) -> Vec<(&'static str, Vec<&str>)> {
-        sections(entries, group)
-            .into_iter()
-            .map(|(section, items)| {
+        sections(entries, group, |_| true)
+            .map(|bucket| {
                 (
-                    section.key(),
-                    items.iter().map(|entry| entry.str("path")).collect(),
+                    bucket.section.key(),
+                    bucket.items.iter().map(|entry| entry.str("path")).collect(),
                 )
             })
             .collect()
@@ -491,12 +522,9 @@ mod tests {
             ]
         );
         assert_eq!(staging(&entries[0]), Staging::Partial);
-        let status = sections(&entries, Group::Status);
-        assert_eq!(section_staging(status[1].0, &status[1].1), Staging::Partial);
-        assert_eq!(
-            section_staging(status[2].0, &status[2].1),
-            Staging::Unstaged
-        );
+        let status: Vec<_> = sections(&entries, Group::Status, |_| true).collect();
+        assert_eq!(status[1].checked, Staging::Partial);
+        assert_eq!(status[2].checked, Staging::Unstaged);
         let counts = Counts::scan(&entries).0;
         assert_eq!((counts.staged, counts.tracked, counts.untracked), (2, 2, 1));
         assert_eq!(counts.unstaged_conflicts, 1);
@@ -515,11 +543,12 @@ mod tests {
             json!({"path":"case", "status":"Conflict", "staged":true}),
         ];
         let project = |group| {
-            sections(&entries, group)
-                .into_iter()
-                .map(|(section, items)| {
-                    let checked = section_staging(section, &items);
-                    let indices = items
+            sections(&entries, group, |_| true)
+                .map(|bucket| {
+                    let checked = section_staging(bucket.section, &bucket.items);
+                    assert_eq!(bucket.checked, checked);
+                    let indices = bucket
+                        .items
                         .iter()
                         .map(|item| {
                             entries
@@ -528,7 +557,7 @@ mod tests {
                                 .unwrap()
                         })
                         .collect::<Vec<_>>();
-                    (section, checked, indices)
+                    (bucket.section, checked, indices)
                 })
                 .collect::<Vec<_>>()
         };
@@ -549,12 +578,19 @@ mod tests {
             ]
         );
         for group in [Group::Status, Group::Staging] {
-            let shown = sections(&entries, group);
+            let shown: Vec<_> = sections(&entries, group, |_| true).collect();
+            let collapsed = sections(&entries, group, |_| false);
+            for (open, closed) in shown.iter().zip(collapsed) {
+                assert_eq!(open.section, closed.section);
+                assert_eq!(open.count, closed.count);
+                assert_eq!(open.checked, closed.checked);
+                assert_eq!(closed.items.capacity(), 0);
+            }
             for key in Section::ALL {
                 let expected = shown
                     .iter()
-                    .find(|(section, _)| *section == key)
-                    .map(|(_, items)| items.as_slice())
+                    .find(|bucket| bucket.section == key)
+                    .map(|bucket| bucket.items.as_slice())
                     .unwrap_or_default();
                 let selected = section_items(&entries, group, key);
                 assert_eq!(selected.len(), expected.len());
@@ -563,8 +599,12 @@ mod tests {
                 );
             }
         }
-        assert!(sections(&entries[5..6], Group::Staging).is_empty());
-        assert!(sections(&[], Group::Status).is_empty());
+        assert!(
+            sections(&entries[5..6], Group::Staging, |_| true)
+                .next()
+                .is_none()
+        );
+        assert!(sections(&[], Group::Status, |_| true).next().is_none());
     }
 
     #[test]

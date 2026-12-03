@@ -122,9 +122,9 @@ pub fn change_rows(
     selected: Option<&str>,
 ) -> Vec<Value> {
     let mut rows = Vec::new();
-    for (section, items) in model::sections(entries, group) {
-        let open = !collapsed.contains(section.key());
-        let checked = match model::section_staging(section, &items) {
+    for bucket in model::sections(entries, group, |section| !collapsed.contains(section.key())) {
+        let section = bucket.section;
+        let checked = match bucket.checked {
             Staging::Staged => json!(true),
             Staging::Partial => json!("mixed"),
             Staging::Unstaged => json!(false),
@@ -133,16 +133,13 @@ pub fn change_rows(
             proteus_extension::ui::tree_header(
                 &format!("section:{}", section.key()),
                 section.title(),
-                open,
+                bucket.open,
             )
             .with("depth", 0)
-            .with("count", items.len())
+            .with("count", bucket.count)
             .with("checked", checked),
         );
-        if !open {
-            continue;
-        }
-        for entry in items {
+        for entry in bucket.items {
             let path = entry.str("path");
             let status = entry.str("status");
             let (icon, tone) = status_icon(status);
