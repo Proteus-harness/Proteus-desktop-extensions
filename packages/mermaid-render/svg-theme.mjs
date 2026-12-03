@@ -113,6 +113,11 @@ function encodeAttribute(key, value) {
   return ` ${key}="${escapeAttribute(value)}"`;
 }
 
+// A literal attribute needs the same canonical spelling as decoding then
+// escaping, but the four canonical entities are already in that spelling.
+const LITERAL_ATTRIBUTE = /&apos;|&(?!quot;|amp;|lt;|gt;)|[<>"]/g;
+const literalAttributeEntity = token => token === '&apos;' ? "'" : ATTRIBUTE_ENTITIES[token];
+
 const NO_DECLARATIONS = Object.freeze([]);
 
 /** Prepare the wire render from single, validated values, not caller-owned state. */
@@ -152,7 +157,8 @@ function materializeWithTheme(svg, variables, color) {
     let inlineColor;
     for (const match of tag.matchAll(/([\w:-]+)="([^"]*)"/g)) {
       const key = match[1];
-      const value = unescapeAttribute(match[2]);
+      const value = key === 'style' || PRESENTATION.has(key)
+        ? unescapeAttribute(match[2]) : match[2];
       attributes.push(key, value);
       if (key === 'style') inlineStyle ??= value;
       else if (key === 'color') inlineColor ??= value;
@@ -203,7 +209,9 @@ function materializeWithTheme(svg, variables, color) {
       if (key === 'style') {
         if (css) output.push(encodeAttribute(key, css.join(';')));
       } else if (!extra?.has(key)) {
-        output.push(encodeAttribute(key, PRESENTATION.has(key) ? resolve(value) : value));
+        output.push(PRESENTATION.has(key)
+          ? encodeAttribute(key, resolve(value))
+          : ` ${key}="${value.replace(LITERAL_ATTRIBUTE, literalAttributeEntity)}"`);
       }
     }
     if (extra) {

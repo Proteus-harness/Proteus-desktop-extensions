@@ -136,6 +136,18 @@ test('style materialization keeps forward aliases, declaration order and geometr
   );
 });
 
+test('literal attributes keep canonical escapes and normalize only the original characters', () => {
+  const input = '<svg id="A&apos;&quot;&amp;&lt;&gt;&#39;&unknown;&amp;apos;<Ж"'
+    + ' color="var(--pele-fg)"><path d="M 0 1 L2-3" data-label="a&&apos; &lt;x&gt;"'
+    + ' fill="currentColor"/></svg>';
+  assert.equal(
+    materializeSvg(input, theme),
+    '<svg id="A\'&quot;&amp;&lt;&gt;&amp;#39;&amp;unknown;&amp;apos;&lt;Ж"'
+      + ' color="#e8e8ed"><path d="M 0 1 L2-3" data-label="a&amp;\' &lt;x&gt;"'
+      + ' fill="#e8e8ed"/></svg>',
+  );
+});
+
 test('one worker handles multiple wire requests and exits when its pipe closes', { timeout: 5000 }, async t => {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../worker.mjs', import.meta.url))], { stdio: ['pipe', 'pipe', 'pipe'] });
   t.after(() => { child.kill(); });
