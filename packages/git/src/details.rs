@@ -8,7 +8,9 @@ use proteus_extension::ui::{
     stats, text, tree,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json, local_time};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::fmt::Write as _;
 
 pub(crate) fn icon_button(icon: &str, action: &str, value: impl Into<Value>, hint: &str) -> Value {
     button("", action)
@@ -237,21 +239,25 @@ impl Git {
 
     fn graph_matches<'a>(&'a self, entries: &'a [LogEntry]) -> impl Iterator<Item = &'a str> {
         let query = if self.graph_case {
-            self.graph_query.clone()
+            Cow::Borrowed(self.graph_query.as_str())
         } else {
-            self.graph_query.to_lowercase()
+            Cow::Owned(self.graph_query.to_lowercase())
         };
+        // Match the same combined text, including matches spanning fields.
+        // One scratch buffer serves all commits examined by this search.
+        let mut text = String::new();
         entries
             .iter()
             .take(if query.is_empty() { 0 } else { entries.len() })
             .filter(move |e| {
-                let text = format!("{} {} {} {}", e.hash, e.summary(), e.author, e.email);
-                (if self.graph_case {
-                    text
+                text.clear();
+                write!(text, "{} {} {} {}", e.hash, e.summary(), e.author, e.email)
+                    .expect("writing to a String");
+                if self.graph_case {
+                    text.contains(query.as_ref())
                 } else {
-                    text.to_lowercase()
-                })
-                .contains(&query)
+                    text.to_lowercase().contains(query.as_ref())
+                }
             })
             .map(|e| e.hash.as_str())
     }
@@ -378,6 +384,38 @@ mod tests {
         assert_eq!(rows[1]["expanded"], true);
         assert_eq!(rows[2]["strike"], true);
         assert_eq!(rows[4]["selected"], true);
+    }
+
+    #[test]
+    fn graph_query_can_span_fields_and_keeps_unicode_lowercase() {
+        let entries = [
+            LogEntry::from(json!({
+                "hash":"A", "summary":"Σ\nΟΣ", "author":"İK", "email":"a@localhost",
+                "refs":[{"name":"unindexed-ref","kind":"tag"}]
+            })),
+            LogEntry::from(json!({
+                "hash":"b", "summary":"short", "author":"X", "email":"b@localhost"
+            })),
+            LogEntry::from(json!({"hash":"C", "summary":"", "author":"é"})),
+        ];
+        for (graph_case, graph_query, expected) in [
+            (false, "ος i\u{307}k", vec!["A"]),
+            (false, "b SHORT x", vec!["b"]),
+            (false, "(беЗ Описания) É", vec!["C"]),
+            (true, "A Σ\nΟΣ", vec!["A"]),
+            (true, "ΟΣ İK", vec!["A"]),
+            (true, "ος i\u{307}k", vec![]),
+            (true, "a@localhost", vec!["A"]),
+            (false, "unindexed-ref", vec![]),
+            (false, "", vec![]),
+        ] {
+            let git = Git {
+                graph_case,
+                graph_query: graph_query.into(),
+                ..Git::default()
+            };
+            assert_eq!(git.graph_matches(&entries).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
