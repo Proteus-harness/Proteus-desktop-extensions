@@ -374,8 +374,10 @@ impl Git {
         changes_tab.extend(self.error.as_ref().map(danger));
         changes_tab.push(self.footer(host, &changes)?);
         changes_tab.push(self.commit_editor(&changes, counts, model::suggestion(candidate)));
-        changes_tab.extend(self.last_commit(host, &changes));
+        // If History is selected, its first page can also answer whether HEAD
+        // has a parent. The hidden tab stays lazy and keeps the one-row lookup.
         let history_tab = self.history_tab(host, view, &changes);
+        changes_tab.extend(self.last_commit(host, &changes));
         Ok(panel_tabs(entries.len(), changes_tab, history_tab))
     }
 

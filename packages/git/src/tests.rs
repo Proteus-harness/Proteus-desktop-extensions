@@ -1056,6 +1056,55 @@ fn addressed_tab_actions_keep_shared_history_lazy() {
 }
 
 #[test]
+fn selected_history_reuses_the_new_head_row_for_undo() {
+    let mut fake = Fake::new();
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    assert!(find(panel_history(&root), "list").is_none());
+    assert!(fake.git.log.is_none());
+    assert_eq!(
+        log_reads(&fake),
+        1,
+        "hidden History needs only the parent probe"
+    );
+
+    select_panel_tab(&mut fake, "panel", json!(1));
+    assert!(
+        find(
+            panel_history(&fake.git.panel(&fake.host, "panel").unwrap()),
+            "list"
+        )
+        .is_some()
+    );
+    let reads = log_reads(&fake);
+
+    let mut next = changes();
+    next["head"]["short"] = json!("def5678");
+    next["refs_revision"] = json!("refs-2");
+    fake.git.update(next.clone());
+    fake.responses.lock().unwrap().insert(
+        "/workspace/log".into(),
+        json!({"entries":[{"hash":"def5678","short":"def5678","parents":["abc1234"]}]}),
+    );
+    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    assert!(find(panel_history(&root), "list").is_some());
+    let mut controls = Vec::new();
+    buttons(&root, &mut controls);
+    assert_eq!(button(&controls, "uncommit")["hint"], "Undo Commit");
+    assert_eq!(log_reads(&fake), reads + 1);
+
+    // A change between the two server reads must still take the old fallback.
+    next["head"]["short"] = json!("9999999");
+    next["refs_revision"] = json!("refs-3");
+    fake.git.update(next);
+    fake.git.panel(&fake.host, "panel").unwrap();
+    assert_eq!(
+        log_reads(&fake),
+        reads + 3,
+        "mismatched HEAD also needs the parent probe"
+    );
+}
+
+#[test]
 fn closing_a_panel_discards_only_its_selection_not_shared_data() {
     let mut fake = panel_view_fixture();
     for view in ["a", "b"] {
