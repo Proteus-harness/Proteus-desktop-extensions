@@ -38,15 +38,18 @@ pub(super) struct Cache {
 
 impl Cache {
     pub fn get(&mut self, key: &str, view: &str) -> Option<Arc<Value>> {
-        for entry in &mut self.entries {
-            if entry.key != key {
-                entry.owners.remove(view);
-            }
+        let hit = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key)
+            .and_then(|position| self.entries.remove(position));
+        // Removing the hit first preserves its owners while releasing the
+        // previous view from the other entries.
+        self.closed(view);
+        let mut entry = hit?;
+        if !entry.owners.contains(view) {
+            entry.owners.insert(view.to_owned());
         }
-        self.entries.retain(|entry| !entry.owners.is_empty());
-        let position = self.entries.iter().position(|entry| entry.key == key)?;
-        let mut entry = self.entries.remove(position)?;
-        entry.owners.insert(view.to_owned());
         let root = Arc::clone(&entry.root);
         self.entries.push_back(entry);
         Some(root)
@@ -76,10 +79,10 @@ impl Cache {
     }
 
     pub fn closed(&mut self, view: &str) {
-        for entry in &mut self.entries {
+        self.entries.retain_mut(|entry| {
             entry.owners.remove(view);
-        }
-        self.entries.retain(|entry| !entry.owners.is_empty());
+            !entry.owners.is_empty()
+        });
     }
 }
 
@@ -194,6 +197,32 @@ mod tests {
         assert!(cache.entries.iter().map(|entry| entry.bytes).sum::<usize>() <= MAX_BYTES);
         assert!(cache.get("0", "old").is_none());
         assert!(cache.get("19", "latest").is_some());
+    }
+
+    #[test]
+    fn hit_promotes_the_root_and_releases_only_the_views_old_claim() {
+        let mut cache = Cache::default();
+        let shared = Arc::new(json!("shared"));
+        cache.insert("shared".into(), "left", Arc::clone(&shared));
+        cache.insert("old".into(), "moving", Arc::new(json!("old")));
+        cache.insert("unrelated".into(), "right", Arc::new(json!("unrelated")));
+
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(&cache.get("shared", "moving").unwrap(), &shared));
+            assert_eq!(
+                cache
+                    .entries
+                    .iter()
+                    .map(|entry| entry.key.as_str())
+                    .collect::<Vec<_>>(),
+                ["unrelated", "shared"]
+            );
+        }
+        cache.closed("moving");
+        assert!(Arc::ptr_eq(&cache.get("shared", "left").unwrap(), &shared));
+        cache.closed("left");
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].key, "unrelated");
     }
 
     #[test]

@@ -83,7 +83,9 @@ impl Pool {
         );
         let key = render_request(source, theme)?;
         ensure!(key.len() <= 512 * 1024, "Mermaid request is too large");
-        self.views.insert(view.to_owned());
+        if !self.views.contains(view) {
+            self.views.insert(view.to_owned());
+        }
         if let Some(root) = self.cache.get(&key, view) {
             host.show_shared_root(view, root);
             return Ok(());
