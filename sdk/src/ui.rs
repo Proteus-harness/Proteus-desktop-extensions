@@ -122,7 +122,7 @@ pub fn spacer() -> Value {
 /// before a [`spacer`] sits at the start, the rest at the end. Option:
 /// `border` (false — no line, as a footer right under a list).
 pub fn bar(children: Vec<Value>) -> Value {
-    json!({"type": "bar", "children": children})
+    json!({"type": "bar"}).with("children", Value::Array(children))
 }
 
 /// The editor area at the bottom of a panel: a line on top and the editor
@@ -660,6 +660,7 @@ mod tests {
             row,
             json!({"type":"stack","direction":"row","children":null}),
         );
+        assert_layout(bar, json!({"type":"bar","children":null}));
         assert_layout(
             |children| {
                 split(
