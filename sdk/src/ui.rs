@@ -486,12 +486,22 @@ pub fn sortable_item(id: &str, label: &str, children: Vec<Value>) -> Value {
 
 /// A context window map: segments of square cells with a legend.
 pub fn cells(segments: Vec<Value>) -> Value {
-    json!({"type": "cells", "segments": segments})
+    json!({"type": "cells"}).with("segments", Value::Array(segments))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cells_move_segments_and_keep_exact_wire_order() {
+        let segments = vec![json!({"label":"Кэш 🧪","cells":20,"color":"#ff0044","value":"120","detail":"10%"})];
+        let expected = json!({"type":"cells","segments":segments}).to_string();
+        let ptr = segments.as_ptr();
+        let node = cells(segments);
+        assert_eq!(node.to_string(), expected);
+        assert_eq!(node["segments"].as_array().unwrap().as_ptr(), ptr);
+    }
 
     #[test]
     fn badge_preview_preserves_preview_body_without_host_capability() {
