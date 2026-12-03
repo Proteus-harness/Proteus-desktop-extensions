@@ -95,14 +95,17 @@ impl Files {
     }
 
     pub fn document(&mut self, host: &Host, path: &str) -> Vec<Arc<Value>> {
-        // Documents can stay visible while the file tree is closed.
-        self.refresh(host);
+        // A plain preview needs the change list for its toolbar even if the
+        // tree is closed. A diff already has its own endpoint and a back button.
+        let diff = self.modes.get(path).is_some_and(|mode| mode == "diff");
+        if !diff {
+            self.refresh(host);
+        }
         let mode = self.modes.get(path).map_or("file", String::as_str);
         let body = self
             .documents
             .body(host, path, mode)
             .unwrap_or_else(|error| Arc::new(text(error).with("tone", "danger")));
-        let diff = mode == "diff";
         let mut header = vec![text(path)];
         if diff || self.git.row(path, false).1 {
             let (label, next) = if diff {
@@ -241,6 +244,24 @@ mod tests {
             changes[0]["children"][1]["value"],
             json!(["dirty.md", "file"])
         );
+    }
+
+    #[test]
+    fn diff_does_not_refresh_git_or_consume_pending_tree_invalidation() {
+        let mut files = Files::default();
+        let mut host = host();
+        files.event(&mut host, "run_settled");
+        seed(&mut files, "dirty.md", "diff");
+        seed(&mut files, "dirty.md", "file");
+        files.modes.insert("dirty.md".into(), "diff".into());
+
+        let view = files.document(&host, "dirty.md");
+        assert_eq!(view[0]["children"][1]["label"], "К файлу");
+        assert!(files.deadline.is_none() && files.stale);
+
+        files.modes.remove("dirty.md");
+        files.document(&host, "dirty.md");
+        assert!(files.deadline.is_some() && !files.stale);
     }
 
     #[test]
