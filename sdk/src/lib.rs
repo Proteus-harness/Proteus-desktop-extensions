@@ -71,6 +71,15 @@ pub trait Extension {
         true
     }
 
+    /// Let detailed surfaces refresh shared data before badges on timer ticks.
+    /// Explicit renders and action redraws keep their normal order.
+    fn poll_badges_last() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     fn render(
         &mut self,
         host: &mut Host,

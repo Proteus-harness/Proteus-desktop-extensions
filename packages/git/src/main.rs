@@ -130,6 +130,10 @@ impl Extension for Git {
         Some(POLL)
     }
 
+    fn poll_badges_last() -> bool {
+        true
+    }
+
     fn session_changed(&mut self, _: &mut Host) {
         *self = Self {
             group: self.group,

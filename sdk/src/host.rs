@@ -184,7 +184,7 @@ impl Host {
         extension: &mut instances::Instances<E>,
     ) {
         let mut readiness = HashMap::new();
-        let views = self
+        let mut views: Vec<_> = self
             .views
             .iter()
             .filter(|(view, (surface, _))| {
@@ -198,6 +198,9 @@ impl Host {
             })
             .map(|(view, _)| view.clone())
             .collect();
+        if E::poll_badges_last() {
+            views.sort_by_key(|view| self.surface(view) == Some(Surface::Badge));
+        }
         self.poll_render = true;
         self.render_view_ids(extension, views, None);
         self.poll_render = false;
