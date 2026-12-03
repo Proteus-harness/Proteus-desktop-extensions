@@ -35,7 +35,7 @@ struct Files {
     /// Fetched documents by path and mode (`file` or `diff`).
     documents: document::Documents,
     /// Live document views in this session, shared across its windows.
-    document_views: HashMap<String, String>,
+    document_views: HashMap<String, document::DocumentView>,
     panel_inputs: HashMap<String, Rc<PanelInputs>>,
     // Sibling panels of this session usually publish the same snapshot.
     // The hint never keeps rows alive after their views release them.
@@ -135,8 +135,7 @@ impl Extension for Files {
                 }
             }
             Surface::Document => {
-                let children = self.document(host, argument.unwrap_or(""));
-                host.show_shared_fill(view, children);
+                self.show_document(host, view, argument.unwrap_or(""));
             }
             _ => {}
         }

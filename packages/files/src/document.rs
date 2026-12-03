@@ -4,7 +4,11 @@ use proteus_extension::ui::{Node, button, code, content, muted, row, text};
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::{Files, paths};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 struct SavedDocument {
     body: Arc<Value>,
@@ -77,24 +81,100 @@ fn preview_body(mut document: Value, path: &str, diff: bool) -> Value {
     }
 }
 
+pub(super) struct DocumentView {
+    pub(super) path: String,
+    shown: Option<(Weak<Value>, Toolbar)>,
+}
+
+impl DocumentView {
+    pub(super) fn retarget(&mut self, path: String) -> String {
+        self.shown = None;
+        std::mem::replace(&mut self.path, path)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Toolbar {
+    Plain,
+    Changes,
+    Back,
+}
+
+struct Document {
+    body: Arc<Value>,
+    toolbar: Toolbar,
+}
+
+impl Document {
+    fn into_children(self, path: &str) -> Vec<Arc<Value>> {
+        let mut header = vec![text(path)];
+        let action = match self.toolbar {
+            Toolbar::Plain => None,
+            Toolbar::Changes => Some(("Изменения", "diff")),
+            Toolbar::Back => Some(("К файлу", "file")),
+        };
+        if let Some((label, next)) = action {
+            header.push(
+                button(label, "document-mode")
+                    .with("value", json!([path, next]))
+                    .with("variant", "ghost"),
+            );
+        }
+        vec![Arc::new(row(header)), self.body]
+    }
+}
+
 impl Files {
     pub(super) fn track_document_view(&mut self, view: &str, path: Option<&str>) {
-        if self.document_views.get(view).map(String::as_str) == path {
+        if self
+            .document_views
+            .get(view)
+            .map(|owner| owner.path.as_str())
+            == path
+        {
             return;
         }
         if let Some(previous) = self.document_views.remove(view)
-            && !self.document_views.values().any(|path| path == &previous)
+            && !self
+                .document_views
+                .values()
+                .any(|owner| owner.path == previous.path)
         {
             // Keep both file/diff variants while another view owns this path.
             // Closing a window must not invalidate an active sibling preview.
-            self.documents.release(&previous);
+            self.documents.release(&previous.path);
         }
         if let Some(path) = path {
-            self.document_views.insert(view.to_owned(), path.to_owned());
+            self.document_views.insert(
+                view.to_owned(),
+                DocumentView {
+                    path: path.to_owned(),
+                    shown: None,
+                },
+            );
         }
     }
 
-    pub fn document(&mut self, host: &Host, path: &str) -> Vec<Arc<Value>> {
+    pub(super) fn show_document(&mut self, host: &mut Host, view: &str, path: &str) {
+        let document = self.document(host, path);
+        if let Some(owner) = self.document_views.get_mut(view) {
+            // A cache hit can avoid resending a large body only to this already
+            // mounted view and only when its toolbar did not change. Explicit
+            // renders/actions still acknowledge their input.
+            if host.is_poll_render()
+                && host.is_shown(view)
+                && owner.shown.as_ref().is_some_and(|(body, toolbar)| {
+                    body.as_ptr() == Arc::as_ptr(&document.body) && *toolbar == document.toolbar
+                })
+            {
+                return;
+            }
+            owner.shown = Some((Arc::downgrade(&document.body), document.toolbar));
+        }
+        host.show_shared_fill(view, document.into_children(path));
+    }
+
+    fn document(&mut self, host: &Host, path: &str) -> Document {
         // A plain preview needs the change list for its toolbar even if the
         // tree is closed. A diff already has its own endpoint and a back button.
         let diff = self.modes.get(path).is_some_and(|mode| mode == "diff");
@@ -106,20 +186,14 @@ impl Files {
             .documents
             .body(host, path, mode)
             .unwrap_or_else(|error| Arc::new(text(error).with("tone", "danger")));
-        let mut header = vec![text(path)];
-        if diff || self.git.row(path, false).1 {
-            let (label, next) = if diff {
-                ("К файлу", "file")
-            } else {
-                ("Изменения", "diff")
-            };
-            header.push(
-                button(label, "document-mode")
-                    .with("value", json!([path, next]))
-                    .with("variant", "ghost"),
-            );
-        }
-        vec![Arc::new(row(header)), body]
+        let toolbar = if diff {
+            Toolbar::Back
+        } else if self.git.row(path, false).1 {
+            Toolbar::Changes
+        } else {
+            Toolbar::Plain
+        };
+        Document { body, toolbar }
     }
 }
 
@@ -160,6 +234,18 @@ impl Documents {
 mod tests {
     use super::*;
     use proteus_extension::{Extension, Surface};
+
+    #[test]
+    fn retarget_drops_previous_document_publication_identity() {
+        let body = Arc::new(text("an already published preview"));
+        let mut view = DocumentView {
+            path: "original.rs".to_owned(),
+            shown: Some((Arc::downgrade(&body), Toolbar::Plain)),
+        };
+        assert_eq!(view.retarget("moved.rs".to_owned()), "original.rs");
+        assert_eq!(view.path, "moved.rs");
+        assert!(view.shown.is_none());
+    }
 
     fn host() -> Host {
         let mut host = Host::default();
@@ -229,15 +315,15 @@ mod tests {
         seed(&mut files, "dirty.md", "diff");
         let mut host = host();
 
-        let clean = files.document(&host, "clean.md");
+        let clean = files.document(&host, "clean.md").into_children("clean.md");
         assert_eq!(clean[0]["children"], json!([text("clean.md")]));
 
-        let changed = files.document(&host, "dirty.md");
+        let changed = files.document(&host, "dirty.md").into_children("dirty.md");
         assert_eq!(changed[0]["children"].as_array().unwrap().len(), 2);
         assert_eq!(changed[0]["children"][1]["label"], "Изменения");
         let action = &changed[0]["children"][1]["value"];
         files.operation(&mut host, "document-mode", action);
-        let changes = files.document(&host, "dirty.md");
+        let changes = files.document(&host, "dirty.md").into_children("dirty.md");
         assert_eq!(changes[0]["children"].as_array().unwrap().len(), 2);
         assert_eq!(changes[0]["children"][1]["label"], "К файлу");
         assert_eq!(
@@ -255,7 +341,7 @@ mod tests {
         seed(&mut files, "dirty.md", "file");
         files.modes.insert("dirty.md".into(), "diff".into());
 
-        let view = files.document(&host, "dirty.md");
+        let view = files.document(&host, "dirty.md").into_children("dirty.md");
         assert_eq!(view[0]["children"][1]["label"], "К файлу");
         assert!(files.deadline.is_none() && files.stale);
 
@@ -286,7 +372,10 @@ mod tests {
         assert!(contains(&files, "shared.rs", "file"));
         assert!(contains(&files, "shared.rs", "diff"));
         assert_eq!(
-            files.document_views.get("window-b").map(String::as_str),
+            files
+                .document_views
+                .get("window-b")
+                .map(|owner| owner.path.as_str()),
             Some("shared.rs")
         );
         files.closed(&mut host, "window-b");
@@ -380,7 +469,10 @@ mod tests {
             .unwrap();
         assert!(files.documents.0.is_empty());
         assert_eq!(
-            files.document_views.get("failed").map(String::as_str),
+            files
+                .document_views
+                .get("failed")
+                .map(|owner| owner.path.as_str()),
             Some("missing.rs")
         );
         files.closed(&mut host, "failed");
@@ -399,7 +491,10 @@ mod tests {
         files.event(&mut host, "run_settled");
         assert!(files.documents.0.is_empty());
         assert_eq!(
-            files.document_views.get("active").map(String::as_str),
+            files
+                .document_views
+                .get("active")
+                .map(|owner| owner.path.as_str()),
             Some("active.rs")
         );
         seed(&mut files, "active.rs", "file");

@@ -132,10 +132,9 @@ impl Files {
         to: &str,
     ) -> std::collections::BTreeMap<String, String> {
         let mut changes = std::collections::BTreeMap::new();
-        for path in self.document_views.values_mut() {
-            if let Some(moved) = paths::moved(path, from, to) {
-                changes.insert(path.clone(), moved.clone());
-                *path = moved;
+        for owner in self.document_views.values_mut() {
+            if let Some(moved) = paths::moved(&owner.path, from, to) {
+                changes.insert(owner.retarget(moved.clone()), moved);
             }
         }
         // Finish selecting old keys before inserting destinations. Moved
@@ -195,8 +194,8 @@ mod tests {
         );
         assert_eq!(changed["src/a.rs"], "lib/a.rs");
         assert_eq!(changed["src/deep/b.rs"], "lib/deep/b.rs");
-        assert_eq!(files.document_views["other"], "srcs/a.rs");
-        assert_eq!(files.document_views["one"], "lib/a.rs");
+        assert_eq!(files.document_views["other"].path, "srcs/a.rs");
+        assert_eq!(files.document_views["one"].path, "lib/a.rs");
         assert_eq!(files.modes["lib/a.rs"], "diff");
         assert_eq!(files.modes["lib/deep/b.rs"], "file");
         assert!(!files.modes.contains_key("src/a.rs"));
