@@ -15,14 +15,13 @@ struct Math<'source> {
 
 pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<Value> {
     let mut maths = Vec::new();
-    if language.is_some() && source.contains('$') {
+    if language.is_some()
+        && let Some(guarded) = guarded_source(source)?
+    {
         let mut options = markdown::ParseOptions::gfm();
         options.constructs.math_text = true;
-        if let Some(guarded) = guarded_source(source)? {
-            let root =
-                markdown::to_mdast(&guarded, &options).map_err(|error| anyhow!("{error}"))?;
-            collect(&root, source, &mut maths);
-        }
+        let root = markdown::to_mdast(&guarded, &options).map_err(|error| anyhow!("{error}"))?;
+        collect(&root, source, &mut maths);
     }
     if maths.is_empty() {
         return compile(id, source);
@@ -99,18 +98,15 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
 fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     // Escaped/currency-only input needs no buffer. The common single complete
     // formula also needs no context tree: its delimiters bound the whole input.
-    let mut backslashes = 0;
-    let mut count = 0;
-    for byte in source.bytes() {
-        if byte == b'$' && backslashes % 2 == 0 {
-            count += 1;
-            if count == 2 {
-                break;
-            }
-        }
-        backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
-    }
-    if count < 2 {
+    let mut delimiters = source.match_indices('$').filter(|&(offset, _)| {
+        let backslashes = source.as_bytes()[..offset]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        backslashes % 2 == 0
+    });
+    if delimiters.nth(1).is_none() {
         return Ok(None);
     }
     if let Some(body) = source.strip_prefix('$').and_then(|s| s.strip_suffix('$')) {
