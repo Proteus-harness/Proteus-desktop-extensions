@@ -110,14 +110,14 @@ struct Validation {
 impl Validation {
     // Only root/elements lets these display fields contain numbers or booleans.
     fn display_string(&self, value: &mut Value) -> bool {
-        match value {
-            Value::String(_) => true,
-            Value::Number(_) | Value::Bool(_) if self.named_elements => {
-                *value = Value::String(value.to_string());
-                true
-            }
-            _ => false,
-        }
+        let text = match value {
+            Value::String(_) => return true,
+            Value::Number(number) if self.named_elements => number.to_string(),
+            Value::Bool(boolean) if self.named_elements => boolean.to_string(),
+            _ => return false,
+        };
+        *value = Value::String(text);
+        true
     }
 }
 
