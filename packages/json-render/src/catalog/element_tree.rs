@@ -3,7 +3,7 @@
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
-use super::{MAX_DEPTH, MAX_NODES, object, string};
+use super::{MAX_DEPTH, MAX_NODES, object, string, validate_fields};
 
 pub(super) fn resolve(mut document: Value) -> Result<Value> {
     let root = string(object(&document, &["root", "elements"])?, "root")?.to_owned();
@@ -26,10 +26,17 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
     }
     // Consuming each entry moves its props into the output and also rejects
     // cycles and shared references when the same ID is encountered again.
-    let mut entry = elements
+    let Value::Object(mut entry) = elements
         .remove(id)
-        .with_context(|| format!("unknown or repeated element {id:?}"))?;
-    let kind = match string(object(&entry, &["type", "props", "children"])?, "type")? {
+        .with_context(|| format!("unknown or repeated element {id:?}"))?
+    else {
+        bail!("catalog entry must be an object");
+    };
+    validate_fields(&entry, &["type", "props", "children"])?;
+    let Some((type_key, Value::String(type_name))) = entry.swap_remove_entry("type") else {
+        bail!("type must be a string");
+    };
+    let kind = match type_name.as_str() {
         "Stack" | "stack" => "stack",
         "Card" | "card" => "card",
         "Text" | "text" => "text",
@@ -40,7 +47,7 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         "Svg" | "SVG" | "svg" => "svg",
         other => bail!("unsupported display widget {other:?}"),
     };
-    let mut props = match entry.get_mut("props").map(Value::take) {
+    let mut props = match entry.swap_remove("props") {
         Some(Value::Object(props)) => props,
         None => Map::new(),
         _ => bail!("props must be an object"),
@@ -48,7 +55,7 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
     if props.contains_key("type") || props.contains_key("children") {
         bail!("type and children belong on the element, outside props");
     }
-    let children = match entry.get_mut("children").map(Value::take) {
+    let children = match entry.swap_remove("children") {
         Some(Value::Array(children)) => children,
         None => Vec::new(),
         _ => bail!("children must be an array"),
@@ -95,6 +102,11 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         _ if !children.is_empty() => bail!("widget {kind:?} cannot have children"),
         _ => {}
     }
-    props.insert("type".into(), Value::String(kind.into()));
+    let type_name = if type_name == kind {
+        type_name
+    } else {
+        kind.into()
+    };
+    props.insert(type_key, Value::String(type_name));
     Ok(Value::Object(props))
 }
