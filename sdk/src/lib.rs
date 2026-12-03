@@ -75,6 +75,16 @@ pub trait Extension {
         false
     }
 
+    /// Optional borrowed key for rendering incremental session state updates.
+    /// An unchanged key suppresses only the state-driven render; session
+    /// snapshots, explicit renders, actions, and timer ticks are unchanged.
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Whether a timer tick should redraw, for example after background IO completes.
     fn poll_ready(&self) -> bool {
         true

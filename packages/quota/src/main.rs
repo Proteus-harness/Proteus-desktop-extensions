@@ -32,7 +32,15 @@ struct Quota {
     expedite_next_poll: Cell<bool>,
 }
 
+fn quota_model(state: &Value) -> &Value {
+    state.at("config").at("model")
+}
+
 impl Extension for Quota {
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
+        Some(quota_model)
+    }
+
     fn poll_during_input() -> bool {
         true
     }
@@ -99,11 +107,7 @@ impl Extension for Quota {
         if !matches!(surface, Surface::Badge | Surface::Popup) {
             bail!("Unsupported quota surface");
         }
-        let model = host
-            .state
-            .as_ref()
-            .map(|state| state.at("config").at("model"))
-            .unwrap_or(&Value::Null);
+        let model = quota_model(host.state.as_ref().unwrap_or(&Value::Null));
         // Keep the whole value as the invalidation key, but only copy it when
         // this snapshot will replace the retained model.
         if host.session != self.session || model != &self.model {

@@ -94,6 +94,7 @@ pub struct Host {
     pub entries: Vec<Value>,
     session_event_epoch: u64,
     session_snapshot_epoch: u64,
+    session_state_render_key: Option<fn(&Value) -> &Value>,
     pub active_document: Option<Value>,
     pub command_error: Option<String>,
     views: BTreeMap<String, (Surface, Option<String>)>,
@@ -137,6 +138,7 @@ impl Default for Host {
             entries: Vec::new(),
             session_event_epoch: 0,
             session_snapshot_epoch: 0,
+            session_state_render_key: None,
             active_document: None,
             command_error: None,
             views: BTreeMap::new(),
@@ -653,11 +655,15 @@ impl Host {
                     return Ok(());
                 }
                 self.session_event_epoch = self.session_event_epoch.wrapping_add(1);
+                let mut redraw = true;
                 if let Some(update) = message.get_mut("update") {
                     match update.str("type") {
                         "state" => {
-                            self.state =
-                                Some(update.get_mut("state").map(Value::take).unwrap_or_default());
+                            let next = update.get_mut("state").map(Value::take).unwrap_or_default();
+                            redraw = self.session_state_render_key.is_none_or(|key| {
+                                key(self.state.as_ref().unwrap_or(&Value::Null)) != key(&next)
+                            });
+                            self.state = Some(next);
                         }
                         "entries" => {
                             let start = (update.at("start").as_u64().unwrap_or(0) as usize)
@@ -669,7 +675,9 @@ impl Host {
                         _ => {}
                     }
                 }
-                self.render_all(extension);
+                if redraw {
+                    self.render_all(extension);
+                }
             }
             "render" => {
                 let session = message.opt_str("session_dir").map(str::to_owned);
@@ -789,7 +797,10 @@ fn take_entries(message: &mut Value) -> Vec<Value> {
 pub fn run<E: Extension + Default>(extension: E) {
     let mut extension = instances::Instances::new(extension);
     let inbox = inbox::start();
-    let mut host = Host::default();
+    let mut host = Host {
+        session_state_render_key: E::session_state_render_key(),
+        ..Host::default()
+    };
     let poll_during_input = E::poll_during_input();
     let mut poll_deadline: Option<Instant> = None;
     loop {

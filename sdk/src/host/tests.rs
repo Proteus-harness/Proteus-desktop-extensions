@@ -45,6 +45,49 @@ fn session_input_epochs_exclude_redraws_but_track_snapshot_and_metadata_updates(
     );
 }
 
+#[test]
+fn opt_in_state_render_key_skips_only_unchanged_incremental_state() {
+    fn model(state: &Value) -> &Value {
+        state.at("config").at("model")
+    }
+
+    for opt_in in [false, true] {
+        let mut host = Host {
+            session_state_render_key: opt_in.then_some(model as fn(&Value) -> &Value),
+            ..Host::default()
+        };
+        let mut extension = Flaky::default();
+        let snapshot = json!({"type":"session_snapshot","context":"fixture",
+            "session_dir":"/one","state":{"config":{"model":"a"}},"entries":[]});
+        let render = json!({"type":"render","context":"fixture","session_dir":"/one",
+            "view":"page","surface":"page"});
+        host.handle(&mut extension, snapshot.clone()).unwrap();
+        host.handle(&mut extension, render.clone()).unwrap();
+        host.sent.borrow_mut().clear();
+        let next = json!({"config":{"model":"a"},"other":42});
+        host.handle(
+            &mut extension,
+            json!({"type":"session_update","context":"fixture",
+            "session_dir":"/one","update":{"type":"state","state":next}}),
+        )
+        .unwrap();
+        assert_eq!(host.state.as_ref(), Some(&next));
+        assert_eq!(host.session_event_epoch(), 2);
+        assert_eq!(host.sent.borrow().len(), usize::from(!opt_in));
+
+        host.sent.borrow_mut().clear();
+        host.handle(&mut extension, snapshot).unwrap();
+        host.handle(&mut extension, render).unwrap();
+        host.handle(
+            &mut extension,
+            json!({"type":"session_update","context":"fixture",
+            "session_dir":"/one","update":{"type":"state","state":{"config":{"model":"b"}}}}),
+        )
+        .unwrap();
+        assert_eq!(host.sent.borrow().len(), 3);
+    }
+}
+
 #[derive(Default)]
 struct Flaky {
     broken: bool,

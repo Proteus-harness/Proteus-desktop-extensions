@@ -336,7 +336,7 @@ fn newer_model_renders_and_fetches_while_previous_quota_is_blocked() {
     // The old request completed after the new model had already rendered.
     // Force a redraw and allow more than one result poll to observe it.
     std::thread::sleep(Duration::from_millis(120));
-    process.send(state("fast"));
+    process.send(json!({"type":"render","context":"fixture","view":"badge","surface":"badge","session_dir":"/a"}));
     let current = process.badge(|v| v["face"]["type"] == "ring");
     assert_eq!(current["face"]["percent"].as_f64(), Some(80.));
     assert!(
@@ -393,18 +393,21 @@ fn reuses_equal_model_snapshot_and_refreshes_for_opaque_changes() {
     let reordered =
         json!({"policy":{"retries":2,"tier":"base"},"name":"same","provider":"fixture"});
     let changed = json!({"provider":"fixture","name":"same","policy":{"tier":"other","retries":2}});
-    for (update, requests) in [
-        (json!({"model": null}), 1),
-        (json!({"model": first}), 2),
-        (json!({"model": reordered, "unrelated": true}), 2),
-        (json!({"model": changed}), 3),
-        (json!({}), 4),
-        (json!({"model": null}), 4),
+    for (update, requests, changed_model) in [
+        (json!({"model": null}), 1, false),
+        (json!({"model": first}), 2, true),
+        (json!({"model": reordered, "unrelated": true}), 2, false),
+        (json!({"model": changed}), 3, true),
+        (json!({}), 4, true),
+        (json!({"model": null}), 4, false),
     ] {
         process.send(
             json!({"type":"session_update","context":"fixture","session_dir":"/a",
             "update":{"type":"state","state":{"config":update}}}),
         );
+        if !changed_model {
+            process.send(json!({"type":"render","context":"fixture","view":"badge","surface":"badge","session_dir":"/a"}));
+        }
         process.badge(|value| value["face"]["type"] == "ring");
         assert_eq!(served.load(Ordering::SeqCst), requests);
     }
@@ -428,4 +431,57 @@ fn provider_blocked_status_overrides_positive_remaining_percent() {
     let badge = process.badge(|value| value["face"]["type"] == "ring");
     assert_eq!(badge["title"], "Лимиты: осталось 90%");
     assert_eq!(badge["face"]["tone"], "muted");
+}
+
+#[test]
+fn unrelated_chat_state_does_not_republish_loading_quota_views() {
+    let (origin, requests) = controlled_server();
+    let mut process = Process::start(&origin);
+    for (view, surface) in [("badge", "badge"), ("popup", "popup")] {
+        process.send(json!({"type":"render","context":"fixture","view":view,"surface":surface,"session_dir":"/a"}));
+    }
+    let pending = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    process.badge(|value| value["view"] == "popup");
+    for used in 0..32 {
+        process.send(
+            json!({"type":"session_update","context":"fixture","session_dir":"/a",
+            "update":{"type":"state","state":{"context":{"used":used,"max":5000}}}}),
+        );
+    }
+    // The explicit render is a FIFO fence; its view ID did not exist during the burst.
+    process.send(json!({"type":"render","context":"fixture","view":"fence","surface":"popup","session_dir":"/a"}));
+    let mut unchanged = 0;
+    loop {
+        let frame = process
+            .messages
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        if frame["view"] == "fence" {
+            break;
+        }
+        if frame["view"] == "badge" || frame["view"] == "popup" {
+            unchanged += 1;
+        }
+    }
+    assert_eq!(
+        unchanged, 0,
+        "the loading views have no state change to publish"
+    );
+    process.send(json!({"type":"close","view":"fence"}));
+    reply(pending, 20);
+    let mut badge = false;
+    let mut popup = false;
+    let until = Instant::now() + Duration::from_secs(2);
+    while !(badge && popup) {
+        let frame = process
+            .messages
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap();
+        badge |= frame["view"] == "badge" && frame["face"]["percent"].as_f64() == Some(80.);
+        popup |= frame["view"] == "popup" && frame.to_string().contains("осталось 80%");
+    }
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
