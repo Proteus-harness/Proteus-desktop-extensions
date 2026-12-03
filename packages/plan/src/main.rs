@@ -35,6 +35,21 @@ fn unavailable_details(message: &str) -> Value {
     ])
 }
 
+fn show_badge(host: &mut Host, view: &str, title: Option<String>) {
+    if let Some(title) = title {
+        host.badge(
+            view,
+            &title,
+            Vec::new(),
+            Some(proteus_extension::json!({
+                "type":"text", "icon":true, "text":title, "tone":"muted"
+            })),
+        );
+    } else {
+        host.hide_badge(view, "План");
+    }
+}
+
 impl Extension for Plan {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         if surface == Surface::Preview {
@@ -58,6 +73,10 @@ impl Extension for Plan {
                         .state
                         .as_ref()
                         .is_some_and(|state| !state.at("execution").at("active").is_null());
+                    if surface == Surface::Badge {
+                        show_badge(host, view, model::current_summary(&host.entries, running));
+                        return Ok(());
+                    }
                     current = model::current_turn(&host.entries, running);
                     Ok(current.as_ref())
                 };
@@ -81,18 +100,9 @@ impl Extension for Plan {
                     }
                 };
                 match (surface, snapshot) {
-                    (Surface::Badge, Some(plan)) => {
-                        let title = plan.summary();
-                        host.badge(
-                            view,
-                            &title,
-                            Vec::new(),
-                            Some(proteus_extension::json!({
-                                "type":"text", "icon":true, "text":title, "tone":"muted"
-                            })),
-                        );
+                    (Surface::Badge, plan) => {
+                        show_badge(host, view, plan.map(model::Snapshot::summary))
                     }
-                    (Surface::Badge, None) => host.hide_badge(view, "План"),
                     (_, Some(plan)) => host.show(view, presentation::details(&plan.steps)),
                     (_, None) => host.show(view, ui::stack(Vec::new())),
                 }

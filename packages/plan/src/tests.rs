@@ -17,7 +17,12 @@ fn user() -> Value {
 }
 
 fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
-    model::current_turn(entries, running)
+    let popup = model::current_turn(entries, running);
+    assert_eq!(
+        model::current_summary(entries, running),
+        popup.as_ref().map(Snapshot::summary)
+    );
+    popup
 }
 
 #[test]

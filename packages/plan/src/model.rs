@@ -67,18 +67,37 @@ fn args_key(tool: &Value) -> &'static str {
     }
 }
 
+fn parsed_args(tool: &Value) -> Cow<'_, Value> {
+    let args = tool.at(args_key(tool));
+    match args.as_str() {
+        Some(encoded) => Cow::Owned(serde_json::from_str(encoded).unwrap_or_default()),
+        None => Cow::Borrowed(args),
+    }
+}
+
+fn borrowed_steps(args: &Value) -> impl Iterator<Item = Step<'_>> {
+    args.list("plan").iter().filter_map(|step| {
+        Some(Step {
+            text: Cow::Borrowed(step.opt_str("step")?),
+            status: Status::parse(step.opt_str("status")?),
+        })
+    })
+}
+
+fn visible(done: usize, total: usize, running: bool) -> bool {
+    total != 0 && (done != total || running)
+}
+
+fn summary(done: usize, total: usize) -> String {
+    format!("План {done}/{total}")
+}
+
 impl<'a> Snapshot<'a> {
     pub fn from_tool(tool: &'a Value) -> Self {
-        let args = tool.at(args_key(tool));
-        if let Some(encoded) = args.as_str() {
-            return Self::from_owned_args(serde_json::from_str(encoded).unwrap_or_default());
+        match parsed_args(tool) {
+            Cow::Borrowed(args) => Self::from_steps(borrowed_steps(args)),
+            Cow::Owned(args) => Self::from_owned_args(args),
         }
-        Self::from_steps(args.list("plan").iter().filter_map(|step| {
-            Some(Step {
-                text: Cow::Borrowed(step.opt_str("step")?),
-                status: Status::parse(step.opt_str("status")?),
-            })
-        }))
     }
 
     fn from_owned_args(mut args: Value) -> Self {
@@ -115,7 +134,7 @@ impl<'a> Snapshot<'a> {
     }
 
     pub fn summary(&self) -> String {
-        format!("План {}/{}", self.done, self.steps.len())
+        summary(self.done, self.steps.len())
     }
 }
 
@@ -135,18 +154,30 @@ impl Snapshot<'static> {
 /// The latest accepted update is authoritative, even if it clears the plan.
 /// Read only the current turn. Whole-chat mode has a separate authoritative
 /// history source; the resident window must never stand in for it.
-pub fn current_turn(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
-    let tool = entries
+fn current_tool(entries: &[Value]) -> Option<&Value> {
+    entries
         .iter()
         .rev()
         .take_while(|entry| entry.str("role") != "user")
         .map(|entry| entry.at("tool"))
         .find(|tool| {
             tool.str("name") == "update_plan" && !matches!(tool.str("status"), "failed" | "denied")
-        })?;
-    let plan = Snapshot::from_tool(tool);
-    if plan.steps.is_empty() || (plan.done == plan.steps.len() && !running) {
-        return None;
-    }
-    Some(plan)
+        })
+}
+
+pub fn current_turn(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
+    let plan = Snapshot::from_tool(current_tool(entries)?);
+    visible(plan.done, plan.steps.len(), running).then_some(plan)
+}
+
+pub fn current_summary(entries: &[Value], running: bool) -> Option<String> {
+    let args = parsed_args(current_tool(entries)?);
+    // The badge needs the same validated counts, but no owned rows.
+    let (done, total) = borrowed_steps(&args).fold((0, 0), |(done, total), step| {
+        (
+            done + usize::from(step.status == Status::Completed),
+            total + 1,
+        )
+    });
+    visible(done, total, running).then(|| summary(done, total))
 }
