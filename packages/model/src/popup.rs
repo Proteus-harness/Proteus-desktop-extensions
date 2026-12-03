@@ -13,10 +13,16 @@ use crate::settings::{self, GROUPED_PICKER, SelectedModel};
 pub fn render(host: &Host, models_open: bool) -> Value {
     let selected = settings::selected_model(host);
     let name = selected.as_ref().map_or("Model", |model| model.name);
-    let grouped = has_groups(host, selected.as_ref());
+    let grouped = if host.has_feature(GROUPED_PICKER) {
+        let mut routes = catalog_routes(host, selected.as_ref()).peekable();
+        // Keep the first admitted route instead of scanning the hidden prefix again.
+        routes.peek().is_some().then_some(routes)
+    } else {
+        None
+    };
     let error = settings::catalog_error(host);
     if let Some(error) = error
-        && !grouped
+        && grouped.is_none()
     {
         return stack(vec![
             text(name).with("single_line", true),
@@ -33,8 +39,8 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     let has_summary = pending || stepper || extra.peek().is_some();
     if models_open || !has_summary {
         let back = has_summary;
-        let mut rows = if grouped {
-            vec![grouped_models(host, selected.as_ref(), back)]
+        let mut rows = if let Some(routes) = grouped {
+            vec![grouped_models(routes, selected.as_ref(), back)]
         } else {
             models(host, model, name, back)
         };
@@ -43,7 +49,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         }
         return stack(rows).with("transition", "models");
     }
-    let mut header = vec![if grouped || model.is_some() {
+    let mut header = vec![if grouped.is_some() || model.is_some() {
         button(name, "models")
             .with("icon", "chevron-right")
             .with("variant", "ghost")
@@ -137,10 +143,14 @@ fn provider_title(provider: &str) -> &str {
     }
 }
 
-fn grouped_models(host: &Host, selected: Option<&SelectedModel<'_>>, back: bool) -> Value {
+fn grouped_models<'a>(
+    routes: impl Iterator<Item = (&'a str, &'a str, &'a Value)>,
+    selected: Option<&SelectedModel<'_>>,
+    back: bool,
+) -> Value {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut seen = BTreeSet::new();
-    for (provider, model, entry) in catalog_routes(host, selected) {
+    for (provider, model, entry) in routes {
         if seen.insert((provider, model)) {
             let group = provider_title(provider);
             let label = entry
