@@ -203,27 +203,27 @@ impl Project {
             .map(|entry| entry.kind)
     }
 
-    pub fn root_listing(&mut self, load: &mut Loader) -> Result<&Listing> {
-        if self.cached("").is_none() {
-            let root = load("")?;
-            self.listings.insert(String::new(), Some(Rc::new(root)));
-        }
-        Ok(self.cached("").expect("root listing just loaded"))
-    }
-
-    /// Visible rows below the root row `root_label`; fails only when the
-    /// session folder itself cannot be listed.
+    /// Resolve the root label from the same listing that seeds traversal.
+    /// Fails only when the session folder itself cannot be listed.
     pub fn visit_lines(
         &mut self,
-        root_label: &str,
+        root_label: impl FnOnce(Option<&str>) -> String,
         load: &mut Loader,
         mut emit: impl FnMut(Line),
     ) -> Result<()> {
-        self.root_listing(load)?;
+        let root = match self.listings.get("").and_then(Option::as_ref) {
+            Some(root) => Rc::clone(root),
+            None => {
+                let root = Rc::new(load("")?);
+                self.listings.insert(String::new(), Some(Rc::clone(&root)));
+                root
+            }
+        };
+        let label = root_label(root.workspace_path.as_deref());
         let open = self.expanded.contains("");
         emit(Line {
             path: String::new(),
-            label: root_label.to_owned(),
+            label,
             depth: 0,
             kind: Kind::Directory,
             expanded: Some(open),
@@ -232,7 +232,7 @@ impl Project {
         self.heads.clear();
         if open {
             let mut budget = LOOKAHEAD;
-            self.visit("", 1, load, &mut budget, &mut emit);
+            self.visit(&root, 1, load, &mut budget, &mut emit);
         }
         self.prune();
         Ok(())
@@ -241,23 +241,18 @@ impl Project {
     #[cfg(test)]
     pub fn lines(&mut self, root_label: &str, load: &mut Loader) -> Result<Vec<Line>> {
         let mut lines = Vec::new();
-        self.visit_lines(root_label, load, |line| lines.push(line))?;
+        self.visit_lines(|_| root_label.to_owned(), load, |line| lines.push(line))?;
         Ok(lines)
     }
 
     fn visit(
         &mut self,
-        folder: &str,
+        listing: &Listing,
         depth: usize,
         load: &mut Loader,
         budget: &mut usize,
         emit: &mut impl FnMut(Line),
     ) {
-        // Keep just this immutable listing alive while lookahead/recursion
-        // inserts other listings into the map; no copy of its entries.
-        let Some(listing) = self.listing(folder, load).cloned() else {
-            return;
-        };
         self.truncated |= listing.truncated;
         for entry in &listing.entries {
             if entry.kind != Kind::Directory {
@@ -280,8 +275,11 @@ impl Project {
                 kind: Kind::Directory,
                 expanded: Some(open),
             });
-            if let Some(expanded_path) = expanded_path {
-                self.visit(&expanded_path, depth + 1, load, budget, emit);
+            // Keep the immutable child listing alive across insertions during recursion.
+            if let Some(expanded_path) = expanded_path
+                && let Some(child) = self.listing(&expanded_path, load).cloned()
+            {
+                self.visit(&child, depth + 1, load, budget, emit);
             }
         }
     }

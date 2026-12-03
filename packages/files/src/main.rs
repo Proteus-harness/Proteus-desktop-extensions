@@ -185,16 +185,23 @@ impl Files {
         true
     }
 
-    fn root_label(&self, host: &Host) -> String {
-        let folder = self
-            .cwd
-            .as_deref()
-            .or(host.workspace.as_deref())
-            .unwrap_or("");
-        match paths::name(folder) {
+    fn root_label(folder: Option<&str>) -> String {
+        match paths::name(folder.unwrap_or("")) {
             "" => "Проект".to_owned(),
             name => name.to_owned(),
         }
+    }
+
+    // Retained Core versions do not send the root in the listing.
+    fn legacy_workspace_path(host: &Host) -> Option<String> {
+        let sessions = host.api("/sessions/current", &[]).ok()?;
+        sessions
+            .as_array()?
+            .iter()
+            .find(|summary| Some(summary.str("session_dir")) == host.session.as_deref())?
+            .opt_str("workspace_path")
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned)
     }
 
     fn absolute(cwd: Option<&str>, path: &str) -> String {
@@ -207,29 +214,25 @@ impl Files {
 
     fn panel_inputs(&mut self, host: &Host, refreshed: bool) -> Result<PanelInputs> {
         let mut load = workspace_listing(host);
-        let root = self.project.root_listing(&mut load)?;
-        if self.cwd.is_none() {
-            self.cwd = root.workspace_path.clone().or_else(|| {
-                if !refreshed {
-                    return None;
-                }
-                // Retained Core versions do not send the root in the listing.
-                let sessions = host.api("/sessions/current", &[]).ok()?;
-                sessions
-                    .as_array()?
-                    .iter()
-                    .find(|summary| Some(summary.str("session_dir")) == host.session.as_deref())?
-                    .opt_str("workspace_path")
-                    .filter(|cwd| !cwd.is_empty())
-                    .map(str::to_owned)
-            });
-        }
-        let label = self.root_label(host);
+        let cwd = &mut self.cwd;
+        let git = &self.git;
         let mut rows = Vec::new();
-        self.project.visit_lines(&label, &mut load, |line| {
-            let status = self.git.row(&line.path, line.kind == Kind::Directory);
-            rows.push((line, status));
-        })?;
+        self.project.visit_lines(
+            |workspace_path| {
+                if cwd.is_none() {
+                    *cwd = workspace_path.map(str::to_owned);
+                    if cwd.is_none() && refreshed {
+                        *cwd = Self::legacy_workspace_path(host);
+                    }
+                }
+                Self::root_label(cwd.as_deref().or(host.workspace.as_deref()))
+            },
+            &mut load,
+            |line| {
+                let status = git.row(&line.path, line.kind == Kind::Directory);
+                rows.push((line, status));
+            },
+        )?;
         if self
             .selected
             .as_deref()
@@ -306,16 +309,20 @@ impl Files {
         let git = &self.git;
         let cwd = self.cwd.as_deref();
         let selected = self.selected.as_deref();
-        self.project.visit_lines(label, load, |line| {
-            let status = git.row(&line.path, line.kind == Kind::Directory);
-            rows.push(Self::project_row(
-                line,
-                status,
-                git.repository,
-                cwd,
-                selected,
-            ));
-        })?;
+        self.project.visit_lines(
+            |_| label.to_owned(),
+            load,
+            |line| {
+                let status = git.row(&line.path, line.kind == Kind::Directory);
+                rows.push(Self::project_row(
+                    line,
+                    status,
+                    git.repository,
+                    cwd,
+                    selected,
+                ));
+            },
+        )?;
         Ok(rows)
     }
 

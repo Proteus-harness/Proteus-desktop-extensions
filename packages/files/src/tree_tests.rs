@@ -703,3 +703,42 @@ fn folder_rename_moves_only_the_original_matching_keys() {
             .collect()
     );
 }
+
+#[test]
+fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
+    use std::cell::Cell;
+
+    let mut project = Project::default();
+    let result = project.visit_lines(
+        |_| panic!("failed root must not resolve a label"),
+        &mut |_| Err(proteus_extension::anyhow!("root temporarily unavailable")),
+        |_| panic!("failed root must not publish a row"),
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "root temporarily unavailable"
+    );
+
+    let reads = Cell::new(0);
+    let mut load = |path: &str| {
+        assert!(path.is_empty());
+        reads.set(reads.get() + 1);
+        Ok(Listing::parse(json!({
+            "workspace_path": "/fixture/same-root",
+            "entries": [{"path":"файл.rs","name":"файл.rs","kind":"file"}],
+        })))
+    };
+    for _ in 0..2 {
+        let mut rows = Vec::new();
+        project
+            .visit_lines(
+                |workspace_path| workspace_path.unwrap().to_owned(),
+                &mut load,
+                |line| rows.push(line),
+            )
+            .unwrap();
+        assert_eq!(rows[0].label, "/fixture/same-root");
+        assert_eq!(rows[1].path, "файл.rs");
+    }
+    assert_eq!(reads.get(), 1);
+}
