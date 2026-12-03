@@ -29,6 +29,7 @@ struct Quota {
     stale: bool,
     request: Option<fetch::Pending>,
     completion_at_tick_start: Cell<bool>,
+    expedite_next_poll: Cell<bool>,
 }
 
 impl Extension for Quota {
@@ -38,6 +39,9 @@ impl Extension for Quota {
 
     fn poll(&self) -> Option<Duration> {
         self.session.as_ref()?;
+        if self.expedite_next_poll.take() {
+            return Some(Duration::ZERO);
+        }
         if self.request.is_some() {
             return Some(fetch::POLL);
         }
@@ -161,9 +165,17 @@ impl Extension for Quota {
 impl Quota {
     fn refresh(&mut self, host: &Host) {
         if let Some(request) = &self.request {
+            if !host.is_poll_render() {
+                // An individual callback can request a session-wide redraw
+                // without applying the result to just one of the views.
+                if request.is_ready() {
+                    self.expedite_next_poll.set(true);
+                }
+                return;
+            }
             // The idle pass checks readiness before drawing this session's views.
             // A popup rendered later must not consume a response the badge missed.
-            if !host.is_poll_render() || !self.completion_at_tick_start.take() {
+            if !self.completion_at_tick_start.take() {
                 return;
             }
             let Some(result) = request.result() else {
