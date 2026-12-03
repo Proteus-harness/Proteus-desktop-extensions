@@ -1,4 +1,12 @@
-"""Warm/cold equivalence through the shipped renderer's NDJSON boundary."""
+"""Warm/cold equivalence through the shipped renderer's NDJSON boundary.
+
+By default build and install the selected ZIP. For a quick probe of an
+already extracted artifact, pass --prepared DIRECTORY to this script.
+"""
+import argparse
+import hashlib
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,9 +20,34 @@ from wire import Process
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_prepared_package(package):
+    manifest_path = package / "extension.json"
+    shipped = ROOT / "packages/markdown-render/extension.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("expected an extracted Markdown package with a regular extension.json")
+    manifest = json.loads(manifest_path.read_text())
+    if manifest != json.loads(shipped.read_text()):
+        raise ValueError("prepared manifest does not match the shipped Markdown renderer")
+    binary = package / manifest["command"][0]
+    if (binary.parent.is_symlink() or binary.is_symlink() or
+            not binary.is_file() or not os.access(binary, os.X_OK)):
+        raise ValueError("expected a regular executable bin/markdown-render")
+    with binary.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    print(f"Prepared artifact probe only; current source was not built: {binary} sha256={digest}",
+          file=sys.stderr)
+
+
 class MarkdownStreamingTests(unittest.TestCase):
+    prepared = None
+
     @classmethod
     def setUpClass(cls):
+        if cls.prepared is not None:
+            cls.package = cls.prepared
+            check_prepared_package(cls.package)
+            return
+
         temporary = tempfile.TemporaryDirectory(prefix="markdown-streaming-")
         cls.addClassCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -75,4 +108,15 @@ class MarkdownStreamingTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(description=__doc__, add_help=False, allow_abbrev=False)
+    parser.add_argument("--prepared", type=Path, metavar="DIRECTORY",
+                        help="probe an extracted ZIP without building current sources")
+    options, remaining = parser.parse_known_args()
+    if "-h" in remaining or "--help" in remaining:
+        parser.print_help()
+    if options.prepared is not None:
+        try:
+            MarkdownStreamingTests.prepared = options.prepared.resolve(strict=True)
+        except OSError as error:
+            parser.error(str(error))
+    unittest.main(argv=[__file__, *remaining])
