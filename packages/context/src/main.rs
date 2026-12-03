@@ -30,7 +30,7 @@ impl Extension for Context {
                     PREVIEW_MAXIMUM.into(),
                     Some(PREVIEW_TRIGGER.into()),
                 );
-                let body = stack(view::render(&preview_snapshot())).with("gap", "medium");
+                let body = stack(view::render(preview_snapshot())).with("gap", "medium");
                 host.show(view, badge_preview(host, face, body));
             }
             Surface::Page => host.show(view, metric_badge::page(host, HIDE_BY_DEFAULT, true)),
@@ -126,7 +126,7 @@ impl Context {
         }
         // A new view still fetches, even if a previous popup used the same key.
         let snapshot = host.api("/context", &[])?;
-        let root = Arc::new(stack(view::render(&snapshot)).with("gap", "medium"));
+        let root = Arc::new(stack(view::render(snapshot)).with("gap", "medium"));
         let key = match usage {
             Some(usage) => format!("{session}\n{usage}"),
             None => format!("{session}\n"),

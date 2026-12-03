@@ -5,8 +5,8 @@ use proteus_extension::{Value, ValueExt, exact};
 
 use crate::window::{self, Cache};
 
-pub fn render(snapshot: &Value) -> Vec<Value> {
-    let window = window::window(snapshot);
+pub fn render(mut snapshot: Value) -> Vec<Value> {
+    let window = window::window(&snapshot);
     let window::Window {
         used,
         maximum,
@@ -52,15 +52,12 @@ pub fn render(snapshot: &Value) -> Vec<Value> {
         } else {
             cells(segments)
         },
-        row(vec![history(snapshot), provider_cache(&cache, cache_tone)]).with("gap", "medium"),
-        row(vec![tools(snapshot), compaction(snapshot)]).with("gap", "medium"),
+        row(vec![history(&snapshot), provider_cache(&cache, cache_tone)]).with("gap", "medium"),
+        row(vec![tools(&mut snapshot), compaction(&snapshot)]).with("gap", "medium"),
     ];
-    let diagnostics: Vec<Value> = snapshot
-        .list("diagnostics")
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|item| text(item).with("tone", "warning"))
-        .collect();
+    let diagnostics = take_labels(&mut snapshot, "diagnostics", |line| {
+        text("").with("text", line).with("tone", "warning")
+    });
     if !diagnostics.is_empty() {
         children.push(card(Some("Диагностика"), diagnostics));
     }
@@ -117,21 +114,39 @@ fn provider_cache(cache: &Cache, tone: &str) -> Value {
     )
 }
 
-fn tools(snapshot: &Value) -> Value {
-    let summary = snapshot.at("tools");
-    let names: Vec<Value> = summary
-        .list("names")
-        .iter()
-        .filter_map(Value::as_str)
-        .map(badge)
-        .collect();
+// The report belongs to this render. Move its valid strings into the
+// widget tree, without retaining spare decoded-string capacity.
+fn take_labels(
+    object: &mut Value,
+    field: &str,
+    make_widget: impl FnMut(String) -> Value,
+) -> Vec<Value> {
+    let Some(Value::Array(items)) = object.get_mut(field).map(Value::take) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Value::String(text) => Some(String::from(text.into_boxed_str())),
+            _ => None,
+        })
+        .map(make_widget)
+        .collect()
+}
+
+fn tools(snapshot: &mut Value) -> Value {
+    let mut summary = snapshot
+        .get_mut("tools")
+        .map(Value::take)
+        .unwrap_or_default();
+    let names = take_labels(&mut summary, "names", |name| badge("").with("label", name));
     card(
         Some("Tools"),
         vec![
             kv(vec![
-                ("Запущено", count(summary, "requested")),
-                ("Завершено", count(summary, "finished")),
-                ("С ошибкой", count(summary, "failed")),
+                ("Запущено", count(&summary, "requested")),
+                ("Завершено", count(&summary, "finished")),
+                ("С ошибкой", count(&summary, "failed")),
             ]),
             if names.is_empty() {
                 note("Вызовов инструментов не было")
@@ -199,7 +214,7 @@ mod tests {
     #[test]
     fn bare_snapshot_reads_as_unknown() {
         let bare = json!({"history": {"messages": 0, "estimated_tokens": 0}, "tools": {"names": []}, "diagnostics": []});
-        let text = serde_json::to_string(&render(&bare)).unwrap();
+        let text = serde_json::to_string(&render(bare)).unwrap();
         for fragment in [
             "размер окна неизвестен",
             "Оценка по истории",
@@ -209,5 +224,25 @@ mod tests {
             assert!(text.contains(fragment), "{fragment}");
         }
         assert!(!text.contains("Диагностика"));
+    }
+
+    #[test]
+    fn valid_diagnostics_and_tool_names_transfer_in_order() {
+        let snapshot = json!({
+            "tools": {"names": ["probe 🧪", null, 13, ""]},
+            "diagnostics": [false, "Строка\r\n", {}, ""],
+        });
+        let probe = snapshot["tools"]["names"][0].as_str().unwrap().as_ptr();
+        let note = snapshot["diagnostics"][1].as_str().unwrap().as_ptr();
+        let body = render(snapshot);
+        let tools = &body[4]["children"][0]["children"][1]["children"];
+        let notes = &body[5]["children"];
+        assert_eq!(tools.as_array().unwrap().len(), 2);
+        assert_eq!(tools[0]["label"].as_str().unwrap().as_ptr(), probe);
+        assert_eq!(tools[1]["label"], "");
+        assert_eq!(notes.as_array().unwrap().len(), 2);
+        assert_eq!(notes[0]["text"].as_str().unwrap().as_ptr(), note);
+        assert_eq!(notes[0]["tone"], "warning");
+        assert_eq!(notes[1]["text"], "");
     }
 }
