@@ -157,16 +157,16 @@ fn effort_choice<'a>(
     {
         return Some(found);
     }
+    let first = options.clone().next()?;
     if let Some(fallback) = model
         .and_then(|model| model_option(host, model).opt_str("default_reasoning_effort"))
         .filter(|fallback| !fallback.is_empty())
         && let Some(found) = options
-            .clone()
             .find(|(_, option)| option.str("value").strip_prefix("effort:") == Some(fallback))
     {
         return Some(found);
     }
-    options.next()
+    Some(first)
 }
 
 pub fn effort_position(
