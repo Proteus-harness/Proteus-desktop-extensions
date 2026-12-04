@@ -3,7 +3,7 @@
 use anyhow::anyhow;
 use markdown::mdast::Node;
 use proteus_extension::{Result, Value, json, ui, ui::Node as _};
-use std::{borrow::Cow, collections::HashSet, ops::Range};
+use std::{borrow::Cow, collections::HashSet, fmt::Write as _, ops::Range};
 
 const MAX_INLINES: usize = 256;
 const MAX_SOURCE: usize = 32 * 1024;
@@ -35,7 +35,7 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
     let mut end = 0;
     for (index, math) in maths.iter().enumerate() {
         rewritten.push_str(&source[end..math.range.start]);
-        rewritten.push_str(&format!("{prefix}{index}:"));
+        write!(&mut rewritten, "{prefix}{index}:").expect("writing to a String");
         end = math.range.end;
     }
     rewritten.push_str(&source[end..]);
