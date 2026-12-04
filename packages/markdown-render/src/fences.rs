@@ -42,10 +42,10 @@ pub(super) fn parse<'a>(
     // A link definition needs a literal colon immediately after the closing
     // label bracket, even when the label itself spans multiple lines.
     let has_definition_marker = text.contains("]:");
-    // This tree only supplies code/display-math blocks and reference definitions.
-    // Skip it only if none can occur; ordinary GFM HTML is still parsed normally.
+    // Skip the routing tree if there can be no code, math, definitions or
+    // enabled prose boundaries. The HTML parser still sees the full prose.
     if !check_prose_start
-        && !(text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
+        && !(split_prose && text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
         && !has_definition_marker
         && !["```", "~~~", "$$", "    ", "\t"]
             .iter()
@@ -345,6 +345,33 @@ mod routing_tests {
                     .len(),
                 1
             );
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod unsplit_prose_tests {
+    use super::*;
+
+    #[test]
+    fn long_unsplit_prose_still_routes_late_definitions_and_blocks() {
+        let policy = RenderLanguages::new(&["latex", "mermaid"]);
+        for eol in ["\n", "\r", "\r\n"] {
+            let text = format!("{}[^ref]{eol}{eol}Следующий абзац.", "Текст ".repeat(160));
+            let split = parse(&text, true, &policy, false);
+            let unsplit = parse(&text, false, &policy, false);
+            assert!(!split.prose_breaks.is_empty());
+            assert!(unsplit.prose_breaks.is_empty());
+            assert!(unsplit.blocks.is_empty() && unsplit.definitions.is_empty());
+            let with_routes = format!(
+                "{text}{eol}{eol}[link]: /example{eol}{eol}~~~mermaid{eol}A-->B{eol}~~~"
+            );
+            let routed = parse(&with_routes, false, &policy, false);
+            assert_eq!(routed.definitions.len(), 1);
+            assert_eq!(routed.blocks.len(), 1);
+            assert!(routed.blocks[0].claimed);
+            assert!(routed.prose_breaks.is_empty());
         }
     }
 }
