@@ -174,11 +174,15 @@ fn part_text(part: &Value) -> Cow<'_, str> {
         "Reasoning" | "ReasoningSummary" => Cow::Borrowed(""),
         "ToolCall" => {
             let call = body.at("call");
-            Cow::Owned(format!(
-                "Вызов {}: {}",
-                get(call, "name", "?"),
-                dumps(call.at("args"))
-            ))
+            let name = call
+                .get("name")
+                .map(plain_ref)
+                .unwrap_or(Cow::Borrowed("?"));
+            let mut line = format!("Вызов {name}: ").into_bytes();
+            dump_into(&mut line, call.at("args"));
+            let line = String::from_utf8(line).expect("JSON and formatted prefix are UTF-8");
+            // A single owned part can be passed straight through to the node.
+            Cow::Owned(line.into_boxed_str().into_string())
         }
         "ToolResult" => {
             let result = body.at("result");
@@ -199,6 +203,44 @@ fn part_text(part: &Value) -> Cow<'_, str> {
         }
         "Image" => Cow::Borrowed("[изображение]"),
         _ => Cow::Owned(pretty(part)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tool_call_text_matches_recorded_name_and_args_for_all_json_kinds() {
+    use serde_json::json;
+    let mut calls = vec![
+        json!({}),
+        json!(null),
+        json!({ "args": null }),
+        json!({"name": null}),
+        json!({"name": ""}),
+    ];
+    for name in [
+        json!("проверка 🦀"),
+        json!({"z": [false, null], "a": "Z"}),
+        json!(true),
+    ] {
+        for args in [
+            json!(null),
+            json!(false),
+            json!(-0.0),
+            json!("é\t\n🦀"),
+            json!([null, true, "", {"k": "x"}]),
+            json!({"z": "x".repeat(4096), "a": {"nested": null}}),
+        ] {
+            calls.push(json!({"name": name, "args": args}));
+        }
+    }
+    for call in calls {
+        let expected = format!(
+            "Вызов {}: {}",
+            get(&call, "name", "?"),
+            dumps(call.at("args"))
+        );
+        let message = json!({"parts": [{"payload": {"ToolCall": {"call": call}}}]});
+        assert_eq!(message_text(&message), expected);
     }
 }
 
