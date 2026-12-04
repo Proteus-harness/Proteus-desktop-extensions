@@ -151,7 +151,11 @@ pub fn badge(label: impl ToString) -> Value {
 }
 
 pub fn metric(label: &str, value: impl ToString) -> Value {
-    json!({"type": "metric", "label": label, "value": value.to_string()})
+    with_source(
+        json!({"type": "metric", "label": label, "value": null}),
+        "value",
+        value.to_string(),
+    )
 }
 
 pub fn progress(value: f64, max: f64) -> Value {
