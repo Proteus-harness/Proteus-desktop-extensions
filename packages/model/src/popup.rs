@@ -165,7 +165,9 @@ fn grouped_models<'a>(
     }
     // Keep groups borrowed and build each final option once with exact map
     // capacity. Moving the array avoids a second serialization of the rows.
-    let mut options = Vec::with_capacity(seen.len());
+    let count = seen.len();
+    drop(seen);
+    let mut options = Vec::with_capacity(count);
     for ((group, provider), choices) in groups {
         for (model, label) in choices {
             let value = Value::Object(
