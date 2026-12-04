@@ -6,6 +6,7 @@ connections are denied; all writable content is a tiny temporary fixture.
 """
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
+from functools import cache
 import importlib.util
 import io
 import json
@@ -24,6 +25,16 @@ CANDIDATE = Path(os.environ.get(
     "CANDIDATE_PACKAGE",
     Path(__file__).resolve().parents[1] / "package.py",
 ))
+
+
+CANDIDATE_MODULE = "candidate_package_review"
+
+
+@cache
+def candidate_code(path):
+    # Reuse compiled instructions, not the module's mutable test fixture state.
+    spec = importlib.util.spec_from_file_location(CANDIDATE_MODULE, path)
+    return spec.loader.get_code(spec.name)
 
 
 class SelectedPackageReview(unittest.TestCase):
@@ -65,9 +76,9 @@ class SelectedPackageReview(unittest.TestCase):
         }
         self.finished = {"reason": "build-finished", "success": True}
         self.calls = []
-        spec = importlib.util.spec_from_file_location("candidate_package_review", CANDIDATE)
+        spec = importlib.util.spec_from_file_location(CANDIDATE_MODULE, CANDIDATE)
         self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
+        exec(candidate_code(CANDIDATE), vars(self.module))
         self.module.ROOT = self.root
         self.module.PACKAGES = self.packages
         self.sibling_before = self.snapshot(self.packages / "files")
