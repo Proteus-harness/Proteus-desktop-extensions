@@ -53,8 +53,6 @@ class Peer:
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         text=True, encoding="utf-8")
         self.lines = queue.Queue()
-        self.sent = []
-        self.received = []
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -63,7 +61,6 @@ class Peer:
         self.lines.put(None)
 
     def send(self, message):
-        self.sent.append(message)
         self.process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
         self.process.stdin.flush()
 
@@ -71,7 +68,6 @@ class Peer:
         result = self.lines.get(timeout=10)
         if result is None:
             raise AssertionError("extension closed stdout before the expected reply")
-        self.received.append(result)
         return result
 
     def close(self):
