@@ -61,15 +61,19 @@ pub fn turn_tone(status: Option<&str>) -> &'static str {
 pub struct Step<'a> {
     pub data: &'a Value,
     pub kind: &'a str,
+    result: &'a Value,
 }
 
 impl<'a> Step<'a> {
     pub fn new(step: &'a Value) -> Self {
         let data = step.at("data");
-        Self {
-            data,
-            kind: data.str("kind"),
-        }
+        let kind = data.str("kind");
+        let result = match kind {
+            "model" => data.at("response"),
+            "tool" => data.at("result"),
+            _ => &Value::Null,
+        };
+        Self { data, kind, result }
     }
 
     pub fn title(&self) -> Cow<'a, str> {
@@ -98,10 +102,8 @@ impl<'a> Step<'a> {
     fn has_error(&self) -> bool {
         let data = self.data;
         match self.kind {
-            "model" => {
-                data.at("failure").truthy() || data.at("response").str("finish_reason") == "Error"
-            }
-            "tool" => !data.at("result").is_null() && !data.at("result").at("ok").truthy(),
+            "model" => data.at("failure").truthy() || self.result.str("finish_reason") == "Error",
+            "tool" => !self.result.is_null() && !self.result.at("ok").truthy(),
             "hook" => data
                 .at("trace")
                 .list("steps")
@@ -117,8 +119,7 @@ impl<'a> Step<'a> {
         }
         let data = self.data;
         match self.kind {
-            "model" if data.at("response").is_null() => MISSING,
-            "tool" if data.at("result").is_null() => MISSING,
+            "model" | "tool" if self.result.is_null() => MISSING,
             "compaction" if !data.at("report").at("changed").truthy() => UNCHANGED,
             _ => DONE,
         }
@@ -158,25 +159,20 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn observe(&mut self, step: &Step<'_>, failed: bool) {
-        let data = step.data;
-        self.errors += usize::from(failed);
+    pub fn observe(&mut self, step: &Step<'_>, state: &str) {
+        self.errors += usize::from(state == ERROR);
+        self.missing += usize::from(state == MISSING);
         match step.kind {
             "model" => {
                 self.models += 1;
-                self.missing +=
-                    (data.at("response").is_null() && !data.at("failure").truthy()) as usize;
-                let usage = data.at("response").at("usage");
+                let usage = step.result.at("usage");
                 if usage.truthy() {
                     self.with_usage += 1;
                     self.input += usage.i64("input_tokens").unwrap_or(0);
                     self.output += usage.i64("output_tokens").unwrap_or(0);
                 }
             }
-            "tool" => {
-                self.tools += 1;
-                self.missing += data.at("result").is_null() as usize;
-            }
+            "tool" => self.tools += 1,
             _ => {}
         }
     }
@@ -186,7 +182,7 @@ pub fn metrics(steps: &[Value]) -> Metrics {
     let mut summary = Metrics::default();
     for step in steps {
         let step = Step::new(step);
-        summary.observe(&step, step.has_error());
+        summary.observe(&step, step.status());
     }
     summary
 }

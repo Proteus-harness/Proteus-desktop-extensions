@@ -136,7 +136,7 @@ impl Analysis {
                 counts[index] += 1;
             }
             let state = projected.status();
-            metrics.observe(&projected, state == facts::ERROR);
+            metrics.observe(&projected, state);
             let problem = facts::is_problem(state);
             problems += usize::from(problem);
             if (self.kind != "all" && self.kind != kind) || (self.problems && !problem) {
