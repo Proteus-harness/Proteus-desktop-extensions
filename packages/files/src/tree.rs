@@ -386,11 +386,9 @@ impl Project {
         let mut listed = 0;
         while let Some((folder, depth)) = queue.pop_front() {
             listed += 1;
-            self.expanded.insert(folder.clone());
-            let Some(listing) = self.listing(&folder, load) else {
-                continue;
-            };
-            if depth < CHAIN {
+            if let Some(listing) = self.listing(&folder, load)
+                && depth < CHAIN
+            {
                 // Already queued folders have priority over these children.
                 let remaining = EXPAND_ALL - listed - queue.len();
                 queue.extend(
@@ -402,6 +400,7 @@ impl Project {
                         .map(|entry| (entry.path.clone(), depth + 1)),
                 );
             }
+            self.expanded.insert(folder);
         }
     }
 
