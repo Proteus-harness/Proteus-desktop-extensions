@@ -120,24 +120,22 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     }
     let root = markdown::to_mdast(source, &markdown::ParseOptions::gfm())
         .map_err(|error| anyhow!("{error}"))?;
-    let mut dollars = Vec::new();
-    collect_text_dollars(&root, source, &mut dollars);
-    drop(root);
-    let bytes = source.as_bytes();
     let mut pairs = Vec::new();
     let mut opener = None;
-    for (offset, can_open, can_close) in dollars {
+    collect_text_dollars(&root, source, &mut |offset, can_open, can_close| {
         if let Some(start) = opener.take() {
             if can_close && !source[start + 1..offset].contains(['\r', '\n']) {
                 pairs.push(start);
                 pairs.push(offset);
-                continue;
+                return;
             }
         }
         // A fresh opener after whitespace supersedes a currency opener. The
         // actual math syntax, nesting and final spans still belong to mdast.
         opener = can_open.then_some(offset);
-    }
+    });
+    drop(root);
+    let bytes = source.as_bytes();
     if pairs.is_empty() {
         return Ok(None);
     }
@@ -163,7 +161,7 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     }))
 }
 
-fn collect_text_dollars(node: &Node, source: &str, dollars: &mut Vec<(usize, bool, bool)>) {
+fn collect_text_dollars(node: &Node, source: &str, emit: &mut impl FnMut(usize, bool, bool)) {
     if matches!(node, Node::Image(_) | Node::ImageReference(_)) {
         return;
     }
@@ -177,13 +175,13 @@ fn collect_text_dollars(node: &Node, source: &str, dollars: &mut Vec<(usize, boo
                     let before = raw[..offset].chars().next_back();
                     let after = raw[offset + 1..].chars().next();
                     let single = before != Some('$') && after != Some('$');
-                    dollars.push((
+                    emit(
                         start + offset,
                         single && after.is_some_and(|c| !c.is_whitespace()),
                         single
                             && before.is_some_and(|c| !c.is_whitespace())
                             && !after.is_some_and(|c| c.is_ascii_digit()),
-                    ));
+                    );
                 }
                 backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
             }
@@ -192,7 +190,7 @@ fn collect_text_dollars(node: &Node, source: &str, dollars: &mut Vec<(usize, boo
     }
     if let Some(children) = node.children() {
         for child in children {
-            collect_text_dollars(child, source, dollars);
+            collect_text_dollars(child, source, emit);
         }
     }
 }
