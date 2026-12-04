@@ -24,7 +24,7 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
         collect(&root, source, &mut maths);
     }
     if maths.is_empty() {
-        return compile(id, source);
+        return Ok(ui::rich_text(id, compile(source)?));
     }
     // Plain tokens are introduced only at parser-approved text positions. They
     // cannot collide with authored text, cannot become attributes (image alt
@@ -39,11 +39,10 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
         end = math.range.end;
     }
     rewritten.push_str(&source[end..]);
-    let mut root = compile(id, &rewritten)?;
+    let html = compile(&rewritten)?.into_boxed_str();
     // Expansion can grow the final HTML back to the original source size
     // or larger. It only needs the compiled HTML and the original slices.
     drop(rewritten);
-    let html = root["html"].as_str().unwrap();
     // HTML order may differ from source order (GFM footnotes). Unreferenced
     // footnote definitions emit nothing. Scan once and retain only visible
     // slots instead of assuming all parser nodes survive in source order.
@@ -81,13 +80,16 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
         );
         cursor = index_start + length + 1;
     }
-    if cursor != 0 {
+    let html = if cursor != 0 {
         output.push_str(&html[cursor..]);
-        root["html"] = output.into();
-    }
+        drop(html);
+        output
+    } else {
+        html.into_string()
+    };
     // IDs were assigned in source order even when HTML emitted them out of order.
     inlines.retain(|inline| !inline.is_null());
-    Ok(root.with("inlines", Value::Array(inlines)))
+    Ok(ui::rich_text(id, html).with("inlines", Value::Array(inlines)))
 }
 
 // Markdown-rs permits whitespace next to math delimiters. Rejecting its first
@@ -214,10 +216,9 @@ fn token_prefix(source: &str) -> String {
     format!("{MARKER}{nonce}X")
 }
 
-fn compile(id: &str, source: &str) -> Result<Value> {
-    let html = markdown::to_html_with_options(source, &markdown::Options::gfm())
-        .map_err(|error| anyhow!("{error}"))?;
-    Ok(ui::rich_text(id, html))
+fn compile(source: &str) -> Result<String> {
+    markdown::to_html_with_options(source, &markdown::Options::gfm())
+        .map_err(|error| anyhow!("{error}"))
 }
 
 fn collect<'source>(node: &Node, source: &'source str, maths: &mut Vec<Math<'source>>) {
@@ -468,7 +469,7 @@ mod tests {
 mod link_regressions {
     #[test]
     fn gfm_links_keep_exact_destinations_and_code_stays_literal() {
-        let node = super::compile("links", "https://example.com/a?q=1&b=2 and [**label**](https://example.org/path) and `https://code.example` and [file](/tmp/fixture.rs:12)").unwrap();
+        let node = super::render("links", "https://example.com/a?q=1&b=2 and [**label**](https://example.org/path) and `https://code.example` and [file](/tmp/fixture.rs:12)", None).unwrap();
         let html = node["html"].as_str().unwrap();
         assert!(html.contains("<a href=\"https://example.com/a?q=1&amp;b=2\">"));
         assert!(html.contains("<a href=\"https://example.org/path\"><strong>label</strong></a>"));
