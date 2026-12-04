@@ -115,9 +115,9 @@ fn model_parts(request: &Value) -> (&str, &str) {
     (model.str("provider"), model.str("model"))
 }
 
-pub fn model_key(request: &Value) -> String {
-    let mut key = String::new();
-    write_model_key(&mut key, model_parts(request));
+fn model_key(parts: (&str, &str)) -> String {
+    let mut key = String::with_capacity(parts.0.len() + 1 + parts.1.len());
+    write_model_key(&mut key, parts);
     key
 }
 
@@ -153,7 +153,7 @@ pub fn picker_options(requests: &[Value]) -> (IndexSet<&str>, Vec<String>) {
             continue;
         }
         if !models.iter().any(|key| same_model_key(key, parts)) {
-            models.push(model_key(request));
+            models.push(model_key(parts));
         }
     }
     (turns, models)

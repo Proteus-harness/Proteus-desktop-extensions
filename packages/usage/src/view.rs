@@ -86,7 +86,7 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
         PAGE,
         may_show_model_table,
     )?;
-    let mut body = vec![controls(state, &turns, &models), summary(totals)];
+    let mut body = vec![controls(state, &turns, models), summary(totals)];
     body.push(json!({"type": "input", "id": "query", "value": state.query,
                      "placeholder": "ID запроса, хода или модель", "action": "query"}));
     body.push(row(vec![
@@ -147,7 +147,7 @@ fn period_title(number: usize) -> String {
     title
 }
 
-fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: &[String]) -> Value {
+fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: Vec<String>) -> Value {
     const PERIODS: [(&str, &str); 2] = [("all", "Весь чат"), ("latest", "Последний ход")];
     // The old reverse search preferred a matching turn over the built-in key.
     let title_for = |period: &str| {
@@ -185,8 +185,8 @@ fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: &[String]) -> Val
     if models.len() > 1 {
         let options = std::iter::once((Value::Null, "Все модели".to_owned())).chain(
             models
-                .iter()
-                .map(|model| (Value::from(model.as_str()), model.clone())),
+                .into_iter()
+                .map(|model| (Value::from(model.as_str()), model)),
         );
         let selected = state
             .model
@@ -309,7 +309,7 @@ mod tests {
             period: "not present".to_owned(),
             ..Usage::default()
         };
-        let picker = controls(&mut usage, &turns, &[]);
+        let picker = controls(&mut usage, &turns, Vec::new());
         let menu = &picker["children"][0];
         assert_eq!(usage.period, "all");
         assert_eq!(menu["label"], "Ход 2");
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(options.iter().filter(|v| v.bool("selected")).count(), 2);
 
         usage.period = "latest".to_owned();
-        let picker = controls(&mut usage, &turns, &[]);
+        let picker = controls(&mut usage, &turns, Vec::new());
         assert_eq!(picker["children"][0]["label"], "Ход 3");
     }
 
