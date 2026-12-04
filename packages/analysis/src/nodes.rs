@@ -47,9 +47,15 @@ pub fn kv(key: &str, value: impl Into<String>, tone: &str) -> Value {
     row(vec![label(key, "muted"), label(value, tone)])
 }
 
-pub fn ghost(title: impl ToString, action: &str, value: Value, selected: bool) -> Value {
-    json!({"type": "button", "label": title.to_string(), "action": action, "value": value, "variant": "ghost"})
-        .maybe("selected", selected.then_some(true))
+pub fn ghost(title: String, action: &str, value: Value, selected: bool) -> Value {
+    Value::Object(Map::from_iter([
+        ("type".into(), "button".into()),
+        ("label".into(), title.into_boxed_str().into_string().into()),
+        ("action".into(), action.into()),
+        ("value".into(), value),
+        ("variant".into(), "ghost".into()),
+    ]))
+    .maybe("selected", selected.then_some(true))
 }
 
 /// Keep Python's splitlines behavior without storing every line just to size the block.
