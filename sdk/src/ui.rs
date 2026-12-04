@@ -11,12 +11,7 @@ pub use crate::widget_primitives::{Node, SharedColumn, button, row, text};
 // Serde's value serializer copies owned strings. Preserve wire order and keep
 // only a tight string in the retained widget, as the copied value used to do.
 fn with_source(mut node: Value, key: &str, value: impl Into<String>) -> Value {
-    let value = value.into();
-    let value = if value.capacity() == value.len() {
-        value
-    } else {
-        value.as_str().to_owned()
-    };
+    let value = value.into().into_boxed_str().into_string();
     *node.get_mut(key).expect("source field is present") = Value::String(value);
     node
 }
