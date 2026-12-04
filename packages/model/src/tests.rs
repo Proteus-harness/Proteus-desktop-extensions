@@ -232,7 +232,7 @@ fn model_list_opens_and_closes() {
     model
         .action(&mut host, "popup", "models", &Value::Null)
         .unwrap();
-    let root = popup::render(&host, model.models_open);
+    let root = popup::render(&host, model.models_open.contains("popup"));
     let chooser = &root.at("children")[0];
     assert_eq!(chooser["back_action"], "back");
     assert_eq!(chooser["title"], "Model · fixture");
@@ -245,18 +245,35 @@ fn model_list_opens_and_closes() {
     model
         .action(&mut host, "popup", "escape", &Value::Null)
         .unwrap();
-    assert!(!model.models_open);
+    assert!(!model.models_open.contains("popup"));
     model
         .action(&mut host, "popup", "models", &Value::Null)
         .unwrap();
     model
         .action(&mut host, "popup", "model", &json!("nova"))
         .unwrap();
-    assert!(!model.models_open);
+    assert!(!model.models_open.contains("popup"));
     assert_eq!(
         settings::selected_model(&host).map(|model| model.name),
         Some("nova")
     );
+}
+
+#[test]
+fn reopened_picker_starts_at_the_summary_without_resetting_other_views() {
+    let mut host = fixture("effort:low");
+    let mut model = Model::default();
+    for view in ["popup@1", "preview@2"] {
+        model
+            .action(&mut host, view, "models", &Value::Null)
+            .unwrap();
+        assert!(model.models_open.contains(view));
+    }
+    model.closed(&mut host, "popup@1");
+    assert!(!model.models_open.contains("popup@1"));
+    let root = popup::render(&host, model.models_open.contains("popup@3"));
+    assert_eq!(root["transition"], "summary");
+    assert!(model.models_open.contains("preview@2"));
 }
 
 #[test]

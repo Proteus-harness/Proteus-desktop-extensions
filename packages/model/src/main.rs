@@ -2,6 +2,7 @@ mod popup;
 mod settings;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use proteus_extension::ui::badge_preview;
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
@@ -10,8 +11,8 @@ use settings::{DEFAULT, GROUPED_PICKER};
 
 #[derive(Default)]
 struct Model {
-    /// The popup lists models instead of the reasoning stepper.
-    models_open: bool,
+    /// Only views that entered the model list hold navigation state.
+    models_open: HashSet<String>,
     /// Synthetic selector state belongs to the explicit preview only.
     preview: Option<Host>,
 }
@@ -22,7 +23,7 @@ impl Extension for Model {
             Surface::Preview => {
                 let grouped = host.has_feature(GROUPED_PICKER);
                 let sample = self.preview.get_or_insert_with(|| preview_host(grouped));
-                let body = popup::render(sample, self.models_open);
+                let body = popup::render(sample, self.models_open.contains(view));
                 let selected = settings::selected_model(sample);
                 let (text, _) = badge_label(sample, selected, false);
                 host.show(view, badge_preview(host, badge_face(&text, false), body));
@@ -32,7 +33,7 @@ impl Extension for Model {
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
             Surface::Popup => {
-                let root = popup::render(host, self.models_open);
+                let root = popup::render(host, self.models_open.contains(view));
                 host.show(view, root);
             }
             _ => {}
@@ -42,21 +43,32 @@ impl Extension for Model {
 
     fn event(&mut self, _: &mut Host, event: &str) {
         if event == "session_opened" {
-            self.models_open = false;
+            self.models_open.clear();
         }
     }
 
+    fn closed(&mut self, _: &mut Host, view: &str) {
+        self.models_open.remove(view);
+    }
+
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
+        // Every popup (and every preview) has its own view ID.
+        if action == "models" {
+            self.models_open.insert(view.to_owned());
+            return Ok(());
+        }
+        if action == "back" || action == "escape" && self.models_open.contains(view) {
+            self.models_open.remove(view);
+            return Ok(());
+        }
         if host.surface(view) == Some(Surface::Preview) {
             match action {
-                "models" => self.models_open = true,
-                "back" | "escape" => self.models_open = false,
                 "model" | "effort" | "effort_reset" => {
                     let grouped = host.has_feature(GROUPED_PICKER);
                     let sample = self.preview.get_or_insert_with(|| preview_host(grouped));
                     let (id, chosen) = match action {
                         "model" => {
-                            self.models_open = false;
+                            self.models_open.remove(view);
                             let Some(name) = preview_model(sample, value) else {
                                 return Ok(());
                             };
@@ -90,17 +102,12 @@ impl Extension for Model {
             return Ok(());
         }
         match action {
-            "escape" if self.models_open => {
-                self.models_open = false;
-            }
             "escape" => host.close_popup(),
-            "models" => self.models_open = true,
-            "back" => self.models_open = false,
             "model" => {
                 if let Some(value) = settings::changed_model_value(host, value) {
                     host.set_session("model", value)?;
                 }
-                self.models_open = false;
+                self.models_open.remove(view);
             }
             "effort" => {
                 let efforts = settings::efforts(host);
