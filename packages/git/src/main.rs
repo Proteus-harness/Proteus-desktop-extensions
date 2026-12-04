@@ -170,7 +170,7 @@ impl Extension for Git {
                 json!({"path":"src/main.rs","status":"modified","staged":false}),
                 json!({"path":"README.md","status":"added","staged":true}),
             ];
-            let rows = panel::change_rows(
+            let (rows, _, _) = panel::change_rows(
                 &entries,
                 self.group,
                 &self.collapsed,

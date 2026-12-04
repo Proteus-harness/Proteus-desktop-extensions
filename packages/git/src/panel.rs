@@ -115,14 +115,16 @@ fn entry_menu(entry: &Value) -> Vec<Value> {
 }
 
 /// Header and file rows of the changes tree.
-pub fn change_rows(
-    entries: &[Value],
+pub fn change_rows<'a>(
+    entries: &'a [Value],
     group: Group,
     collapsed: &std::collections::HashSet<&'static str>,
     selected: Option<&str>,
-) -> Vec<Value> {
+) -> (Vec<Value>, Counts, Option<&'a Value>) {
+    let (counts, candidate, sections) =
+        model::panel_sections(entries, group, |section| !collapsed.contains(section.key()));
     let mut rows = Vec::new();
-    for bucket in model::sections(entries, group, |section| !collapsed.contains(section.key())) {
+    for bucket in sections {
         let section = bucket.section;
         let checked = match bucket.checked {
             Staging::Staged => json!(true),
@@ -192,7 +194,7 @@ pub fn change_rows(
             ));
         }
     }
-    rows
+    (rows, counts, candidate)
 }
 
 fn ask(title: &str, message: &str, ok: &str) -> Value {
@@ -388,8 +390,13 @@ impl Git {
             return Ok(fill(vec![empty("Нет git-репозитория")]));
         }
         let entries = changes.list("entries");
-        let (counts, candidate) = Counts::scan(entries);
-        let mut changes_tab = self.changes_tab(&changes, entries, counts);
+        let (rows, counts, candidate) = change_rows(
+            entries,
+            self.group,
+            &self.collapsed,
+            self.selected.as_deref(),
+        );
+        let mut changes_tab = self.changes_tab(&changes, entries.is_empty(), counts, rows);
         changes_tab.extend(self.error.as_ref().map(danger));
         changes_tab.push(self.footer(host, &changes)?);
         changes_tab.push(self.commit_editor(&changes, counts, model::suggestion(candidate)));
@@ -400,7 +407,13 @@ impl Git {
         Ok(panel_tabs(entries.len(), changes_tab, history_tab))
     }
 
-    fn changes_tab(&self, changes: &Value, entries: &[Value], counts: Counts) -> Vec<Value> {
+    fn changes_tab(
+        &self,
+        changes: &Value,
+        empty_entries: bool,
+        counts: Counts,
+        rows: Vec<Value>,
+    ) -> Vec<Value> {
         let stages = counts.total == 0 || counts.unstaged > 0;
         let (label, action) = if stages {
             ("Stage All", "stage_all")
@@ -427,19 +440,13 @@ impl Git {
             split_button(label, action, panel_menu(counts)).with("disabled", counts.total == 0),
         ]);
         let mut children = vec![bar(header).with("border", false)];
-        if entries.is_empty() {
+        if empty_entries {
             children.push(empty("Нет изменений для коммита"));
             return children;
         }
         if changes.bool("truncated") {
             children.push(note("Список изменений обрезан"));
         }
-        let rows = change_rows(
-            entries,
-            self.group,
-            &self.collapsed,
-            self.selected.as_deref(),
-        );
         children.push(
             tree("changes", rows, "tree")
                 .with("chevrons", false)

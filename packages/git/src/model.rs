@@ -111,7 +111,11 @@ pub enum Staging {
 }
 
 pub fn staging(entry: &Value) -> Staging {
-    match (entry.at("staged").truthy(), entry.at("unstaged").truthy()) {
+    staging_flags(entry.at("staged").truthy(), entry.at("unstaged").truthy())
+}
+
+fn staging_flags(staged: bool, unstaged: bool) -> Staging {
+    match (staged, unstaged) {
         (true, false) => Staging::Staged,
         (true, true) => Staging::Partial,
         _ => Staging::Unstaged,
@@ -154,7 +158,12 @@ impl Group {
 
     /// Membership in the corresponding slots of section_order.
     fn membership(self, entry: &Value) -> [bool; 3] {
-        let status = entry.str("status");
+        self.membership_for(entry.str("status"), || {
+            (entry.at("staged").truthy(), entry.at("unstaged").truthy())
+        })
+    }
+
+    fn membership_for(self, status: &str, flags: impl FnOnce() -> (bool, bool)) -> [bool; 3] {
         if status == "conflict" {
             return [true, false, false];
         }
@@ -163,11 +172,10 @@ impl Group {
                 let new = created_status(status);
                 [false, !new, new]
             }
-            Self::Staging => [
-                false,
-                entry.at("staged").truthy(),
-                entry.at("unstaged").truthy(),
-            ],
+            Self::Staging => {
+                let (staged, unstaged) = flags();
+                [false, staged, unstaged]
+            }
         }
     }
 }
@@ -183,11 +191,15 @@ pub struct SectionRows<'a> {
 
 /// Sections with their visible files in display order. A partially staged
 /// file belongs to both staging sections, whether or not either is open.
-pub fn sections(
+pub fn panel_sections(
     entries: &[Value],
     group: Group,
     is_open: impl Fn(Section) -> bool,
-) -> impl Iterator<Item = SectionRows<'_>> {
+) -> (
+    Counts,
+    Option<&Value>,
+    impl Iterator<Item = SectionRows<'_>>,
+) {
     let mut buckets = group.section_order().map(|section| SectionRows {
         section,
         open: is_open(section),
@@ -199,15 +211,19 @@ pub fn sections(
         },
         items: Vec::new(),
     });
-    for entry in entries {
-        for (bucket, member) in buckets.iter_mut().zip(group.membership(entry)) {
+    // The panel controls and tree use the same decoded row flags.
+    let (counts, candidate) = Counts::scan_with(entries, |entry, status, staged, unstaged| {
+        for (bucket, member) in buckets
+            .iter_mut()
+            .zip(group.membership_for(status, || (staged, unstaged)))
+        {
             if !member {
                 continue;
             }
             if !matches!(bucket.section, Section::Staged | Section::Unstaged)
                 && bucket.checked != Staging::Partial
             {
-                let next = staging(entry);
+                let next = staging_flags(staged, unstaged);
                 if bucket.count == 0 {
                     bucket.checked = next;
                 } else if bucket.checked != next {
@@ -219,8 +235,21 @@ pub fn sections(
                 bucket.items.push(entry);
             }
         }
-    }
-    buckets.into_iter().filter(|bucket| bucket.count != 0)
+    });
+    (
+        counts,
+        candidate,
+        buckets.into_iter().filter(|bucket| bucket.count != 0),
+    )
+}
+
+#[cfg(test)]
+fn sections(
+    entries: &[Value],
+    group: Group,
+    is_open: impl Fn(Section) -> bool,
+) -> impl Iterator<Item = SectionRows<'_>> {
+    panel_sections(entries, group, is_open).2
 }
 
 /// An action on one header does not need the unrelated sections.
@@ -269,6 +298,13 @@ pub struct Counts {
 impl Counts {
     /// Collect counts and find the sole file eligible for a suggested message.
     pub fn scan(entries: &[Value]) -> (Self, Option<&Value>) {
+        Self::scan_with(entries, |_, _, _, _| {})
+    }
+
+    fn scan_with<'a>(
+        entries: &'a [Value],
+        mut visit: impl FnMut(&'a Value, &'a str, bool, bool),
+    ) -> (Self, Option<&'a Value>) {
         let mut counts = Self {
             total: entries.len(),
             ..Self::default()
@@ -294,6 +330,7 @@ impl Counts {
                 tracked_entry = Some(entry);
             }
             counts.untracked += usize::from(status == "untracked" && !staged);
+            visit(entry, status, staged, unstaged);
         }
         let candidate = match (has_conflict, counts.staged, counts.tracked) {
             (false, 1, _) => staged_entry,
