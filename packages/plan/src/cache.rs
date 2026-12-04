@@ -4,6 +4,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::sync::{Arc, Weak};
 
 use proteus_extension::{ApiError, Host, Result, Value, ValueExt, anyhow};
 
@@ -81,6 +82,8 @@ struct Attempt {
     key: Key,
     event_epoch: u64,
     outcome: Outcome,
+    // Mounted popup views own this attempt's root; a badge alone does not.
+    popup_root: Weak<Value>,
 }
 
 #[derive(Default)]
@@ -149,6 +152,7 @@ impl Cache {
                 key,
                 event_epoch,
                 outcome,
+                popup_root: Weak::new(),
             });
         } else if let Some(attempt) = self.attempt.as_mut() {
             // For Ready, reuse may cross an irrelevant input. Mark the
@@ -156,6 +160,22 @@ impl Cache {
             attempt.event_epoch = event_epoch;
         }
         self.cached_result()
+    }
+
+    pub fn popup_root(
+        &mut self,
+        render: impl FnOnce(&Snapshot<'static>) -> Value,
+    ) -> Option<Arc<Value>> {
+        let attempt = self.attempt.as_mut()?;
+        let Outcome::Ready(Some(plan)) = &attempt.outcome else {
+            return None;
+        };
+        if let Some(root) = attempt.popup_root.upgrade() {
+            return Some(root);
+        }
+        let root = Arc::new(render(plan));
+        attempt.popup_root = Arc::downgrade(&root);
+        Some(root)
     }
 
     fn cached_result(&self) -> Result<Option<&Snapshot<'static>>> {

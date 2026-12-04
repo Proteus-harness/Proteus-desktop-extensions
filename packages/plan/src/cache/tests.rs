@@ -207,3 +207,47 @@ fn malformed_latest_clears_and_unsupported_endpoint_is_useful_without_a_retry_lo
         .to_string();
     assert_eq!(again, first);
 }
+
+#[test]
+fn mounted_popups_share_one_root_and_only_the_current_attempt() {
+    let mut host = host();
+    let mut cache = Cache::default();
+    let builds = Cell::new(0);
+    let render = |plan: &Snapshot<'_>| {
+        builds.set(builds.get() + 1);
+        json!({"step": plan.steps[0].text.as_ref()})
+    };
+    let load = |label| move || Ok(Some(tool(label)));
+    cache.lookup(key(&host), 1, load("first")).unwrap();
+    let older_view = cache.popup_root(render).unwrap();
+    let newer_view = cache.popup_root(render).unwrap();
+    assert!(Arc::ptr_eq(&older_view, &newer_view));
+    drop(newer_view);
+    let reopened = cache.popup_root(render).unwrap();
+    assert!(Arc::ptr_eq(&older_view, &reopened));
+    assert_eq!(builds.get(), 1);
+
+    drop((older_view, reopened));
+    let weak_root = &cache.attempt.as_ref().unwrap().popup_root;
+    assert!(weak_root.upgrade().is_none());
+    let old_attempt = cache.popup_root(render).unwrap();
+    assert_eq!(builds.get(), 2);
+    assert_eq!(old_attempt["step"], "first");
+
+    host.entries.push(json!({"tool":tool("different")}));
+    cache.lookup(key(&host), 2, load("second")).unwrap();
+    let new_attempt = cache.popup_root(render).unwrap();
+    assert!(!Arc::ptr_eq(&old_attempt, &new_attempt));
+    assert_eq!(old_attempt["step"], "first");
+    assert_eq!(new_attempt["step"], "second");
+    assert_eq!(builds.get(), 3);
+
+    cache.retry();
+    assert!(cache.popup_root(render).is_none());
+    cache.lookup(key(&host), 3, || Ok(None)).unwrap();
+    assert!(cache.popup_root(render).is_none());
+    host.session = Some("/other/chat".into());
+    cache.lookup(key(&host), 4, load("other")).unwrap();
+    assert_eq!(cache.popup_root(render).unwrap()["step"], "other");
+    assert_eq!(builds.get(), 4);
+}

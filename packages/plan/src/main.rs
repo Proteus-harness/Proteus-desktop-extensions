@@ -124,6 +124,16 @@ impl Extension for Plan {
                     (Surface::Badge, plan) => {
                         show_badge(host, view, plan.map(model::Snapshot::summary))
                     }
+                    _ if visibility == Visibility::Always => {
+                        if let Some(root) = self
+                            .always
+                            .popup_root(|plan| presentation::details(&plan.steps))
+                        {
+                            host.show_shared_root(view, root);
+                        } else {
+                            host.show(view, ui::stack(Vec::new()));
+                        }
+                    }
                     (_, Some(plan)) => host.show(view, presentation::details(&plan.steps)),
                     (_, None) => host.show(view, ui::stack(Vec::new())),
                 }
