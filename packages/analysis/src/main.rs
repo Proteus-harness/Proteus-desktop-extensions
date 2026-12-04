@@ -78,10 +78,11 @@ impl Analysis {
             body.push(label("В журнале пока нет ходов.", "muted"));
             return column(body).with("gap", "medium");
         }
-        let turn = data
-            .list("turns")
+        let turns = data.list("turns");
+        let selected_id = selected.at("turn_id");
+        let turn = turns
             .iter()
-            .find(|turn| turn.at("turn_id") == selected.at("turn_id"))
+            .find(|turn| turn.at("turn_id") == selected_id)
             .unwrap_or(&Value::Null);
         let steps = selected.list("steps");
         let find_sequence = |sequence| steps.iter().find(|step| step.i64("sequence") == sequence);
@@ -100,11 +101,7 @@ impl Analysis {
             &metrics,
         )];
         details.extend(current.map(|step| details::step_card(step)));
-        body.push(summary::turn_list(
-            data.list("turns"),
-            selected.at("turn_id"),
-            self.all_turns,
-        ));
+        body.push(summary::turn_list(turns, selected_id, self.all_turns));
         // Turns, steps and details side by side, each column scrolling on its own.
         let columns = vec![
             column(body).with("gap", "medium"),
