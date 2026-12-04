@@ -133,12 +133,13 @@ impl Analysis {
             json!({"type": "input", "id": "query", "value": self.query, "placeholder": "Название шага", "action": "query"}),
         ];
         for step in steps {
-            let kind = facts::kind(step);
+            let projected = facts::Step::new(step);
+            let kind = projected.kind;
             if let Some(index) = facts::KINDS.iter().position(|(known, _)| *known == kind) {
                 counts[index] += 1;
             }
-            let state = facts::status(step);
-            metrics.observe(step, kind, state == facts::ERROR);
+            let state = projected.status();
+            metrics.observe(&projected, state == facts::ERROR);
             let problem = facts::is_problem(state);
             problems += usize::from(problem);
             if (self.kind != "all" && self.kind != kind) || (self.problems && !problem) {
@@ -147,7 +148,7 @@ impl Analysis {
             let title = if query.is_empty() {
                 None
             } else {
-                let title = facts::title(step);
+                let title = projected.title();
                 if !title.to_lowercase().contains(&query) {
                     continue;
                 }
@@ -157,7 +158,7 @@ impl Analysis {
             if shown > LONGEST {
                 continue;
             }
-            let title = title.unwrap_or_else(|| facts::title(step));
+            let title = title.unwrap_or_else(|| projected.title());
             let sequence = step.at("sequence");
             let selected = step.i64("sequence") == self.step;
             let timing = facts::duration(step.at("started_at_ms"), step.at("finished_at_ms"));

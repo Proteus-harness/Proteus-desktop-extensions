@@ -118,12 +118,15 @@ fn act(worker: &mut Analysis, action: &str, value: Value) {
 fn hook_failures_follow_public_contract() {
     let mut step = json!({"data": {"kind": "hook", "trace": {"input": {"event": {"event": "before_tool"}},
         "steps": [{"outcome": {"status": "failed", "message": "fixture", "model_failure": null}}]}}});
-    assert_eq!(facts::title(&step), "Перед инструментом");
-    assert_eq!(facts::status(&step), "Ошибка");
+    assert_eq!(facts::Step::new(&step).title(), "Перед инструментом");
+    assert_eq!(facts::Step::new(&step).status(), "Ошибка");
     step["data"]["trace"]["input"]["event"]["event"] = json!("future_event");
-    assert_eq!(facts::title(&step), "future_event");
+    assert_eq!(facts::Step::new(&step).title(), "future_event");
     assert_eq!(
-        facts::status(&json!({"data": {"kind": "model", "response": {"finish_reason": "Error"}}})),
+        facts::Step::new(
+            &json!({"data": {"kind": "model", "response": {"finish_reason": "Error"}}})
+        )
+        .status(),
         "Ошибка"
     );
 }
@@ -489,4 +492,23 @@ fn closing_the_last_view_releases_cached_answers_but_keeps_a_sibling_cache() {
         2
     );
     server.join().unwrap();
+}
+
+#[test]
+fn simple_step_titles_borrow_the_recorded_names() {
+    let tool = json!({"data":{"kind":"tool","call":{"name":"Проверить 🧪"}}});
+    let hook = json!({"data":{"kind":"hook","trace":{"input":{"event":{"event":"future_🧪"}}}}});
+    for (step, name) in [
+        (&tool, tool["data"]["call"]["name"].as_str().unwrap()),
+        (
+            &hook,
+            hook["data"]["trace"]["input"]["event"]["event"]
+                .as_str()
+                .unwrap(),
+        ),
+    ] {
+        let title = facts::Step::new(step).title();
+        assert_eq!(title, name);
+        assert_eq!(title.as_ptr(), name.as_ptr());
+    }
 }

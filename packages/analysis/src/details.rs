@@ -222,8 +222,9 @@ fn hook(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
 pub fn step_card(step: &Value) -> Value {
     let sequence = plain(step.at("sequence"));
     let key = |name: &str| format!("{sequence}:{name}");
-    let data = step.at("data");
-    let state = facts::status(step);
+    let projected = facts::Step::new(step);
+    let data = projected.data;
+    let state = projected.status();
     let timing = format!(
         "{} · {}",
         facts::duration(step.at("started_at_ms"), step.at("finished_at_ms")),
@@ -233,7 +234,7 @@ pub fn step_card(step: &Value) -> Value {
         badge(state, facts::tone(state)),
         small(timing, "muted"),
     ])];
-    nodes.extend(match facts::kind(step) {
+    nodes.extend(match projected.kind {
         "model" => model(data, &key),
         "tool" => tool(data, &key),
         "compaction" => compaction(data, &key),
@@ -257,8 +258,8 @@ pub fn step_card(step: &Value) -> Value {
     card(
         format!(
             "{} · {}",
-            facts::kind_name(facts::kind(step)),
-            facts::title(step)
+            facts::kind_name(projected.kind),
+            projected.title()
         ),
         nodes,
     )

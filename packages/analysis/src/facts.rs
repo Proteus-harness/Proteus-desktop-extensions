@@ -1,5 +1,7 @@
 //! Presentation facts of the /analysis contract: titles, statuses, metrics, formatting.
 
+use std::borrow::Cow;
+
 use proteus_extension::{Value, ValueExt, exact};
 
 pub const ERROR: &str = "Ошибка";
@@ -55,59 +57,71 @@ pub fn turn_tone(status: Option<&str>) -> &'static str {
     }
 }
 
-pub fn kind(step: &Value) -> &str {
-    step.at("data").str("kind")
+/// Borrow the fields common to step metrics, labels and details once.
+pub struct Step<'a> {
+    pub data: &'a Value,
+    pub kind: &'a str,
 }
 
-pub fn title(step: &Value) -> String {
-    let data = step.at("data");
-    match kind(step) {
-        "model" => {
-            let origin = if data.str("origin") == "auxiliary" {
-                "вспомогательный"
-            } else {
-                "основной"
-            };
-            format!(
-                "{} · {origin} запрос",
-                data.at("request").at("model").str("model")
-            )
-        }
-        "tool" => data.at("call").str("name").to_owned(),
-        "compaction" => "Сжатие истории".to_owned(),
-        _ => {
-            let event = data.at("trace").at("input").at("event").str("event");
-            hook_name(event).unwrap_or(event).to_owned()
+impl<'a> Step<'a> {
+    pub fn new(step: &'a Value) -> Self {
+        let data = step.at("data");
+        Self {
+            data,
+            kind: data.str("kind"),
         }
     }
-}
 
-pub fn has_error(step: &Value) -> bool {
-    let data = step.at("data");
-    match kind(step) {
-        "model" => {
-            data.at("failure").truthy() || data.at("response").str("finish_reason") == "Error"
+    pub fn title(&self) -> Cow<'a, str> {
+        let data = self.data;
+        match self.kind {
+            "model" => {
+                let origin = if data.str("origin") == "auxiliary" {
+                    "вспомогательный"
+                } else {
+                    "основной"
+                };
+                Cow::Owned(format!(
+                    "{} · {origin} запрос",
+                    data.at("request").at("model").str("model")
+                ))
+            }
+            "tool" => Cow::Borrowed(data.at("call").str("name")),
+            "compaction" => Cow::Borrowed("Сжатие истории"),
+            _ => {
+                let event = data.at("trace").at("input").at("event").str("event");
+                Cow::Borrowed(hook_name(event).unwrap_or(event))
+            }
         }
-        "tool" => !data.at("result").is_null() && !data.at("result").at("ok").truthy(),
-        "hook" => data
-            .at("trace")
-            .list("steps")
-            .iter()
-            .any(|item| item.at("outcome").str("status") == "failed"),
-        _ => false,
     }
-}
 
-pub fn status(step: &Value) -> &'static str {
-    let data = step.at("data");
-    if has_error(step) {
-        return ERROR;
+    fn has_error(&self) -> bool {
+        let data = self.data;
+        match self.kind {
+            "model" => {
+                data.at("failure").truthy() || data.at("response").str("finish_reason") == "Error"
+            }
+            "tool" => !data.at("result").is_null() && !data.at("result").at("ok").truthy(),
+            "hook" => data
+                .at("trace")
+                .list("steps")
+                .iter()
+                .any(|item| item.at("outcome").str("status") == "failed"),
+            _ => false,
+        }
     }
-    match kind(step) {
-        "model" if data.at("response").is_null() => MISSING,
-        "tool" if data.at("result").is_null() => MISSING,
-        "compaction" if !data.at("report").at("changed").truthy() => UNCHANGED,
-        _ => DONE,
+
+    pub fn status(&self) -> &'static str {
+        if self.has_error() {
+            return ERROR;
+        }
+        let data = self.data;
+        match self.kind {
+            "model" if data.at("response").is_null() => MISSING,
+            "tool" if data.at("result").is_null() => MISSING,
+            "compaction" if !data.at("report").at("changed").truthy() => UNCHANGED,
+            _ => DONE,
+        }
     }
 }
 
@@ -127,7 +141,7 @@ pub fn is_problem(state: &str) -> bool {
 pub fn default_step(steps: &[Value]) -> Option<i64> {
     steps
         .iter()
-        .find(|step| has_error(step))
+        .find(|step| Step::new(step).has_error())
         .or(steps.first())
         .and_then(|step| step.i64("sequence"))
 }
@@ -144,10 +158,10 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn observe(&mut self, step: &Value, kind: &str, failed: bool) {
-        let data = step.at("data");
+    pub fn observe(&mut self, step: &Step<'_>, failed: bool) {
+        let data = step.data;
         self.errors += usize::from(failed);
-        match kind {
+        match step.kind {
             "model" => {
                 self.models += 1;
                 self.missing +=
@@ -171,7 +185,8 @@ impl Metrics {
 pub fn metrics(steps: &[Value]) -> Metrics {
     let mut summary = Metrics::default();
     for step in steps {
-        summary.observe(step, kind(step), has_error(step));
+        let step = Step::new(step);
+        summary.observe(&step, step.has_error());
     }
     summary
 }
