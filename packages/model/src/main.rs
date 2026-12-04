@@ -188,7 +188,7 @@ fn badge(host: &Host) -> (Value, Vec<String>, bool) {
     let hidden = selected.is_none()
         && !error
         && host.setting("model").is_none()
-        && settings::efforts(host).is_empty()
+        && settings::effort_options(host).next().is_none()
         && settings::extra(host).next().is_none()
         && !popup::has_groups(host, None);
     let (text, pending_default) = badge_label(host, selected, pending);
@@ -223,15 +223,10 @@ fn badge_label<'a>(
         };
         return (text, default);
     }
-    if !settings::by_profile(host) {
-        let efforts = settings::efforts(host);
-        if !efforts.is_empty() {
-            let position = settings::effort_position(host, &efforts, Some(&model));
-            return (
-                format!("{} · {}", model.name, efforts[position].str("name")).into(),
-                None,
-            );
-        }
+    if !settings::by_profile(host)
+        && let Some(effort) = settings::badge_effort(host, &model)
+    {
+        return (format!("{} · {effort}", model.name).into(), None);
     }
     (model.name.into(), None)
 }

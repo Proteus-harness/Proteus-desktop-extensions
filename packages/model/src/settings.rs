@@ -110,24 +110,28 @@ pub fn changed_model_value(host: &Host, value: &Value) -> Option<Value> {
     (selected.map(|model| model.name) != Some(name)).then(|| value.clone())
 }
 
-/// Unique explicit efforts in provider order; the profile default is the reset button.
+/// Explicit effort options in provider order, without constructing an index.
+pub fn effort_options(host: &Host) -> impl Iterator<Item = &Value> + Clone {
+    let options = if host.pending_setting("model").is_some() {
+        &[]
+    } else {
+        host.setting("reasoning_effort")
+            .map(|control| control.list("options"))
+            .unwrap_or(&[])
+    };
+    options.iter().filter(|option| {
+        option
+            .at("value")
+            .as_str()
+            .is_some_and(|value| value != DEFAULT)
+    })
+}
+
+/// Unique explicit efforts for the action stepper, in provider order.
 pub fn efforts(host: &Host) -> Vec<&Value> {
-    if host.pending_setting("model").is_some() {
-        return Vec::new();
-    }
-    let options = host
-        .setting("reasoning_effort")
-        .map(|control| control.list("options"))
-        .unwrap_or(&[]);
     let mut seen = BTreeSet::new();
-    options
-        .iter()
-        .filter(|option| {
-            option
-                .at("value")
-                .as_str()
-                .is_some_and(|value| value != DEFAULT && seen.insert(value))
-        })
+    effort_options(host)
+        .filter(|option| seen.insert(option.str("value")))
         .collect()
 }
 
@@ -138,31 +142,43 @@ pub fn by_profile(host: &Host) -> bool {
         == Some(DEFAULT)
 }
 
+fn effort_choice<'a>(
+    host: &Host,
+    options: impl Iterator<Item = &'a Value> + Clone,
+    model: Option<&SelectedModel<'_>>,
+) -> Option<(usize, &'a Value)> {
+    let effort = host
+        .setting_value_ref("reasoning_effort")
+        .unwrap_or(&Value::Null);
+    let mut options = options.enumerate();
+    if let Some(found) = options
+        .clone()
+        .find(|(_, option)| option.at("value") == effort)
+    {
+        return Some(found);
+    }
+    if let Some(fallback) = model
+        .and_then(|model| model_option(host, model).opt_str("default_reasoning_effort"))
+        .filter(|fallback| !fallback.is_empty())
+        && let Some(found) = options
+            .clone()
+            .find(|(_, option)| option.str("value").strip_prefix("effort:") == Some(fallback))
+    {
+        return Some(found);
+    }
+    options.next()
+}
+
 pub fn effort_position(
     host: &Host,
     efforts: &[&Value],
     model: Option<&SelectedModel<'_>>,
 ) -> usize {
-    let effort = host
-        .setting_value_ref("reasoning_effort")
-        .unwrap_or(&Value::Null);
-    if let Some(position) = efforts
-        .iter()
-        .position(|option| option.at("value") == effort)
-    {
-        return position;
-    }
-    let fallback = model
-        .and_then(|model| model_option(host, model).opt_str("default_reasoning_effort"))
-        .filter(|fallback| !fallback.is_empty());
-    fallback
-        .and_then(|fallback| {
-            let value = format!("effort:{fallback}");
-            efforts
-                .iter()
-                .position(|option| option.at("value").as_str() == Some(value.as_str()))
-        })
-        .unwrap_or(0)
+    effort_choice(host, efforts.iter().copied(), model).map_or(0, |(position, _)| position)
+}
+
+pub fn badge_effort<'a>(host: &'a Host, model: &SelectedModel<'_>) -> Option<&'a str> {
+    effort_choice(host, effort_options(host), Some(model)).map(|(_, option)| option.str("name"))
 }
 
 fn model_option<'a>(host: &'a Host, model: &SelectedModel<'_>) -> &'a Value {
