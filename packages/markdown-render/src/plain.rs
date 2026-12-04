@@ -27,12 +27,38 @@ pub(super) fn render(id: &str, source: &str) -> Result<Value> {
 
 fn links(source: &str) -> Result<Vec<Range<usize>>> {
     // Only a literal lowercase HTTP(S) prefix can pass collect's source check.
-    if !source.match_indices("://").any(|(end, _)| {
+    let is_http = |end| {
         let prefix = &source[..end];
         prefix.ends_with("http") || prefix.ends_with("https")
-    }) {
+    };
+    let Some((first, _)) = source.match_indices("://").find(|&(end, _)| is_http(end)) else {
         return Ok(Vec::new());
+    };
+    if !source.contains("\n\n") {
+        return parse_links(source);
     }
+    let last = source
+        .rmatch_indices("://")
+        .find(|&(end, _)| is_http(end))
+        .map_or(first, |(end, _)| end)
+        + 3;
+    // With only the literal autolink construct, a blank LF line cannot
+    // continue a link. Keep a leading real LF (not a fresh document BOM)
+    // and the trailing blank line (not a synthetic EOF after punctuation).
+    let start = source[..first].rfind("\n\n").map_or(0, |i| i + 1);
+    let end = source[last..]
+        .find("\n\n")
+        .map_or(source.len(), |i| last + i + 2);
+    let mut ranges = parse_links(&source[start..end])?;
+    if start != 0 {
+        for range in &mut ranges {
+            *range = range.start + start..range.end + start;
+        }
+    }
+    Ok(ranges)
+}
+
+fn parse_links(source: &str) -> Result<Vec<Range<usize>>> {
     // No emphasis, escapes, code, HTML, images or authored Markdown links are
     // interpreted. Autolink literal is the only enabled construct.
     let constructs = Constructs {
@@ -154,6 +180,20 @@ mod tests {
         assert!(!html.contains("<strong>"));
         assert!(!html.contains("<code>"));
         assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn plain_url_crop_preserves_bom_blank_lines_and_unicode_positions() {
+        let source = "ignored www.example.org 🦀\r\n\n\u{feff}[https://example.com/a](&amp;\nhttps://example.org/b(é).\n\nwww.example.org https://\n\nпосле";
+        let ranges = links(source).unwrap();
+        assert_eq!(ranges, parse_links(source).unwrap());
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|r| &source[r.clone()])
+                .collect::<Vec<_>>(),
+            ["https://example.com/a", "https://example.org/b(é)"]
+        );
     }
 
     #[test]
