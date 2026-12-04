@@ -270,7 +270,12 @@ impl Project {
             }
             let (path, label) = self.fold(entry, load, budget);
             let open = self.expanded.contains(&path);
-            let expanded_path = open.then(|| path.clone());
+            // Retain the child before moving the same path into its row.
+            let child = if open {
+                self.listing(&path, load).cloned()
+            } else {
+                None
+            };
             emit(Line {
                 path,
                 label,
@@ -279,9 +284,7 @@ impl Project {
                 expanded: Some(open),
             });
             // Keep the immutable child listing alive across insertions during recursion.
-            if let Some(expanded_path) = expanded_path
-                && let Some(child) = self.listing(&expanded_path, load).cloned()
-            {
+            if let Some(child) = child {
                 self.visit(&child, depth + 1, load, budget, emit);
             }
         }
