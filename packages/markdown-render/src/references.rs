@@ -10,24 +10,29 @@ pub(super) struct Definition {
 
 pub(super) fn collect(root: &Node) -> Vec<Definition> {
     fn visit(node: &Node, definitions: &mut Vec<Definition>) {
-        if let Node::Definition(definition) = node {
-            let Some(position) = &definition.position else {
-                return;
-            };
-            // identifier retains Markdown escapes and entities, unlike label.
-            // Its normalized whitespace/case still matches every reference.
-            definitions.push(Definition {
-                end: position.end.offset,
-                source: definition_source(
-                    &definition.identifier,
-                    &definition.url,
-                    definition.title.as_deref(),
-                ),
-            });
-        }
-        if let Some(children) = node.children() {
-            for child in children {
-                visit(child, definitions);
+        match node {
+            Node::Definition(definition) => {
+                let Some(position) = &definition.position else {
+                    return;
+                };
+                // identifier retains Markdown escapes and entities, unlike label.
+                // Its normalized whitespace/case still matches every reference.
+                definitions.push(Definition {
+                    end: position.end.offset,
+                    source: definition_source(
+                        &definition.identifier,
+                        &definition.url,
+                        definition.title.as_deref(),
+                    ),
+                });
+            }
+            // With GFM parsing these children are only inline content or
+            // table rows and cells, never block definitions.
+            Node::Paragraph(_) | Node::Heading(_) | Node::Table(_) => {}
+            _ => {
+                for child in node.children().into_iter().flatten() {
+                    visit(child, definitions);
+                }
             }
         }
     }
