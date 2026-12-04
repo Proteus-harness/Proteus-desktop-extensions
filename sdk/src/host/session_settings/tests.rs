@@ -107,7 +107,11 @@ fn exact_byte_and_count_boundaries_match_previous_admission_without_side_effects
             host.activate_session(Some("/three".into()));
         }
         let kind = "\"boundary\n";
-        let body = |padding: usize| json!({"escaped":"\u{0}\\Ж🦀", "padding":"x".repeat(padding)});
+        let body = |padding: usize| {
+            let mut value = json!({"escaped":"\u{0}\\Ж🦀", "padding":null});
+            value["padding"] = Value::String("x".repeat(padding));
+            value
+        };
         let queued: usize = owners(&host)
             .map(|pending| {
                 serde_json::to_vec(&pending.iter().collect::<Vec<_>>())
