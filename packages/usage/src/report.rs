@@ -140,12 +140,18 @@ fn same_model_key(key: &str, (provider, name): (&str, &str)) -> bool {
 pub fn picker_options(requests: &[Value]) -> (IndexSet<&str>, Vec<String>) {
     let mut turns = IndexSet::new();
     let mut models: Vec<String> = Vec::new();
+    let mut previous = None;
     for request in requests {
         let id = request.str("turn_id");
         if !id.is_empty() {
             turns.insert(id);
         }
         let parts = model_parts(request);
+        // Stable model runs need no new lookup. Different pairs can still be
+        // aliases of the same display key and follow the ordinary comparison.
+        if previous.replace(parts) == Some(parts) {
+            continue;
+        }
         if !models.iter().any(|key| same_model_key(key, parts)) {
             models.push(model_key(request));
         }
