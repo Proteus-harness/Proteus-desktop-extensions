@@ -883,8 +883,11 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
     let root = fake
         .git
         .document(&fake.host, &crate::model::Document::Changes);
-    let encoded =
-        serde_json::to_vec(&json!({"type":"render", "view":"test", "root":root})).unwrap();
+    let encoded = {
+        let mut frame = json!({"type":"render", "view":"test", "root":null});
+        frame["root"] = root;
+        serde_json::to_vec(&frame).unwrap()
+    };
     assert!(encoded.len() < 5 * 1024 * 1024);
     assert!(
         String::from_utf8(encoded)
