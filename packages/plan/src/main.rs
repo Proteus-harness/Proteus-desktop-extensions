@@ -120,11 +120,11 @@ impl Extension for Plan {
                         return Ok(());
                     }
                 };
-                match (surface, snapshot) {
-                    (Surface::Badge, plan) => {
-                        show_badge(host, view, plan.map(model::Snapshot::summary))
+                match surface {
+                    Surface::Badge => {
+                        show_badge(host, view, snapshot.map(model::Snapshot::summary))
                     }
-                    _ if visibility == Visibility::Always => {
+                    _ => {
                         if let Some(root) = self
                             .always
                             .popup_root(|plan| presentation::details(&plan.steps))
@@ -134,8 +134,6 @@ impl Extension for Plan {
                             host.show(view, ui::stack(Vec::new()));
                         }
                     }
-                    (_, Some(plan)) => host.show(view, presentation::details(&plan.steps)),
-                    (_, None) => host.show(view, ui::stack(Vec::new())),
                 }
             }
             _ => host.show(view, ui::stack(Vec::new())),

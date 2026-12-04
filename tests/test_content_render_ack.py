@@ -29,7 +29,7 @@ def build_peers():
         cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True,
     )
     binaries = {}
-    for line in build.stdout.splitlines():
+    for line in build.stdout.split("\n"):
         if not line.lstrip().startswith("{"):
             continue
         event = json.loads(line)
