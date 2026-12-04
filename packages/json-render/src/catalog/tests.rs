@@ -268,15 +268,8 @@ fn bounded_sources_depth_and_node_count_are_explicit() {
         root = json!({"type":"stack","children":[root]});
     }
     assert!(render("json-render", &root.to_string(), true).is_err());
-    let children: Vec<Value> = (0..MAX_NODES)
-        .map(|_| json!({"type":"text","text":"x"}))
-        .collect();
-    assert!(
-        render(
-            "json-render",
-            &json!({"type":"stack","children":children}).to_string(),
-            true,
-        )
-        .is_err()
-    );
+    let leaf = r#"{"type":"text","text":"x"}"#;
+    let leaves = format!("{leaf},").repeat(MAX_NODES - 1);
+    let source = format!(r#"{{"type":"stack","children":[{leaves}{leaf}]}}"#);
+    assert!(render("json-render", &source, true).is_err());
 }
