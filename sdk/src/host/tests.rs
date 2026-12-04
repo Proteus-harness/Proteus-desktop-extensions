@@ -339,17 +339,21 @@ struct Ordered {
     renders: Vec<String>,
     sessions: Vec<Option<String>>,
     fail: bool,
-    slow_document: bool,
+    expect_panel_before_document: bool,
 }
 
 impl Extension for Ordered {
     fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
         self.renders.push(view.to_owned());
-        if self.slow_document && view.starts_with("document:") {
-            // A heavy retained document is allowed to take time. The panel
-            // action's response must already have been emitted before it.
-            assert_eq!(host.sent.borrow().first().unwrap()["view"], "panel");
-            std::thread::sleep(Duration::from_millis(25));
+        if self.expect_panel_before_document && view.starts_with("document:") {
+            // Check at entry to the synchronous document render, not after
+            // all surfaces finish, when the order can no longer be enforced.
+            let sent = host.sent.borrow();
+            let panel = sent
+                .first()
+                .expect("panel response must precede document render");
+            assert_eq!(panel["view"], "panel");
+            assert_eq!(panel["sequence"], 9);
         }
         if self.fail {
             bail!("new-session fixture outage");
@@ -404,9 +408,9 @@ fn a_render_request_never_reloads_other_retained_surfaces() {
 }
 
 #[test]
-fn action_returns_its_surface_before_slow_documents_and_refreshes_the_rest() {
+fn action_returns_its_surface_before_rendering_documents_and_refreshes_the_rest() {
     let (mut host, mut extension) = retained();
-    extension.slow_document = true;
+    extension.expect_panel_before_document = true;
     host.handle(
         &mut extension,
         json!({"type":"action", "view":"panel", "action":"refresh", "sequence":9}),
