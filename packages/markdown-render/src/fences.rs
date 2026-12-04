@@ -30,6 +30,15 @@ pub(super) fn parse<'a>(
     languages: &RenderLanguages<'_>,
     check_prose_start: bool,
 ) -> Parsed<'a> {
+    // A single line starting with a letter can only open a paragraph.
+    // Inline Markdown is still rendered by the HTML parser. With no line
+    // break this cannot contain a subsequent block or a prose split.
+    if check_prose_start && text.starts_with(char::is_alphabetic) && !text.contains(['\r', '\n']) {
+        return Parsed {
+            prose_at_start: true,
+            ..Parsed::default()
+        };
+    }
     // A link definition needs a literal colon immediately after the closing
     // label bracket, even when the label itself spans multiple lines.
     let has_definition_marker = text.contains("]:");
@@ -201,6 +210,44 @@ fn closed_source(raw: &str) -> Option<Range<usize>> {
 #[cfg(test)]
 mod line_ending_tests {
     use super::{RenderLanguages, closed_source, parse};
+
+    #[test]
+    fn single_line_prose_fast_path_matches_gfm_block_parser() {
+        use markdown::mdast::Node;
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.math_flow = true;
+        let registered = ["rust".into()];
+        let languages = RenderLanguages::new(&registered);
+        for start in ["a", "Я", "中", "ǅ", "ℵ"] {
+            for ending in [
+                "",
+                " **bold**",
+                " [a]: /link",
+                " <hr>",
+                " `code`",
+                " $$x$$",
+                "   ",
+                " \t",
+                " \0",
+                " ~~~rust",
+                " | A | B |",
+                " [^x]: note",
+            ] {
+                let text = format!("{start}{ending}");
+                let Node::Root(expected) = markdown::to_mdast(&text, &options).unwrap() else {
+                    panic!("expected a root");
+                };
+                assert!(matches!(expected.children.as_slice(), [Node::Paragraph(_)]));
+                for split in [false, true] {
+                    let actual = parse(&text, split, &languages, true);
+                    assert!(actual.prose_at_start);
+                    assert!(actual.blocks.is_empty());
+                    assert!(actual.definitions.is_empty());
+                    assert!(actual.prose_breaks.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn registered_fences_keep_parser_offsets_and_original_payload() {
