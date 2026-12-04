@@ -5,6 +5,7 @@ Pass --candidate and --markdown to use prebuilt peers without invoking Cargo.
 --legacy is the same fixture linked to the unmodified SDK.
 """
 import argparse
+import io
 import json
 from pathlib import Path
 import queue
@@ -50,22 +51,29 @@ def build_peers():
 class Peer:
     def __init__(self, binary):
         self.process = subprocess.Popen([str(binary)], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        text=True, encoding="utf-8")
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.lines = queue.Queue()
-        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read, args=(self.process.stdout,), daemon=True).start()
 
-    def _read(self):
-        for line in self.process.stdout:
-            self.lines.put(json.loads(line))
+    def _read(self, stream):
+        try:
+            for line in stream:
+                frame = json.loads(line.decode("utf-8"))
+                if not isinstance(frame, dict):
+                    raise ValueError("expected a JSON object")
+                self.lines.put(frame)
+        except ValueError as error:
+            self.lines.put(error)
         self.lines.put(None)
 
     def send(self, message):
-        self.process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+        self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
         self.process.stdin.flush()
 
     def receive(self):
         result = self.lines.get(timeout=10)
+        if isinstance(result, ValueError):
+            raise AssertionError("extension emitted an invalid NDJSON frame") from result
         if result is None:
             raise AssertionError("extension closed stdout before the expected reply")
         return result
@@ -78,6 +86,21 @@ class Peer:
             self.process.kill()
             self.process.wait()
         self.process.stdout.close()
+
+
+class PeerReaderTests(unittest.TestCase):
+    def test_valid_prefix_precedes_malformed_frame_and_eof(self):
+        for invalid, cause in [(b"bad JSON", json.JSONDecodeError),
+                               (b"\xff", UnicodeDecodeError), (b"null", ValueError)]:
+            with self.subTest(cause=cause):
+                peer = Peer.__new__(Peer)
+                peer.lines = queue.Queue()
+                peer._read(io.BytesIO(b'{"n":1}\n' + invalid + b"\n"))
+                self.assertEqual(peer.receive(), {"n": 1})
+                with self.assertRaisesRegex(AssertionError, "invalid NDJSON") as caught:
+                    peer.receive()
+                self.assertIsInstance(caught.exception.__cause__, cause)
+                self.assertIsNone(peer.lines.get_nowait())
 
 
 def hello(advertised):
