@@ -61,14 +61,19 @@ impl Git {
         fill(children)
     }
 
-    fn working_diff(&mut self, host: &Host, path: &str) -> proteus_extension::Result<Rc<Value>> {
+    fn working_diff(
+        &mut self,
+        host: &Host,
+        path: &str,
+        admit: bool,
+    ) -> proteus_extension::Result<Rc<Value>> {
         if let Some(diff) = self.diffs.get(path) {
             return Ok(diff);
         }
         let diff = Rc::new(host.api("/workspace/diff", &[("path", path)])?);
         // A null token means the source changed during the read, or the
         // filesystem cannot provide a usable revision. Show it once only.
-        if diff.opt_str("revision").is_some() {
+        if admit && diff.opt_str("revision").is_some() {
             self.diffs.insert(path.to_owned(), Rc::clone(&diff));
         }
         Ok(diff)
@@ -115,7 +120,7 @@ impl Git {
             header.push(spacer());
         }
         header.push(icon_button("copy", "copy", path, "Копировать путь"));
-        let diff = self.working_diff(host, path)?;
+        let diff = self.working_diff(host, path, true)?;
         Ok(vec![row(header), patch_view("diff", &diff, entry)])
     }
 
@@ -138,8 +143,20 @@ impl Git {
         let mut patch = String::new();
         let mut files = Vec::new();
         let mut bytes = 0;
-        for entry in entries.iter().take(CHANGES_LIMIT) {
-            let data = self.working_diff(host, entry.str("path"))?;
+        let retained = self.diffs.entry_limit();
+        // Sequential passes over more paths than the cache can hold otherwise
+        // evict the entire previous pass before reaching its hits. Reuse any
+        // valid hit, but admit at most one fixed prefix without growing the cache.
+        // Keep the old behavior for malformed snapshots repeating a path.
+        let wide = entries.len().min(CHANGES_LIMIT) > retained && {
+            let mut paths = std::collections::HashSet::new();
+            entries
+                .iter()
+                .take(CHANGES_LIMIT)
+                .all(|entry| paths.insert(entry.str("path")))
+        };
+        for (index, entry) in entries.iter().take(CHANGES_LIMIT).enumerate() {
+            let data = self.working_diff(host, entry.str("path"), !wide || index < retained)?;
             let file = diff_info(&data, Some(entry));
             let text = data.opt_str("patch");
             // Newline, array punctuation and conservative per-file slack.

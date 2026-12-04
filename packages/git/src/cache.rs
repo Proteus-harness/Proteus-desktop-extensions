@@ -143,6 +143,10 @@ pub(crate) struct WorkingCache {
 }
 
 impl WorkingCache {
+    pub(crate) fn entry_limit(&self) -> usize {
+        self.retention.entry_limit
+    }
+
     pub(crate) fn get(&mut self, path: &str) -> Option<Rc<Value>> {
         self.retention
             .access(|(key, _)| key == path)
