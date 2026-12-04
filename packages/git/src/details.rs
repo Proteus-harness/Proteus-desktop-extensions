@@ -169,7 +169,7 @@ impl Git {
             0,
             hash,
             &self.detail_folders,
-            self.commit_files.get(&short).map(String::as_str),
+            self.commit_files.get(short).map(String::as_str),
             &mut rows,
         );
         let added: u64 = files.iter().filter_map(|f| f.at("added").as_u64()).sum();
@@ -221,7 +221,7 @@ impl Git {
     }
 
     pub(crate) fn detail_file(&mut self, host: &Host, id: &str, event: &str) {
-        let Some(hash) = self.commit.clone() else {
+        let Some(hash) = self.commit.as_deref() else {
             return;
         };
         if let Some(path) = id.strip_prefix("dir:") {
@@ -238,9 +238,11 @@ impl Git {
                 self.detail_folders.insert(key);
             }
         } else if matches!(event, "select" | "preview" | "open") {
-            self.commit_files
-                .insert(self.short_of(&hash), id.to_owned());
-            host.browse_document(&self.commit_argument(&hash), event);
+            let short = self.short_of(hash);
+            let argument = crate::model::Document::commit_argument(short);
+            let key = short.to_owned();
+            self.commit_files.insert(key, id.to_owned());
+            host.browse_document(&argument, event);
         }
     }
 

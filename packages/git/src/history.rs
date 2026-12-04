@@ -246,17 +246,20 @@ impl Git {
     }
 
     pub fn commit_argument(&self, hash: &str) -> String {
-        Document::Commit(self.short_of(hash)).argument()
+        Document::commit_argument(self.short_of(hash))
     }
 
-    pub fn short_of(&self, hash: &str) -> String {
+    pub fn short_of<'a>(&'a self, hash: &'a str) -> &'a str {
         let logs = [self.log.as_ref(), self.graph.as_ref()];
         logs.into_iter()
             .flatten()
             .flat_map(|log| &log.entries)
             .find(|entry| entry.hash == hash)
-            .map(|entry| entry.short.clone())
-            .unwrap_or_else(|| hash.chars().take(7).collect())
+            .map(|entry| entry.short.as_str())
+            .unwrap_or_else(|| {
+                let end = hash.char_indices().nth(7).map_or(hash.len(), |(index, _)| index);
+                &hash[..end]
+            })
     }
 }
 

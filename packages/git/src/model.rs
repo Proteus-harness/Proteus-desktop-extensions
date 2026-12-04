@@ -36,11 +36,15 @@ impl Document {
         }
     }
 
+    pub fn commit_argument(short: &str) -> String {
+        format!("{COMMIT}{short}")
+    }
+
     pub fn argument(&self) -> String {
         match self {
             Self::Diff(path) => format!("{path}{DIFF}"),
             Self::Changes => CHANGES.to_owned(),
-            Self::Commit(hash) => format!("{COMMIT}{hash}"),
+            Self::Commit(hash) => Self::commit_argument(hash),
             Self::Graph => GRAPH.to_owned(),
         }
     }
