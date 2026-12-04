@@ -17,11 +17,9 @@ fn previous_budget(host: &Host, kind: &str, value: &Value) -> io::Result<usize> 
             return Err(io::Error::other("too many pending session settings"));
         }
         let requests: Vec<_> = pending.iter().collect();
-        assert_eq!(
-            pending.encoded_bytes(),
-            serde_json::to_vec(&requests).unwrap().len(),
-        );
-        serde_json::to_writer(&mut counter, &requests)?;
+        let encoded = serde_json::to_vec(&requests).unwrap();
+        assert_eq!(pending.encoded_bytes(), encoded.len());
+        std::io::Write::write_all(&mut counter, &encoded)?;
     }
     let before = counter.bytes();
     serde_json::to_writer(&mut counter, &(kind, value))?;
