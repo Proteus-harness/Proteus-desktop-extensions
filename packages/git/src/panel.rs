@@ -144,33 +144,52 @@ pub fn change_rows(
             let status = entry.str("status");
             let (icon, tone) = status_icon(status);
             let id = row_id(section, path);
-            let checked = match (section, model::staging(entry)) {
-                (Section::Staged, _) => json!(true),
-                (Section::Unstaged, _) => json!(false),
-                (_, Staging::Staged) => json!(true),
-                (_, Staging::Partial) => json!("mixed"),
-                (_, Staging::Unstaged) => json!(false),
+            let checked = match section {
+                Section::Staged => true.into(),
+                Section::Unstaged => false.into(),
+                _ => match model::staging(entry) {
+                    Staging::Staged => true.into(),
+                    Staging::Partial => "mixed".into(),
+                    Staging::Unstaged => false.into(),
+                },
             };
-            let mut detail = model::parent(path).to_owned();
-            if let Some(original) = entry.opt_str("original").filter(|o| !o.is_empty()) {
-                detail = format!("{detail} ← {}", model::name(original))
+            let parent = model::parent(path);
+            let detail = match entry.opt_str("original").filter(|o| !o.is_empty()) {
+                Some(original) => format!("{parent} ← {}", model::name(original))
                     .trim()
-                    .to_owned();
-            }
-            let mut row = json!({"id": id, "label": model::name(path), "detail": detail, "depth": 1,
-                                 "expanded": null, "icon": icon, "icon_tone": tone,
-                                 "selected": selected == Some(id.as_str()) || selected == Some(path), "checked": checked,
-                                 "strike": status == "deleted", "menu": null,
-                                 "hint": format!("{path} — {}", status_label(status))});
-            // Move the already-built menu into the reserved field. Putting it
-            // inside json! would serialize every nested action a second time.
-            row["menu"] = compact_menu(entry_menu(entry));
-            if let (Some(added), Some(deleted)) =
-                (entry.at("added").as_u64(), entry.at("deleted").as_u64())
-            {
-                row["stats"] = stats(added, deleted);
-            }
-            rows.push(row);
+                    .to_owned(),
+                None => parent.to_owned(),
+            };
+            let hint = format!("{path} — {}", status_label(status));
+            let is_selected = selected == Some(id.as_str()) || selected == Some(path);
+            // Move owned projections and the menu directly into their wire slots.
+            // Tighten formatted strings as the previous JSON conversion did.
+            let fields = [
+                ("id", id.into_boxed_str().into_string().into()),
+                ("label", model::name(path).into()),
+                ("detail", detail.into()),
+                ("depth", 1.into()),
+                ("expanded", Value::Null),
+                ("icon", icon.into()),
+                ("icon_tone", tone.into()),
+                ("selected", is_selected.into()),
+                ("checked", checked),
+                ("strike", (status == "deleted").into()),
+                ("menu", compact_menu(entry_menu(entry))),
+                ("hint", hint.into_boxed_str().into_string().into()),
+            ];
+            let counts = entry
+                .at("added")
+                .as_u64()
+                .zip(entry.at("deleted").as_u64())
+                .map(|(added, deleted)| ("stats", stats(added, deleted)));
+            rows.push(Value::Object(
+                fields
+                    .into_iter()
+                    .chain(counts)
+                    .map(|(key, value)| (key.into(), value))
+                    .collect(),
+            ));
         }
     }
     rows
