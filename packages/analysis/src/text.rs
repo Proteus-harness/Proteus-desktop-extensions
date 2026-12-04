@@ -246,34 +246,27 @@ fn tool_call_text_matches_recorded_name_and_args_for_all_json_kinds() {
 
 /// Presentation text of a canonical message without reasoning; raw JSON when it has none.
 pub fn message_text(message: &Value) -> Cow<'_, str> {
-    let parts = message.list("parts");
-    if let [part] = parts
-        && let Some(payload) = part.at("payload").as_object()
-        && payload.len() == 1
-        && let Some(text) = payload.get("Text").and_then(|body| body.opt_str("text"))
-    {
-        let text = text.trim();
-        return if text.is_empty() {
-            Cow::Owned(pretty(message))
-        } else {
-            Cow::Borrowed(text)
-        };
-    }
-    // Canonical text parts can borrow the report until the final join.
-    let parts = parts
+    let mut parts = message
+        .list("parts")
         .iter()
         .map(|part| part_text(part.at("payload")))
-        .filter(|text| !text.is_empty())
-        .collect();
-    Cow::Owned(join_visible(parts).unwrap_or_else(|| pretty(message)))
-}
-
-fn join_visible(mut parts: Vec<Cow<'_, str>>) -> Option<String> {
-    match parts.as_slice() {
-        [] => None,
-        [Cow::Owned(part)] if part.len() == part.capacity() => parts.pop().map(Cow::into_owned),
-        _ => Some(parts.join("\n")),
-    }
+        .filter(|text| !text.is_empty());
+    let Some(first) = parts.next() else {
+        return Cow::Owned(pretty(message));
+    };
+    let Some(second) = parts.next() else {
+        return match first {
+            Cow::Owned(text) => Cow::Owned(text.into_boxed_str().into_string()),
+            borrowed => borrowed,
+        };
+    };
+    Cow::Owned(
+        [first, second]
+            .into_iter()
+            .chain(parts)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 #[cfg(test)]
