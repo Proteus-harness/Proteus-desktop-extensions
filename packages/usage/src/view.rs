@@ -74,6 +74,8 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
     {
         state.model = None;
     }
+    // Resolve a disappeared turn before using the selection for rows and totals.
+    let period_label = resolve_period(state, &turns);
     let scope = report::scoped(snapshot, &state.period, state.model.as_deref());
     // The scope can only contain picker keys, and an explicit model fixes that key.
     let may_show_model_table = models.len() > 1 && state.model.is_none() && scope.len() > 1;
@@ -86,7 +88,10 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
         PAGE,
         may_show_model_table,
     )?;
-    let mut body = vec![controls(state, &turns, models), summary(totals)];
+    let mut body = vec![
+        controls(state, &turns, models, period_label),
+        summary(totals),
+    ];
     body.push(json!({"type": "input", "id": "query", "value": state.query,
                      "placeholder": "ID запроса, хода или модель", "action": "query"}));
     body.push(row(vec![
@@ -147,8 +152,9 @@ fn period_title(number: usize) -> String {
     title
 }
 
-fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: Vec<String>) -> Value {
-    const PERIODS: [(&str, &str); 2] = [("all", "Весь чат"), ("latest", "Последний ход")];
+const PERIODS: [(&str, &str); 2] = [("all", "Весь чат"), ("latest", "Последний ход")];
+
+fn resolve_period(state: &mut Usage, turns: &IndexSet<&str>) -> String {
     // The old reverse search preferred a matching turn over the built-in key.
     let title_for = |period: &str| {
         turns
@@ -161,10 +167,14 @@ fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: Vec<String>) -> V
                     .map(|(_, title)| (*title).to_owned())
             })
     };
-    let title = title_for(&state.period).unwrap_or_else(|| {
+    title_for(&state.period).unwrap_or_else(|| {
+        state.page = 0;
         state.period = "all".to_owned();
         title_for("all").expect("built-in period")
-    });
+    })
+}
+
+fn controls(state: &Usage, turns: &IndexSet<&str>, models: Vec<String>, title: String) -> Value {
     let periods = PERIODS
         .into_iter()
         .map(|(key, title)| (Value::from(key), title.to_owned()))
@@ -303,13 +313,28 @@ mod tests {
     }
 
     #[test]
+    fn vanished_period_shows_the_fallback_rows_in_the_same_frame() {
+        let mut usage = Usage {
+            period: "removed".into(),
+            page: 3,
+            ..Usage::default()
+        };
+        let snapshot = json!({"requests":[{"exchange_id":"kept","turn_id":"live"}]});
+        let first = render(&mut usage, &snapshot).unwrap();
+        assert_eq!(usage.period, "all");
+        assert_eq!(usage.page, 0);
+        assert_eq!(first, render(&mut Usage::default(), &snapshot).unwrap());
+    }
+
+    #[test]
     fn period_picker_keeps_reverse_turn_priority_when_a_reserved_value_collides() {
         let turns: IndexSet<_> = ["a", "all", "latest", "b"].into_iter().collect();
         let mut usage = Usage {
             period: "not present".to_owned(),
             ..Usage::default()
         };
-        let picker = controls(&mut usage, &turns, Vec::new());
+        let title = resolve_period(&mut usage, &turns);
+        let picker = controls(&usage, &turns, Vec::new(), title);
         let menu = &picker["children"][0];
         assert_eq!(usage.period, "all");
         assert_eq!(menu["label"], "Ход 2");
@@ -320,7 +345,8 @@ mod tests {
         assert_eq!(options.iter().filter(|v| v.bool("selected")).count(), 2);
 
         usage.period = "latest".to_owned();
-        let picker = controls(&mut usage, &turns, Vec::new());
+        let title = resolve_period(&mut usage, &turns);
+        let picker = controls(&usage, &turns, Vec::new(), title);
         assert_eq!(picker["children"][0]["label"], "Ход 3");
     }
 
