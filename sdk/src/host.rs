@@ -292,14 +292,27 @@ impl Host {
     ) {
         lines.extend(self.command_error.clone());
         lines.extend(self.visual_preferences_error().map(str::to_owned));
-        let lines = lines.into_iter().map(Value::String).collect();
+        #[derive(Serialize)]
+        struct Badge<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            view: &'a str,
+            session_dir: Option<&'a str>,
+            hidden: bool,
+            title: &'a str,
+            lines: &'a [String],
+            face: &'a Value,
+        }
         let face = face.unwrap_or_else(|| json!({"type": "icon", "tone": "muted"}));
-        self.send(
-            json!({"type": "badge", "view": view, "session_dir": self.session, "hidden": hidden,
-                         "title": title})
-            .with("lines", Value::Array(lines))
-            .with("face", face),
-        );
+        self.send_ref(&Badge {
+            kind: "badge",
+            view,
+            session_dir: self.session.as_deref(),
+            hidden,
+            title,
+            lines: &lines,
+            face: &face,
+        });
     }
 
     pub fn show(&mut self, view: &str, root: Value) {
