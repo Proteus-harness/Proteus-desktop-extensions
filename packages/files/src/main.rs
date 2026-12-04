@@ -50,12 +50,13 @@ struct Files {
 /// rebuilding the much larger widget tree just to detect an unchanged view.
 #[derive(PartialEq)]
 struct PanelInputs {
-    rows: Vec<(Line, (Option<git::Status>, bool, bool))>,
     cwd: Option<String>,
     selected: Option<String>,
     error: Option<String>,
     repository: bool,
     truncated: bool,
+    // Compare inexpensive panel state before walking the entire row list.
+    rows: Vec<(Line, (Option<git::Status>, bool, bool))>,
 }
 
 impl Extension for Files {
@@ -257,7 +258,8 @@ impl Files {
         inputs: PanelInputs,
         poll: bool,
     ) -> Option<Rc<PanelInputs>> {
-        if let Some(previous) = self.panel_inputs.get(view)
+        let previous = self.panel_inputs.get(view);
+        if let Some(previous) = previous
             && previous.as_ref() == &inputs
         {
             return (!poll).then(|| Rc::clone(previous));
@@ -265,6 +267,8 @@ impl Files {
         Some(
             self.last_panel_inputs
                 .upgrade()
+                // A pointer-identical snapshot just failed the comparison above.
+                .filter(|last| previous.is_none_or(|seen| !Rc::ptr_eq(seen, last)))
                 .filter(|last| last.as_ref() == &inputs)
                 .unwrap_or_else(|| Rc::new(inputs)),
         )
