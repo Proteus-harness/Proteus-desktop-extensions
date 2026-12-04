@@ -168,10 +168,35 @@ struct LaneSlot {
     palette: Option<usize>,
 }
 
+enum Incoming {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Incoming {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(lane) => std::slice::from_ref(lane),
+            Self::Many(lanes) => lanes,
+        }
+    }
+
+    fn push(&mut self, lane: usize) {
+        match self {
+            Self::One(first) => {
+                let mut lanes = Vec::with_capacity(4);
+                lanes.extend([*first, lane]);
+                *self = Self::Many(lanes);
+            }
+            Self::Many(lanes) => lanes.push(lane),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Graph<'a> {
     lanes: Vec<LaneSlot>,
-    parent_to_lanes: HashMap<&'a str, Vec<usize>>,
+    parent_to_lanes: HashMap<&'a str, Incoming>,
     next_color: usize,
     /// Lane of every commit row.
     commits: Vec<(usize, usize)>,
@@ -202,14 +227,15 @@ impl<'a> Graph<'a> {
 
     fn add(&mut self, hash: &'a str, parents: impl IntoIterator<Item = &'a str>) {
         let row = self.commits.len();
-        let incoming = self.parent_to_lanes.remove(hash).unwrap_or_default();
-        let lane = incoming
+        let incoming = self.parent_to_lanes.remove(hash);
+        let columns = incoming.as_ref().map_or(&[][..], Incoming::as_slice);
+        let lane = columns
             .iter()
             .min()
             .copied()
             .unwrap_or_else(|| self.first_empty_lane());
         let color = self.lane_color(lane);
-        for column in incoming {
+        for &column in columns {
             let state = &mut self.lanes[column].active;
             if let Lane::Active {
                 starting_row,
@@ -237,6 +263,7 @@ impl<'a> Graph<'a> {
                 self.lines.push(line);
             }
         }
+        drop(incoming);
         for (index, parent) in parents.into_iter().enumerate() {
             let (column, color, piece) = if index == 0 {
                 (lane, Some(color), Piece::Straight { to_row: OPEN })
@@ -254,7 +281,10 @@ impl<'a> Graph<'a> {
                 starting_col: lane,
                 pieces: vec![piece],
             };
-            self.parent_to_lanes.entry(parent).or_default().push(column);
+            self.parent_to_lanes
+                .entry(parent)
+                .and_modify(|lanes| lanes.push(column))
+                .or_insert(Incoming::One(column));
         }
         self.commits.push((lane, color));
     }
