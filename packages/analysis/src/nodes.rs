@@ -115,10 +115,7 @@ fn disclosure_with_text(key: &str, title: &str, text: Cow<'_, str>, wrap: bool) 
         text
     };
     let height = height(&text, wrap);
-    let text = match text {
-        Cow::Owned(text) if text.capacity() == text.len() => text,
-        text => text.as_ref().to_owned(),
-    };
+    let text = text.into_owned().into_boxed_str().into_string();
     let block = Value::Object(Map::from_iter([
         ("type".into(), "code".into()),
         ("id".into(), format!("analysis-{key}").into()),
