@@ -1,7 +1,8 @@
 //! Behaviour of the git panel against a loopback API.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,12 +37,26 @@ fn reply(path: &str) -> Value {
     }
 }
 
+#[derive(Default)]
+struct Replies(HashMap<String, Arc<String>>);
+
+impl Replies {
+    fn insert(&mut self, path: String, response: Value) {
+        // Overrides can be large and repeats must return the same wire bytes.
+        self.0.insert(path, Arc::new(response.to_string()));
+    }
+
+    fn body(&self, path: &str) -> Option<Arc<String>> {
+        self.0.get(path).cloned()
+    }
+}
+
 struct Fake {
     git: Git,
     host: Host,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     fail: Arc<AtomicBool>,
-    responses: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    responses: Arc<Mutex<Replies>>,
 }
 
 impl Fake {
@@ -52,7 +67,7 @@ impl Fake {
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(AtomicBool::new(false)),
         );
-        let responses = Arc::new(Mutex::new(std::collections::HashMap::<String, Value>::new()));
+        let responses = Arc::new(Mutex::new(Replies::default()));
         let (log, failing, replies) = (calls.clone(), fail.clone(), responses.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -85,25 +100,20 @@ impl Fake {
                     path.clone(),
                     serde_json::from_slice(&body).unwrap_or(Value::Null),
                 ));
-                let (status, answer) = if failing.load(Ordering::SeqCst) {
-                    (400, json!({"error": "nothing is staged to commit"}))
+                if failing.load(Ordering::SeqCst) {
+                    write_reply(
+                        &mut stream,
+                        400,
+                        &json!({"error": "nothing is staged to commit"}).to_string(),
+                    );
+                    continue;
+                }
+                let cached = replies.lock().unwrap().body(&path);
+                if let Some(body) = cached {
+                    write_reply(&mut stream, 200, &body);
                 } else {
-                    (
-                        200,
-                        replies
-                            .lock()
-                            .unwrap()
-                            .get(&path)
-                            .cloned()
-                            .unwrap_or_else(|| reply(&path)),
-                    )
-                };
-                let text = answer.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                    text.len()
-                );
+                    write_reply(&mut stream, 200, &reply(&path).to_string());
+                }
             }
         });
         let mut host = Host::default();
@@ -132,6 +142,14 @@ impl Fake {
     fn last(&self) -> (String, Value) {
         self.calls.lock().unwrap().last().cloned().unwrap()
     }
+}
+
+fn write_reply(stream: &mut TcpStream, status: u16, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
 }
 
 fn find<'a>(node: &'a Value, kind: &str) -> Option<&'a Value> {
