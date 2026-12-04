@@ -932,8 +932,10 @@ fn cached_file_diffs_share_full_and_short_commit_aliases_without_http() {
 #[test]
 fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
     let mut fake = Fake::new();
-    let patch = "x".repeat(8 * 1024 * 1024 + 1);
-    let commit = json!({"hash":"abc1234000000000000000000000000000000000", "short":"abc1234", "summary":"Synthetic oversized", "patch":patch, "files":[]});
+    const PATCH_BYTES: usize = 8 * 1024 * 1024 + 1;
+    const EXPECTED_CHUNK: &[u8; 4096] = &[b'x'; 4096];
+    let mut commit = json!({"hash":"abc1234000000000000000000000000000000000", "short":"abc1234", "summary":"Synthetic oversized", "patch":null, "files":[]});
+    commit["patch"] = Value::String("x".repeat(PATCH_BYTES));
     fake.responses
         .lock()
         .unwrap()
@@ -941,7 +943,14 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
     let document = crate::model::Document::Commit("abc1234".into());
     for _ in 0..2 {
         let root = fake.git.document(&fake.host, &document);
-        assert_eq!(find(&root, "diff").unwrap().str("patch"), patch);
+        let patch = find(&root, "diff").unwrap().str("patch").as_bytes();
+        assert_eq!(patch.len(), PATCH_BYTES);
+        assert!(
+            patch
+                .chunks(EXPECTED_CHUNK.len())
+                .all(|bytes| bytes == &EXPECTED_CHUNK[..bytes.len()]),
+            "patch contents changed"
+        );
     }
     assert_eq!(
         fake.calls
