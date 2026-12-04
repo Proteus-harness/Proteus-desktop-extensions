@@ -257,7 +257,10 @@ impl Git {
             .find(|entry| entry.hash == hash)
             .map(|entry| entry.short.as_str())
             .unwrap_or_else(|| {
-                let end = hash.char_indices().nth(7).map_or(hash.len(), |(index, _)| index);
+                let end = hash
+                    .char_indices()
+                    .nth(7)
+                    .map_or(hash.len(), |(index, _)| index);
                 &hash[..end]
             })
     }
