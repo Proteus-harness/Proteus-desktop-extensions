@@ -165,6 +165,88 @@ impl Default for Host {
     }
 }
 
+fn write_frame(out: impl std::io::Write, message: &impl Serialize) {
+    use std::io::Write as _;
+    // JSON escaping writes many short fragments; buffer them without keeping a whole frame.
+    let mut out = std::io::BufWriter::with_capacity(8 * 1024, out);
+    if serde_json::to_writer(&mut out, message).is_ok() {
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+    // Don't retry buffered output on drop after a failed explicit flush.
+    let _ = out.into_parts();
+}
+
+#[cfg(test)]
+mod frame_writer_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Probe {
+        bytes: Vec<u8>,
+        fail_at: Option<usize>,
+        failed_writes: usize,
+        flushes: usize,
+    }
+
+    impl std::io::Write for Probe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let room = self
+                .fail_at
+                .map_or(buf.len(), |limit| limit.saturating_sub(self.bytes.len()));
+            if room == 0 && !buf.is_empty() {
+                self.failed_writes += 1;
+                return Err(std::io::Error::other("fixture pipe failure"));
+            }
+            let n = buf.len().min(3).min(room);
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn frame_flush_preserves_bytes_under_short_writes() {
+        let value = json!({"fixture": "Ж\n\\abc"});
+        let bytes = (value.to_string() + "\n").into_bytes();
+        let mut probe = Probe::default();
+        write_frame(&mut probe, &value);
+        assert_eq!(probe.bytes, bytes);
+        assert_eq!((probe.failed_writes, probe.flushes), (0, 1));
+        let mut probe = Probe {
+            fail_at: Some(9),
+            ..Probe::default()
+        };
+        write_frame(&mut probe, &value);
+        assert_eq!(probe.bytes, bytes[..9]);
+        assert_eq!((probe.failed_writes, probe.flushes), (1, 0));
+    }
+
+    #[test]
+    fn serialization_failure_flushes_prefix_without_a_delimiter() {
+        struct Fail;
+        impl Serialize for Fail {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut fields = serializer.serialize_map(None)?;
+                fields.serialize_entry("fixture", "prefix")?;
+                Err(serde::ser::Error::custom("fixture serializer"))
+            }
+        }
+        let mut probe = Probe::default();
+        write_frame(&mut probe, &Fail);
+        assert_eq!(probe.bytes, br#"{"fixture":"prefix""#);
+        assert_eq!(probe.flushes, 1);
+    }
+}
+
 impl Host {
     fn poll_views(&self) -> impl Iterator<Item = &String> {
         self.views
@@ -252,14 +334,7 @@ impl Host {
             self.sent.borrow_mut().push(sent);
         }
         #[cfg(not(test))]
-        {
-            use std::io::Write as _;
-            let mut out = std::io::stdout().lock();
-            if serde_json::to_writer(&mut out, message).is_ok() {
-                let _ = out.write_all(b"\n");
-            }
-            let _ = out.flush();
-        }
+        write_frame(std::io::stdout().lock(), message);
     }
 
     /// Monotonic input counters, independent of redraws and surface opens.
