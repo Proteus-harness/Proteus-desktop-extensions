@@ -292,16 +292,17 @@ impl Project {
         let mut path = entry.path.clone();
         let mut label = entry.name().to_owned();
         for _ in 0..CHAIN {
-            if !self.listings.contains_key(&path) {
-                if !self.expanded.contains(&path) && *budget == 0 {
-                    break;
+            let listing = match self.listings.get(&path) {
+                Some(cached) => cached.as_deref(),
+                None => {
+                    if !self.expanded.contains(&path) && *budget == 0 {
+                        break;
+                    }
+                    *budget = budget.saturating_sub(1);
+                    self.listing(&path, load).map(Rc::as_ref)
                 }
-                *budget = budget.saturating_sub(1);
-            }
-            let Some(child) = self
-                .listing(&path, load)
-                .and_then(|listing| listing.single_folder())
-            else {
+            };
+            let Some(child) = listing.and_then(Listing::single_folder) else {
                 break;
             };
             label.push('/');
