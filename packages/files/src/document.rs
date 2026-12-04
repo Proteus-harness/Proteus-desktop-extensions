@@ -45,15 +45,30 @@ impl Documents {
         self.0.get(mode)?.get(path)
     }
 
-    fn insert(&mut self, path: &str, mode: &str, document: SavedDocument) {
+    fn store(&mut self, path: &str, mode: &str, body: Value) -> Arc<Value> {
         let paths = match self.0.get_mut(mode) {
             Some(paths) => paths,
             None => self.0.entry(mode.to_owned()).or_default(),
         };
+        let checked = Instant::now();
         if let Some(saved) = paths.get_mut(path) {
-            *saved = document;
+            // Refresh the timestamp even if this view already has the exact
+            // body. Its publication identity only changes with visible text.
+            if saved.body.as_ref() != &body {
+                saved.body = Arc::new(body);
+            }
+            saved.checked = checked;
+            Arc::clone(&saved.body)
         } else {
-            paths.insert(path.to_owned(), document);
+            let body = Arc::new(body);
+            paths.insert(
+                path.to_owned(),
+                SavedDocument {
+                    body: Arc::clone(&body),
+                    checked,
+                },
+            );
+            body
         }
     }
 }
@@ -217,16 +232,7 @@ impl Documents {
             },
             &[("path", path)],
         )?;
-        let body = Arc::new(preview_body(document, path, diff));
-        self.insert(
-            path,
-            mode,
-            SavedDocument {
-                body: Arc::clone(&body),
-                checked: Instant::now(),
-            },
-        );
-        Ok(body)
+        Ok(self.store(path, mode, preview_body(document, path, diff)))
     }
 }
 
@@ -254,17 +260,14 @@ mod tests {
     }
 
     fn seed(files: &mut Files, path: &str, mode: &str) {
-        files.documents.insert(
+        files.documents.store(
             path,
             mode,
-            SavedDocument {
-                body: Arc::new(preview_body(
-                    json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
-                    path,
-                    mode == "diff",
-                )),
-                checked: Instant::now(),
-            },
+            preview_body(
+                json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
+                path,
+                mode == "diff",
+            ),
         );
     }
 
@@ -547,6 +550,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 for (status, content) in [
                     ("200 OK", "OLD!"),
+                    ("200 OK", "OLD!"),
                     ("503 Unavailable", ""),
                     ("200 OK", "NEW!"),
                 ] {
@@ -615,6 +619,18 @@ mod tests {
             let saved = files.documents.get("shared.rs", mode).unwrap();
             let previous = Arc::clone(&saved.body);
             let checked = saved.checked;
+            let fresh = files.documents.body(&host, "shared.rs", mode).unwrap();
+            assert!(Arc::ptr_eq(&previous, &fresh));
+            assert!(files.documents.get("shared.rs", mode).unwrap().checked > checked);
+            files
+                .documents
+                .0
+                .get_mut(mode)
+                .unwrap()
+                .get_mut("shared.rs")
+                .unwrap()
+                .checked = Instant::now() - crate::POLL;
+            let checked = files.documents.get("shared.rs", mode).unwrap().checked;
             assert!(files.documents.body(&host, "shared.rs", mode).is_err());
             let saved = files.documents.get("shared.rs", mode).unwrap();
             assert!(Arc::ptr_eq(&previous, &saved.body));
@@ -629,7 +645,7 @@ mod tests {
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                3,
+                4,
                 "sibling reads share a fresh snapshot after a failed refresh"
             );
             server.join().unwrap();
