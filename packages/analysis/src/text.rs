@@ -260,8 +260,21 @@ pub fn message_text(message: &Value) -> Cow<'_, str> {
             borrowed => borrowed,
         };
     };
+    let Some(third) = parts.next() else {
+        // Two displayed parts need neither a list nor a growing buffer.
+        let joined = match first {
+            Cow::Owned(mut text) => {
+                text.reserve_exact(1 + second.len());
+                text.push('\n');
+                text.push_str(&second);
+                text
+            }
+            Cow::Borrowed(text) => [text, &second].join("\n"),
+        };
+        return Cow::Owned(joined);
+    };
     Cow::Owned(
-        [first, second]
+        [first, second, third]
             .into_iter()
             .chain(parts)
             .collect::<Vec<_>>()
@@ -278,6 +291,32 @@ fn single_text_part_preserves_trim_and_empty_fallback() {
     assert!(matches!(text, Cow::Borrowed("🧪 e\u{0301}")));
     message["parts"][0]["payload"]["Text"]["text"] = serde_json::json!("\u{2003}\t");
     assert_eq!(message_text(&message), pretty(&message));
+}
+
+#[cfg(test)]
+#[test]
+fn two_visible_parts_keep_order_and_separator_across_ignored_parts() {
+    let text = serde_json::json!({"payload":{"Text":{"text":" \u{2003} 🦀 \r\n"}}});
+    let call =
+        serde_json::json!({"payload":{"ToolCall":{"call":{"name":"проверить","args":{"b":true}}}}});
+    let ignored = serde_json::json!({"payload":{"Reasoning":{"text":"ignored"}}});
+    let expected = "Вызов проверить: {\"b\": true}";
+    for (parts, output) in [
+        (
+            vec![&text, &ignored, &call, &ignored],
+            format!("🦀\n{expected}"),
+        ),
+        (
+            vec![&call, &ignored, &text, &ignored],
+            format!("{expected}\n🦀"),
+        ),
+        (
+            vec![&text, &ignored, &call, &text],
+            format!("🦀\n{expected}\n🦀"),
+        ),
+    ] {
+        assert_eq!(message_text(&serde_json::json!({"parts":parts})), output);
+    }
 }
 
 pub fn role(message: &Value) -> String {
