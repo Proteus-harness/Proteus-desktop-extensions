@@ -59,14 +59,14 @@ fn entry_menu(entry: &Value) -> Vec<Value> {
     let path = entry.str("path");
     let file = model::name(path);
     let created = model::untracked(entry);
-    let mut menu = vec![match model::staging(entry) {
+    let stage_item = match model::staging(entry) {
         Staging::Staged => item("Unstage", "unstage")
             .with("value", json!([path]))
             .with("icon", "minus"),
         _ => item("Stage", "stage")
             .with("value", json!([path]))
             .with("icon", "plus"),
-    }];
+    };
     let (label, action, title) = if created {
         ("Удалить файл", "trash", format!("Удалить `{file}`?"))
     } else if entry.str("status") == "deleted" {
@@ -86,14 +86,13 @@ fn entry_menu(entry: &Value) -> Vec<Value> {
         .with("message", "Это нельзя отменить.")
         .with("ok", label)
         .with("danger", true);
-    menu.push(
+    vec![
+        stage_item,
         item(label, action)
             .with("value", json!([path]))
             .with("icon", "undo-2")
             .with("danger", true)
             .with("confirm", ask),
-    );
-    menu.extend([
         item("Копировать путь", "copy_path")
             .with("value", path)
             .with("icon", "copy")
@@ -110,8 +109,7 @@ fn entry_menu(entry: &Value) -> Vec<Value> {
             .with("value", path)
             .with("icon", "file-diff")
             .with("separated", true),
-    ]);
-    menu
+    ]
 }
 
 /// Header and file rows of the changes tree.
