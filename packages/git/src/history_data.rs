@@ -10,8 +10,8 @@ pub struct Log {
 }
 
 /// The top-level log record has a fixed set of fields used by History and Graph.
-/// Keep parent/ref elements as received: the HEAD affordance checks raw parents,
-/// while graph lanes and ref chips apply their own interpretation.
+/// Keep parents as received: HEAD checks their presence, while graph lanes
+/// only read string parents.
 #[derive(Debug)]
 pub struct LogEntry {
     pub hash: String,
@@ -20,8 +20,22 @@ pub struct LogEntry {
     pub email: String,
     summary: String,
     pub(super) parents: Vec<Value>,
-    pub(super) refs: Vec<Value>,
+    pub(super) refs: Vec<LogRef>,
     pub(super) time: Option<f64>,
+}
+
+#[derive(Debug)]
+pub(super) struct LogRef {
+    pub(super) name: String,
+    pub(super) kind: RefKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefKind {
+    Head,
+    Branch,
+    Tag,
+    Other,
 }
 
 impl From<Value> for LogEntry {
@@ -51,7 +65,18 @@ impl From<Value> for LogEntry {
             email: text(&mut entry, "email"),
             summary: text(&mut entry, "summary"),
             parents: list(&mut entry, "parents"),
-            refs: list(&mut entry, "refs"),
+            refs: list(&mut entry, "refs")
+                .into_iter()
+                .map(|mut chip| LogRef {
+                    kind: match chip.str("kind") {
+                        "head" => RefKind::Head,
+                        "branch" => RefKind::Branch,
+                        "tag" => RefKind::Tag,
+                        _ => RefKind::Other,
+                    },
+                    name: text(&mut chip, "name"),
+                })
+                .collect(),
             time: entry.f64("time"),
         }
     }

@@ -10,7 +10,7 @@ use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::Git;
 use crate::graph::{self, Segment};
-use crate::history_data::{Log, LogEntry};
+use crate::history_data::{Log, LogEntry, RefKind};
 use crate::model::Document;
 
 pub const PAGE: usize = 100;
@@ -40,11 +40,11 @@ pub fn ago(seconds: f64, now: f64) -> String {
     "только что".to_owned()
 }
 
-fn tone(kind: &str) -> &'static str {
+fn tone(kind: RefKind) -> &'static str {
     match kind {
-        "head" | "branch" => "accent",
-        "tag" => "warning",
-        _ => "muted",
+        RefKind::Head | RefKind::Branch => "accent",
+        RefKind::Tag => "warning",
+        RefKind::Other => "muted",
     }
 }
 
@@ -69,7 +69,7 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>, _now: f64) -> Vec<Valu
             let refs: Vec<Value> = entry
                 .refs
                 .iter()
-                .map(|chip| json!({"label": chip.str("name"), "tone": tone(chip.str("kind"))}))
+                .map(|chip| json!({"label": chip.name.as_str(), "tone": tone(chip.kind)}))
                 .collect();
             let time = proteus_extension::local_time(entry.time.unwrap_or(0.));
             let menu = commit_menu(hash);
@@ -133,8 +133,8 @@ pub fn panel_rows(entries: &[LogEntry], ahead: usize, now: f64) -> Vec<Value> {
             let tags: Vec<&str> = entry
                 .refs
                 .iter()
-                .filter(|chip| chip.str("kind") == "tag")
-                .map(|chip| chip.str("name"))
+                .filter(|chip| chip.kind == RefKind::Tag)
+                .map(|chip| chip.name.as_str())
                 .collect();
             let unpushed = index < ahead;
             let detail = if unpushed {
@@ -341,7 +341,10 @@ mod tests {
         ]});
         let hash = raw["entries"][0]["hash"].as_str().unwrap().as_ptr();
         let parents = raw["entries"][0]["parents"].as_array().unwrap().as_ptr();
-        let refs = raw["entries"][0]["refs"].as_array().unwrap().as_ptr();
+        let ref_name = raw["entries"][0]["refs"][0]["name"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
         let page = Log::from_page(raw);
         assert!(page.more);
         assert_eq!(page.entries.len(), 3);
@@ -350,9 +353,9 @@ mod tests {
             (
                 first.hash.as_ptr(),
                 first.parents.as_ptr(),
-                first.refs.as_ptr()
+                first.refs[0].name.as_ptr()
             ),
-            (hash, parents, refs)
+            (hash, parents, ref_name)
         );
         assert_eq!(
             first.parents,
