@@ -367,8 +367,11 @@ impl Project {
 
     /// Opens every folder above `path`.
     pub fn reveal(&mut self, path: &str) {
-        self.expanded
-            .extend(paths::parents(path).map(str::to_owned));
+        for folder in paths::parents(path) {
+            if !self.expanded.contains(folder) {
+                self.expanded.insert(folder.to_owned());
+            }
+        }
     }
 
     /// Zed's `Развернуть всё`: every folder below `path`, within limits.

@@ -750,3 +750,16 @@ fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
     }
     assert_eq!(reads.get(), 1);
 }
+
+#[test]
+fn reveal_opens_outer_ancestors_even_when_inner_folder_is_remembered() {
+    let mut project = Project::default();
+    project.expanded.insert("папка/β".into());
+    project.expanded.insert("sibling".into());
+    project.reveal("папка/β/файл.rs");
+    assert!(project.is_expanded("папка/β"));
+    assert!(project.is_expanded("папка"));
+    assert!(project.is_expanded(""));
+    assert!(project.is_expanded("sibling"));
+    assert!(!project.is_expanded("папка/β/файл.rs"));
+}
