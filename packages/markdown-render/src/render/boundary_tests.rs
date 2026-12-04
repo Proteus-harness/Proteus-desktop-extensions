@@ -155,7 +155,7 @@ fn repeated_appends_keep_the_completed_segment_buffer_in_place() {
         assert_eq!(document.parsed_bytes, source.len() - prefix);
     }
     assert_eq!(
-        document.render(&source, &[]).unwrap(),
+        serde_json::to_value(document.root()).unwrap(),
         Document::default().render(&source, &[]).unwrap(),
     );
 }
