@@ -235,7 +235,7 @@ def publish_archive(package, output):
     descriptor, temporary = tempfile.mkstemp(prefix=f".{archive.name}.", dir=output)
     os.close(descriptor)
     try:
-        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as zipped:
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
             for path in sorted(package.rglob("*")):
                 if path.is_file():
                     zipped.write(path, path.relative_to(package))
