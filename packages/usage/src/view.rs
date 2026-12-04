@@ -75,20 +75,18 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
         state.model = None;
     }
     let scope = report::scoped(snapshot, &state.period, state.model.as_deref());
-    let report::RequestPage { rows, total, pages } = report::filtered_page(
+    // The scope can only contain picker keys, and an explicit model fixes that key.
+    let may_show_model_table = models.len() > 1 && state.model.is_none() && scope.len() > 1;
+    let (report::RequestPage { rows, total, pages }, totals) = report::page_and_summary(
         &scope,
         &state.status,
         &state.query,
         &state.order,
         &mut state.page,
         PAGE,
+        may_show_model_table,
     )?;
-    // The scope can only contain picker keys, and an explicit model fixes that key.
-    let may_show_model_table = models.len() > 1 && state.model.is_none() && scope.len() > 1;
-    let mut body = vec![
-        controls(state, &turns, &models),
-        summary(&scope, may_show_model_table),
-    ];
+    let mut body = vec![controls(state, &turns, &models), summary(totals)];
     body.push(json!({"type": "input", "id": "query", "value": state.query,
                      "placeholder": "ID запроса, хода или модель", "action": "query"}));
     body.push(row(vec![
@@ -206,8 +204,7 @@ fn controls(state: &mut Usage, turns: &IndexSet<&str>, models: &[String]) -> Val
     row(children)
 }
 
-fn summary(scope: &[&Value], may_show_model_table: bool) -> Value {
-    let (total, models) = report::summarize(scope, may_show_model_table);
+fn summary((total, models): report::SummaryTotals) -> Value {
     let parts: Vec<String> = [
         (total.auxiliary, "вспомогательные"),
         (total.errors, "ошибки"),

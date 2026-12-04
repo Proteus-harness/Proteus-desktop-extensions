@@ -55,13 +55,30 @@ pub fn price(request: &Value) -> std::result::Result<Price, &'static str> {
     if usage.is_null() {
         return Err("Нет данных о токенах");
     }
-    let model = request.at("model").str("model");
-    let Some((_, rate)) = RATES.iter().find(|(name, _)| *name == model) else {
-        return Err("Тариф не задан");
-    };
-    let input = usage.i64("input_tokens").unwrap_or(0);
-    let cached = usage.i64("cached_input_tokens").unwrap_or(0);
-    let written = usage.i64("cache_creation_input_tokens").unwrap_or(0);
+    let rate = tariff(request.at("model").str("model"))?;
+    price_tokens(
+        rate,
+        usage.i64("input_tokens").unwrap_or(0),
+        usage.i64("output_tokens").unwrap_or(0),
+        usage.i64("cached_input_tokens").unwrap_or(0),
+        usage.i64("cache_creation_input_tokens").unwrap_or(0),
+    )
+}
+
+fn tariff(model: &str) -> std::result::Result<&'static [f64; 4], &'static str> {
+    RATES
+        .iter()
+        .find_map(|(name, rate)| (*name == model).then_some(rate))
+        .ok_or("Тариф не задан")
+}
+
+fn price_tokens(
+    rate: &[f64; 4],
+    input: i64,
+    output: i64,
+    cached: i64,
+    written: i64,
+) -> std::result::Result<Price, &'static str> {
     if cached + written > input {
         return Err("Некорректная разбивка токенов");
     }
@@ -71,7 +88,7 @@ pub fn price(request: &Value) -> std::result::Result<Price, &'static str> {
     let input = (fresh as f64 * rate[0] + cached as f64 * rate[1] + written as f64 * rate[2])
         * input_factor
         / 1e6;
-    let output = usage.i64("output_tokens").unwrap_or(0) as f64 * rate[3] * output_factor / 1e6;
+    let output = output as f64 * rate[3] * output_factor / 1e6;
     Ok(Price {
         input,
         output,
@@ -100,12 +117,11 @@ fn model_parts(request: &Value) -> (&str, &str) {
 
 pub fn model_key(request: &Value) -> String {
     let mut key = String::new();
-    write_model_key(&mut key, request);
+    write_model_key(&mut key, model_parts(request));
     key
 }
 
-fn write_model_key(key: &mut String, request: &Value) {
-    let (provider, name) = model_parts(request);
+fn write_model_key(key: &mut String, (provider, name): (&str, &str)) {
     key.clear();
     key.reserve(provider.len() + 1 + name.len());
     key.push_str(provider);
@@ -212,6 +228,7 @@ fn page_bounds(total: usize, page: &mut i64, size: usize) -> (usize, usize, i64)
     (start, start.saturating_add(size).min(total), pages)
 }
 
+#[cfg(test)]
 pub fn filtered_page<'s, 'a>(
     requests: &'s [&'a Value],
     status: &str,
@@ -219,6 +236,47 @@ pub fn filtered_page<'s, 'a>(
     order: &str,
     page: &mut i64,
     size: usize,
+) -> Result<RequestPage<'s, 'a>> {
+    select_page(requests, status, query, order, page, size, None)
+}
+
+/// Keep totals for the full scope; list filters apply only to the ranked rows.
+pub fn page_and_summary<'s, 'a>(
+    requests: &'s [&'a Value],
+    status: &str,
+    query: &str,
+    order: &str,
+    page: &mut i64,
+    size: usize,
+    grouped: bool,
+) -> Result<(RequestPage<'s, 'a>, SummaryTotals)> {
+    let mut totals = Summary::new(grouped);
+    let cost_order = order == "cost";
+    let page = select_page(
+        requests,
+        status,
+        query,
+        order,
+        page,
+        size,
+        cost_order.then_some(&mut totals),
+    )?;
+    if !cost_order {
+        for request in requests {
+            totals.add(request);
+        }
+    }
+    Ok((page, totals.finish()))
+}
+
+fn select_page<'s, 'a>(
+    requests: &'s [&'a Value],
+    status: &str,
+    query: &str,
+    order: &str,
+    page: &mut i64,
+    size: usize,
+    summary: Option<&mut Summary>,
 ) -> Result<RequestPage<'s, 'a>> {
     let blank_query = query.trim().is_empty();
     if order == "oldest" && status == "all" && blank_query {
@@ -231,26 +289,22 @@ pub fn filtered_page<'s, 'a>(
         });
     }
     let mut lowered = None;
-    let eligible = requests
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|&(_, request)| status != "problems" || request.str("status") != "completed")
-        .filter(|&(_, request)| status != "missing" || request.at("usage").is_null())
-        .filter(|&(_, request)| {
-            // The unfiltered page does not need to assemble any search text.
-            blank_query || {
+    let mut matches_filter = |request: &Value| {
+        (status != "problems" || request.str("status") != "completed")
+            && (status != "missing" || request.at("usage").is_null())
+            && (blank_query || {
                 let query = lowered.get_or_insert_with(|| query.to_lowercase());
                 matches(request, query.split_whitespace())
-            }
-        });
+            })
+    };
+    let eligible = requests.iter().copied().enumerate();
     let key: fn(&Value) -> Option<f64> = match order {
         "oldest" => {
             let limit = usize::try_from((*page).max(0))
                 .unwrap_or(usize::MAX)
                 .saturating_add(1)
                 .saturating_mul(size);
-            let mut eligible = eligible;
+            let mut eligible = eligible.filter(|&(_, request)| matches_filter(request));
             let mut rows = Vec::new();
             let mut total = 0;
             // Reuse the last page until the requested one arrives. If it
@@ -288,7 +342,16 @@ pub fn filtered_page<'s, 'a>(
     } else {
         0
     });
-    ranked.extend(eligible.map(|(position, request)| (key(request), position)));
+    if let Some(summary) = summary {
+        ranked.extend(eligible.filter_map(|(position, request)| {
+            let price = summary.add(request);
+            matches_filter(request).then_some((price, position))
+        }));
+    } else {
+        ranked.extend(eligible.filter_map(|(position, request)| {
+            matches_filter(request).then(|| (key(request), position))
+        }));
+    }
     let total = ranked.len();
     let (start, end, pages) = page_bounds(total, page, size);
     let compare = |(a, ai): &(Option<f64>, usize), (b, bi): &(Option<f64>, usize)| {
@@ -335,7 +398,7 @@ pub struct Totals {
 
 impl Totals {
     /// Decode each row once, retaining the original accumulation order in both totals.
-    fn add(&mut self, group: Option<&mut Self>, request: &Value, price: Option<f64>) {
+    fn add(&mut self, group: Option<&mut Self>, request: &Value, model: &str) -> Option<f64> {
         let auxiliary = usize::from(request.str("origin") == "auxiliary");
         let (unfinished, errors) = match request.str("status") {
             "unfinished" => (1, 0),
@@ -344,22 +407,37 @@ impl Totals {
         };
         let usage = request.at("usage");
         let counts = (!usage.is_null()).then(|| {
-            let optional =
-                |field: &str| (!usage.at(field).is_null()).then(|| usage.i64(field).unwrap_or(0));
-            (
-                usage.i64("input_tokens").unwrap_or(0),
-                usage.i64("output_tokens").unwrap_or(0),
-                optional("cached_input_tokens"),
-                optional("cache_creation_input_tokens"),
-                optional("reasoning_output_tokens"),
-            )
+            // As before, present but malformed optional counts contribute zero.
+            let optional = |field: &str| {
+                usage
+                    .i64(field)
+                    .or_else(|| (!usage.at(field).is_null()).then_some(0))
+            };
+            let input = usage.i64("input_tokens").unwrap_or(0);
+            let output = usage.i64("output_tokens").unwrap_or(0);
+            let cached = optional("cached_input_tokens");
+            let written = optional("cache_creation_input_tokens");
+            let reasoning = optional("reasoning_output_tokens");
+            let price = tariff(model)
+                .and_then(|rate| {
+                    price_tokens(
+                        rate,
+                        input,
+                        output,
+                        cached.unwrap_or(0),
+                        written.unwrap_or(0),
+                    )
+                })
+                .ok()
+                .map(|price| price.input + price.output);
+            (input, output, cached, written, reasoning, price)
         });
         for totals in std::iter::once(self).chain(group) {
             totals.requests += 1;
             totals.auxiliary += auxiliary;
             totals.unfinished += unfinished;
             totals.errors += errors;
-            if let Some((input, output, cached, written, reasoning)) = counts {
+            if let Some((input, output, cached, written, reasoning, price)) = counts {
                 totals.reported += 1;
                 totals.input += input;
                 totals.output += output;
@@ -371,37 +449,88 @@ impl Totals {
                 add_optional(&mut totals.cached, cached);
                 add_optional(&mut totals.written, written);
                 add_optional(&mut totals.reasoning, reasoning);
-            }
-            if let Some(price) = price {
-                totals.priced += 1;
-                totals.cost += price;
+                if let Some(price) = price {
+                    totals.priced += 1;
+                    totals.cost += price;
+                }
             }
         }
+        counts.and_then(|(_, _, _, _, _, price)| price)
     }
 }
 
-/// Period totals and optional per-model totals in original request order.
-pub fn summarize(requests: &[&Value], group_by_model: bool) -> (Totals, Vec<(String, Totals)>) {
-    let mut total = Totals::default();
-    // Insertion order is the tie-breaker when two models use the same number of tokens.
-    let mut parts: IndexMap<String, Totals> = IndexMap::new();
-    let mut key = String::new();
-    for &request in requests {
-        let price = cost(request);
-        if group_by_model {
-            // Reuse the scratch label. Only the first occurrence owns a key
-            // in the table, including provider/name aliases with slashes.
-            write_model_key(&mut key, request);
-            let group = match parts.get_mut(key.as_str()) {
-                Some(group) => group,
-                None => parts.entry(key.as_str().to_owned()).or_default(),
-            };
-            total.add(Some(group), request, price);
-        } else {
-            total.add(None, request, price);
+pub type SummaryTotals = (Totals, Vec<(String, Totals)>);
+
+struct Summary {
+    total: Totals,
+    parts: Option<IndexMap<String, Totals>>,
+    key: String,
+}
+
+impl Summary {
+    fn new(grouped: bool) -> Self {
+        Self {
+            total: Totals::default(),
+            parts: grouped.then(IndexMap::new),
+            key: String::new(),
         }
     }
-    let mut groups: Vec<_> = parts.into_iter().collect();
-    groups.sort_by_key(|(_, part)| Reverse(part.input + part.output));
-    (total, groups)
+
+    fn add(&mut self, request: &Value) -> Option<f64> {
+        let model = request.at("model");
+        let name = model.str("model");
+        if let Some(parts) = &mut self.parts {
+            write_model_key(&mut self.key, (model.str("provider"), name));
+            let group = match parts.get_mut(self.key.as_str()) {
+                Some(group) => group,
+                None => parts.entry(self.key.as_str().to_owned()).or_default(),
+            };
+            self.total.add(Some(group), request, name)
+        } else {
+            self.total.add(None, request, name)
+        }
+    }
+
+    fn finish(self) -> SummaryTotals {
+        // Insertion order breaks ties for equal aggregate token counts.
+        let mut groups: Vec<_> = self.parts.unwrap_or_default().into_iter().collect();
+        groups.sort_by_key(|(_, part)| Reverse(part.input + part.output));
+        (self.total, groups)
+    }
+}
+
+#[cfg(test)]
+pub fn summarize(requests: &[&Value], grouped: bool) -> SummaryTotals {
+    let mut summary = Summary::new(grouped);
+    for request in requests {
+        summary.add(request);
+    }
+    summary.finish()
+}
+
+#[cfg(test)]
+#[test]
+fn summary_prices_match_card_prices_for_legacy_fields() {
+    use proteus_extension::json;
+
+    let requests = [
+        json!({"model":{"provider":"sample","model":"gpt-6-astra"},"usage":{"input_tokens":10000.5,"output_tokens":50.2,"cached_input_tokens":2000,"cache_creation_input_tokens":"bad"}}),
+        json!({"model":{"provider":"sample","model":"gpt-6-astra"},"usage":{"input_tokens":5,"cached_input_tokens":6}}),
+        json!({"model":{"provider":"sample","model":"gpt-5.6-luna"},"usage":{"input_tokens":280000,"output_tokens":3,"reasoning_output_tokens":"bad"}}),
+        json!({"model":{"provider":"sample","model":"gpt-5.6-luna"},"usage":false}),
+        json!({"model":{"provider":"sample","model":"gpt-5.6-luna"},"usage":null}),
+        json!({"model":{"provider":"sample","model":"missing"},"usage":{}}),
+    ];
+    let known: Vec<_> = requests.iter().filter_map(cost).collect();
+    let expected = known.iter().copied().sum::<f64>();
+    let inputs: Vec<_> = requests.iter().collect();
+    for groups in [false, true] {
+        let (total, _) = summarize(&inputs, groups);
+        assert_eq!(total.reported, 5);
+        assert_eq!(total.priced, known.len());
+        assert_eq!(total.cost.to_bits(), expected.to_bits());
+        assert_eq!(total.cached, Some(2006));
+        assert_eq!(total.written, Some(0));
+        assert_eq!(total.reasoning, Some(0));
+    }
 }
