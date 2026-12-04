@@ -182,21 +182,83 @@ pub fn used(request: &Value) -> Option<i64> {
         .then(|| usage.i64("input_tokens").unwrap_or(0) + usage.i64("output_tokens").unwrap_or(0))
 }
 
-pub fn scoped<'a>(snapshot: &'a Value, period: &str, model: Option<&str>) -> Vec<&'a Value> {
+/// Keep the original order and representation of a complete chat. Only an
+/// explicitly selected turn or model needs its own list of references.
+pub enum RequestScope<'a> {
+    All(&'a [Value]),
+    Subset(Vec<&'a Value>),
+}
+
+impl<'a> RequestScope<'a> {
+    pub fn len(&self) -> usize {
+        self.rows().len()
+    }
+
+    fn rows(&self) -> RequestRows<'_, 'a> {
+        match self {
+            Self::All(rows) => RequestRows::All(rows),
+            Self::Subset(rows) => RequestRows::Subset(rows),
+        }
+    }
+}
+
+pub fn scoped<'a>(snapshot: &'a Value, period: &str, model: Option<&str>) -> RequestScope<'a> {
+    let requests = snapshot.list("requests");
+    if period == "all" && model.is_none() {
+        return RequestScope::All(requests);
+    }
     let turn = match period {
         "all" => None,
         "latest" => match snapshot.opt_str("latest_turn_id") {
             Some(id) if !id.is_empty() => Some(id),
-            _ => return Vec::new(),
+            _ => return RequestScope::Subset(Vec::new()),
         },
         turn => Some(turn),
     };
-    snapshot
-        .list("requests")
-        .iter()
-        .filter(|request| turn.is_none_or(|id| request.opt_str("turn_id") == Some(id)))
-        .filter(|request| model.is_none_or(|model| same_model_key(model, model_parts(request))))
-        .collect()
+    RequestScope::Subset(
+        requests
+            .iter()
+            .filter(|request| turn.is_none_or(|id| request.opt_str("turn_id") == Some(id)))
+            .filter(|request| model.is_none_or(|model| same_model_key(model, model_parts(request))))
+            .collect(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RequestRows<'s, 'a> {
+    All(&'a [Value]),
+    Subset(&'s [&'a Value]),
+}
+
+impl<'s, 'a> RequestRows<'s, 'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::All(rows) => rows.len(),
+            Self::Subset(rows) => rows.len(),
+        }
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a Value> + use<'s, 'a> {
+        let (all, subset) = match self {
+            Self::All(rows) => (rows, &[][..]),
+            Self::Subset(rows) => (&[][..], rows),
+        };
+        all.iter().chain(subset.iter().copied())
+    }
+
+    fn at(self, index: usize) -> &'a Value {
+        match self {
+            Self::All(rows) => &rows[index],
+            Self::Subset(rows) => rows[index],
+        }
+    }
+
+    fn page(self, start: usize, end: usize) -> Cow<'s, [&'a Value]> {
+        match self {
+            Self::All(rows) => Cow::Owned(rows[start..end].iter().collect()),
+            Self::Subset(rows) => Cow::Borrowed(&rows[start..end]),
+        }
+    }
 }
 
 /// Every whitespace-separated word occurs in the ids or the model.
@@ -243,12 +305,20 @@ pub fn filtered_page<'s, 'a>(
     page: &mut i64,
     size: usize,
 ) -> Result<RequestPage<'s, 'a>> {
-    select_page(requests, status, query, order, page, size, None)
+    select_page(
+        RequestRows::Subset(requests),
+        status,
+        query,
+        order,
+        page,
+        size,
+        None,
+    )
 }
 
 /// Keep totals for the full scope; list filters apply only to the ranked rows.
 pub fn page_and_summary<'s, 'a>(
-    requests: &'s [&'a Value],
+    requests: &'s RequestScope<'a>,
     status: &str,
     query: &str,
     order: &str,
@@ -256,6 +326,7 @@ pub fn page_and_summary<'s, 'a>(
     size: usize,
     grouped: bool,
 ) -> Result<(RequestPage<'s, 'a>, SummaryTotals)> {
+    let requests = requests.rows();
     let mut totals = Summary::new(grouped);
     let cost_order = order == "cost";
     let page = select_page(
@@ -268,7 +339,7 @@ pub fn page_and_summary<'s, 'a>(
         cost_order.then_some(&mut totals),
     )?;
     if !cost_order {
-        for request in requests {
+        for request in requests.iter() {
             totals.add(request);
         }
     }
@@ -276,7 +347,7 @@ pub fn page_and_summary<'s, 'a>(
 }
 
 fn select_page<'s, 'a>(
-    requests: &'s [&'a Value],
+    requests: RequestRows<'s, 'a>,
     status: &str,
     query: &str,
     order: &str,
@@ -289,7 +360,7 @@ fn select_page<'s, 'a>(
         let total = requests.len();
         let (start, end, pages) = page_bounds(total, page, size);
         return Ok(RequestPage {
-            rows: Cow::Borrowed(&requests[start..end]),
+            rows: requests.page(start, end),
             total,
             pages,
         });
@@ -303,7 +374,7 @@ fn select_page<'s, 'a>(
                 matches(request, query.split_whitespace())
             })
     };
-    let eligible = requests.iter().copied().enumerate();
+    let eligible = requests.iter().enumerate();
     let key: fn(&Value) -> Option<f64> = match order {
         "oldest" => {
             let limit = usize::try_from((*page).max(0))
@@ -380,7 +451,7 @@ fn select_page<'s, 'a>(
     let shown = &mut tail[..width];
     shown.sort_unstable_by(compare);
     Ok(RequestPage {
-        rows: Cow::Owned(shown.iter().map(|(_, index)| requests[*index]).collect()),
+        rows: Cow::Owned(shown.iter().map(|(_, index)| requests.at(*index)).collect()),
         total,
         pages,
     })

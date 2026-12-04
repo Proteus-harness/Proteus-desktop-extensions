@@ -122,23 +122,36 @@ fn search_keeps_blank_and_unicode_term_semantics() {
     assert!(select("all", "Οσ").is_empty());
 }
 
+fn scoped_ids(scope: report::RequestScope<'_>) -> Vec<String> {
+    match scope {
+        report::RequestScope::All(rows) => rows
+            .iter()
+            .map(|row| row.str("exchange_id").to_owned())
+            .collect(),
+        report::RequestScope::Subset(rows) => ids(&rows),
+    }
+}
+
 #[test]
 fn latest_period_excludes_requests_outside_any_turn() {
     let mut snapshot = json!({"requests": [
         {"exchange_id": "outside", "turn_id": null},
         {"exchange_id": "inside", "turn_id": "turn-a"}
     ]});
-    assert!(report::scoped(&snapshot, "latest", None).is_empty());
+    assert!(report::scoped(&snapshot, "latest", None).len() == 0);
     for id in [Value::Null, json!(""), json!(7)] {
         snapshot["latest_turn_id"] = id;
-        assert!(report::scoped(&snapshot, "latest", None).is_empty());
+        assert!(report::scoped(&snapshot, "latest", None).len() == 0);
     }
     assert_eq!(
-        ids(&report::scoped(&snapshot, "all", None)),
+        scoped_ids(report::scoped(&snapshot, "all", None)),
         ["outside", "inside"]
     );
     snapshot["latest_turn_id"] = json!("turn-a");
-    assert_eq!(ids(&report::scoped(&snapshot, "latest", None)), ["inside"]);
+    assert_eq!(
+        scoped_ids(report::scoped(&snapshot, "latest", None)),
+        ["inside"]
+    );
 }
 
 #[test]
@@ -333,7 +346,7 @@ fn model_picker_and_scope_use_the_same_exact_keys_for_slashes_and_missing_fields
         ("a/b/名/", &[][..]),
     ] {
         assert_eq!(
-            ids(&report::scoped(&snapshot, "all", Some(label))),
+            scoped_ids(report::scoped(&snapshot, "all", Some(label))),
             expected
         );
     }
@@ -512,4 +525,63 @@ fn ranked_pages_preserve_ties_and_clamp_before_selecting_the_window() {
     let tail = report::filtered_page(&rows, "all", "", "newest", &mut page, 20).unwrap();
     assert_eq!(page, 6);
     assert_eq!(ids(&tail.rows), ["100", "105", "110", "115", "120"]);
+}
+#[test]
+fn borrowed_whole_chat_matches_ranked_and_filtered_pointer_scopes() {
+    let rows: Vec<_> = (1..87)
+        .map(|n| {
+            let mut row = request(n);
+            if n % 3 == 0 {
+                row["usage"] = Value::Null;
+            }
+            if n % 5 == 0 {
+                row["status"] = json!("error");
+            }
+            if n % 7 == 0 {
+                row["model"]["model"] = json!("gpt-5.6-luna");
+            }
+            row["started_at_ms"] = json!(n % 19 * 1000);
+            row
+        })
+        .collect();
+    for rows in [&rows[..0], &rows[..4], &rows] {
+        let all_scope = report::RequestScope::All(rows);
+        let subset_scope = report::RequestScope::Subset(rows.iter().collect());
+        for order in ["oldest", "newest", "longest", "tokens", "cost"] {
+            for (status, query) in [
+                ("all", ""),
+                ("problems", ""),
+                ("missing", "request"),
+                ("all", "no match"),
+            ] {
+                for index in [-1, 0, 2, 77] {
+                    let mut a = index;
+                    let mut b = index;
+                    let (all, totals) = report::page_and_summary(
+                        &all_scope, status, query, order, &mut a, 20, true,
+                    )
+                    .unwrap();
+                    let (subset, expected) = report::page_and_summary(
+                        &subset_scope,
+                        status,
+                        query,
+                        order,
+                        &mut b,
+                        20,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!((a, all.total, all.pages), (b, subset.total, subset.pages));
+                    assert_eq!(all.rows.len(), subset.rows.len());
+                    assert!(
+                        all.rows
+                            .iter()
+                            .zip(subset.rows.iter())
+                            .all(|(&a, &b)| std::ptr::eq(a, b))
+                    );
+                    assert_eq!(format!("{totals:?}"), format!("{expected:?}"));
+                }
+            }
+        }
+    }
 }
