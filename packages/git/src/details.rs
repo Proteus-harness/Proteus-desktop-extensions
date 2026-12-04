@@ -60,8 +60,15 @@ fn files_in<'a>(
             FileGroup::One(file) => std::slice::from_ref(file),
             FileGroup::Many(files) => files.as_slice(),
         };
-        let path = format!("{prefix}{name}");
-        if items.iter().any(|file| file.str("path") != path) {
+        let Some((file, rest)) = items.split_first() else {
+            continue;
+        };
+        let leaf_path = file.str("path");
+        let is_leaf = |path: &str| {
+            path.len() == prefix.len() + name.len() && path.strip_prefix(prefix) == Some(name)
+        };
+        if !is_leaf(leaf_path) || rest.iter().any(|file| !is_leaf(file.str("path"))) {
+            let path = format!("{prefix}{name}");
             let expanded = !closed.contains(&format!("{hash}:{path}"));
             rows.push(
                 json!({"id":format!("dir:{path}"),"label":name,"depth":depth,"expanded":expanded}),
@@ -77,10 +84,10 @@ fn files_in<'a>(
                     rows,
                 );
             }
-        } else if let Some(file) = items.first() {
+        } else {
             let status = file.str("status");
             let (icon, tone) = panel::status_icon(status);
-            let mut entry = json!({"id":path,"label":name,"depth":depth,"icon":icon,"icon_tone":tone,"selected":picked == Some(path.as_str()),"strike":status=="deleted","hint":path});
+            let mut entry = json!({"id":leaf_path,"label":name,"depth":depth,"icon":icon,"icon_tone":tone,"selected":picked == Some(leaf_path),"strike":status=="deleted","hint":leaf_path});
             if let (Some(a), Some(d)) = (file.at("added").as_u64(), file.at("deleted").as_u64()) {
                 entry["stats"] = stats(a, d);
             }
