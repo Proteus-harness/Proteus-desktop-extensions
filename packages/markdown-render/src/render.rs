@@ -101,7 +101,12 @@ impl Document {
                 || matches!(source.as_bytes().get(prefix.bytes), Some(b'\r' | b'\n')))
             && source
                 .get(..prefix.bytes)
-                .is_some_and(|bytes| fingerprint(bytes) == prefix.hash);
+                .is_some_and(|bytes| {
+                    // The parser treats a BOM at the start of a slice as a
+                    // document marker, but it's literal inside this input.
+                    !source[prefix.bytes..].starts_with('\u{feff}')
+                        && fingerprint(bytes) == prefix.hash
+                });
         let mut boundary = if prefix_matches { prefix.bytes } else { 0 };
         let policy = RenderLanguages::new(languages);
         let check_prose_start = prefix_matches && prefix.inside_prose;

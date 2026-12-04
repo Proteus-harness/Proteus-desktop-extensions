@@ -182,3 +182,39 @@ fn prose_cut_revalidates_a_completed_table_or_shifted_line() {
         assert_eq!(parsed, after.len());
     }
 }
+
+#[test]
+fn an_interior_bom_at_a_prose_cut_is_not_a_document_bom() {
+    for ending in ["\n", "\r\n", "\r"] {
+        let prefix = format!(
+            "{}{ending}{ending}",
+            "Long formatted **text** [late]. ".repeat(64).trim_end()
+        );
+        let source = format!("{prefix}\u{feff}### Heading{ending}[late]: /late-reference");
+        let mut document = Document::default();
+        let first = document.render(&source, &[]).unwrap();
+        assert_eq!(document.prefix.bytes, prefix.len());
+        assert!(
+            !first["children"][0]["html"]
+                .as_str()
+                .unwrap()
+                .contains("/late-reference")
+        );
+        assert_eq!(document.render(&source, &[]).unwrap(), first);
+        assert_eq!(document.parsed_bytes, source.len());
+        let appended = format!("{source}{ending}{ending}More [late]");
+        assert_eq!(
+            document.render(&appended, &[]).unwrap(),
+            Document::default().render(&appended, &[]).unwrap()
+        );
+
+        // A BOM at the original document start does not block an unrelated
+        // retained cut whose tail really starts with an ordinary paragraph.
+        let initial_bom = format!("\u{feff}{prefix}Tail");
+        let mut ordinary = Document::default();
+        let first = ordinary.render(&initial_bom, &[]).unwrap();
+        assert_eq!(ordinary.prefix.bytes, initial_bom.len() - "Tail".len());
+        assert_eq!(ordinary.render(&initial_bom, &[]).unwrap(), first);
+        assert_eq!(ordinary.parsed_bytes, "Tail".len());
+    }
+}
