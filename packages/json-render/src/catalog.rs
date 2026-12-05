@@ -80,17 +80,23 @@ fn optional_string(map: &Map<String, Value>, key: &str) -> Result<()> {
 }
 
 fn choice(map: &Map<String, Value>, key: &str, allowed: &[&str]) -> Result<()> {
-    if map.contains_key(key) && !allowed.contains(&string(map, key)?) {
+    if let Some(value) = map.get(key)
+        && !allowed.contains(
+            &value
+                .as_str()
+                .with_context(|| format!("{key} must be a string"))?,
+        )
+    {
         bail!("unsupported {key}");
     }
     Ok(())
 }
 
 fn tone(map: &Map<String, Value>) -> Result<()> {
-    if !map.contains_key("tone") {
+    let Some(tone) = map.get("tone") else {
         return Ok(());
-    }
-    let tone = string(map, "tone")?;
+    };
+    let tone = tone.as_str().context("tone must be a string")?;
     if ["default", "muted", "accent", "success", "warning", "danger"].contains(&tone)
         || tone.len() == 7
             && tone.starts_with('#')
