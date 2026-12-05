@@ -100,7 +100,7 @@ impl Extension for Tps {
         if due && self.session.is_some() && host.server.is_some() {
             self.stale = false;
             self.measurement = match self.usage(host) {
-                Ok(snapshot) => sample::latest(&snapshot, self.model.as_ref())
+                Ok(snapshot) => sample::latest(snapshot, self.model.as_ref())
                     .map_or_else(Measurement::Unmeasured, Measurement::Loaded),
                 Err(error) => {
                     Measurement::FetchFailed(format!("Не удалось получить скорость: {error}"))
