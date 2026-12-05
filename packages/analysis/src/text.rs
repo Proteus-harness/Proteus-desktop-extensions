@@ -381,8 +381,11 @@ pub fn compaction_tokens(report: &Value) -> String {
 }
 
 pub fn resolution_text(resolution: &Value) -> String {
-    let decision = get(resolution, "decision", "");
-    let text = match decision.as_str() {
+    let decision = resolution
+        .get("decision")
+        .map(plain_ref)
+        .unwrap_or_default();
+    let text = match decision.as_ref() {
         "allowed" => "Разрешён",
         "approved" => "Подтверждён пользователем",
         "approval_denied" => "Отклонён пользователем",
@@ -394,7 +397,7 @@ pub fn resolution_text(resolution: &Value) -> String {
     };
     let reason = resolution.at("reason");
     if reason.truthy() {
-        format!("{text}: {}", plain(reason))
+        [text, ": ", &plain_ref(reason)].concat()
     } else {
         text.to_owned()
     }
