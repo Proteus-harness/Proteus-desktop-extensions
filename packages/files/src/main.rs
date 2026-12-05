@@ -405,27 +405,26 @@ impl Files {
         // These strings already belong to the row. The menu needs the same
         // compact nested containers as the former JSON conversion, but its
         // keys and payloads do not need to be copied to achieve that.
-        let mut row = json!({
-            "id": null,
-            "label": null,
-            "depth": line.depth,
-            "expanded": line.expanded,
-            "tone": tone,
-            "selected": selected,
-            "icon": icon,
-            "icon_tone": icon_tone,
-            "hint": null,
-            "menu": null,
-        });
-        row["id"] = if line.path.is_empty() {
+        let id = if line.path.is_empty() {
             Value::from(ROOT)
         } else {
             tight_text(line.path)
         };
-        row["label"] = tight_text(line.label);
-        row["hint"] = tight_text(absolute);
-        row["menu"] = compact_menu(items);
-        row
+        Value::Object(serde_json::Map::from_iter([
+            ("id".into(), id),
+            ("label".into(), tight_text(line.label)),
+            ("depth".into(), line.depth.into()),
+            (
+                "expanded".into(),
+                line.expanded.map_or(Value::Null, Value::Bool),
+            ),
+            ("tone".into(), tone.into()),
+            ("selected".into(), selected.into()),
+            ("icon".into(), icon.into()),
+            ("icon_tone".into(), icon_tone.into()),
+            ("hint".into(), tight_text(absolute)),
+            ("menu".into(), compact_menu(items)),
+        ]))
     }
 
     fn file(&mut self, host: &Host, id: &str, event: &str) {
