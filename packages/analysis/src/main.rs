@@ -246,12 +246,15 @@ impl Extension for Analysis {
             host.show(view, label("Нет выбранной сессии.", "muted"));
             return Ok(());
         }
-        let turn = self.turn.clone().filter(|turn| !turn.is_empty());
-        let query: Vec<(&str, &str)> = turn.iter().map(|turn| ("turn_id", turn.as_str())).collect();
+        let query = self
+            .turn
+            .as_deref()
+            .filter(|turn| !turn.is_empty())
+            .map(|turn| ("turn_id", turn));
         let root = {
             let data = self
                 .analytics
-                .fetch_shared(host, "/analysis", &query, false)?;
+                .fetch_shared(host, "/analysis", query.as_slice(), false)?;
             let picker = self.analytics.session_picker(host)?;
             self.page(&data, picker)
         };
