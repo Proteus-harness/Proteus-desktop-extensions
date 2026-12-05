@@ -1,5 +1,7 @@
 //! Badge lines of a quota snapshot (`GET /model/quota`).
 
+use std::borrow::Cow;
+
 use proteus_extension::{Value, ValueExt, local_time};
 
 pub const INFORMATIONAL_SCOPE: &str = "Справочный лимит · применимость к модели неизвестна";
@@ -31,41 +33,41 @@ pub fn include_window(limiting: &mut Option<f64>, remaining: f64, informational:
 }
 
 /// Extra text only when the reported percentage actually exceeds the limit.
-pub fn overage(used: f64) -> String {
+pub fn overage(used: f64) -> Cow<'static, str> {
     if used <= 100. {
-        return String::new();
+        return "".into();
     }
     if used < 100.1 {
-        return " · сверх лимита <0,1%".to_owned();
+        return " · сверх лимита <0,1%".into();
     }
-    format!(" · сверх лимита {}%", number(used - 100.))
+    format!(" · сверх лимита {}%", number(used - 100.)).into()
 }
 
-pub fn duration(seconds: Option<i64>, fallback: &str) -> String {
+pub fn duration(seconds: Option<i64>, fallback: &str) -> Cow<'_, str> {
     let Some(seconds) = seconds else {
-        return match fallback {
-            "monthly" => "Месяц".to_owned(),
-            "weekly" => "7 дн.".to_owned(),
-            "rolling" => "Скользящее окно".to_owned(),
-            "budget" => "Бюджет".to_owned(),
-            other => other.to_owned(),
-        };
+        return Cow::Borrowed(match fallback {
+            "monthly" => "Месяц",
+            "weekly" => "7 дн.",
+            "rolling" => "Скользящее окно",
+            "budget" => "Бюджет",
+            other => other,
+        });
     };
     for (size, label) in [(86400, "дн."), (3600, "ч"), (60, "мин")] {
         if seconds > 0 && seconds % size == 0 {
-            return format!("{} {label}", seconds / size);
+            return format!("{} {label}", seconds / size).into();
         }
     }
-    format!("{seconds} с")
+    format!("{seconds} с").into()
 }
 
-pub fn reset_label(timestamp: Option<f64>, now: f64) -> String {
+pub fn reset_label(timestamp: Option<f64>, now: f64) -> Cow<'static, str> {
     match timestamp {
-        None => "Время сброса не указано".to_owned(),
+        None => "Время сброса не указано".into(),
         Some(timestamp) if timestamp <= now => {
-            "Время сброса прошло · ожидаем новые данные".to_owned()
+            "Время сброса прошло · ожидаем новые данные".into()
         }
-        Some(timestamp) => format!("Сброс {}", local_time(timestamp)),
+        Some(timestamp) => format!("Сброс {}", local_time(timestamp)).into(),
     }
 }
 
