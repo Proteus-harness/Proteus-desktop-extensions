@@ -64,9 +64,7 @@ pub fn duration(seconds: Option<i64>, fallback: &str) -> Cow<'_, str> {
 pub fn reset_label(timestamp: Option<f64>, now: f64) -> Cow<'static, str> {
     match timestamp {
         None => "Время сброса не указано".into(),
-        Some(timestamp) if timestamp <= now => {
-            "Время сброса прошло · ожидаем новые данные".into()
-        }
+        Some(timestamp) if timestamp <= now => "Время сброса прошло · ожидаем новые данные".into(),
         Some(timestamp) => format!("Сброс {}", local_time(timestamp)).into(),
     }
 }

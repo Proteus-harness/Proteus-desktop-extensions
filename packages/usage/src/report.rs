@@ -580,7 +580,9 @@ impl<'a> Summary<'a> {
                     index
                 }
             };
-            let (_, group) = parts.get_index_mut(index).expect("summary group was inserted");
+            let (_, group) = parts
+                .get_index_mut(index)
+                .expect("summary group was inserted");
             self.total.add(Some(group), request, name)
         } else {
             self.total.add(None, request, name)

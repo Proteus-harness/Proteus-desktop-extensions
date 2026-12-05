@@ -163,16 +163,18 @@ pub fn statistics(summary: &facts::Metrics) -> Value {
     } else {
         "default"
     };
-    let token_detail = format!("usage у {} из {} запросов", summary.with_usage, summary.models)
-        .into_boxed_str()
-        .into_string();
+    let token_detail = format!(
+        "usage у {} из {} запросов",
+        summary.with_usage, summary.models
+    )
+    .into_boxed_str()
+    .into_string();
     row(vec![
         metric("Запросы модели", summary.models),
         metric("Tools", summary.tools),
         metric("Ошибки шагов", summary.errors).with("tone", errors),
         metric("Без результата", summary.missing).with("tone", missing),
-        metric("Токены: вход / выход", facts::usage_text(summary))
-            .with("detail", token_detail),
+        metric("Токены: вход / выход", facts::usage_text(summary)).with("detail", token_detail),
     ])
     .with("gap", "medium")
 }

@@ -349,7 +349,6 @@ mod routing_tests {
     }
 }
 
-
 #[cfg(test)]
 mod unsplit_prose_tests {
     use super::*;
@@ -364,9 +363,8 @@ mod unsplit_prose_tests {
             assert!(!split.prose_breaks.is_empty());
             assert!(unsplit.prose_breaks.is_empty());
             assert!(unsplit.blocks.is_empty() && unsplit.definitions.is_empty());
-            let with_routes = format!(
-                "{text}{eol}{eol}[link]: /example{eol}{eol}~~~mermaid{eol}A-->B{eol}~~~"
-            );
+            let with_routes =
+                format!("{text}{eol}{eol}[link]: /example{eol}{eol}~~~mermaid{eol}A-->B{eol}~~~");
             let routed = parse(&with_routes, false, &policy, false);
             assert_eq!(routed.definitions.len(), 1);
             assert_eq!(routed.blocks.len(), 1);

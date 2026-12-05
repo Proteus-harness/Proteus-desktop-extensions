@@ -40,7 +40,10 @@ impl Sample {
 
 /// Pick the latest *finished* ordinary request. Missing usage on that request
 /// remains unknown rather than silently displaying an older successful sample.
-pub fn latest(mut snapshot: Value, selected: Option<&Model>) -> Result<Option<Sample>, &'static str> {
+pub fn latest(
+    mut snapshot: Value,
+    selected: Option<&Model>,
+) -> Result<Option<Sample>, &'static str> {
     let requests = snapshot
         .get_mut("requests")
         .and_then(Value::as_array_mut)
