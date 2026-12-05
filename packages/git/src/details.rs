@@ -68,15 +68,19 @@ fn files_in<'a>(
             path.len() == prefix.len() + name.len() && path.strip_prefix(prefix) == Some(name)
         };
         if !is_leaf(leaf_path) || rest.iter().any(|file| !is_leaf(file.str("path"))) {
-            let path = format!("{prefix}{name}");
-            let expanded = !closed.contains(&format!("{hash}:{path}"));
+            // Reserve the descendant separator in the same path buffer.
+            let mut path = String::with_capacity(prefix.len() + name.len() + 1);
+            path.push_str(prefix);
+            path.push_str(name);
+            let expanded = closed.is_empty() || !closed.contains(&format!("{hash}:{path}"));
             rows.push(
                 json!({"id":format!("dir:{path}"),"label":name,"depth":depth,"expanded":expanded}),
             );
             if expanded {
+                path.push('/');
                 files_in(
                     items.iter().copied(),
-                    &format!("{path}/"),
+                    &path,
                     depth + 1,
                     hash,
                     closed,
