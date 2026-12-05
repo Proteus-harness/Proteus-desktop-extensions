@@ -171,7 +171,11 @@ pub fn seconds(request: &Value) -> String {
     if request.at("finished_at_ms").is_null() {
         return "—".to_owned();
     }
-    format!("{:.1} с", duration(request) as f64 / 1000.).replace('.', ",")
+    let mut text = format!("{:.1} с", duration(request) as f64 / 1000.);
+    if let Some(point) = text.find('.') {
+        text.replace_range(point..point + 1, ",");
+    }
+    text
 }
 
 /// Input plus output tokens; `None` when the provider reported nothing.
