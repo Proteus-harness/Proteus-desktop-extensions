@@ -74,18 +74,43 @@ impl Budget {
 
 /// One bounded frame may be read ahead of admitted messages. No parser or
 /// unbounded `lines()` allocation runs before its encoded-byte reservation.
-fn frame(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::new();
+fn frame<T>(
+    reader: &mut impl BufRead,
+    limit: usize,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> io::Result<Option<T>> {
+    let mut line = loop {
+        let buffered = match reader.fill_buf() {
+            Ok(buffered) => buffered,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if buffered.is_empty() {
+            return Ok(None);
+        }
+        // Most control frames already fit in the reader's buffer. Decode
+        // directly there and allocate a line buffer only across chunks.
+        let prefix = &buffered[..buffered.len().min(limit + 1)];
+        if let Some(end) = memchr::memchr(b'\n', prefix)
+            && end < limit
+        {
+            let decoded = decode(&prefix[..=end]);
+            reader.consume(end + 1);
+            return Ok(Some(decoded));
+        }
+        break prefix.to_vec();
+    };
+    reader.consume(line.len());
     reader
-        .take((limit + 1) as u64)
-        .read_until(b'\n', &mut bytes)?;
-    if bytes.len() > limit {
+        .take((limit + 1 - line.len()) as u64)
+        .read_until(b'\n', &mut line)?;
+    if line.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "extension input frame exceeds 16 MiB",
         ));
     }
-    Ok((!bytes.is_empty()).then_some(bytes))
+    Ok(Some(decode(&line)))
 }
 
 pub(super) fn start() -> mpsc::Receiver<Incoming> {
@@ -94,16 +119,18 @@ pub(super) fn start() -> mpsc::Receiver<Incoming> {
         let budget = Budget::new(FRAMES, BYTES);
         let mut stdin = std::io::stdin().lock();
         loop {
-            let line = match frame(&mut stdin, FRAME_BYTES) {
-                Ok(Some(line)) => line,
+            let (decoded, permit) = match frame(&mut stdin, FRAME_BYTES, |line| {
+                let permit = budget.acquire(line.len());
+                (serde_json::from_slice(line), permit)
+            }) {
+                Ok(Some(decoded)) => decoded,
                 Ok(None) => break,
                 Err(error) => {
                     eprintln!("extension: {error}");
                     break;
                 }
             };
-            let permit = budget.acquire(line.len());
-            match serde_json::from_slice(&line) {
+            match decoded {
                 Ok(value) => {
                     if sender
                         .send(Incoming {
@@ -161,11 +188,56 @@ mod tests {
     fn input_consumption_stops_at_frame_limit() {
         let bytes = b"123456789\nnext\n";
         let mut reader = io::Cursor::new(bytes);
-        assert!(frame(&mut reader, 4).is_err());
+        assert!(frame(&mut reader, 4, <[u8]>::to_vec).is_err());
         assert_eq!(reader.position(), 5);
         let mut reader = io::Cursor::new(b"{}\n[]\n");
-        assert_eq!(frame(&mut reader, 3).unwrap().unwrap(), b"{}\n");
-        assert_eq!(frame(&mut reader, 3).unwrap().unwrap(), b"[]\n");
-        assert!(frame(&mut reader, 3).unwrap().is_none());
+        assert_eq!(
+            frame(&mut reader, 3, <[u8]>::to_vec).unwrap().unwrap(),
+            b"{}\n"
+        );
+        assert_eq!(
+            frame(&mut reader, 3, <[u8]>::to_vec).unwrap().unwrap(),
+            b"[]\n"
+        );
+        assert!(frame(&mut reader, 3, <[u8]>::to_vec).unwrap().is_none());
+    }
+    #[test]
+    fn complete_frames_borrow_input_and_partial_frames_keep_their_limit() {
+        let input = b"{}\n[]\n";
+        let mut reader = io::Cursor::new(input);
+        let first = frame(&mut reader, 3, |line| (line.as_ptr(), line.to_vec()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, (input.as_ptr(), b"{}\n".to_vec()));
+        assert_eq!(reader.position(), 3);
+
+        for capacity in 1..=4 {
+            let mut reader = io::BufReader::with_capacity(capacity, &b"{}\r\n[]\nlast"[..]);
+            assert_eq!(
+                frame(&mut reader, 4, <[u8]>::to_vec).unwrap().unwrap(),
+                b"{}\r\n"
+            );
+            assert_eq!(
+                frame(&mut reader, 3, <[u8]>::to_vec).unwrap().unwrap(),
+                b"[]\n"
+            );
+            assert_eq!(
+                frame(&mut reader, 4, <[u8]>::to_vec).unwrap().unwrap(),
+                b"last"
+            );
+            assert!(
+                frame(&mut reader, 4, |_| panic!("EOF must not decode"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut reader = io::Cursor::new(b"{}\r\n[]\n");
+        assert!(
+            frame(&mut reader, 3, |_| panic!(
+                "oversized frames must not decode"
+            ))
+            .is_err()
+        );
+        assert_eq!(reader.position(), 4);
     }
 }
