@@ -132,9 +132,20 @@ impl Host {
         };
         // Roots and errors cannot release the Desktop queue. Complete the
         // entire synchronous handler exactly once, including zero/many roots.
-        self.send(json!({"type":"render_done", "view":request.view,
-            "session_dir":request.session, "render_request_id":request.id,
-            "outcome":outcome}));
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename = "render_done")]
+        struct RenderDone {
+            view: String,
+            session_dir: Option<String>,
+            render_request_id: String,
+            outcome: &'static str,
+        }
+        self.send_ref(&RenderDone {
+            view: request.view,
+            session_dir: request.session,
+            render_request_id: request.id,
+            outcome,
+        });
         Ok(())
     }
 
