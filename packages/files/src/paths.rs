@@ -53,16 +53,40 @@ pub fn within(path: &str, folder: &str) -> bool {
 /// leaves the folder or is empty.
 pub fn join(folder: &str, typed: &str) -> Option<String> {
     let typed = typed.trim().trim_matches('/');
-    let parts: Vec<&str> = typed.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.is_empty() || parts.iter().any(|part| matches!(*part, "." | "..")) {
+    let mut parts = typed.split('/').filter(|part| !part.is_empty());
+    let first = parts.next()?;
+    let invalid = |part| matches!(part, "." | "..");
+    if invalid(first) {
         return None;
     }
-    let typed = parts.join("/");
-    Some(if folder.is_empty() {
-        typed
+    // Keep speculative reservation small. A long malformed name must not
+    // allocate an output buffer before its components have been checked.
+    const EAGER_CAPACITY: usize = 4096;
+    let prefix_len = folder.len() + usize::from(!folder.is_empty());
+    let bound = prefix_len + typed.len();
+    let capacity = if bound <= EAGER_CAPACITY {
+        bound
     } else {
-        format!("{folder}/{typed}")
-    })
+        parts
+            .clone()
+            .try_fold(prefix_len + first.len(), |len, part| {
+                (!invalid(part)).then(|| len + 1 + part.len())
+            })?
+    };
+    let mut path = String::with_capacity(capacity);
+    if !folder.is_empty() {
+        path.push_str(folder);
+        path.push('/');
+    }
+    path.push_str(first);
+    for part in parts {
+        if invalid(part) {
+            return None;
+        }
+        path.push('/');
+        path.push_str(part);
+    }
+    Some(path)
 }
 
 /// Absolute path of a workspace entry in the session folder `cwd`.
