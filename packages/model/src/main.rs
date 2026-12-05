@@ -80,8 +80,8 @@ impl Extension for Model {
                             value
                                 .as_u64()
                                 .and_then(|index| {
-                                    settings::efforts(sample)
-                                        .get(index as usize)
+                                    settings::unique_efforts(sample)
+                                        .nth(index as usize)
                                         .map(|option| option.at("value").clone())
                                 })
                                 .unwrap_or(Value::Null),
@@ -110,11 +110,10 @@ impl Extension for Model {
                 self.models_open.remove(view);
             }
             "effort" => {
-                let efforts = settings::efforts(host);
                 // The stepper repeats its edge value; only real changes reach the server.
                 let chosen = value
                     .as_u64()
-                    .and_then(|index| efforts.get(index as usize))
+                    .and_then(|index| settings::unique_efforts(host).nth(index as usize))
                     .map(|option| option.at("value"));
                 if let Some(chosen) = chosen.filter(|chosen| {
                     *chosen

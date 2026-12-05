@@ -33,7 +33,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     }
     let model = host.setting("model");
     let pending = host.pending_setting("model").is_some();
-    let efforts = settings::efforts(host);
+    let efforts: Vec<_> = settings::unique_efforts(host).collect();
     let mut extra = settings::extra(host).peekable();
     let stepper = efforts.len() >= 2;
     let has_summary = pending || stepper || extra.peek().is_some();

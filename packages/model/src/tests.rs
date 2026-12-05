@@ -217,7 +217,7 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
             {"value": "effort:high", "name": "Custom"}
         ]}
     }]}));
-    let efforts = settings::efforts(&host);
+    let efforts: Vec<_> = settings::unique_efforts(&host).collect();
     assert_eq!(efforts.len(), 2);
     assert_eq!(
         settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
@@ -431,7 +431,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
         "session_settings": [select("model", "shared", &["shared"]),
                              select("reasoning_effort", "_default", &["_default", "effort:low", "effort:high"])]
     }));
-    let efforts = settings::efforts(&host);
+    let efforts: Vec<_> = settings::unique_efforts(&host).collect();
     assert_eq!(
         settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
         1
@@ -447,7 +447,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
             &json!({"provider": "openai_codex", "model": "shared"}),
         )
         .unwrap();
-    assert!(settings::efforts(&host).is_empty());
+    assert!(settings::unique_efforts(&host).next().is_none());
     let (face, lines, hidden) = badge(&host);
     assert_eq!(face["text"], "shared · medium");
     assert!(lines.iter().any(|line| line == "По умолчанию: medium"));
@@ -525,7 +525,7 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
         {"id":"tone","control":{"type":"select","value":"dry","options":[]}}
     ]}));
     let raw = settings::config(&host).list("session_settings");
-    let efforts = settings::efforts(&host);
+    let efforts: Vec<_> = settings::unique_efforts(&host).collect();
     let options = raw[0].at("control").list("options");
     assert_eq!(efforts.len(), 2);
     assert!(std::ptr::eq(efforts[0], &options[1]));

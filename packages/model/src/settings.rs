@@ -128,11 +128,9 @@ pub fn effort_options(host: &Host) -> impl Iterator<Item = &Value> + Clone {
 }
 
 /// Unique explicit efforts for the action stepper, in provider order.
-pub fn efforts(host: &Host) -> Vec<&Value> {
+pub fn unique_efforts(host: &Host) -> impl Iterator<Item = &Value> {
     let mut seen = BTreeSet::new();
-    effort_options(host)
-        .filter(|option| seen.insert(option.str("value")))
-        .collect()
+    effort_options(host).filter(move |option| seen.insert(option.str("value")))
 }
 
 /// The effort follows the profile instead of an explicit choice.
