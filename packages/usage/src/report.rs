@@ -353,7 +353,7 @@ fn select_page<'s, 'a>(
     order: &str,
     page: &mut i64,
     size: usize,
-    summary: Option<&mut Summary>,
+    summary: Option<&mut Summary<'a>>,
 ) -> Result<RequestPage<'s, 'a>> {
     let blank_query = query.trim().is_empty();
     if order == "oldest" && status == "all" && blank_query {
@@ -538,30 +538,45 @@ impl Totals {
 
 pub type SummaryTotals = (Totals, Vec<(String, Totals)>);
 
-struct Summary {
+struct Summary<'a> {
     total: Totals,
     parts: Option<IndexMap<String, Totals>>,
     key: String,
+    previous_group: Option<((&'a str, &'a str), usize)>,
 }
 
-impl Summary {
+impl<'a> Summary<'a> {
     fn new(grouped: bool) -> Self {
         Self {
             total: Totals::default(),
             parts: grouped.then(IndexMap::new),
             key: String::new(),
+            previous_group: None,
         }
     }
 
-    fn add(&mut self, request: &Value) -> Option<f64> {
+    fn add(&mut self, request: &'a Value) -> Option<f64> {
         let model = request.at("model");
         let name = model.str("model");
         if let Some(parts) = &mut self.parts {
-            write_model_key(&mut self.key, (model.str("provider"), name));
-            let group = match parts.get_mut(self.key.as_str()) {
-                Some(group) => group,
-                None => parts.entry(self.key.as_str().to_owned()).or_default(),
+            let model = (model.str("provider"), name);
+            // The group index is stable until finish. Adjacent requests for
+            // the same model need neither a rebuilt display key nor hashing.
+            let index = match self.previous_group {
+                Some((previous, index)) if previous == model => index,
+                _ => {
+                    write_model_key(&mut self.key, model);
+                    if let Some((index, _, group)) = parts.get_full_mut(self.key.as_str()) {
+                        self.previous_group = Some((model, index));
+                        return self.total.add(Some(group), request, name);
+                    }
+                    let (index, _) =
+                        parts.insert_full(self.key.as_str().to_owned(), Totals::default());
+                    self.previous_group = Some((model, index));
+                    index
+                }
             };
+            let (_, group) = parts.get_index_mut(index).expect("summary group was inserted");
             self.total.add(Some(group), request, name)
         } else {
             self.total.add(None, request, name)
