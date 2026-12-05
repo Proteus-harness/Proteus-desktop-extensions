@@ -1,7 +1,7 @@
 //! Turn list and turn summary of the analysis page.
 
-use proteus_extension::ui::Node;
-use proteus_extension::{Value, ValueExt, json};
+use proteus_extension::ui::{Node, metric};
+use proteus_extension::{Value, ValueExt};
 
 use crate::facts;
 use crate::nodes::{badge, card, column, disclosure, ghost, kv, label, row, small};
@@ -84,10 +84,6 @@ pub fn turn_list(turns: &[Value], selected: &Value, show_all: bool) -> Value {
     card(format!("Ходы · {}", turns.len()), nodes)
 }
 
-fn metric(name: &str, value: impl ToString, tone: &str) -> Value {
-    json!({"type": "metric", "label": name, "value": value.to_string(), "tone": tone})
-}
-
 pub fn turn_summary(
     turn: &Value,
     number: &Value,
@@ -157,20 +153,34 @@ pub fn turn_summary(
 
 /// Shared compact statistics: the preview never needs request or Hook bodies.
 pub fn statistics(summary: &facts::Metrics) -> Value {
+    let errors = if summary.errors > 0 {
+        "danger"
+    } else {
+        "default"
+    };
+    let missing = if summary.missing > 0 {
+        "warning"
+    } else {
+        "default"
+    };
+    let token_detail = format!("usage у {} из {} запросов", summary.with_usage, summary.models)
+        .into_boxed_str()
+        .into_string();
     row(vec![
-            json!({"type": "metric", "label": "Запросы модели", "value": summary.models.to_string()}),
-            json!({"type": "metric", "label": "Tools", "value": summary.tools.to_string()}),
-            metric("Ошибки шагов", summary.errors, if summary.errors > 0 { "danger" } else { "default" }),
-            metric("Без результата", summary.missing, if summary.missing > 0 { "warning" } else { "default" }),
-            json!({"type": "metric", "label": "Токены: вход / выход", "value": facts::usage_text(summary),
-                   "detail": format!("usage у {} из {} запросов", summary.with_usage, summary.models)}),
-        ])
-        .with("gap", "medium")
+        metric("Запросы модели", summary.models),
+        metric("Tools", summary.tools),
+        metric("Ошибки шагов", summary.errors).with("tone", errors),
+        metric("Без результата", summary.missing).with("tone", missing),
+        metric("Токены: вход / выход", facts::usage_text(summary))
+            .with("detail", token_detail),
+    ])
+    .with("gap", "medium")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proteus_extension::json;
 
     #[test]
     fn task_disclosure_uses_raw_scalars_and_keeps_the_original_text() {
