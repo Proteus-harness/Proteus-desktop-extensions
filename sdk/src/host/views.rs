@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
 
-use super::Host;
+use super::{Host, set_view};
 use crate::Extension;
 use crate::widget_primitives::SharedColumn;
 
@@ -131,7 +131,7 @@ impl Host {
             content_render: self.content_render_metadata(view),
             keys,
         });
-        self.shown.insert(view.to_owned(), root);
+        set_view(&mut self.shown, view, root);
     }
 
     pub(super) fn send_failure(&self, view: &str, notice: &Value) {

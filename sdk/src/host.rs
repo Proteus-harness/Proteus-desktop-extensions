@@ -80,6 +80,15 @@ impl Content {
     }
 }
 
+// Mounted views keep their existing allocation when replacing payloads.
+fn set_view<T>(entries: &mut HashMap<String, T>, view: &str, value: T) {
+    if let Some(slot) = entries.get_mut(view) {
+        *slot = value;
+    } else {
+        entries.insert(view.to_owned(), value);
+    }
+}
+
 /// Состояние, которое клиент присылает процессу, и способы ему ответить.
 pub struct Host {
     pub server: Option<Server>,
@@ -790,7 +799,6 @@ impl Host {
                 let session = message.opt_str("session_dir").map(str::to_owned);
                 let surface = Surface::parse(message.str("surface"))
                     .ok_or_else(|| anyhow!("unknown surface"))?;
-                let argument = message.opt_str("argument").map(str::to_owned);
                 let changed_session = self.change_session(extension, session);
                 let content = if surface == Surface::Content
                     || surface == Surface::Preview && message.get("content").is_some()
@@ -801,22 +809,36 @@ impl Host {
                 };
                 let view = message.str("view");
                 if let Some(content) = content {
-                    self.content.insert(view.to_owned(), content);
+                    set_view(&mut self.content, view, content);
                 } else {
                     self.content.remove(view);
                 }
-                self.views.insert(view.to_owned(), (surface, argument));
+                let argument = message.opt_str("argument");
+                if let Some(route) = self.views.get_mut(view) {
+                    route.0 = surface;
+                    if route.1.as_deref() != argument {
+                        route.1 = argument.map(str::to_owned);
+                    }
+                } else {
+                    self.views
+                        .insert(view.to_owned(), (surface, argument.map(str::to_owned)));
+                }
                 if surface == Surface::Panel && message.bool("hidden") {
                     self.hidden_panels.insert(view.to_owned());
                 } else {
                     self.hidden_panels.remove(view);
                 }
-                if let Some(old) = self
-                    .view_contexts
-                    .insert(view.to_owned(), message.str("context").to_owned())
-                    && old != message.str("context")
-                {
-                    self.forget_visual_view(&old, view);
+                let context = message.str("context");
+                match self.view_contexts.get_mut(view) {
+                    Some(current) if current.as_str() != context => {
+                        let old = std::mem::replace(current, context.to_owned());
+                        self.forget_visual_view(&old, view);
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.view_contexts
+                            .insert(view.to_owned(), context.to_owned());
+                    }
                 }
                 if changed_session {
                     self.render_all_from(extension, Some(view));
