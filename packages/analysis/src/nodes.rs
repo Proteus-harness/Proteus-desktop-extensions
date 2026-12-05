@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use proteus_extension::ui::Node;
 pub use proteus_extension::ui::{row, stack as column};
-use proteus_extension::{Map, Value, json};
+use proteus_extension::{Map, Value};
 
 /// Disclosures with these suffixes start revealed.
 const OPEN: [&str; 4] = [":args", ":output", ":answer", ":summary"];
@@ -35,12 +35,26 @@ fn styled_text(value: impl Into<String>, tone: &str, size: Option<&str>) -> Valu
     Value::Object(fields)
 }
 
-pub fn card(title: impl ToString, children: Vec<Value>) -> Value {
-    json!({"type": "card", "title": title.to_string()}).with("children", Value::Array(children))
+pub fn card(title: impl Into<String>, children: Vec<Value>) -> Value {
+    Value::Object(Map::from_iter([
+        ("type".into(), "card".into()),
+        (
+            "title".into(),
+            title.into().into_boxed_str().into_string().into(),
+        ),
+        ("children".into(), Value::Array(children)),
+    ]))
 }
 
-pub fn badge(value: impl ToString, tone: &str) -> Value {
-    json!({"type": "badge", "label": value.to_string(), "tone": tone})
+pub fn badge(value: impl Into<String>, tone: &str) -> Value {
+    Value::Object(Map::from_iter([
+        ("type".into(), "badge".into()),
+        (
+            "label".into(),
+            value.into().into_boxed_str().into_string().into(),
+        ),
+        ("tone".into(), tone.into()),
+    ]))
 }
 
 pub fn kv(key: &str, value: impl Into<String>, tone: &str) -> Value {
