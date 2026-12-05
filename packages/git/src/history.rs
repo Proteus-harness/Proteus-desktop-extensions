@@ -58,7 +58,7 @@ fn segments(segments: &[Segment]) -> Vec<Value> {
 /// Rows of the `lanes` widget for commits newest first.
 pub fn rows(entries: &[LogEntry], selected: Option<&str>, _now: f64) -> Vec<Value> {
     let layout = graph::layout(entries.iter().map(|entry| {
-        let parents = entry.parents.iter().filter_map(Value::as_str);
+        let parents = entry.parents.ids();
         (entry.hash.as_str(), parents)
     }));
     entries
@@ -208,7 +208,7 @@ impl Git {
             return *parent;
         }
         let parent = match self.log.as_ref().and_then(|log| log.entries.first()) {
-            Some(entry) if entry.short == short => !entry.parents.is_empty(),
+            Some(entry) if entry.short == short => entry.parents.has_any(),
             _ => {
                 let reply = host
                     .api(
@@ -340,7 +340,7 @@ mod tests {
             {"hash":42,"short":false,"author":{},"email":[],"summary":"","parents":{},"refs":false,"time":"12"}
         ]});
         let hash = raw["entries"][0]["hash"].as_str().unwrap().as_ptr();
-        let parents = raw["entries"][0]["parents"].as_array().unwrap().as_ptr();
+        let parents = raw["entries"][0]["parents"][1].as_str().unwrap().as_ptr();
         let ref_name = raw["entries"][0]["refs"][0]["name"]
             .as_str()
             .unwrap()
@@ -352,15 +352,13 @@ mod tests {
         assert_eq!(
             (
                 first.hash.as_ptr(),
-                first.parents.as_ptr(),
+                first.parents.ids().next().unwrap().as_ptr(),
                 first.refs[0].name.as_ptr()
             ),
             (hash, parents, ref_name)
         );
-        assert_eq!(
-            first.parents,
-            vec![Value::Null, json!("base"), json!(false)]
-        );
+        assert!(first.parents.has_any());
+        assert!(first.parents.ids().eq(["base"]));
         assert_eq!(first.time, Some(2.5));
         for entry in &page.entries[1..] {
             assert_eq!(
@@ -368,8 +366,19 @@ mod tests {
                 ("", "", "", "")
             );
             assert_eq!(entry.summary(), "(без описания)");
-            assert!(entry.parents.is_empty() && entry.refs.is_empty() && entry.time.is_none());
+            assert!(!entry.parents.has_any() && entry.refs.is_empty() && entry.time.is_none());
         }
+        let invalid = LogEntry::from(json!({"parents":[false,{"unread":[1,2,3]}]}));
+        assert!(invalid.parents.has_any() && invalid.parents.ids().next().is_none());
+        let merge = LogEntry::from(json!({"parents":["a",null,"","a","b"]}));
+        assert!(merge.parents.has_any() && merge.parents.ids().eq(["a", "", "a", "b"]));
+        let mut git = Git {
+            log: Some(Log::from_page(
+                json!({"entries":[{"short":"broken", "parents":[false]}]}),
+            )),
+            ..Git::default()
+        };
+        assert!(git.head_has_parent(&Host::default(), "broken"));
         let graph = rows(&page.entries, None, 7200.);
         assert_eq!(
             graph[0]["refs"],

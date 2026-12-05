@@ -10,8 +10,6 @@ pub struct Log {
 }
 
 /// The top-level log record has a fixed set of fields used by History and Graph.
-/// Keep parents as received: HEAD checks their presence, while graph lanes
-/// only read string parents.
 #[derive(Debug)]
 pub struct LogEntry {
     pub hash: String,
@@ -19,9 +17,60 @@ pub struct LogEntry {
     pub author: String,
     pub email: String,
     summary: String,
-    pub(super) parents: Vec<Value>,
+    pub(super) parents: Parents,
     pub(super) refs: Vec<LogRef>,
     pub(super) time: Option<f64>,
+}
+
+/// Graph lanes read string IDs only. The HEAD check also needs to know
+/// whether the raw list has any entries (including malformed entries).
+#[derive(Debug)]
+pub(super) enum Parents {
+    Root,
+    NonString,
+    Single(String),
+    Merge(Vec<Value>),
+}
+
+impl Parents {
+    fn from_values(mut values: Vec<Value>) -> Self {
+        if values.is_empty() {
+            return Self::Root;
+        }
+        values.retain(Value::is_string);
+        match values.len() {
+            0 => Self::NonString,
+            1 => {
+                let Some(Value::String(name)) = values.pop() else {
+                    unreachable!("retained only strings");
+                };
+                Self::Single(name)
+            }
+            _ => {
+                // Reuse the array for wide merges. Only give up a mostly
+                // empty allocation after filtering invalid entries.
+                if values.len() < values.capacity() / 2 {
+                    values.shrink_to_fit();
+                }
+                Self::Merge(values)
+            }
+        }
+    }
+
+    pub(super) fn has_any(&self) -> bool {
+        !matches!(self, Self::Root)
+    }
+
+    pub(super) fn ids(&self) -> impl Iterator<Item = &str> {
+        let (single, merge) = match self {
+            Self::Root | Self::NonString => (None, &[][..]),
+            Self::Single(name) => (Some(name.as_str()), &[][..]),
+            Self::Merge(names) => (None, names.as_slice()),
+        };
+        single
+            .into_iter()
+            .chain(merge.iter().filter_map(Value::as_str))
+    }
 }
 
 #[derive(Debug)]
@@ -64,7 +113,7 @@ impl From<Value> for LogEntry {
             author: text(&mut entry, "author"),
             email: text(&mut entry, "email"),
             summary: text(&mut entry, "summary"),
-            parents: list(&mut entry, "parents"),
+            parents: Parents::from_values(list(&mut entry, "parents")),
             refs: list(&mut entry, "refs")
                 .into_iter()
                 .map(|mut chip| LogRef {
