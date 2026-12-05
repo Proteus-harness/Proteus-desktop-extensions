@@ -43,11 +43,14 @@ impl Cache {
             .iter()
             .position(|entry| entry.key == key)
             .and_then(|position| self.entries.remove(position));
-        // Removing the hit first preserves its owners while releasing the
-        // previous view from the other entries.
-        self.closed(view);
-        let mut entry = hit?;
+        let Some(mut entry) = hit else {
+            self.closed(view);
+            return None;
+        };
         if !entry.owners.contains(view) {
+            // A view owns at most one entry. Only a rebind can release
+            // another root; a repeated render needs just the LRU promotion.
+            self.closed(view);
             entry.owners.insert(view.to_owned());
         }
         let root = Arc::clone(&entry.root);
