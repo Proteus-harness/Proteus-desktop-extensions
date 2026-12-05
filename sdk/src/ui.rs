@@ -84,7 +84,12 @@ pub fn card(title: Option<&str>, children: Vec<Value>) -> Value {
 /// `widgets.setting_row.v1`. Option `reset` uses [`setting_reset`] and requires
 /// `widgets.setting_row.reset.v1`; shares the client's ordinary settings layout.
 pub fn setting_row(id: &str, label: &str, control: Value) -> Value {
-    json!({"type":"setting_row", "id":id, "label":label, "control":control})
+    Value::Object(Map::from_iter([
+        ("type".into(), "setting_row".into()),
+        ("id".into(), id.into()),
+        ("label".into(), label.into()),
+        ("control".into(), control),
+    ]))
 }
 
 /// Optional reset of one setting. Add only when that setting differs from its
