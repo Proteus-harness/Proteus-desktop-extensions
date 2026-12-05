@@ -26,7 +26,10 @@ impl Node for Value {
 }
 
 pub fn text(value: impl ToString) -> Value {
-    json!({"type": "text", "text": value.to_string()})
+    // The formatted text already owns its bytes. Keep the retained string as
+    // tight as the old serialized copy, even for a custom ToString.
+    let text = value.to_string().into_boxed_str().into_string();
+    json!({"type": "text"}).with("text", text)
 }
 
 /// Stack whose immutable widgets are shared with an extension's render cache.
