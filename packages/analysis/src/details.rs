@@ -102,6 +102,18 @@ fn model(data: &Value, key: &dyn Fn(&str) -> String) -> Vec<Value> {
     };
     let answer = match answer {
         [message] => text::message_text(message).into_owned(),
+        [first, second] => {
+            let [first, second] = [first, second].map(text::message_text);
+            match first {
+                std::borrow::Cow::Borrowed(first) => [first, second.as_ref()].join("\n\n"),
+                std::borrow::Cow::Owned(mut first) => {
+                    first.reserve_exact(2 + second.len());
+                    first.push_str("\n\n");
+                    first.push_str(&second);
+                    first
+                }
+            }
+        }
         messages => messages
             .iter()
             .map(text::message_text)
