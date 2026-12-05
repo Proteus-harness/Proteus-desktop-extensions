@@ -35,16 +35,32 @@ struct Markdown {
     views: HashMap<String, render::Document>,
 }
 
+impl Markdown {
+    fn document_root(
+        &mut self,
+        view: &str,
+        source: &str,
+        languages: &[&str],
+    ) -> Result<proteus_extension::ui::SharedColumn> {
+        // A streamed update normally targets an existing view. Only a new
+        // document needs an owned ID; keep the existing render/cache state.
+        match self.views.get_mut(view) {
+            Some(document) => document.render_shared(source, languages),
+            None => self
+                .views
+                .entry(view.to_owned())
+                .or_default()
+                .render_shared(source, languages),
+        }
+    }
+}
+
 impl Extension for Markdown {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         if surface == Surface::Preview {
             // Render this package's own sample directly: competing language
             // registrations must never choose another renderer for the demo.
-            let root = self
-                .views
-                .entry(view.into())
-                .or_default()
-                .render_shared(SAMPLE, &[])?;
+            let root = self.document_root(view, SAMPLE, &[])?;
             host.show_shared_column(view, root);
             return Ok(());
         }
@@ -68,11 +84,7 @@ impl Extension for Markdown {
             .flatten()
             .filter_map(|value| value.as_str())
             .collect::<Vec<_>>();
-        let root = self
-            .views
-            .entry(view.into())
-            .or_default()
-            .render_shared(&content.source, &languages)?;
+        let root = self.document_root(view, &content.source, &languages)?;
         host.show_shared_column(view, root);
         Ok(())
     }
