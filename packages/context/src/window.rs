@@ -146,10 +146,13 @@ fn allocate(
     }
     let missing = total.saturating_sub(used);
     if missing > 0 {
-        // Prefer the earlier category on equal fractions, as the stable sort did.
-        remainders.sort_unstable_by(|(a_index, a), (b_index, b)| {
-            b.total_cmp(a).then_with(|| a_index.cmp(b_index))
-        });
+        // Each winner gets one cell; their relative order isn't observable.
+        // Break ties by input index, exactly as before.
+        if missing < remainders.len() {
+            remainders.select_nth_unstable_by(missing, |(a_index, a), (b_index, b)| {
+                b.total_cmp(a).then_with(|| a_index.cmp(b_index))
+            });
+        }
         for (index, _) in remainders.into_iter().take(missing) {
             counts[index] += 1;
         }
