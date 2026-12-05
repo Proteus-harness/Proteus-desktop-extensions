@@ -124,10 +124,10 @@ fn authoritative_absence_is_cached_but_not_ready_retries_only_on_an_input_event(
         .into())
     };
     let error = cache.lookup(key(&host), 1, pending).unwrap_err();
-    assert_eq!(error.downcast_ref::<ApiError>().unwrap().status, 409);
+    assert_eq!(error, NOT_READY);
     assert!(matches!(
         cache.attempt.as_ref().unwrap().outcome,
-        Outcome::NotReady(_)
+        Outcome::NotReady
     ));
     assert!(cache.lookup(key(&host), 1, pending).is_err());
     assert_eq!(calls.get(), 1);
@@ -198,14 +198,13 @@ fn malformed_latest_clears_and_unsupported_endpoint_is_useful_without_a_retry_lo
             }
             .into())
         })
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
     assert!(first.contains("unknown history endpoint"));
+    let pointer = first.as_ptr();
     let again = cache
         .lookup(key(&host), 2, || panic!("repeated render queried again"))
-        .unwrap_err()
-        .to_string();
-    assert_eq!(again, first);
+        .unwrap_err();
+    assert_eq!(again.as_ptr(), pointer);
 }
 
 #[test]

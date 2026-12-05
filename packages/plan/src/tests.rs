@@ -213,15 +213,8 @@ fn manifest_uses_a_hidden_until_ready_composer_widget_and_embedded_settings() {
 
 #[test]
 fn not_ready_has_visible_recovery_without_a_fabricated_empty_plan() {
-    let error: Error = ApiError {
-        status: 409,
-        message: "cache unavailable".into(),
-    }
-    .into();
-    let message = unavailable_message(&error);
-    assert!(message.contains("ещё не готова"));
-    let root = unavailable_details(&message);
-    assert_eq!(root["children"][0]["text"], message);
+    let root = unavailable_details(cache::NOT_READY);
+    assert_eq!(root["children"][0]["text"], cache::NOT_READY);
     assert_eq!(root["children"][1]["action"], "retry_plan");
     assert_eq!(root["children"][1]["label"], "Повторить");
     assert!(!root.to_string().contains("0/0"));

@@ -6,9 +6,12 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Weak};
 
-use proteus_extension::{ApiError, Host, Result, Value, ValueExt, anyhow};
+use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
 use crate::model::Snapshot;
+
+pub(super) const NOT_READY: &str = "История чата ещё не готова. Повторите запрос.";
+type Lookup<'a> = std::result::Result<Option<&'a Snapshot<'static>>, &'a str>;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Key {
@@ -74,7 +77,7 @@ fn key(host: &Host) -> Key {
 
 enum Outcome {
     Ready(Option<Snapshot<'static>>),
-    NotReady(String),
+    NotReady,
     Failed(String),
 }
 
@@ -101,7 +104,7 @@ impl Cache {
         self.clear();
     }
 
-    pub fn always(&mut self, host: &Host) -> Result<Option<&Snapshot<'static>>> {
+    pub fn always(&mut self, host: &Host) -> Lookup<'_> {
         let event_epoch = host.session_event_epoch();
         // Plan never mutates Host state/entries. The SDK advances the epoch
         // before every input that can change this projection. Context switches
@@ -123,7 +126,7 @@ impl Cache {
         key: Key,
         event_epoch: u64,
         load: impl FnOnce() -> Result<Option<Value>>,
-    ) -> Result<Option<&Snapshot<'static>>> {
+    ) -> Lookup<'_> {
         let reuse = self.attempt.as_ref().is_some_and(|attempt| {
             attempt.key == key
                 && (matches!(attempt.outcome, Outcome::Ready(_))
@@ -142,7 +145,7 @@ impl Cache {
                         .downcast_ref::<ApiError>()
                         .is_some_and(|error| error.status == 409) =>
                 {
-                    Outcome::NotReady(error.to_string())
+                    Outcome::NotReady
                 }
                 Err(error) => {
                     Outcome::Failed(format!("Не удалось прочитать последний план: {error:#}"))
@@ -178,7 +181,7 @@ impl Cache {
         Some(root)
     }
 
-    fn cached_result(&self) -> Result<Option<&Snapshot<'static>>> {
+    fn cached_result(&self) -> Lookup<'_> {
         match &self
             .attempt
             .as_ref()
@@ -186,12 +189,8 @@ impl Cache {
             .outcome
         {
             Outcome::Ready(plan) => Ok(plan.as_ref()),
-            Outcome::NotReady(message) => Err(ApiError {
-                status: 409,
-                message: message.clone(),
-            }
-            .into()),
-            Outcome::Failed(message) => Err(anyhow!(message.clone())),
+            Outcome::NotReady => Err(NOT_READY),
+            Outcome::Failed(message) => Err(message),
         }
     }
 }

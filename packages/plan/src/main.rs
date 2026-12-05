@@ -5,9 +5,7 @@ mod settings;
 
 use std::collections::HashSet;
 
-use proteus_extension::{
-    ApiError, Error, Extension, Host, Result, Surface, Value, ValueExt, run, ui,
-};
+use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, run, ui};
 use ui::Node as _;
 
 use model::Visibility;
@@ -32,17 +30,6 @@ impl Plan {
 }
 
 const UNAVAILABLE: &str = "План недоступен";
-
-fn unavailable_message(error: &Error) -> String {
-    if error
-        .downcast_ref::<ApiError>()
-        .is_some_and(|error| error.status == 409)
-    {
-        "История чата ещё не готова. Повторите запрос.".into()
-    } else {
-        error.to_string()
-    }
-}
 
 fn unavailable_details(message: &str) -> Value {
     ui::stack(vec![
@@ -103,19 +90,18 @@ impl Extension for Plan {
                 }
                 let snapshot = match self.always.always(host) {
                     Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        let message = unavailable_message(&error);
+                    Err(message) => {
                         if surface == Surface::Badge {
                             host.badge(
                                 view,
                                 UNAVAILABLE,
-                                vec![message],
+                                vec![message.to_owned()],
                                 Some(proteus_extension::json!({
                                     "type":"text", "icon":true, "text":UNAVAILABLE, "tone":"muted"
                                 })),
                             );
                         } else {
-                            host.show(view, unavailable_details(&message));
+                            host.show(view, unavailable_details(message));
                         }
                         return Ok(());
                     }
