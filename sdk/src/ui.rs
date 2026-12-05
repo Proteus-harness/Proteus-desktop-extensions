@@ -245,7 +245,7 @@ pub fn split_button(label: &str, action: &str, items: Vec<Value>) -> Value {
 }
 
 pub fn menu(items: Vec<Value>) -> Value {
-    json!({"type": "menu", "label": "", "items": items})
+    json!({"type": "menu", "label": ""}).with("items", compact_menu(items))
 }
 
 pub fn checkbox(label: &str, checked: bool, action: &str) -> Value {
