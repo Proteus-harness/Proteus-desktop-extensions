@@ -3,11 +3,17 @@
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
-use super::{MAX_DEPTH, MAX_NODES, object, string, validate_fields};
+use super::{MAX_DEPTH, MAX_NODES, validate_fields};
 
-pub(super) fn resolve(mut document: Value) -> Result<Value> {
-    let root = string(object(&document, &["root", "elements"])?, "root")?.to_owned();
-    let Some(Value::Object(mut elements)) = document.get_mut("elements").map(Value::take) else {
+pub(super) fn resolve(document: Value) -> Result<Value> {
+    let Value::Object(mut document) = document else {
+        bail!("catalog entry must be an object");
+    };
+    validate_fields(&document, &["root", "elements"])?;
+    let Some(Value::String(root)) = document.swap_remove("root") else {
+        bail!("root must be a string");
+    };
+    let Some(Value::Object(mut elements)) = document.swap_remove("elements") else {
         bail!("elements must be an object");
     };
     if elements.len() > MAX_NODES {
