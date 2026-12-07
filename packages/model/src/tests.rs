@@ -169,17 +169,8 @@ fn profile_effort_follows_the_model_default() {
     let root = popup::render(&host, false);
     assert_eq!(root.list("children").len(), 3);
     let header = root.at("children")[0].list("children");
-    assert_eq!(header.len(), 2);
-    assert_eq!(header[1]["action"], "effort_reset");
-    Model::default()
-        .action(&mut host, "popup", "effort_reset", &Value::Null)
-        .unwrap();
-    assert_eq!(
-        host.setting_value("reasoning_effort"),
-        Some(json!("_default"))
-    );
-    assert_eq!(badge(&host).0["text"], "astra");
-    assert_eq!(steps(&popup::render(&host, false))["selected"], json!(1));
+    assert_eq!(header.len(), 1);
+    assert_eq!(steps(&root)["selected"], json!(0));
 }
 
 #[test]
@@ -458,9 +449,6 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
     assert!(!tree.contains("high") && !tree.contains("\"steps\""));
     model
         .action(&mut host, "popup", "effort", &json!(1))
-        .unwrap();
-    model
-        .action(&mut host, "popup", "effort_reset", &Value::Null)
         .unwrap();
     assert!(host.pending_setting("reasoning_effort").is_none());
 }

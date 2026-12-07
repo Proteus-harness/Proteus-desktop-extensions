@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use proteus_extension::ui::badge_preview;
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
-use settings::{DEFAULT, GROUPED_PICKER};
+use settings::GROUPED_PICKER;
 
 #[derive(Default)]
 struct Model {
@@ -63,7 +63,7 @@ impl Extension for Model {
         }
         if host.surface(view) == Some(Surface::Preview) {
             match action {
-                "model" | "effort" | "effort_reset" => {
+                "model" | "effort" => {
                     let grouped = host.has_feature(GROUPED_PICKER);
                     let sample = self.preview.get_or_insert_with(|| preview_host(grouped));
                     let (id, chosen) = match action {
@@ -74,7 +74,6 @@ impl Extension for Model {
                             };
                             ("model", name)
                         }
-                        "effort_reset" => ("reasoning_effort", json!(DEFAULT)),
                         _ => (
                             "reasoning_effort",
                             value
@@ -122,15 +121,6 @@ impl Extension for Model {
                             .unwrap_or(&Value::Null)
                 }) {
                     host.set_session("reasoning_effort", chosen.clone())?;
-                }
-            }
-            "effort_reset" if host.pending_setting("model").is_none() => {
-                if host
-                    .setting_value_ref("reasoning_effort")
-                    .and_then(Value::as_str)
-                    != Some(DEFAULT)
-                {
-                    host.set_session("reasoning_effort", DEFAULT.into())?;
                 }
             }
             _ => {

@@ -49,7 +49,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         }
         return stack(rows).with("transition", "models");
     }
-    let mut header = vec![if grouped.is_some() || model.is_some() {
+    let header = vec![if grouped.is_some() || model.is_some() {
         button(name, "models")
             .with("icon", "chevron-right")
             .with("variant", "ghost")
@@ -76,14 +76,6 @@ pub fn render(host: &Host, models_open: bool) -> Value {
             }
         }
         return stack(rows).with("transition", "summary");
-    }
-    if stepper && !settings::by_profile(host) {
-        header.push(
-            button("", "effort_reset")
-                .with("variant", "ghost")
-                .with("icon", "rotate-ccw")
-                .with("hint", "Усилие как в профиле"),
-        );
     }
     let mut rows = vec![row(header)];
     if stepper {
