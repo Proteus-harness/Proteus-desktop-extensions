@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::STEPS_STATE;
 
 fn host(config: Value) -> Host {
     let mut host = Host::default();
@@ -31,6 +32,51 @@ fn steps(root: &Value) -> &Value {
         .iter()
         .find(|child| child.str("type") == "steps")
         .unwrap()
+}
+
+#[test]
+fn minimum_effort_requires_the_live_model_and_a_matching_control() {
+    let mut host = fixture(settings::DEFAULT);
+    let state = host.state.as_mut().unwrap();
+    state["connected"] = true.into();
+    state["activity"] = json!({"status":"idle"});
+    state["config"]["model_options"][0]["reasoning_efforts"] = json!(["high", "none", "low"]);
+
+    let minimum = |host: &Host| {
+        settings::minimum_effort_value(host, &settings::selected_model(host).unwrap())
+    };
+    assert_eq!(minimum(&host), None);
+    host.state.as_mut().unwrap()["config"]["model_options"][0]["default_reasoning_effort"] =
+        Value::Null;
+    assert_eq!(minimum(&host), Some(json!("effort:low")));
+
+    let mut extension = Model::default();
+    extension.initialize_effort(&mut host).unwrap();
+    assert_eq!(
+        host.pending_setting("reasoning_effort"),
+        Some(&json!("effort:low"))
+    );
+    assert_eq!(badge(&host).0["text"], "astra · low");
+    extension.initialize_effort(&mut host).unwrap();
+    assert_eq!(extension.minimum_attempted.len(), 1);
+
+    let mut other = fixture(settings::DEFAULT);
+    other.state = host.state.clone();
+    extension.initialize_effort(&mut other).unwrap();
+    assert!(other.pending_setting("reasoning_effort").is_none());
+
+    other.session = Some("/other".into());
+    other.state.as_mut().unwrap()["config"]["model_options"][0]["reasoning_efforts"] =
+        json!(["minimal", "low", "high"]);
+    assert_eq!(minimum(&other), None);
+    other.state.as_mut().unwrap()["config"]["model_options"][0]["reasoning_efforts"] =
+        json!(["none", "low", "high"]);
+    other.state.as_mut().unwrap()["activity"]["status"] = "running".into();
+    assert_eq!(minimum(&other), None);
+    other.state.as_mut().unwrap()["activity"]["status"] = "idle".into();
+    other.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
+        "effort:none".into();
+    assert_eq!(minimum(&other), None);
 }
 
 #[test]
@@ -156,7 +202,7 @@ fn extra_select_preserves_non_string_values_and_option_order() {
 #[test]
 fn profile_effort_follows_the_model_default() {
     let mut host = fixture("_default");
-    assert_eq!(badge(&host).0["text"], "astra");
+    assert_eq!(badge(&host).0["text"], "astra · high");
     let root = popup::render(&host, false);
     let text = root.to_string();
     assert!(!text.contains("Рассуждения") && !text.contains("effort_reset"));
@@ -212,7 +258,7 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
     assert_eq!(efforts.len(), 2);
     assert_eq!(
         settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
-        1
+        Some(1)
     );
 }
 
@@ -422,10 +468,11 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
         "session_settings": [select("model", "shared", &["shared"]),
                              select("reasoning_effort", "_default", &["_default", "effort:low", "effort:high"])]
     }));
+    host.features.insert(STEPS_STATE.into());
     let efforts: Vec<_> = settings::unique_efforts(&host).collect();
     assert_eq!(
         settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
-        1
+        Some(1)
     );
     host.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
         json!("effort:high");
@@ -443,10 +490,11 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
     assert_eq!(face["text"], "shared · medium");
     assert!(lines.iter().any(|line| line == "По умолчанию: medium"));
     assert!(!hidden);
-    let tree = popup::render(&host, false).to_string();
-    assert!(tree.contains("По умолчанию: medium"));
-    assert!(tree.contains("Доступно: minimal, medium"));
-    assert!(!tree.contains("high") && !tree.contains("\"steps\""));
+    let tree = popup::render(&host, false);
+    assert_eq!(tree.list("children").len(), 2);
+    assert_eq!(steps(&tree)["options"], json!(["minimal", "medium"]));
+    assert_eq!(steps(&tree)["selected"], 1);
+    assert_eq!(steps(&tree)["disabled"], true);
     model
         .action(&mut host, "popup", "effort", &json!(1))
         .unwrap();
@@ -478,8 +526,57 @@ fn pending_model_without_advertised_effort_has_no_guess_from_the_previous_provid
 }
 
 #[test]
+fn switching_from_no_effort_keeps_the_target_default_on_the_badge_and_stepper() {
+    let mut config = json!({
+        "model": {"provider": "first", "name": "plain"},
+        "model_options": [
+            {"provider": "first", "name": "plain"},
+            {"provider": "second", "name": "reasoner",
+             "reasoning_efforts": ["low", "high"], "default_reasoning_effort": "high"}
+        ],
+        "session_settings": [select("model", "plain", &["plain"])]
+    });
+    let mut pending = host(config.clone());
+    pending.features.insert(STEPS_STATE.into());
+    assert_eq!(badge(&pending).0["text"], "plain");
+    Model::default()
+        .action(
+            &mut pending,
+            "popup",
+            "model",
+            &json!({"provider":"second", "model":"reasoner"}),
+        )
+        .unwrap();
+    assert_eq!(badge(&pending).0["text"], "reasoner · high");
+    assert_eq!(steps(&popup::render(&pending, false))["selected"], 1);
+
+    config["model"] = json!({"provider":"second", "name":"reasoner"});
+    config["session_settings"] = json!([
+        select("model", "reasoner", &["reasoner"]),
+        select(
+            "reasoning_effort",
+            "_default",
+            &["_default", "effort:low", "effort:high"]
+        )
+    ]);
+    let mut confirmed = host(config);
+    confirmed.features.insert(STEPS_STATE.into());
+    assert_eq!(badge(&confirmed).0["text"], "reasoner · high");
+    let tree = popup::render(&confirmed, false);
+    assert_eq!(steps(&tree)["selected"], 1);
+    assert!(steps(&tree).get("disabled").is_none());
+
+    confirmed.state.as_mut().unwrap()["config"]["model_options"][1]["default_reasoning_effort"] =
+        Value::Null;
+    assert_eq!(badge(&confirmed).0["text"], "reasoner");
+    assert!(steps(&popup::render(&confirmed, false))["selected"].is_null());
+}
+
+#[test]
 fn selected_identity_and_plain_badge_label_borrow_current_or_pending_state() {
     let mut host = fixture("_default");
+    host.state.as_mut().unwrap()["config"]["model_options"][0]["default_reasoning_effort"] =
+        Value::Null;
     let confirmed = settings::config(&host).at("model");
     let selected = settings::selected_model(&host).unwrap();
     let name = host.setting_value_ref("model").unwrap().as_str().unwrap();

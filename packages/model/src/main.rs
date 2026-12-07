@@ -13,8 +13,41 @@ use settings::GROUPED_PICKER;
 struct Model {
     /// Only views that entered the model list hold navigation state.
     models_open: HashSet<String>,
+    minimum_attempted: HashSet<(String, String, String)>,
     /// Synthetic selector state belongs to the explicit preview only.
     preview: Option<Host>,
+}
+
+impl Model {
+    fn initialize_effort(&mut self, host: &mut Host) -> Result {
+        let Some(model) = settings::selected_model(host) else {
+            return Ok(());
+        };
+        let Some(value) = settings::minimum_effort_value(host, &model) else {
+            return Ok(());
+        };
+        if let Some(key) = session_model_key(host, &model)
+            && self.remember_effort(key)
+        {
+            host.set_session("reasoning_effort", value)?;
+        }
+        Ok(())
+    }
+
+    fn remember_effort(&mut self, key: (String, String, String)) -> bool {
+        self.minimum_attempted.len() < 256 && self.minimum_attempted.insert(key)
+    }
+}
+
+fn session_model_key(
+    host: &Host,
+    model: &settings::SelectedModel<'_>,
+) -> Option<(String, String, String)> {
+    Some((
+        host.session.clone()?,
+        model.provider?.into(),
+        model.name.into(),
+    ))
 }
 
 impl Extension for Model {
@@ -33,7 +66,11 @@ impl Extension for Model {
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
             Surface::Popup => {
-                let root = popup::render(host, self.models_open.contains(view));
+                let models_open = self.models_open.contains(view);
+                if !models_open {
+                    self.initialize_effort(host)?;
+                }
+                let root = popup::render(host, models_open);
                 host.show(view, root);
             }
             _ => {}
@@ -219,9 +256,7 @@ fn badge_label<'a>(
         };
         return (text, default);
     }
-    if !settings::by_profile(host)
-        && let Some(effort) = settings::badge_effort(host, &model)
-    {
+    if let Some(effort) = settings::badge_effort(host, &model) {
         return (format!("{} · {effort}", model.name).into(), None);
     }
     (model.name.into(), None)

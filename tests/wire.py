@@ -269,6 +269,8 @@ def hello_contract(manifest, supplied):
     if supplied is None:
         # Standalone fixtures exercise the optional badge sample on these packages.
         optional = ["widgets.badge_preview.v1"] if manifest["id"] in BADGE_PREVIEW_FIXTURES else []
+        if manifest["id"] == "model":
+            optional.append("widgets.steps.state.v1")
         return {"protocol": manifest["protocol"], "features": list(dict.fromkeys(required + optional))}
     try:
         advertised = json.loads(supplied)
@@ -293,6 +295,7 @@ class Process:
                          if manifest is None else manifest)
         environment=os.environ.copy()
         contract=hello_contract(self.manifest, environment.pop("PROTEUS_TEST_EXTENSION_HELLO", None))
+        self.features = contract["features"]
         TEST_WIRE.mkdir(parents=True, exist_ok=True)
         self.temporary=tempfile.TemporaryDirectory(prefix=self.manifest.get("id", "fixture")+"-", dir=TEST_WIRE)
         self.config_home=Path(self.temporary.name)
@@ -617,12 +620,14 @@ def exercise_model(process, initial_effort):
                                and message.get("view") == "popup"
                                and message.get("sequence") == sequence)
         assert summary["root"]["transition"] == "summary", summary
-        assert not any(node["type"] == "steps" for node in walk(summary["root"])), summary
-        details = [node.get("text") for node in walk(summary["root"])]
-        if default:
-            assert f"По умолчанию: {default}" in details, summary
-        if options:
-            assert f"Доступно: {options}" in details, summary
+        steps = [node for node in walk(summary["root"]) if node["type"] == "steps"]
+        if options and "widgets.steps.state.v1" in process.features:
+            assert len(steps) == 1, summary
+            assert steps[0]["options"] == options and steps[0]["disabled"], summary
+            assert steps[0]["selected"] == options.index(default), summary
+        else:
+            assert not steps, summary
+        assert not any(node.get("text", "").startswith("Доступно:") for node in walk(summary["root"])), summary
         return command
 
     def result(command, config=None, error=None):
@@ -641,7 +646,7 @@ def exercise_model(process, initial_effort):
 
     # Delay the replies until both the popup and compact caption have
     # changed. The selector must take another choice in that interval.
-    first = select({"provider": "opencode", "model": "first-choice"}, 2, "high", "medium, high")
+    first = select({"provider": "opencode", "model": "first-choice"}, 2, "high", ["medium", "high"])
     assert "Переключаем модель" in badge("first-choice · high")["lines"]
     process.action("popup", "models", None, sequence=3)
     choices = process.wait(lambda message: message.get("view") == "popup"
@@ -666,6 +671,26 @@ def exercise_model(process, initial_effort):
     model_control["value"] = "confirmed-choice"
     result(confirmed, config)
     assert "Переключаем модель" not in badge("confirmed-choice · medium")["lines"]
+
+    config["model_options"].append({"provider": "opencode", "name": "confirmed-choice",
+                                    "reasoning_efforts": ["high", "medium"]})
+    effort["value"] = "_default"
+    update = state()
+    update["config"] = config
+    process.send({"type": "session_update", "session_dir": "/session",
+                  "update": {"type": "state", "state": update}})
+    minimum = process.wait(lambda message: message["type"] == "set_session")
+    assert minimum["view"] == "popup" and minimum["setting"] == {
+        "id": "reasoning_effort", "value": "effort:medium"
+    }, minimum
+    effort["value"] = "effort:medium"
+    result(minimum, config)
+    badge("confirmed-choice · medium")
+    process.action("popup", "models", None, sequence=7)
+    process.wait(lambda message: message.get("view") == "popup" and message.get("sequence") == 7)
+    assert [message["id"] for message in process.wire if message["type"] == "set_session"] == [
+        command["id"] for command in [initial_effort, first, latest, confirmed, minimum]
+    ]
 
 
 def exercise_badge_preview(preview, response, identity):
@@ -701,9 +726,9 @@ def exercise_badge_preview(preview, response, identity):
             preview.action("preview", "behavior_mode", "review")
             assert face(next_preview())["text"] == "Ревью"
         if identity == "model":
-            assert sample["text"] == expected[identity], sample
+            assert sample["text"] == "Модель A · high", sample
             preview.action("preview", "model", "Модель B")
-            assert face(next_preview())["text"] == "Модель B"
+            assert face(next_preview())["text"] == "Модель B · low"
 
 
 def require_ready(packages):

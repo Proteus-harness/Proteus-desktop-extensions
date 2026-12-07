@@ -8,7 +8,7 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Value, ValueExt, json};
 
-use crate::settings::{self, GROUPED_PICKER, SelectedModel};
+use crate::settings::{self, GROUPED_PICKER, STEPS_STATE, SelectedModel};
 
 pub fn render(host: &Host, models_open: bool) -> Value {
     let selected = settings::selected_model(host);
@@ -33,6 +33,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     }
     let model = host.setting("model");
     let pending = host.pending_setting("model").is_some();
+    let steps_state = host.has_feature(STEPS_STATE);
     let efforts: Vec<_> = settings::unique_efforts(host).collect();
     let mut extra = settings::extra(host).peekable();
     let stepper = efforts.len() >= 2;
@@ -63,13 +64,12 @@ pub fn render(host: &Host, models_open: bool) -> Value {
             .as_ref()
             .map(|model| settings::catalog_efforts(host, model))
         {
-            let default = efforts.default();
             let options = efforts.options();
-            if let Some(default) = default {
-                rows.push(note(format!("По умолчанию: {default}")));
-            }
-            if !options.is_empty() {
-                rows.push(note(format!("Доступно: {}", options.join(", "))));
+            let default = efforts.default();
+            if steps_state && options.len() >= 2 {
+                let shown = default
+                    .and_then(|default| options.iter().position(|option| *option == default));
+                rows.push(steps(json!(options), shown).with("disabled", true));
             }
         }
         return stack(rows).with("transition", "summary");
@@ -78,7 +78,14 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     if stepper {
         let shown = settings::effort_position(host, &efforts, selected.as_ref());
         let options: Vec<&Value> = efforts.iter().map(|option| option.at("name")).collect();
-        rows.push(json!({"type": "steps", "id": "reasoning", "options": options, "selected": shown, "action": "effort"}));
+        rows.push(steps(
+            json!(options),
+            if steps_state {
+                shown
+            } else {
+                shown.or(Some(0))
+            },
+        ));
     }
     for setting in extra {
         let id = setting.str("id");
@@ -97,6 +104,10 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         ));
     }
     stack(rows).with("transition", "summary")
+}
+
+fn steps(options: Value, selected: Option<usize>) -> Value {
+    json!({"type": "steps", "id": "reasoning", "options": options, "selected": selected, "action": "effort"})
 }
 
 fn error_details(title: &str, error: &str) -> Value {

@@ -6,6 +6,7 @@ use proteus_extension::{Host, Value, ValueExt};
 
 pub const DEFAULT: &str = "_default";
 pub const GROUPED_PICKER: &str = "widgets.picker.v4";
+pub const STEPS_STATE: &str = "widgets.steps.state.v1";
 
 pub fn config(host: &Host) -> &Value {
     host.state
@@ -75,6 +76,39 @@ impl<'a> CatalogEfforts<'a> {
             .opt_str("default_reasoning_effort")
             .filter(|effort| !effort.is_empty())
     }
+
+    fn minimum(&self) -> Option<&'a str> {
+        let options = self.options();
+        let mut enabled = options.iter().copied().filter(|effort| *effort != "none");
+        let first = enabled.next()?;
+        if enabled.next().is_none() {
+            return Some(first);
+        }
+        ["minimal", "low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .find(|effort| options.contains(effort))
+    }
+}
+
+pub fn minimum_effort_value(host: &Host, model: &SelectedModel<'_>) -> Option<Value> {
+    let state = host.state.as_ref()?;
+    if !state.bool("connected")
+        || state.at("activity").str("status") != "idle"
+        || catalog_error(host).is_some()
+        || host.pending_setting("model").is_some()
+        || host.pending_setting("reasoning_effort").is_some()
+        || !by_profile(host)
+    {
+        return None;
+    }
+    let catalog = catalog_efforts(host, model);
+    if catalog.default().is_some() {
+        return None;
+    }
+    let minimum = catalog.minimum()?;
+    effort_options(host)
+        .find(|option| option.str("value").strip_prefix("effort:") == Some(minimum))
+        .map(|option| option.at("value").clone())
 }
 
 /// Keep the bare name accepted by older Core versions when the current
@@ -140,43 +174,36 @@ pub fn by_profile(host: &Host) -> bool {
         == Some(DEFAULT)
 }
 
-fn effort_choice<'a>(
-    host: &Host,
-    options: impl Iterator<Item = &'a Value> + Clone,
-    model: Option<&SelectedModel<'_>>,
-) -> Option<(usize, &'a Value)> {
-    let effort = host
-        .setting_value_ref("reasoning_effort")
-        .unwrap_or(&Value::Null);
-    let mut options = options.enumerate();
-    if let Some(found) = options
-        .clone()
-        .find(|(_, option)| option.at("value") == effort)
-    {
-        return Some(found);
-    }
-    let first = options.clone().next()?;
-    if let Some(fallback) = model
-        .and_then(|model| model_option(host, model).opt_str("default_reasoning_effort"))
-        .filter(|fallback| !fallback.is_empty())
-        && let Some(found) = options
-            .find(|(_, option)| option.str("value").strip_prefix("effort:") == Some(fallback))
-    {
-        return Some(found);
-    }
-    Some(first)
-}
-
 pub fn effort_position(
     host: &Host,
     efforts: &[&Value],
     model: Option<&SelectedModel<'_>>,
-) -> usize {
-    effort_choice(host, efforts.iter().copied(), model).map_or(0, |(position, _)| position)
+) -> Option<usize> {
+    if let Some(value) = explicit_effort(host) {
+        return efforts
+            .iter()
+            .position(|option| option.str("value") == value);
+    }
+    let effort = catalog_efforts(host, model?).default()?;
+    efforts
+        .iter()
+        .position(|option| option.str("value").strip_prefix("effort:") == Some(effort))
+}
+
+fn explicit_effort(host: &Host) -> Option<&str> {
+    host.setting_value_ref("reasoning_effort")?
+        .as_str()
+        .filter(|value| *value != DEFAULT)
 }
 
 pub fn badge_effort<'a>(host: &'a Host, model: &SelectedModel<'_>) -> Option<&'a str> {
-    effort_choice(host, effort_options(host), Some(model)).map(|(_, option)| option.str("name"))
+    if let Some(value) = explicit_effort(host) {
+        return effort_options(host)
+            .find(|option| option.str("value") == value)
+            .map(|option| option.str("name"))
+            .or_else(|| value.strip_prefix("effort:"));
+    }
+    catalog_efforts(host, model).default()
 }
 
 fn model_option<'a>(host: &'a Host, model: &SelectedModel<'_>) -> &'a Value {
