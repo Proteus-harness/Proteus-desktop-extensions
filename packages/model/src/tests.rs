@@ -160,14 +160,14 @@ fn profile_effort_follows_the_model_default() {
     let root = popup::render(&host, false);
     let text = root.to_string();
     assert!(!text.contains("Рассуждения") && !text.contains("effort_reset"));
-    assert_eq!(root.list("children").len(), 3);
+    assert_eq!(root.list("children").len(), 2);
     assert_eq!(steps(&root)["selected"], json!(1));
     Model::default()
         .action(&mut host, "popup", "effort", &json!(0))
         .unwrap();
     assert_eq!(badge(&host).0["text"], "astra · low");
     let root = popup::render(&host, false);
-    assert_eq!(root.list("children").len(), 3);
+    assert_eq!(root.list("children").len(), 2);
     let header = root.at("children")[0].list("children");
     assert_eq!(header.len(), 1);
     assert_eq!(steps(&root)["selected"], json!(0));

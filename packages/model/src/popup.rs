@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proteus_extension::ui::{
-    Node, button, disclosure, divider, muted, note, picker_from, row, select_owned, stack, text,
+    Node, button, disclosure, muted, note, picker_from, row, select_owned, stack, text,
 };
 use proteus_extension::{Host, Value, ValueExt, json};
 
@@ -65,9 +65,6 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         {
             let default = efforts.default();
             let options = efforts.options();
-            if default.is_some() || !options.is_empty() {
-                rows.push(divider());
-            }
             if let Some(default) = default {
                 rows.push(note(format!("По умолчанию: {default}")));
             }
@@ -81,10 +78,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     if stepper {
         let shown = settings::effort_position(host, &efforts, selected.as_ref());
         let options: Vec<&Value> = efforts.iter().map(|option| option.at("name")).collect();
-        rows.extend([
-            divider(),
-            json!({"type": "steps", "id": "reasoning", "options": options, "selected": shown, "action": "effort"}),
-        ]);
+        rows.push(json!({"type": "steps", "id": "reasoning", "options": options, "selected": shown, "action": "effort"}));
     }
     for setting in extra {
         let id = setting.str("id");
