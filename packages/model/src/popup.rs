@@ -58,21 +58,22 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         text(name)
     }];
     if pending {
-        let mut rows = vec![row(header), divider()];
+        let mut rows = vec![row(header)];
         if let Some(efforts) = selected
             .as_ref()
             .map(|model| settings::catalog_efforts(host, model))
         {
-            if let Some(default) = efforts.default() {
+            let default = efforts.default();
+            let options = efforts.options();
+            if default.is_some() || !options.is_empty() {
+                rows.push(divider());
+            }
+            if let Some(default) = default {
                 rows.push(note(format!("По умолчанию: {default}")));
             }
-            let options = efforts.options();
             if !options.is_empty() {
                 rows.push(note(format!("Доступно: {}", options.join(", "))));
             }
-        }
-        if rows.len() == 2 {
-            rows.push(note("Переключаем модель"));
         }
         return stack(rows).with("transition", "summary");
     }

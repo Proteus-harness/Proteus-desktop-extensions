@@ -468,6 +468,10 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
 #[test]
 fn pending_model_without_advertised_effort_has_no_guess_from_the_previous_provider() {
     let mut host = fixture("effort:high");
+    host.state.as_mut().unwrap()["config"]["model_options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"provider": "another", "name": "astra", "reasoning_efforts": []}));
     Model::default()
         .action(
             &mut host,
@@ -477,9 +481,12 @@ fn pending_model_without_advertised_effort_has_no_guess_from_the_previous_provid
         )
         .unwrap();
     assert_eq!(badge(&host).0["text"], "astra");
-    let tree = popup::render(&host, false).to_string();
-    assert!(tree.contains("Переключаем модель"));
-    assert!(!tree.contains("high"));
+    let tree = popup::render(&host, false);
+    assert_eq!(tree.list("children").len(), 1);
+    let header = &tree.at("children")[0];
+    assert_eq!(header["direction"], "row");
+    assert_eq!(header.at("children")[0]["label"], "astra");
+    assert!(!tree.to_string().contains("high"));
 }
 
 #[test]
