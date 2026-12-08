@@ -10,6 +10,7 @@ use proteus_extension::{
 };
 
 const HIDE_BY_DEFAULT: bool = false;
+const OPTIONAL_LEGEND: &str = "widgets.cells.legend.v1";
 const PREVIEW_USED: u32 = 18_400;
 const PREVIEW_MAXIMUM: u32 = 64_000;
 const PREVIEW_TRIGGER: u32 = 56_000;
@@ -30,7 +31,7 @@ impl Extension for Context {
                     PREVIEW_MAXIMUM.into(),
                     Some(PREVIEW_TRIGGER.into()),
                 );
-                let body = stack(view::render(&preview_snapshot())).with("gap", "medium");
+                let body = self.map(host, &preview_snapshot());
                 host.show(view, badge_preview(host, face, body));
             }
             Surface::Page => host.show(view, metric_badge::page(host, HIDE_BY_DEFAULT, true)),
@@ -105,6 +106,10 @@ fn preview_snapshot() -> Value {
 }
 
 impl Context {
+    fn map(&self, host: &Host, snapshot: &Value) -> Value {
+        stack(view::render(snapshot, host.has_feature(OPTIONAL_LEGEND))).with("gap", "medium")
+    }
+
     fn popup(&mut self, host: &Host, view: &str) -> Result<Arc<Value>> {
         let Some(session) = host.session.as_deref() else {
             return Ok(Arc::new(muted("Сессия не открыта.")));
@@ -120,7 +125,7 @@ impl Context {
         }
         // A new view still fetches, even if a previous popup used the same key.
         let snapshot = host.api("/context", &[])?;
-        let root = Arc::new(stack(view::render(&snapshot)).with("gap", "medium"));
+        let root = Arc::new(self.map(host, &snapshot));
         let key = match usage {
             Some(usage) => format!("{session}\n{usage}"),
             None => format!("{session}\n"),

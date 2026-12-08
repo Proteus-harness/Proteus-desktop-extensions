@@ -85,36 +85,6 @@ def topology():
             "edges":[{"from":"config","to":"slot:model","kind":"configures","label":None},{"from":"slot:model","to":"module:model:fake","kind":"selects","label":None},{"from":"tools","to":"tool:probe","kind":"contains","label":None}],"warnings":[],"hooks":[]}
 
 
-def message(role, text, part=None):
-    return {"id":f"message-{role}","role":role,"phase":None,"name":None,"tool_call_id":None,"metadata":None,
-            "parts":[{"part_id":"part-1","provenance":"model","scope":"conversation","payload":part or {"Text":{"text":text}}}]}
-
-
-def analysis():
-    """The /analysis contract: turns plus every step kind of the selected one."""
-    request=usage()["requests"][0]
-    call={"id":"call-1","name":"probe","args":{"path":"sample.py"},"surface":"function","raw_arguments":None}
-    model={"kind":"model","exchange_id":"exchange-1","origin":"direct","messages":[],"failure":None,
-           "request":{"model":request["model"],"instructions":[{"kind":"system","text":"Be brief.","priority":0}],
-                      "messages":[message("User","Synthetic task")],"tools":[{"name":"probe"}]},
-           "response":{"messages":[message("Assistant","",{"ToolCall":{"call":call}})],"tool_calls":[call],"finish_reason":"ToolCalls",
-                       "usage":request["usage"],"end_turn":None,"provider_metadata":None}}
-    hook={"kind":"hook","trace":{"owner":None,"input":{"event":{"event":"before_tool","call":call,"spec":None,"blocked":None}},
-          "steps":[{"invocation_id":"hook-1","module_id":"guard","outcome":{"status":"failed","message":"Synthetic hook failure","model_failure":None}}],"output":None}}
-    tool={"kind":"tool","call":call,"approval_reason":"Synthetic approval","resolution":{"decision":"approved"},
-          "result":{"call_id":"call-1","ok":True,"output":"ok\n"*3,"content":[],"error":None,"metadata":None}}
-    compaction={"kind":"compaction","history_revision":2,"report":{"changed":True,"user_message_replacements":[],"reason":"threshold","input_messages":12,
-                "output_messages":3,"original_token_estimate":150000,"output_token_estimate":9000,"trigger_tokens":140000,"summary_source":None,
-                "skipped_reason":None,"summary":"Synthetic summary","metadata":None}}
-    steps=[{"sequence":sequence,"execution_id":"execution-1","thread_id":None,"started_at_ms":1000*sequence,"finished_at_ms":1000*sequence+100,"data":data}
-           for sequence,data in enumerate((model,hook,tool,compaction),1)]
-    turns=[{"turn_id":f"turn-{number}","number":number,"prompt_preview":"Synthetic task "*20,"status":"success" if number%3 else "error",
-            "started_at_ms":1000*number,"finished_at_ms":None} for number in range(1,11)]
-    return {"session_id":"session-fixture","revision":7,"turns":turns,
-            "selected":{"turn_id":"turn-10","task":{"text":"Synthetic task","cwd":"/workspace"},"module_epoch":1,"config_snapshot":{"fixture":True},
-                        "steps":steps,"output":{"text":"Synthetic answer","metadata":None},"error":"Synthetic turn error"}}
-
-
 WRITES=[]
 READS=[]
 ROOT_LISTS=[]
@@ -235,8 +205,6 @@ class Api(http.server.BaseHTTPRequestHandler):
         elif path=="/inspect/topology": data=topology()
         elif path=="/inspect/topology.mmd":
             self.send_response(200);self.end_headers();self.wfile.write(b"graph LR\n  config --> model\n");return
-        elif path=="/analysis":
-            data=analysis()
         elif path=="/history/tool-state":
             TOOL_QUERIES.append((query.get("name",[None])[0], query.get("session_dir",[None])[0]))
             if query.get("name") != ["update_plan"]:
@@ -275,6 +243,8 @@ def hello_contract(manifest, supplied):
     if supplied is None:
         # Standalone fixtures exercise the optional badge sample on these packages.
         optional = ["widgets.badge_preview.v1"] if manifest["id"] in BADGE_PREVIEW_FIXTURES else []
+        if manifest["id"] == "context":
+            optional.append("widgets.cells.legend.v1")
         if manifest["id"] == "model":
             optional.extend([
                 "widgets.steps.state.v1", "widgets.steps.empty_label.v1", "widgets.popup_layout.v1",
@@ -547,7 +517,12 @@ def exercise_metric_widget(process, identity):
     if identity == "context":
         popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
         assert {node["type"] for node in walk(popup)} == {"stack", "metric", "cells"}, popup
-        segments = next(node["segments"] for node in walk(popup) if node["type"] == "cells")
+        grid = next(node for node in walk(popup) if node["type"] == "cells")
+        if "widgets.cells.legend.v1" in process.features:
+            assert grid["legend"] is False, grid
+        else:
+            assert "legend" not in grid, grid
+        segments = grid["segments"]
         assert [part["label"] for part in segments] == ["история сообщений", "свободно", "резерв автокомпакта"], popup
         assert [node["label"] for node in walk(popup) if node["type"] == "metric"] == [
             "Занято", "Свободно", "Лимит", "Автокомпакт при"
@@ -943,15 +918,16 @@ def exercise(packages=PACKAGES):
                     badge = process.render("badge")
                     assert badge["face"]["text"] == "Объём" and READS[start:] == [], badge
                     popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
-                    assert any(node.get("text") == "Токены: 11 000" for node in walk(popup)), popup
-                    titles = {node.get("title") for node in walk(popup) if node["type"] == "card"}
-                    assert {"История", "Инструменты", "Кэш провайдера · последний запрос", "Сжатие истории"} <= titles, popup
-                    assert READS[read_start:].count(("/context", "/session")) == 1, READS[read_start:]
-                    process.action("page","request","request-1")
-                    assert "Причина завершения" in json.dumps(process.wait(lambda message:message.get("view")=="page" and message.get("sequence")==1),ensure_ascii=False)
-                elif identity=="analysis":
-                    process.action("page","step",3)
-                    process.wait(lambda message:message.get("view")=="page" and message.get("sequence")==1)
+                    metrics = {node["label"]: node["value"] for node in walk(popup) if node["type"] == "metric"}
+                    assert metrics == {"Вход": "10 000", "Выход": "1 000", "Запросы": "1", "Из кэша": "2 000"}, popup
+                    assert {node["type"] for node in walk(popup)} == {"stack", "metric", "text"}, popup
+                    assert READS[read_start:].count(("/usage", "/session")) == 1, READS[read_start:]
+                    assert not any(path == "/context" for path, _ in READS[read_start:]), READS[read_start:]
+                    process.action("page", "session", "/empty-metrics")
+                    page = process.wait(lambda message: message.get("view") == "page" and message.get("sequence") == 1)["root"]
+                    assert any(node.get("text") == "В этом чате ещё нет запросов к модели." for node in walk(page)), page
+                    popup = process.render("popup")["root"]
+                    assert any(node.get("value") == "10 000" for node in walk(popup)), popup
                 elif identity=="markdown-render":
                     rendered=next(message for message in process.wire if message.get("type")=="view" and message.get("view")=="content")
                     prose=next(node for node in walk(rendered["root"]) if node.get("inlines"))

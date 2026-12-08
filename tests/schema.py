@@ -51,7 +51,7 @@ NODES = {
     "setting_row": ({"id", "label", "description", "control", "below", "reset"}, {"id", "label", "control"}),
     "person": ({"name", "detail"}, {"name", "detail"}),
     "graph": ({"id", "nodes", "edges", "action"}, {"id", "nodes", "edges", "action"}),
-    "cells": ({"columns", "segments"}, {"segments"}),
+    "cells": ({"columns", "legend", "segments"}, {"segments"}),
 }
 ENUMS = {"size": {"small", "normal", "large"},
          "direction": {"column", "row"}, "gap": {"none", "small", "medium", "large"},
@@ -296,6 +296,8 @@ def check(test, node, depth=0, _budget=None):
     if kind == "lanes":
         lanes(test, node["columns"], node["rows"])
     if kind == "cells":
+        if "legend" in node:
+            test.assertIsInstance(node["legend"], bool)
         test.assertTrue(all(set(segment) <= SEGMENT for segment in node["segments"]), node)
     if kind == "split":
         widths = node.get("widths", [])

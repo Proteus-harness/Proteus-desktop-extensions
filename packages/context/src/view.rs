@@ -1,7 +1,7 @@
 use proteus_extension::ui::{Node, cells, metric, note, row};
 use proteus_extension::{Value, ValueExt, exact};
 
-pub fn render(snapshot: &Value) -> Vec<Value> {
+pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
     let usage = snapshot.at("latest_usage");
     let actual = usage.at("actual").i64("input_tokens");
     let used = actual
@@ -47,7 +47,12 @@ pub fn render(snapshot: &Value) -> Vec<Value> {
     let segments = crate::window::segments(used, maximum, trigger, usage);
     let mut body = vec![row(metrics).with("gap", "medium")];
     if !segments.is_empty() {
-        body.push(cells(segments));
+        let grid = cells(segments);
+        body.push(if can_hide_legend {
+            grid.with("legend", false)
+        } else {
+            grid
+        });
     }
     body
 }
@@ -65,10 +70,15 @@ mod tests {
             "latest_usage": {"actual": {"input_tokens": 150, "cached_input_tokens": 30},
                 "max_input_tokens": 100, "compaction_trigger_tokens": 80}
         });
-        let body = render(&snapshot);
+        let body = render(&snapshot, true);
         assert_eq!(body[0]["children"][0]["value"], "150");
         assert_eq!(body[0]["children"][1]["value"], "0");
         assert_eq!(body[1]["segments"][0]["cells"], 200);
+        assert_eq!(body[1]["legend"], false);
+        assert_eq!(body[1]["segments"][0]["label"], "занято");
+        let legacy = render(&snapshot, false);
+        assert!(legacy[1].get("legend").is_none());
+        assert_eq!(legacy[1]["segments"], body[1]["segments"]);
         assert!(
             !body
                 .iter()

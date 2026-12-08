@@ -17,34 +17,10 @@
   ],
   "entries": [
     {
-      "id": "analysis",
-      "kind": "client_extension",
-      "title": "Анализ ходов",
-      "description": "Шаги ходов агента: запросы модели, инструменты и хуки.",
-      "category": "panels",
-      "version": "0.1.0",
-      "path": "packages/analysis",
-      "source": {
-        "path": ".",
-        "build": [
-          "python3",
-          "package.py",
-          "--package",
-          "analysis"
-        ],
-        "artifact": "dist/analysis.zip",
-        "requirements": [
-          "Rust",
-          "Git",
-          "Python 3"
-        ]
-      }
-    },
-    {
       "id": "context",
       "kind": "client_extension",
       "title": "Context",
-      "description": "Заполненность окна контекста: карта по категориям, кэш провайдера, история и компакция.",
+      "description": "Заполненность окна контекста: карта по категориям, лимит и порог автокомпакта.",
       "category": "panels",
       "version": "0.1.0",
       "path": "packages/context",
@@ -331,8 +307,8 @@
     {
       "id": "usage",
       "kind": "client_extension",
-      "title": "Расход",
-      "description": "Токены и оценка стоимости по запросам сессии.",
+      "title": "Объём сессии",
+      "description": "Входные и выходные токены, кэш, число запросов и оценка стоимости за весь чат.",
       "category": "panels",
       "version": "0.1.0",
       "path": "packages/usage",
