@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 PACKAGES = Path(__file__).resolve().parents[1] / "packages"
@@ -256,6 +257,11 @@ class Api(http.server.BaseHTTPRequestHandler):
         WRITES.append((self.path.split("?")[0],body))
         path=self.path.split("?")[0]
         if path=="/workspace/commit": data={"commit":{"short":"bbbbbbb","summary":body.get("message","")},"changes":changes()}
+        elif path=="/workspace/stage":
+            data=changes()
+            for entry in data["entries"]:
+                if entry["path"] in body["paths"]:
+                    entry.update(staged=entry["status"], unstaged=None)
         elif path=="/workspace/delete": data={"ok":True}
         else: data=changes()
         if self.path.split("?")[0] in ("/workspace/create","/workspace/rename","/workspace/delete"): data={"ok":True}
@@ -338,14 +344,21 @@ class Process:
         self.process.stdin.write(json.dumps(message)+"\n");self.process.stdin.flush()
 
     def wait(self,predicate):
+        deadline = time.monotonic() + 10
         while True:
-            message=self.messages.get(timeout=10)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"{self.manifest['id']}: timed out waiting for an extension response")
+            try:
+                message = self.messages.get(timeout=remaining)
+            except queue.Empty as error:
+                raise AssertionError(f"{self.manifest['id']}: timed out waiting for an extension response") from error
             if message is None: raise AssertionError("Extension exited: "+self.process.stderr.read())
             if message.get("type")=="view" and message["root"].get("tone")=="danger":
                 raise AssertionError(f"{self.manifest['id']}: {message['root']}")
             if predicate(message): return message
 
-    def render(self,surface):
+    def render(self,surface,ready=lambda _: True):
         argument="1" if self.manifest["id"]=="terminal" else "sample.py"
         view="document:"+argument if surface=="document" else surface
         message={"type":"render","surface":surface,"view":view,"session_dir":"/session","argument":argument if surface=="document" else None}
@@ -364,7 +377,9 @@ class Process:
             }
             message["content"]={"language":language,"source":sources[language],"context":{"languages":["latex"]} if language in ("text/markdown","md","markdown") else {},"source_revision":1}
         self.send(message)
-        response=self.wait(lambda message:message.get("view")==view and message["type"] in ("view","badge","content_error"))
+        response=self.wait(lambda message:message.get("view")==view and (
+            message["type"]=="content_error" or message["type"] in ("view","badge") and ready(message)
+        ))
         if response["type"]=="content_error":raise AssertionError(f"{self.manifest['id']}: {response['error']}")
         return response
 
@@ -679,17 +694,26 @@ def exercise_model(process, initial_effort):
     update["config"] = config
     process.send({"type": "session_update", "session_dir": "/session",
                   "update": {"type": "state", "state": update}})
-    minimum = process.wait(lambda message: message["type"] == "set_session")
-    assert minimum["view"] == "popup" and minimum["setting"] == {
+    automatic = process.wait(lambda message: message.get("view") == "popup" and any(
+        node.get("text") == "Уровень выбирает провайдер" for node in walk(message["root"])))
+    steps = next(node for node in walk(automatic["root"]) if node["type"] == "steps")
+    if "widgets.steps.state.v1" in process.features:
+        assert steps["selected"] is None, automatic
+    assert [message["id"] for message in process.wire if message["type"] == "set_session"] == [
+        command["id"] for command in [initial_effort, first, latest, confirmed]
+    ]
+    process.action("popup", "effort", steps["options"].index("medium"), sequence=6)
+    explicit = process.wait(lambda message: message["type"] == "set_session")
+    assert explicit["view"] == "popup" and explicit["setting"] == {
         "id": "reasoning_effort", "value": "effort:medium"
-    }, minimum
+    }, explicit
     effort["value"] = "effort:medium"
-    result(minimum, config)
+    result(explicit, config)
     badge("confirmed-choice · medium")
     process.action("popup", "models", None, sequence=7)
     process.wait(lambda message: message.get("view") == "popup" and message.get("sequence") == 7)
     assert [message["id"] for message in process.wire if message["type"] == "set_session"] == [
-        command["id"] for command in [initial_effort, first, latest, confirmed, minimum]
+        command["id"] for command in [initial_effort, first, latest, confirmed, explicit]
     ]
 
 
@@ -773,6 +797,12 @@ def api_server():
 
 
 def exercise(packages=PACKAGES):
+    def file_rows(message):
+        if message["type"] != "view" or message.get("view") != "panel":
+            return []
+        children = message["root"].get("children", [])
+        return children[-1].get("rows", []) if children else []
+
     prepared = require_ready(packages)
     wire=[]
     with api_server() as server:
@@ -811,7 +841,11 @@ def exercise(packages=PACKAGES):
                     if surface not in ("preview", "activity") and not (
                         identity=="git" and surface in ("badge", "popup")
                     ):
-                        process.render(surface)
+                        if identity=="files" and surface=="panel":
+                            process.render(surface, lambda message: any(
+                                row["id"]=="src/lib" for row in file_rows(message)))
+                        else:
+                            process.render(surface)
                 if identity=="plan":
                     exercise_plan(process, server)
                 elif identity in {"tps", "context", "quota"}:
@@ -839,7 +873,9 @@ def exercise(packages=PACKAGES):
                     exercise_model(process, effort)
                 elif identity=="files":
                     process.action("panel","files",{"id":"src/lib","event":"select"})
-                    rows=process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==1)["root"]["children"][-1]["rows"]
+                    expanded=process.wait(lambda message:message.get("sequence")==1 and any(
+                        row["id"]=="src/lib/mod.rs" for row in file_rows(message)))
+                    rows=file_rows(expanded)
                     assert [row["label"] for row in rows]==["workspace","src/lib","mod.rs","sample.py"],rows
                     assert (rows[3]["tone"],rows[3]["icon"],rows[3]["icon_tone"])==("default","file-code","warning"),rows
                     assert rows[1]["expanded"] and not rows[1]["selected"],rows
@@ -854,15 +890,17 @@ def exercise(packages=PACKAGES):
                     # The initial hello.workspace stays /workspace. A later
                     # session must use its own metadata for labels and paths.
                     process.send({"type":"render","surface":"panel","view":"panel","session_dir":"/other-session"})
-                    other=process.wait(lambda message:message.get("view")=="panel" and message.get("session_dir")=="/other-session")
-                    root=other["root"]["children"][-1]["rows"][0]
+                    other=process.wait(lambda message:message.get("session_dir")=="/other-session"
+                                       and any(row["id"]=="sample.py" for row in file_rows(message)))
+                    root=file_rows(other)[0]
                     assert (root["label"],root["hint"])==("other-workspace","/other-workspace"),root
                     assert any(item.get("action")=="copy" and item.get("value")=="/other-workspace"
                                for item in root["menu"]),root
                     assert ROOT_LISTS.count("/other-session")==1,ROOT_LISTS
                     process.send({"type":"render","surface":"panel","view":"panel","session_dir":"/legacy-session"})
-                    legacy=process.wait(lambda message:message.get("view")=="panel" and message.get("session_dir")=="/legacy-session")
-                    assert legacy["root"]["children"][-1]["rows"][0] == root, legacy
+                    legacy=process.wait(lambda message:message.get("session_dir")=="/legacy-session"
+                                        and any(row.get("hint")==root["hint"] for row in file_rows(message)))
+                    assert file_rows(legacy)[0] == root, legacy
                     reads=READS[read_start:]
                     catalog_reads=[session for path,session in reads if path=="/sessions/current"]
                     assert catalog_reads == ["/legacy-session"],reads
@@ -871,8 +909,10 @@ def exercise(packages=PACKAGES):
                     assert not any(path=="/workspace/changes" for path,_ in reads),reads
                     for session,expected_tone in (("/git-legacy","warning"),("/git-missing","default")):
                         process.send({"type":"render","surface":"panel","view":"panel","session_dir":session})
-                        message=process.wait(lambda message:message.get("view")=="panel" and message.get("session_dir")==session)
-                        file=next(row for row in message["root"]["children"][-1]["rows"] if row["id"]=="sample.py")
+                        message=process.wait(lambda message:message.get("session_dir")==session and any(
+                            row["id"]=="sample.py" and row["icon_tone"]==expected_tone
+                            for row in file_rows(message)))
+                        file=next(row for row in file_rows(message) if row["id"]=="sample.py")
                         assert file["icon_tone"]==expected_tone,file
                     git_reads=[entry for entry in READS[read_start:] if entry[0].startswith("/workspace/changes")]
                     assert ("/workspace/changes","/git-legacy") in git_reads,git_reads
@@ -910,17 +950,22 @@ def exercise(packages=PACKAGES):
                     filter_menu,stage=toolbar["children"][split+1:]
                     assert filter_menu["type"]=="menu" and stage["action"]=="stage_all" and stage["menu"],toolbar
                     process.action("panel","tree",{"id":"file:sample.py","event":"check"})
-                    process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==1)
+                    process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==1
+                                 and any(row.get("id")=="file:sample.py" and row.get("checked") is True
+                                         for node in walk(message["root"]) if node["type"]=="tree"
+                                         for row in node["rows"]))
                     assert WRITES[-1]==("/workspace/stage",{"session_dir":"/session","paths":["sample.py"]}),WRITES
-                    process.action("panel","commit","Fixture commit")
-                    process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==1)
+                    process.action("panel","commit","Fixture commit",sequence=2)
+                    process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==2
+                                 and any(node.get("id")=="message" and node.get("value")==""
+                                         for node in walk(message["root"])))
                     assert WRITES[-1]==("/workspace/commit",{"session_dir":"/session","message":"Fixture commit","amend":False,
                                                              "signoff":False,"no_verify":False,"all_tracked":False}),WRITES
-                    process.action("panel","toggle_editor",None)
-                    folded=process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==1 and "chevron-up" in json.dumps(message))
+                    process.action("panel","toggle_editor",None,sequence=3)
+                    folded=process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==3 and "chevron-up" in json.dumps(message))
                     assert '"type": "input"' not in json.dumps(folded),folded
-                    process.action("panel","tab",1)
-                    history=process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==1 and '"type": "list"' in json.dumps(message))
+                    process.action("panel","tab",1,sequence=4)
+                    history=process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==4 and '"type": "list"' in json.dumps(message))
                     rows=next(node for node in walk(history["root"]) if node["type"]=="list")["rows"]
                     assert rows[0]["mark"]=="arrow-up" and "mark" not in rows[1] and rows[1]["chips"]==["v1"],rows
                     assert rows[0]["meta"][0]=="Fixture" and rows[0]["meta"][2]=="bbbbbbb",rows

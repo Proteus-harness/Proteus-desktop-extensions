@@ -458,7 +458,10 @@ impl Git {
         if self.tabs.get(view).copied().unwrap_or(0) != 1 {
             return vec![proteus_extension::ui::loading("Загрузка истории…")];
         }
-        if self.ensure_history(host, false).is_err() {
+        if let Err(error) = self.ensure_history(host, false) {
+            if error.is::<proteus_extension::HttpPending>() {
+                return vec![proteus_extension::ui::loading("Загрузка истории…")];
+            }
             return vec![empty("Не удалось загрузить историю коммитов")];
         }
         let log = self.log.as_ref().expect("branch history was loaded");

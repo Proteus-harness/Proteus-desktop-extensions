@@ -45,7 +45,11 @@ fn aggregate_patch(patch: String) -> Value {
 }
 
 impl Git {
-    pub fn document(&mut self, host: &Host, document: &Document) -> Value {
+    pub fn document(
+        &mut self,
+        host: &Host,
+        document: &Document,
+    ) -> proteus_extension::Result<Value> {
         let mut children = Vec::new();
         children.extend(self.error.as_ref().map(danger));
         let body = match document {
@@ -56,9 +60,10 @@ impl Git {
         };
         match body {
             Ok(body) => children.extend(body),
+            Err(error) if error.is::<proteus_extension::HttpPending>() => return Err(error),
             Err(error) => children.push(danger(error)),
         }
-        fill(children)
+        Ok(fill(children))
     }
 
     fn working_diff(

@@ -136,8 +136,8 @@ impl Extension for Files {
         }
         match surface {
             Surface::Panel => {
-                let refreshed = self.refresh(host);
-                let inputs = match self.panel_inputs(host, refreshed) {
+                self.refresh(host);
+                let inputs = match self.panel_inputs(host) {
                     Ok(inputs) => inputs,
                     Err(error) => {
                         self.panel_inputs.remove(view);
@@ -185,22 +185,21 @@ impl Files {
         self.stale = true;
     }
 
-    fn refresh(&mut self, host: &Host) -> bool {
+    fn refresh(&mut self, host: &Host) {
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() < deadline)
         {
-            return false;
+            return;
         }
         // Without Git (or when status fails) the tree simply stays uncoloured.
         match Git::poll(host, &mut self.legacy_git_status) {
             Ok(git) => self.git = git,
-            Err(error) if error.is::<proteus_extension::HttpPending>() => return false,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => return,
             Err(_) => self.git = Git::default(),
         }
         self.project.invalidate(std::mem::take(&mut self.stale));
         self.deadline = Some(Instant::now() + POLL);
-        true
     }
 
     fn root_label(folder: Option<&str>) -> String {
@@ -230,7 +229,7 @@ impl Files {
         }
     }
 
-    fn panel_inputs(&mut self, host: &Host, refreshed: bool) -> Result<PanelInputs> {
+    fn panel_inputs(&mut self, host: &Host) -> Result<PanelInputs> {
         let mut load = workspace_listing(host);
         let cwd = &mut self.cwd;
         let git = &self.git;
@@ -238,10 +237,9 @@ impl Files {
         self.project.visit_lines(
             |workspace_path| {
                 if cwd.is_none() {
-                    *cwd = workspace_path.map(str::to_owned);
-                    if cwd.is_none() && refreshed {
-                        *cwd = Self::legacy_workspace_path(host);
-                    }
+                    *cwd = workspace_path
+                        .map(str::to_owned)
+                        .or_else(|| Self::legacy_workspace_path(host));
                 }
                 Self::root_label(cwd.as_deref().or(host.workspace.as_deref()))
             },

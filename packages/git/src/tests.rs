@@ -795,11 +795,12 @@ fn history_and_documents_render() {
     assert_eq!(fake.git.commit.as_deref(), Some("abc1234"));
     assert_eq!(fake.git.commit_argument("abc1234"), "Коммит abc1234");
     let document = crate::model::Document::parse("Коммит abc1234");
-    let root = fake.git.document(&fake.host, &document);
+    let root = fake.git.document(&fake.host, &document).unwrap();
     assert!(find(&root, "diff").is_some());
     let root = fake
         .git
-        .document(&fake.host, &crate::model::Document::Graph);
+        .document(&fake.host, &crate::model::Document::Graph)
+        .unwrap();
     assert!(find(&root, "lanes").is_some());
 }
 
@@ -901,7 +902,8 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
         json!({"path":"synthetic", "revision":"r", "kind":"text", "patch":"\n\\\"".repeat(160_000)}));
     let root = fake
         .git
-        .document(&fake.host, &crate::model::Document::Changes);
+        .document(&fake.host, &crate::model::Document::Changes)
+        .unwrap();
     let encoded = {
         let mut frame = json!({"type":"render", "view":"test", "root":null});
         frame["root"] = root;
@@ -914,15 +916,18 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
             .contains("предел объёма")
     );
     for n in 0..40 {
-        fake.git.document(
-            &fake.host,
-            &crate::model::Document::Diff(format!("file-{n}")),
-        );
+        fake.git
+            .document(
+                &fake.host,
+                &crate::model::Document::Diff(format!("file-{n}")),
+            )
+            .unwrap();
         assert!(fake.git.diffs.len() <= 16);
     }
     let before = fake.calls.lock().unwrap().len();
     fake.git
-        .document(&fake.host, &crate::model::Document::Diff("file-0".into()));
+        .document(&fake.host, &crate::model::Document::Diff("file-0".into()))
+        .unwrap();
     assert_eq!(fake.calls.lock().unwrap().len(), before + 1);
 }
 
@@ -964,7 +969,7 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
         .insert("/workspace/commit".into(), commit);
     let document = crate::model::Document::Commit("abc1234".into());
     for _ in 0..2 {
-        let root = fake.git.document(&fake.host, &document);
+        let root = fake.git.document(&fake.host, &document).unwrap();
         let patch = find(&root, "diff").unwrap().str("patch").as_bytes();
         assert_eq!(patch.len(), PATCH_BYTES);
         assert!(
@@ -989,11 +994,11 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
 fn closing_one_preview_keeps_sibling_data_and_session_change_discards_cache() {
     let mut fake = Fake::new();
     let document = crate::model::Document::Commit("abc1234".into());
-    let first = fake.git.document(&fake.host, &document);
-    let sibling = fake.git.document(&fake.host, &document);
+    let first = fake.git.document(&fake.host, &document).unwrap();
+    let sibling = fake.git.document(&fake.host, &document).unwrap();
     fake.git.closed(&mut fake.host, "first-preview");
     assert_eq!(sibling, first);
-    assert_eq!(fake.git.document(&fake.host, &document), sibling);
+    assert_eq!(fake.git.document(&fake.host, &document).unwrap(), sibling);
     assert_eq!(
         fake.calls
             .lock()

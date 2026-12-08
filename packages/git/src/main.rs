@@ -263,7 +263,7 @@ impl Extension for Git {
                     Document::Changes => "Working Tree".into(),
                     Document::Diff(path) => format!("{} · Diff", model::name(path)),
                 };
-                let root = self.document(host, &document);
+                let root = self.document(host, &document)?;
                 host.show_with_title(view, root, &title);
             }
             Surface::Badge
