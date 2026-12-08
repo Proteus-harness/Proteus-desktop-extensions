@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use proteus_extension::{Map, Value, ValueExt, tokens};
 
-const CELLS: usize = 200;
+pub const COLUMNS: usize = 16;
+const CELLS: usize = COLUMNS * 6;
 const PALETTE: [&str; 6] = [
     "#6b9eff", "#5cc784", "#d8a21e", "#c08cf0", "#5cc0d8", "#ef8fb7",
 ];
@@ -170,7 +171,7 @@ mod tests {
             map.iter()
                 .map(|part| part.i64("cells").unwrap())
                 .sum::<i64>(),
-            200
+            CELLS as i64
         );
     }
 }

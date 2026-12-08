@@ -1,4 +1,4 @@
-use proteus_extension::ui::{Node, cells, metric, note, row};
+use proteus_extension::ui::{Node, cells, note, text};
 use proteus_extension::{Value, ValueExt, exact};
 
 pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
@@ -13,41 +13,38 @@ pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
         .filter(|limit| *limit > 0);
     let Some(used) = used else {
         return vec![
-            row(vec![
-                metric("Занято", exact(None)),
-                metric("Лимит", exact(maximum)),
-            ]),
+            text(format!("Занято — / {}", exact(maximum))),
             note("Недостаточно данных о размере окна контекста."),
         ];
     };
-    let detail = if actual.is_some() {
-        "По данным провайдера"
-    } else {
-        "Локальная оценка"
-    };
     let used = used.max(0);
-    let detail = match maximum {
+    let headline = match maximum {
         Some(maximum) => format!(
-            "{:.1}% окна · {detail}",
+            "Занято {} / {} · {:.1}%",
+            exact(Some(used)),
+            exact(Some(maximum)),
             used as f64 / maximum as f64 * 100.
         ),
-        None => detail.to_owned(),
+        None => format!("Занято {}", exact(Some(used))),
     };
-    let mut metrics = vec![
-        metric("Занято", exact(Some(used))).with("detail", detail),
-        metric(
-            "Свободно",
-            exact(maximum.map(|limit| (limit - used).max(0))),
-        ),
-        metric("Лимит", exact(maximum)),
-    ];
-    if let Some(trigger) = trigger {
-        metrics.push(metric("Автокомпакт при", exact(Some(trigger))));
-    }
+    let footer = [
+        maximum.map(|limit| format!("Свободно {}", exact(Some((limit - used).max(0))))),
+        trigger.map(|limit| format!("Автокомпакт {}", exact(Some(limit)))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
     let segments = crate::window::segments(used, maximum, trigger, usage);
-    let mut body = vec![row(metrics).with("gap", "medium")];
+    let mut body = vec![text(headline)];
+    if !footer.is_empty() {
+        body.push(note(footer));
+    }
+    if actual.is_none() {
+        body.push(note("Локальная оценка"));
+    }
     if !segments.is_empty() {
-        let grid = cells(segments);
+        let grid = cells(segments).with("columns", crate::window::COLUMNS);
         body.push(if can_hide_legend {
             grid.with("legend", false)
         } else {
@@ -71,14 +68,15 @@ mod tests {
                 "max_input_tokens": 100, "compaction_trigger_tokens": 80}
         });
         let body = render(&snapshot, true);
-        assert_eq!(body[0]["children"][0]["value"], "150");
-        assert_eq!(body[0]["children"][1]["value"], "0");
-        assert_eq!(body[1]["segments"][0]["cells"], 200);
-        assert_eq!(body[1]["legend"], false);
-        assert_eq!(body[1]["segments"][0]["label"], "занято");
+        assert_eq!(body[0]["text"], "Занято 150 / 100 · 150.0%");
+        assert_eq!(body[1]["text"], "Свободно 0 · Автокомпакт 80");
+        assert_eq!(body[2]["segments"][0]["cells"], 96);
+        assert_eq!(body[2]["columns"], 16);
+        assert_eq!(body[2]["legend"], false);
+        assert_eq!(body[2]["segments"][0]["label"], "занято");
         let legacy = render(&snapshot, false);
-        assert!(legacy[1].get("legend").is_none());
-        assert_eq!(legacy[1]["segments"], body[1]["segments"]);
+        assert!(legacy[2].get("legend").is_none());
+        assert_eq!(legacy[2]["segments"], body[2]["segments"]);
         assert!(
             !body
                 .iter()
