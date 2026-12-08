@@ -186,8 +186,12 @@ fn model_option<'a>(host: &'a Host, model: &SelectedModel<'_>) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
-/// Select settings beyond mode, model and reasoning.
+/// Provider and additional select settings that belong in the model menu.
 pub fn extra(host: &Host) -> impl Iterator<Item = &Value> {
-    host.iter_session_settings()
-        .filter(|setting| !matches!(setting.str("id"), "mode" | "model" | "reasoning_effort"))
+    host.iter_session_settings().filter(|setting| {
+        !matches!(
+            setting.str("id"),
+            "mode" | "behavior_mode" | "model" | "reasoning_effort"
+        )
+    })
 }

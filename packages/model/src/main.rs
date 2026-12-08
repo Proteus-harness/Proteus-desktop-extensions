@@ -126,6 +126,7 @@ impl Extension for Model {
             _ => {
                 if host.pending_setting("model").is_none()
                     && let Some(id) = action.strip_prefix("setting:")
+                    && settings::extra(host).any(|setting| setting.str("id") == id)
                 {
                     host.set_session(id, value.clone())?;
                 }

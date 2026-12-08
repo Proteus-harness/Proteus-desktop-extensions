@@ -134,6 +134,7 @@ fn new_select_settings_need_no_native_client_change() {
          "control": {"type": "select", "value": "short", "options": [{"value": "short", "name": "Short"}, {"value": "long", "name": "Long"}]}},
         {"id": "future-slider", "name": "Future", "control": {"type": "slider", "value": 1}},
         select("mode", "normal", &["normal"]),
+        select("behavior_mode", "_default", &["_default", "review"]),
         select("org.example/layout", "wide", &["wide", "narrow"]),
     ]}));
     let root = popup::render(&host, false);
@@ -158,6 +159,10 @@ fn new_select_settings_need_no_native_client_change() {
         )
         .unwrap();
     assert_eq!(host.setting_value("org.example/style"), Some(json!("long")));
+    model
+        .action(&mut host, "popup", "setting:behavior_mode", &json!("review"))
+        .unwrap();
+    assert!(host.pending_setting("behavior_mode").is_none());
     host.features.clear();
     assert!(
         host.set_session("org.example/style", json!("short"))

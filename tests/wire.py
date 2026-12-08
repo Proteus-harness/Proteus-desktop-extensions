@@ -276,7 +276,9 @@ def hello_contract(manifest, supplied):
         # Standalone fixtures exercise the optional badge sample on these packages.
         optional = ["widgets.badge_preview.v1"] if manifest["id"] in BADGE_PREVIEW_FIXTURES else []
         if manifest["id"] == "model":
-            optional.append("widgets.steps.state.v1")
+            optional.extend([
+                "widgets.steps.state.v1", "widgets.steps.empty_label.v1", "widgets.popup_layout.v1",
+            ])
         return {"protocol": manifest["protocol"], "features": list(dict.fromkeys(required + optional))}
     try:
         advertised = json.loads(supplied)
@@ -445,13 +447,18 @@ def exercise_plan(process, server):
     denied["tool"]["args"]={"plan":[{"step":"Rejected", "status":"pending"}]}
     accepted=snapshot([entry(), denied])
     assert accepted["badge"]["title"]=="План 1/2" and texts(accepted["popup"])==["One", "Two"],accepted
-    boundary=snapshot([entry(), {"role":"user", "tool":None}])
+    boundary=snapshot([entry(), None, {"role":"user"}, None])
     assert boundary["badge"]["hidden"] is True,boundary
+    process.send({"type":"session_update", "session_dir":"/session", "update":{
+        "type":"entries", "start":3, "removed":1, "entries":[entry()]
+    }})
+    patched=replies()
+    assert patched["badge"]["title"]=="План 1/2" and texts(patched["popup"])==["One", "Two"],patched
     cleared=entry()
     cleared["tool"]["args"]={"plan":[]}
     assert snapshot([entry(), cleared])["badge"]["hidden"] is True
     # The authoritative plan exists before every row of this resident window.
-    resident=[{"role":"user", "tool":None}]+[{"role":"assistant", "tool":None} for _ in range(50)]
+    resident=[{"role":"user"}]+[None]*50
     snapshot(resident)
     assert len(READS)==reads,READS[reads:]
     server.tool_state=historical_tool_state()
@@ -468,9 +475,7 @@ def exercise_plan(process, server):
     process.render("badge")
     process.render("popup")
     process.send({"type":"session_update", "session_dir":"/session", "update":{
-        "type":"entries", "start":len(resident), "removed":0, "entries":[{
-            "role":"assistant", "tool":{"call_id":"unrelated", "name":"shell", "status":"done", "args":{}}
-        }]
+        "type":"entries", "start":len(resident), "removed":0, "entries":[None]
     }})
     replies()
     assert READS[reads:]==[("/history/tool-state", "/session")],READS[reads:]
@@ -706,6 +711,9 @@ def exercise_model(process, initial_effort):
     steps = next(node for node in walk(automatic["root"]) if node["type"] == "steps")
     if "widgets.steps.state.v1" in process.features:
         assert steps["selected"] is None, automatic
+    if "widgets.steps.empty_label.v1" in process.features:
+        assert steps["empty_label"] == "Effort не выбран", automatic
+    assert all(node.get("action") != "setting:behavior_mode" for node in walk(automatic["root"])), automatic
     assert [message["id"] for message in process.wire if message["type"] == "set_session"] == [
         command["id"] for command in [initial_effort, first, latest, confirmed]
     ]
@@ -718,7 +726,12 @@ def exercise_model(process, initial_effort):
     result(explicit, config)
     badge("confirmed-choice · medium")
     process.action("popup", "models", None, sequence=7)
-    process.wait(lambda message: message.get("view") == "popup" and message.get("sequence") == 7)
+    models = process.wait(lambda message: message.get("view") == "popup" and message.get("sequence") == 7)
+    if "widgets.popup_layout.v1" in process.features:
+        assert models["root"]["popup_layout"] == {"width": "fixed", "page": "child"}, models
+    process.action("popup", "escape", None, sequence=8)
+    summary = process.wait(lambda message: message.get("view") == "popup" and message.get("sequence") == 8)
+    assert any(node["type"] == "steps" for node in walk(summary["root"])), summary
     assert [message["id"] for message in process.wire if message["type"] == "set_session"] == [
         command["id"] for command in [initial_effort, first, latest, confirmed, explicit]
     ]

@@ -153,6 +153,20 @@ fn no_plan_or_cleared_and_replaced_session_never_fabricates_or_retains_steps() {
 }
 
 #[test]
+fn compact_projection_keeps_immediate_updates_and_the_user_boundary() {
+    let mut entries = vec![user(), plan("earlier turn", "pending"), user(), Value::Null];
+    assert!(current(&entries, true).is_none());
+    entries.push(plan("current turn", "in_progress"));
+    entries.push(Value::Null);
+    assert_eq!(
+        current(&entries, true).unwrap().steps[0].text,
+        "current turn"
+    );
+    entries[4]["tool"]["effective_args"] = json!({"plan":[]});
+    assert!(current(&entries, true).is_none());
+}
+
+#[test]
 fn options_and_individual_reset_follow_the_effective_mode() {
     assert_eq!(
         settings::visibility(&proteus_extension::Preferences::default()),
@@ -209,6 +223,7 @@ fn manifest_uses_a_hidden_until_ready_composer_widget_and_embedded_settings() {
     assert_eq!(manifest["surfaces"]["page"]["embedded"], true);
     assert!(manifest["surfaces"]["preview"].is_object());
     assert_eq!(manifest["dependencies"]["tools"], json!(["update_plan"]));
+    assert_eq!(manifest["session_entry_tools"], json!(["update_plan"]));
 }
 
 #[test]

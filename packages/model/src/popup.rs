@@ -10,6 +10,9 @@ use proteus_extension::{Host, Value, ValueExt, json};
 
 use crate::settings::{self, GROUPED_PICKER, STEPS_STATE, SelectedModel};
 
+const POPUP_LAYOUT: &str = "widgets.popup_layout.v1";
+const STEPS_EMPTY_LABEL: &str = "widgets.steps.empty_label.v1";
+
 pub fn render(host: &Host, models_open: bool) -> Value {
     let selected = settings::selected_model(host);
     let name = selected.as_ref().map_or("Model", |model| model.name);
@@ -24,12 +27,16 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     if let Some(error) = error
         && grouped.is_none()
     {
-        return stack(vec![
-            text(name).with("single_line", true),
-            text("Каталог моделей недоступен").with("tone", "warning"),
-            error_details("Подробности", error),
-        ])
-        .with("transition", "catalog-error");
+        return page(
+            host,
+            "catalog-error",
+            false,
+            vec![
+                text(name).with("single_line", true),
+                text("Каталог моделей недоступен").with("tone", "warning"),
+                error_details("Подробности", error),
+            ],
+        );
     }
     let model = host.setting("model");
     let pending = host.pending_setting("model").is_some();
@@ -48,7 +55,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         if let Some(error) = error {
             rows.push(error_details("Часть моделей недоступна", error));
         }
-        return stack(rows).with("transition", "models");
+        return page(host, "models", back, rows);
     }
     let header = vec![if grouped.is_some() || model.is_some() {
         button(name, "models")
@@ -69,10 +76,10 @@ pub fn render(host: &Host, models_open: bool) -> Value {
             if steps_state && options.len() >= 2 {
                 let shown = default
                     .and_then(|default| options.iter().position(|option| *option == default));
-                rows.push(steps(json!(options), shown).with("disabled", true));
+                rows.push(steps(host, json!(options), shown).with("disabled", true));
             }
         }
-        return stack(rows).with("transition", "summary");
+        return page(host, "summary", false, rows);
     }
     let mut rows = vec![row(header)];
     if stepper {
@@ -82,6 +89,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         }
         let options: Vec<&Value> = efforts.iter().map(|option| option.at("name")).collect();
         rows.push(steps(
+            host,
             json!(options),
             if steps_state {
                 shown
@@ -106,11 +114,20 @@ pub fn render(host: &Host, models_open: bool) -> Value {
             &format!("setting:{id}"),
         ));
     }
-    stack(rows).with("transition", "summary")
+    page(host, "summary", false, rows)
 }
 
-fn steps(options: Value, selected: Option<usize>) -> Value {
+fn page(host: &Host, transition: &str, child: bool, rows: Vec<Value>) -> Value {
+    stack(rows).with("transition", transition).maybe(
+        "popup_layout",
+        host.has_feature(POPUP_LAYOUT)
+            .then(|| json!({"width": "fixed", "page": if child { "child" } else { "home" }})),
+    )
+}
+
+fn steps(host: &Host, options: Value, selected: Option<usize>) -> Value {
     json!({"type": "steps", "id": "reasoning", "options": options, "selected": selected, "action": "effort"})
+        .maybe("empty_label", host.has_feature(STEPS_EMPTY_LABEL).then_some("Effort не выбран"))
 }
 
 fn error_details(title: &str, error: &str) -> Value {
@@ -249,4 +266,39 @@ fn picker_header(chooser: Value, title: &str, back: bool) -> Value {
         .with("back_action", back.then_some("back"))
         .with("placeholder", "Поиск Model")
         .with("empty", "Подходящих Model нет")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_layout_and_empty_label_are_sent_only_to_supporting_hosts() {
+        let mut host = Host::default();
+        assert!(
+            page(&host, "models", true, Vec::new())
+                .get("popup_layout")
+                .is_none()
+        );
+        assert!(
+            steps(&host, json!(["high"]), None)
+                .get("empty_label")
+                .is_none()
+        );
+
+        host.features.insert(POPUP_LAYOUT.into());
+        host.features.insert(STEPS_EMPTY_LABEL.into());
+        assert_eq!(
+            page(&host, "models", true, Vec::new())["popup_layout"],
+            json!({"width": "fixed", "page": "child"})
+        );
+        assert_eq!(
+            page(&host, "summary", false, Vec::new())["popup_layout"],
+            json!({"width": "fixed", "page": "home"})
+        );
+        assert_eq!(
+            steps(&host, json!(["high"]), None)["empty_label"],
+            "Effort не выбран"
+        );
+    }
 }
