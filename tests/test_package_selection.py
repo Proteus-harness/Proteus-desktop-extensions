@@ -183,6 +183,124 @@ class SelectedPackageReview(unittest.TestCase):
         self.assert_untouched(selected_archive=False)
         self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
 
+    def install_fixture(self):
+        base = self.root / "portable"
+        (base / "bin").mkdir(parents=True)
+        (base / "bin/proteus-native").touch(mode=0o755)
+        (base / "share").mkdir()
+        record = base / "share/release-sources.json"
+        record.write_text(json.dumps({"desktop_protocol": 4, "desktop_features": ["feature.one"]}))
+        config = self.root / "xdg-config"
+        return base, record, config, config / "dev.proteus.native/extensions"
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_only_publishes_the_selected_user_package(self):
+        base, _, config, root = self.install_fixture()
+        portable_before = self.snapshot(base)
+        sibling = root / "files"
+        sibling.mkdir(parents=True)
+        (sibling / "keep").write_text("untouched")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.invoke("--package", "plan", "--install-for", str(base))
+            installed = root / "plan"
+            self.assertEqual((installed / "bin/plan").read_bytes(), self.binary.read_bytes())
+            self.assertTrue(os.access(installed / "bin/plan", os.X_OK))
+            self.assertEqual((installed / "asset.txt").read_text(), "plan asset\n")
+            self.assertFalse((installed / "src").exists())
+            (installed / "stale-asset").touch()
+            self.binary.write_bytes(b"updated binary")
+            self.invoke("--package", "plan", "--install-for", str(base))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual((installed / "bin/plan").read_bytes(), b"updated binary")
+        self.assertFalse((installed / "stale-asset").exists())
+        self.assertEqual(self.snapshot(sibling), {"keep": b"untouched"})
+        self.assertEqual(self.snapshot(base), portable_before)
+        self.assertEqual(sorted(path.name for path in root.iterdir()), ["files", "plan"])
+        self.assert_untouched()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_rejects_incompatible_desktop_before_building(self):
+        base, record, config, _ = self.install_fixture()
+        manifest_path = self.package / "extension.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["required_features"] = ["feature.two"]
+        manifest_path.write_text(json.dumps(manifest))
+        args = ("--package", "plan", "--install-for", str(base))
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            with self.assertRaisesRegex(SystemExit, "ready Desktop lacks features: feature.two"):
+                self.invoke(*args)
+            record.write_text(json.dumps({"desktop_protocol": 5, "desktop_features": []}))
+            with self.assertRaisesRegex(SystemExit, "does not match ready Desktop protocol 5"):
+                self.invoke(*args)
+            record.write_text(json.dumps({"desktop_protocol": 4}))
+            with self.assertRaisesRegex(SystemExit, "invalid Desktop compatibility metadata"):
+                self.invoke(*args)
+        self.assertFalse(self.calls)
+        self.assertFalse(config.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_failed_install_update_keeps_previous_package(self):
+        base, _, config, root = self.install_fixture()
+        args = ("--package", "plan", "--install-for", str(base))
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.invoke(*args)
+            previous = self.snapshot(root)
+            self.binary.write_bytes(b"updated binary")
+            with patch.object(self.module, "exchange_directories", side_effect=OSError("test failure")):
+                with self.assertRaisesRegex(SystemExit, "test failure"):
+                    self.invoke(*args)
+            self.assertEqual(self.snapshot(root), previous)
+            self.assertEqual([path.name for path in root.iterdir()], ["plan"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_multiple_only_builds_and_publishes_selected_packages(self):
+        base, _, config, root = self.install_fixture()
+        artifacts = {"plan": self.binary, "files": self.packages / "files/bin/files"}
+        artifacts["files"].chmod(0o755)
+        untouched = root / "other"
+        untouched.mkdir(parents=True)
+        (untouched / "asset").write_text("keep")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), patch.object(
+                self.module, "selected_binary", side_effect=lambda package: artifacts[package.name]
+        ) as build:
+            self.invoke("--package", "plan", "--package", "files", "--install-for", str(base))
+        self.assertEqual([call.args[0].name for call in build.call_args_list], ["plan", "files"])
+        for name, artifact in artifacts.items():
+            self.assertEqual((root / name / "bin" / name).read_bytes(), artifact.read_bytes())
+        self.assertEqual(self.snapshot(untouched), {"asset": b"keep"})
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_multiple_validates_selection_before_building(self):
+        base, _, config, _ = self.install_fixture()
+        manifest_path = self.packages / "files/extension.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["required_features"] = ["feature.two"]
+        manifest_path.write_text(json.dumps(manifest))
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            with self.assertRaisesRegex(SystemExit, "ready Desktop lacks features: feature.two"):
+                self.invoke("--package", "plan", "--package", "files", "--install-for", str(base))
+            with self.assertRaises(SystemExit):
+                self.invoke("--package", "plan", "--package", "plan", "--install-for", str(base))
+        self.assertEqual(self.calls, [])
+        self.assertFalse(config.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_multiple_does_not_publish_before_all_packages_are_ready(self):
+        base, _, config, root = self.install_fixture()
+        bad_artifact = self.root / "not-executable"
+        bad_artifact.write_text("bad artifact")
+        installed = root / "plan"
+        installed.mkdir(parents=True)
+        (installed / "extension.json").write_text('{"id":"plan"}')
+        (installed / "keep").write_text("old plan")
+        before = self.snapshot(root)
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), patch.object(
+                self.module, "selected_binary", side_effect=[self.binary, bad_artifact]):
+            with self.assertRaisesRegex(SystemExit, "files: expected executable"):
+                self.invoke("--package", "plan", "--package", "files", "--install-for", str(base))
+        self.assertEqual(self.snapshot(root), before)
+        self.assertEqual([path.name for path in root.iterdir()], ["plan"])
+
     def test_bundle_and_selected_zip_share_the_installed_layout(self):
         import shutil
 

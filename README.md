@@ -125,6 +125,8 @@ python3 package.py --bundle dist/extensions --no-build # готовые release-
 python3 package.py --dev                   # бинарники в packages/<id>/bin для запуска из исходников
 python3 package.py --package quota         # собрать только quota и создать dist/quota.zip
 python3 package.py --package quota --dev   # обновить только packages/quota/bin/quota
+python3 package.py --package model --install-for ../Client/build/Proteus-Forge
+python3 package.py --package git --package files --install-for ../Client/build/Proteus-Forge
 cargo test --workspace
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
@@ -138,6 +140,21 @@ ZIP можно установить в разделе «Клиент → Рас�
 Ошибка сборки или записи сохраняет прежний выбранный ZIP/бинарник; остальные
 пакеты не перезаписываются. Без селектора сохраняется сборка всего набора,
 а `--no-build` упаковывает уже готовые release-бинарники без вызова Cargo.
+
+На Linux `--install-for <portable>` подходит для любого штатного расширения.
+Можно несколько раз указать `--package <id>` с разными ID. Команда сверяет
+протокол и обязательные возможности всех выбранных пакетов по метаданным
+`share/release-sources.json` готовой поставки и готовит все пакеты перед
+установкой. Каждый пакет заменяется атомарно в пользовательском каталоге
+Desktop (`$XDG_CONFIG_HOME/dev.proteus.native/extensions`, по умолчанию
+`~/.config/dev.proteus.native/extensions`). При ошибке записи список уже
+установленных пакетов виден в выводе команды. Сама поставка, Core и
+невыбранные пакеты не меняются. После установки перезапустите Desktop:
+пользовательский пакет перекрывает встроенный во всех запусках с этим
+каталогом конфигурации. Чтобы вернуться к встроенной версии, удалите
+пользовательский пакет через «Клиент → Расширения». Для отдельного тестового
+профиля задайте один и тот же абсолютный `XDG_CONFIG_HOME` установщику и Desktop.
+
 Относительный `CARGO_TARGET_DIR` считается от корня репозитория расширений.
 Оба ZIP-режима передают файлы потоково через стандартный `ZipFile.write`,
 проверяют временный архив и атомарно заменяют готовый ZIP. Ошибка записи

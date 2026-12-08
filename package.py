@@ -228,6 +228,110 @@ def selected_archive(package, binary, output):
         publish_archive(staged, output)
 
 
+def ready_desktop(base):
+    """Read compatibility from the selected built Desktop, not its sources."""
+    binary = base / "bin/proteus-native"
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise SystemExit(f"{base}: missing executable bin/proteus-native")
+    try:
+        record = json.loads((base / "share/release-sources.json").read_text())
+        protocol = record["desktop_protocol"]
+        features = record["desktop_features"]
+        if (type(protocol) is not int or protocol <= 0 or not isinstance(features, list)
+                or not all(isinstance(feature, str) and feature for feature in features)):
+            raise ValueError("invalid Desktop protocol or features")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SystemExit(f"{base}: missing or invalid Desktop compatibility metadata: {error}") from error
+    return protocol, set(features)
+
+
+def check_compatibility(package, desktop):
+    try:
+        manifest = json.loads((package / "extension.json").read_text())
+        if not isinstance(manifest, dict) or manifest.get("id") != package.name:
+            raise ValueError("manifest id must equal the package folder")
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"{package.name}: invalid extension.json: {error}") from error
+    protocol, features = desktop
+    if type(manifest.get("protocol")) is not int or manifest["protocol"] != protocol:
+        raise SystemExit(f"{package.name}: extension protocol {manifest.get('protocol')!r} "
+                         f"does not match ready Desktop protocol {protocol}")
+    required = manifest.get("required_features", [])
+    if not isinstance(required, list) or not all(isinstance(feature, str) for feature in required):
+        raise SystemExit(f"{package.name}: required_features must be a string array")
+    missing = sorted(set(required) - features)
+    if missing:
+        raise SystemExit(f"{package.name}: ready Desktop lacks features: {', '.join(missing)}")
+    return manifest
+
+
+def user_extension_root():
+    """Match Desktop's preferences directory, not Core's config directory."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not config.is_absolute():
+        home = os.environ.get("HOME")
+        if not home or not Path(home).is_absolute():
+            raise SystemExit("Set HOME or an absolute XDG_CONFIG_HOME to install an extension")
+        config = Path(home) / ".config"
+    return config / "dev.proteus.native" / "extensions"
+
+
+def exchange_directories(staged, destination):
+    """Publish a replacement as one Linux filesystem operation."""
+    import ctypes
+
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise OSError("atomic directory replacement is unavailable; use the ZIP installer")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    at_fdcwd, rename_exchange = -100, 2
+    if rename(at_fdcwd, os.fsencode(staged), at_fdcwd, os.fsencode(destination), rename_exchange):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
+def replaceable(destination):
+    if destination.is_symlink():
+        raise ValueError(f"{destination}: destination is a symlink")
+    if not destination.exists():
+        return False
+    previous = json.loads((destination / "extension.json").read_text())
+    if not isinstance(previous, dict) or previous.get("id") != destination.name:
+        raise ValueError(f"{destination}: existing directory belongs to a different package")
+    return True
+
+
+def selected_install(artifacts, root, desktop):
+    """Stage all selected overrides before publishing each one atomically."""
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".extension-install-", dir=root) as directory:
+            staged_packages = []
+            for package, binary in artifacts.items():
+                staged = Path(directory) / package.name
+                program = f"bin/{package.name}"
+                stage_package(package, staged, (binary, program))
+                manifest = check_compatibility(staged, desktop)
+                command = manifest.get("command")
+                if (not isinstance(command, list) or not command or command[0] != program
+                        or not all(isinstance(argument, str) for argument in command)
+                        or not os.access(staged / program, os.X_OK)):
+                    raise ValueError(f"{package.name}: expected executable {program}")
+                destination = root / package.name
+                replaceable(destination)
+                staged_packages.append((staged, destination))
+            for staged, destination in staged_packages:
+                if replaceable(destination):
+                    exchange_directories(staged, destination)
+                else:
+                    os.rename(staged, destination)
+                print(f"Installed {destination}", flush=True)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cannot install packages in {root}: {error}") from error
+    print("Restart Proteus Desktop to load the installed packages.")
+
+
 def publish_archive(package, output):
     """Publish a validated ZIP on the destination filesystem, in either mode."""
     output.mkdir(parents=True, exist_ok=True)
@@ -254,8 +358,28 @@ def main():
     parser.add_argument("--bundle", type=Path, help="assemble packages into a new directory instead of ZIPs")
     parser.add_argument("--dev", action="store_true", help="build binaries into the source packages")
     parser.add_argument("--no-build", action="store_true", help="package existing release binaries without Cargo")
-    parser.add_argument("--package", action="append", metavar="ID", help="build only one package, without rebuilding the client")
+    parser.add_argument("--package", action="append", metavar="ID",
+                        help="build only this package (repeat with --install-for)")
+    parser.add_argument("--install-for", type=Path, metavar="PORTABLE",
+                        help="install selected user overrides compatible with this ready Desktop (Linux)")
     args = parser.parse_args()
+    if args.install_for is not None:
+        if not args.package or args.dev or args.output is not None or args.bundle is not None:
+            parser.error("--install-for requires --package and replaces --dev, --output and --bundle")
+        if sys.platform != "linux":
+            parser.error("--install-for is available on Linux; use the ZIP installer otherwise")
+        if args.no_build:
+            parser.error("--install-for requires fresh builds and cannot be combined with --no-build")
+        if len(set(args.package)) != len(args.package):
+            parser.error("--install-for requires distinct package IDs")
+        packages = [selected_package(name) for name in args.package]
+        desktop = ready_desktop(args.install_for)
+        root = user_extension_root()
+        for package in packages:
+            check_compatibility(package, desktop)
+        artifacts = {package: selected_binary(package) for package in packages}
+        selected_install(artifacts, root, desktop)
+        return
     if args.package:
         if len(args.package) != 1:
             parser.error("--package must be supplied exactly once")
