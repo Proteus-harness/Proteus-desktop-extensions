@@ -99,8 +99,19 @@ fn summary(snapshot: &Value) -> Vec<Value> {
         metric("Выход", exact(reported.then_some(totals.output))),
         metric("Запросы", totals.requests),
     ];
-    if let Some(cached) = totals.cached {
-        metrics.push(metric("Из кэша", exact(Some(cached))).with("detail", "входит во вход"));
+    if let Some(rate) = totals.cache_hit_rate() {
+        let tokens = exact(Some(totals.cache_hit_tokens()));
+        let detail = if totals.cache_reported < totals.requests {
+            format!(
+                "{tokens} токенов · {} из {} запросов",
+                totals.cache_reported, totals.requests
+            )
+        } else {
+            format!("{tokens} токенов")
+        };
+        metrics.push(metric("Из кэша", rate).with("detail", detail));
+    } else if let Some(cached) = totals.cached {
+        metrics.push(metric("Из кэша", exact(Some(cached))).with("detail", "доля неизвестна"));
     }
     let mut body = vec![row(metrics).with("gap", "medium")];
     if totals.priced > 0 {
@@ -153,8 +164,9 @@ mod tests {
                 .iter()
                 .map(|item| item.str("value"))
                 .collect::<Vec<_>>(),
-            ["5\u{202f}500", "270", "2", "3\u{202f}600"]
+            ["5\u{202f}500", "270", "2", "65,5 %"]
         );
+        assert_eq!(metrics[3].str("detail"), "3\u{202f}600 токенов");
         assert!(body[1].str("text").contains("≈ $0.0361"));
     }
 

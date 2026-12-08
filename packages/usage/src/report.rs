@@ -14,10 +14,32 @@ pub struct Totals {
     pub input: i64,
     pub output: i64,
     pub cached: Option<i64>,
+    cache_input: u128,
+    cache_hits: u128,
+    pub cache_reported: usize,
     pub requests: usize,
     pub reported: usize,
     pub cost: f64,
     pub priced: usize,
+}
+
+impl Totals {
+    pub fn cache_hit_rate(&self) -> Option<String> {
+        if self.cache_input == 0 {
+            return None;
+        }
+        let tenths = (self.cache_hits * 1000 + self.cache_input / 2) / self.cache_input;
+        let (whole, fraction) = (tenths / 10, tenths % 10);
+        Some(if fraction == 0 {
+            format!("{whole} %")
+        } else {
+            format!("{whole},{fraction} %")
+        })
+    }
+
+    pub fn cache_hit_tokens(&self) -> i64 {
+        i64::try_from(self.cache_hits).unwrap_or(i64::MAX)
+    }
 }
 
 pub fn summarize(requests: &[Value]) -> Totals {
@@ -32,8 +54,15 @@ pub fn summarize(requests: &[Value]) -> Totals {
         if input.is_none() && output.is_none() {
             continue;
         }
-        let (input, output) = (input.unwrap_or(0), output.unwrap_or(0));
         let cached = count("cached_input_tokens");
+        if let (Some(input), Some(cached)) = (input, cached)
+            && cached <= input
+        {
+            total.cache_input += input as u128;
+            total.cache_hits += cached as u128;
+            total.cache_reported += 1;
+        }
+        let (input, output) = (input.unwrap_or(0), output.unwrap_or(0));
         let written = count("cache_creation_input_tokens").unwrap_or(0);
         total.reported += 1;
         total.input = total.input.saturating_add(input);
@@ -100,6 +129,29 @@ mod tests {
             (1040, 10, Some(600))
         );
         assert_eq!(money(total.cost), "$0.0056");
+        assert_eq!(total.cache_hit_rate().as_deref(), Some("60 %"));
+        assert_eq!(total.cache_reported, 1);
+    }
+
+    #[test]
+    fn hit_rate_is_weighted_and_only_uses_valid_reported_pairs() {
+        let requests = json!([
+            {"usage":{"input_tokens":1,"cached_input_tokens":1}},
+            {"usage":{"input_tokens":7,"cached_input_tokens":0}},
+            {"usage":{"input_tokens":500}},
+            {"usage":{"output_tokens":10,"cached_input_tokens":4}},
+            {"usage":{"input_tokens":1,"cached_input_tokens":2}}
+        ]);
+        let requests = requests.as_array().unwrap();
+        let total = summarize(requests);
+        assert_eq!(total.cache_hit_rate().as_deref(), Some("12,5 %"));
+        assert_eq!(total.cache_hit_tokens(), 1);
+        assert_eq!(total.cache_reported, 2);
+        assert_eq!(
+            summarize(&requests[1..2]).cache_hit_rate().as_deref(),
+            Some("0 %")
+        );
+        assert_eq!(summarize(&requests[2..]).cache_hit_rate(), None);
     }
 
     #[test]
