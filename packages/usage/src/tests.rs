@@ -8,7 +8,12 @@ use crate::{Extension, Usage};
 #[test]
 fn preview_uses_compact_synthetic_usage_without_request_bodies() {
     let snapshot = crate::preview_snapshot();
-    let rendered = crate::view::render(&mut Usage::default(), &snapshot).unwrap();
+    let rendered = crate::view::render(
+        &mut Usage::default(),
+        &snapshot,
+        crate::session::details(&Value::Null),
+    )
+    .unwrap();
     assert_eq!(snapshot["requests"].as_array().unwrap().len(), 2);
     for request in snapshot["requests"].as_array().unwrap() {
         assert!(request.get("body").is_none());
@@ -25,6 +30,7 @@ fn check(node: &Value) {
     let allowed: &[&str] = match node.str("type") {
         "stack" => &["direction", "gap", "children"],
         "card" => &["title", "children"],
+        "disclosure" => &["id", "label", "open", "children"],
         "text" => &["text", "tone", "size", "mono", "single_line"],
         "metric" => &["label", "value", "detail", "tone"],
         "table" => &["columns", "rows"],
@@ -73,7 +79,13 @@ fn with(mut request: Value, fields: Value) -> Value {
 }
 
 fn view(usage: &mut Usage, snapshot: &Value) -> String {
-    let root = usage.page(json!({"type": "select", "id": "session", "label": "s", "options": [], "action": "session"}), snapshot).unwrap();
+    let root = usage
+        .page(
+            json!({"type": "select", "id": "session", "label": "s", "options": [], "action": "session"}),
+            snapshot,
+            &Value::Null,
+        )
+        .unwrap();
     check(&root);
     serde_json::to_string(&root).unwrap()
 }
@@ -255,7 +267,7 @@ fn request_numbers_use_the_last_raw_id_even_outside_the_filter() {
         period: "show".to_owned(),
         ..Usage::default()
     };
-    let body = crate::view::render(&mut usage, &snapshot).unwrap();
+    let body = crate::view::render(&mut usage, &snapshot, Value::Null).unwrap();
     let buttons: Vec<_> = body
         .iter()
         .map(|node| &node["children"][0]["children"][0])

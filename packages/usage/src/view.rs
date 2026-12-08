@@ -64,7 +64,7 @@ fn page_numbers<'a>(requests: &[Value], page: &[&'a Value]) -> HashMap<&'a str, 
     numbers
 }
 
-pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
+pub fn render(state: &mut Usage, snapshot: &Value, details: Value) -> Result<Vec<Value>> {
     let requests = snapshot.list("requests");
     let (turns, models) = report::picker_options(requests);
     if state
@@ -91,6 +91,7 @@ pub fn render(state: &mut Usage, snapshot: &Value) -> Result<Vec<Value>> {
     let mut body = vec![
         controls(state, &turns, models, period_label),
         summary(totals),
+        details,
     ];
     body.push(json!({"type": "input", "id": "query", "value": state.query,
                      "placeholder": "ID запроса, хода или модель", "action": "query"}));
@@ -320,10 +321,13 @@ mod tests {
             ..Usage::default()
         };
         let snapshot = json!({"requests":[{"exchange_id":"kept","turn_id":"live"}]});
-        let first = render(&mut usage, &snapshot).unwrap();
+        let first = render(&mut usage, &snapshot, Value::Null).unwrap();
         assert_eq!(usage.period, "all");
         assert_eq!(usage.page, 0);
-        assert_eq!(first, render(&mut Usage::default(), &snapshot).unwrap());
+        assert_eq!(
+            first,
+            render(&mut Usage::default(), &snapshot, Value::Null).unwrap()
+        );
     }
 
     #[test]
@@ -364,7 +368,7 @@ mod tests {
             status: "problems".to_owned(),
             ..Usage::default()
         };
-        let summary = |usage: &mut Usage| render(usage, &snapshot).unwrap().remove(1);
+        let summary = |usage: &mut Usage| render(usage, &snapshot, Value::Null).unwrap().remove(1);
         let selected = summary(&mut usage);
         let has_table = |node: &Value| {
             node.list("children")

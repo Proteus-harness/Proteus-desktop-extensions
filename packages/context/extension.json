@@ -2,7 +2,7 @@
   "protocol": 4,
   "id": "context",
   "title": "Context",
-  "description": "Заполненность окна контекста: карта по категориям, кэш провайдера, история и компакция.",
+  "description": "Карта окна контекста по категориям: занято, свободно, лимит и порог автокомпакта.",
   "icon": "database",
   "command": [
     "bin/context"
@@ -15,8 +15,7 @@
       "narrow": true
     },
     "popup": {
-      "width": 720,
-      "height": 640
+      "width": 720
     },
     "preview": {},
     "page": {"embedded": true}

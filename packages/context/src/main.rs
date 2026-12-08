@@ -30,7 +30,7 @@ impl Extension for Context {
                     PREVIEW_MAXIMUM.into(),
                     Some(PREVIEW_TRIGGER.into()),
                 );
-                let body = stack(view::render(preview_snapshot())).with("gap", "medium");
+                let body = stack(view::render(&preview_snapshot())).with("gap", "medium");
                 host.show(view, badge_preview(host, face, body));
             }
             Surface::Page => host.show(view, metric_badge::page(host, HIDE_BY_DEFAULT, true)),
@@ -46,8 +46,6 @@ impl Extension for Context {
 
     fn event(&mut self, _: &mut Host, event: &str) {
         if event == "run_settled" {
-            // History, tool results and provider cache details can change
-            // even when the composer badge's window counters are identical.
             self.popup_root = None;
         }
     }
@@ -99,14 +97,10 @@ fn usage_face(host: &Host, used: f64, maximum: f64, trigger: Option<f64>) -> (f6
 
 fn preview_snapshot() -> Value {
     json!({
-        "history": {"messages": 12, "user_messages": 4, "assistant_messages": 4, "tool_results": 4, "estimated_tokens": PREVIEW_USED},
-        "tools": {"requested": 4, "finished": 4, "failed": 0, "names": ["read_file", "shell"]},
-        "diagnostics": [],
-        "latest_context": {"chunks": 8, "token_estimate": PREVIEW_USED},
-        "latest_usage": {"source": "provider", "phase": "request", "model_provider": "Пример", "model_name": "Модель", "max_input_tokens": PREVIEW_MAXIMUM, "compaction_trigger_tokens": PREVIEW_TRIGGER,
-            "actual": {"input_tokens": PREVIEW_USED, "cached_input_tokens": 12000, "cache_creation_input_tokens": 0},
-            "categories": [{"name":"instructions","tokens":2400},{"name":"messages","tokens":12000},{"name":"tool_results","tokens":4000}]},
-        "latest_compaction": {"status": "Готово", "summary_present": true, "report": {"changed": true, "input_messages": 24, "output_messages": 12, "original_token_estimate": 32000, "output_token_estimate": PREVIEW_USED}}
+        "latest_usage": {"max_input_tokens": PREVIEW_MAXIMUM,
+            "compaction_trigger_tokens": PREVIEW_TRIGGER, "actual": {"input_tokens": PREVIEW_USED},
+            "categories": [{"name":"instructions","tokens":2400},
+                {"name":"messages","tokens":12000},{"name":"tool_results","tokens":4000}]}
     })
 }
 
@@ -126,7 +120,7 @@ impl Context {
         }
         // A new view still fetches, even if a previous popup used the same key.
         let snapshot = host.api("/context", &[])?;
-        let root = Arc::new(stack(view::render(snapshot)).with("gap", "medium"));
+        let root = Arc::new(stack(view::render(&snapshot)).with("gap", "medium"));
         let key = match usage {
             Some(usage) => format!("{session}\n{usage}"),
             None => format!("{session}\n"),

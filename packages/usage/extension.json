@@ -1,13 +1,15 @@
 {
   "protocol": 4,
   "id": "usage",
-  "title": "Расход",
-  "description": "Токены и оценка стоимости по запросам сессии.",
+  "title": "Объём сессии",
+  "description": "Токены и оценка стоимости по запросам, история, инструменты, кэш и сжатие.",
   "icon": "chart-column",
   "command": [
     "bin/usage"
   ],
   "surfaces": {
+    "badge": {"place": "composer_start"},
+    "popup": {"width": 720, "height": 640},
     "page": {},
     "preview": {}
   },

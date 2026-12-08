@@ -540,6 +540,13 @@ def exercise_metric_widget(process, identity):
                             and message.get("session_dir") == session and predicate(message))
 
     if identity == "context":
+        popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
+        assert {node["type"] for node in walk(popup)} == {"stack", "metric", "cells"}, popup
+        segments = next(node["segments"] for node in walk(popup) if node["type"] == "cells")
+        assert [part["label"] for part in segments] == ["история сообщений", "свободно", "резерв автокомпакта"], popup
+        assert [node["label"] for node in walk(popup) if node["type"] == "metric"] == [
+            "Занято", "Свободно", "Лимит", "Автокомпакт при"
+        ], popup
         # Equal badge counters do not imply an equal detailed report after a turn.
         start = len(READS)
         for event in ("navigation_changed", "run_settled"):
@@ -919,6 +926,14 @@ def exercise(packages=PACKAGES):
                     assert not any(path=="/workspace/changes" and session!="/git-legacy"
                                    for path,session in git_reads),git_reads
                 elif identity=="usage":
+                    start = len(READS)
+                    badge = process.render("badge")
+                    assert badge["face"]["text"] == "Объём" and READS[start:] == [], badge
+                    popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
+                    assert any(node.get("text") == "Токены: 11 000" for node in walk(popup)), popup
+                    titles = {node.get("title") for node in walk(popup) if node["type"] == "card"}
+                    assert {"История", "Инструменты", "Кэш провайдера · последний запрос", "Сжатие истории"} <= titles, popup
+                    assert READS[read_start:].count(("/context", "/session")) == 1, READS[read_start:]
                     process.action("page","request","request-1")
                     assert "Причина завершения" in json.dumps(process.wait(lambda message:message.get("view")=="page" and message.get("sequence")==1),ensure_ascii=False)
                 elif identity=="analysis":
