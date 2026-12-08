@@ -184,10 +184,18 @@ impl Project {
 
     fn listing(&mut self, path: &str, load: &mut Loader) -> Option<&Rc<Listing>> {
         if !self.listings.contains_key(path) {
-            self.listings
-                .insert(path.to_owned(), load(path).ok().map(Rc::new));
+            match load(path) {
+                Ok(listing) => {
+                    self.listings
+                        .insert(path.to_owned(), Some(Rc::new(listing)));
+                }
+                Err(error) if error.is::<proteus_extension::HttpPending>() => return None,
+                Err(_) => {
+                    self.listings.insert(path.to_owned(), None);
+                }
+            }
         }
-        self.listings[path].as_ref()
+        self.listings.get(path).and_then(Option::as_ref)
     }
 
     fn cached(&self, path: &str) -> Option<&Listing> {

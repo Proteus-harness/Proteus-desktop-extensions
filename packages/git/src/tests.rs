@@ -137,6 +137,23 @@ impl Fake {
         self.git
             .action(&mut self.host, "panel", action, &value)
             .unwrap();
+        if self.git.mutation.is_some() {
+            self.finish_mutation();
+        }
+    }
+
+    fn finish_mutation(&mut self) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(success) = self.git.finish_mutation(&self.host) {
+                return success;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Git fixture timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn last(&self) -> (String, Value) {
@@ -664,6 +681,7 @@ fn write_response_updates_only_the_selected_payload() {
         fake.git.error = Some("previous failure".into());
         fake.git.deadline = None;
         assert!(fake.git.write(&fake.host, route, body.clone()).is_some());
+        assert!(fake.finish_mutation());
         assert_eq!(fake.git.changes.as_ref(), &expected);
         assert!(fake.git.error.is_none() && fake.git.deadline.is_some());
     }
@@ -678,7 +696,8 @@ fn write_response_updates_only_the_selected_payload() {
     let previous = fake.git.changes.clone();
     let deadline = fake.git.deadline;
     fake.fail.store(true, Ordering::SeqCst);
-    assert!(fake.git.write(&fake.host, route, body).is_none());
+    assert!(fake.git.write(&fake.host, route, body).is_some());
+    assert!(!fake.finish_mutation());
     assert!(std::rc::Rc::ptr_eq(&fake.git.changes, &previous));
     assert_eq!(fake.git.deadline, deadline);
     assert_eq!(

@@ -70,7 +70,7 @@ impl Git {
         if let Some(diff) = self.diffs.get(path) {
             return Ok(diff);
         }
-        let diff = Rc::new(host.api("/workspace/diff", &[("path", path)])?);
+        let diff = Rc::new(host.deferred_api("/workspace/diff", &[("path", path)])?);
         // A null token means the source changed during the read, or the
         // filesystem cannot provide a usable revision. Show it once only.
         if admit && diff.opt_str("revision").is_some() {

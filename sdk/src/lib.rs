@@ -23,6 +23,8 @@ pub use anyhow::{Context as _, Error, anyhow, bail};
 pub use clock::{LocalTime, local, local_time, local_timestamp_millis, utc};
 pub use conversation::ConversationView;
 pub use format::{exact, file_icon, tokens};
+#[cfg(feature = "http-api")]
+pub use host::background_http::{HTTP_POLL, HttpPending, PendingHttp};
 pub use host::{ApiError, Content, Host, Server, run};
 pub use preferences::Preferences;
 pub use serde_json::{Map, Value, json};

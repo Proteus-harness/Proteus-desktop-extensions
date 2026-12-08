@@ -174,7 +174,7 @@ impl Git {
     fn fetch_log(host: &Host, all: bool, skip: usize) -> Result<Log> {
         let (limit, skip) = (PAGE.to_string(), skip.to_string());
         let all = if all { "true" } else { "false" };
-        let page = host.api(
+        let page = host.deferred_api(
             "/workspace/log",
             &[("limit", &limit), ("skip", &skip), ("all", all)],
         )?;
@@ -211,7 +211,7 @@ impl Git {
             Some(entry) if entry.short == short => entry.parents.has_any(),
             _ => {
                 let reply = host
-                    .api(
+                    .deferred_api(
                         "/workspace/log",
                         &[("limit", "1"), ("skip", "0"), ("all", "false")],
                     )
@@ -230,7 +230,7 @@ impl Git {
         if let Some(commit) = self.history_cache.commit(hash) {
             return Ok(commit);
         }
-        let commit = Arc::new(host.api("/workspace/commit", &[("hash", hash)])?);
+        let commit = Arc::new(host.deferred_api("/workspace/commit", &[("hash", hash)])?);
         self.history_cache.insert_commit(hash, Arc::clone(&commit));
         Ok(commit)
     }
@@ -239,7 +239,9 @@ impl Git {
         if let Some(diff) = self.history_cache.diff(hash, path) {
             return Ok(diff);
         }
-        let diff = Arc::new(host.api("/workspace/commit/diff", &[("hash", hash), ("path", path)])?);
+        let diff = Arc::new(
+            host.deferred_api("/workspace/commit/diff", &[("hash", hash), ("path", path)])?,
+        );
         self.history_cache
             .insert_diff(hash, path, Arc::clone(&diff));
         Ok(diff)

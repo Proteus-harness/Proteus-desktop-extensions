@@ -16,7 +16,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{badge_preview, muted, tree};
-use proteus_extension::{ApiError, Extension, Host, Result, Surface, Value, ValueExt, json, run};
+use proteus_extension::{
+    ApiError, Extension, HTTP_POLL, Host, PendingHttp, Result, Surface, Value, ValueExt, json, run,
+};
 
 use history_data::Log;
 use model::{Document, Group};
@@ -60,6 +62,8 @@ pub struct Git {
     signoff: bool,
     no_verify: bool,
     error: Option<String>,
+    mutation: Option<(PendingHttp, Mutation)>,
+    pending_history: Option<bool>,
     /// Revision-invalidated working diffs with a separate 16-entry/8 MiB LRU.
     diffs: cache::WorkingCache,
     /// Immutable commits and file patches share an entry/byte-bounded LRU.
@@ -69,6 +73,14 @@ pub struct Git {
     detail_folders: HashSet<String>,
     graph_query: String,
     graph_case: bool,
+}
+
+enum Mutation {
+    Changes,
+    Refresh,
+    Remote,
+    Checkout(String),
+    Commit(String),
 }
 
 /// The badge owns only its display data, not the detailed status payload
@@ -130,7 +142,15 @@ fn branch_names(mut reply: Value) -> Vec<String> {
 
 impl Extension for Git {
     fn poll(&self) -> Option<Duration> {
-        Some(POLL)
+        Some(if self.mutation.is_some() {
+            HTTP_POLL
+        } else {
+            POLL
+        })
+    }
+
+    fn poll_during_input() -> bool {
+        true
     }
 
     fn poll_badges_last() -> bool {
@@ -188,12 +208,14 @@ impl Extension for Git {
             }
             return Ok(());
         }
+        self.finish_mutation(host);
+        self.continue_history(host);
         if surface == Surface::Badge {
             if self
                 .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline)
             {
-                let changes = host.api("/workspace/changes", &[("view", "summary")])?;
+                let changes = host.deferred_api("/workspace/changes", &[("view", "summary")])?;
                 self.badge_summary = Some(BadgeSummary::from_changes(&changes));
                 self.deadline = Some(Instant::now() + POLL);
             }
@@ -321,12 +343,14 @@ impl Extension for Git {
                         .map(|entry| entry.str("path"))
                         .collect()
                 };
-                if !paths.is_empty()
-                    && self
-                        .send(host, "/workspace/delete", json!({"paths": paths}), POLL)
-                        .is_some()
-                {
-                    self.deadline = None;
+                if !paths.is_empty() {
+                    self.submit(
+                        host,
+                        "/workspace/delete",
+                        json!({"paths": paths}),
+                        POLL,
+                        Mutation::Refresh,
+                    );
                 }
             }
             "ignore" | "exclude" => {
@@ -357,29 +381,21 @@ impl Extension for Git {
                     "force_push" => ("/workspace/push", json!({"force": true})),
                     _ => ("/workspace/push", json!({"set_upstream": true})),
                 };
-                if let Some(changes) = self.send(host, path, body, REMOTE) {
-                    self.update(changes);
-                    self.invalidate_refs();
-                }
+                self.submit(host, path, body, REMOTE, Mutation::Remote);
             }
             "checkout" | "create_branch" => {
                 let (branch, create) = match action {
                     "checkout" => (value.as_str().unwrap_or("").to_owned(), false),
                     _ => (value.str("text").trim().to_owned(), true),
                 };
-                if !branch.is_empty()
-                    && self
-                        .write(
-                            host,
-                            "/workspace/checkout",
-                            json!({"branch": branch, "create": create}),
-                        )
-                        .is_some()
-                {
-                    self.branches = None;
-                    if host.surface(view) == Some(Surface::Popup) {
-                        host.close_popup();
-                    }
+                if !branch.is_empty() {
+                    self.submit(
+                        host,
+                        "/workspace/checkout",
+                        json!({"branch": branch, "create": create}),
+                        HOOKS,
+                        Mutation::Checkout(view.to_owned()),
+                    );
                 }
             }
             "copy" => host.clipboard(value.as_str().unwrap_or("")),
@@ -409,7 +425,10 @@ impl Extension for Git {
                     host.open_document(&self.commit_argument(hash), action != "keep_commit", true);
                 }
             }
-            "more" | "graph_more" => self.more(host, action == "graph_more")?,
+            "more" | "graph_more" => {
+                self.pending_history = Some(action == "graph_more");
+                self.continue_history(host);
+            }
             "refresh" => {
                 self.deadline = None;
                 self.invalidate_refs();
@@ -478,13 +497,26 @@ fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
 }
 
 impl Git {
+    fn continue_history(&mut self, host: &Host) {
+        let Some(all) = self.pending_history.take() else {
+            return;
+        };
+        if let Err(error) = self.more(host, all) {
+            if error.is::<proteus_extension::HttpPending>() {
+                self.pending_history = Some(all);
+            } else {
+                self.error = Some(error.to_string());
+            }
+        }
+    }
+
     fn refresh(&mut self, host: &Host) -> Result {
         if self.badge_summary.is_some()
             || self
                 .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
-            let changes = host.api("/workspace/changes", &[])?;
+            let changes = host.deferred_api("/workspace/changes", &[])?;
             self.update(changes);
         }
         Ok(())
@@ -510,7 +542,7 @@ impl Git {
         {
             return Ok(());
         }
-        match host.api("/workspace/changes/refs", &[]) {
+        match host.deferred_api("/workspace/changes/refs", &[]) {
             Ok(reply) => match reply.get("refs_revision") {
                 Some(Value::String(revision)) => self.observe_graph_refs(Some(revision)),
                 Some(Value::Null) => self.observe_graph_refs(None),
@@ -582,39 +614,80 @@ impl Git {
         self.log = None;
         self.graph = None;
         self.graph_deadline = None;
+        self.pending_history = None;
     }
 
-    /// Sends a git operation; a failure is kept for the views instead of an error.
-    fn send(&mut self, host: &Host, path: &str, body: Value, timeout: Duration) -> Option<Value> {
+    fn submit(
+        &mut self,
+        host: &Host,
+        path: &str,
+        body: Value,
+        timeout: Duration,
+        mutation: Mutation,
+    ) -> Option<()> {
+        if self.mutation.is_some() {
+            self.error = Some("Дождитесь завершения текущей операции Git.".into());
+            return None;
+        }
         let mut payload = json!({"session_dir": host.session});
         if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), body) {
             payload.extend(fields);
         }
-        match host.post_with_timeout(path, payload, timeout) {
+        match host.background_post(path, payload, timeout) {
             Err(error) => {
                 self.error = Some(error.to_string());
                 None
             }
-            Ok(result) => {
+            Ok(request) => {
+                self.mutation = Some((request, mutation));
                 self.error = None;
-                Some(result)
+                Some(())
             }
         }
     }
 
-    /// An operation that answers with the new changes (or a commit and them).
     fn write(&mut self, host: &Host, path: &str, body: Value) -> Option<()> {
-        let mut result = self.send(host, path, body, HOOKS)?;
-        let changes = if result.get("commit").is_some() {
-            result
-                .get_mut("changes")
-                .map(Value::take)
-                .unwrap_or_default()
-        } else {
-            result
+        self.submit(host, path, body, HOOKS, Mutation::Changes)
+    }
+
+    fn finish_mutation(&mut self, host: &Host) -> Option<bool> {
+        let result = self.mutation.as_ref()?.0.try_result()?;
+        let (_, mutation) = self.mutation.take().expect("completed Git request");
+        let mut result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return Some(false);
+            }
         };
-        self.update(changes);
-        Some(())
+        self.error = None;
+        host.invalidate_http_reads();
+        match mutation {
+            Mutation::Refresh => self.deadline = None,
+            _ => {
+                if result.get("commit").is_some() {
+                    result = result
+                        .get_mut("changes")
+                        .map(Value::take)
+                        .unwrap_or_default();
+                }
+                self.update(result);
+            }
+        }
+        match mutation {
+            Mutation::Checkout(view) => {
+                self.branches = None;
+                host.close_popup_for(&view);
+            }
+            Mutation::Remote => self.invalidate_refs(),
+            Mutation::Commit(previous_message) if self.message == previous_message => {
+                self.message.clear();
+                self.amend = false;
+                self.amend_message = None;
+            }
+            _ => {}
+        }
+        Some(true)
     }
 
     fn toggle_amend(&mut self, host: &Host) {
@@ -661,11 +734,13 @@ impl Git {
         let body = json!({"message": message.unwrap_or_default(), "amend": self.amend,
                           "signoff": self.signoff, "no_verify": self.no_verify,
                           "all_tracked": button.all_tracked});
-        if self.write(host, "/workspace/commit", body).is_some() {
-            self.message.clear();
-            self.amend = false;
-            self.amend_message = None;
-        }
+        self.submit(
+            host,
+            "/workspace/commit",
+            body,
+            HOOKS,
+            Mutation::Commit(self.message.clone()),
+        );
     }
 
     fn branch_snapshot(&mut self, host: &Host) -> Result<&BranchSnapshot> {
@@ -674,7 +749,7 @@ impl Git {
             .as_ref()
             .is_none_or(|snapshot| Instant::now() >= snapshot.refresh_at)
         {
-            let mut reply = host.api("/workspace/branches", &[])?;
+            let mut reply = host.deferred_api("/workspace/branches", &[])?;
             let current = match reply.get_mut("current").map(Value::take) {
                 Some(Value::String(name)) if !name.is_empty() => Some(name),
                 // Older or partial replies can reuse a known symbolic branch.

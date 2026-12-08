@@ -53,7 +53,7 @@ pub struct Git {
 impl Git {
     pub fn poll(host: &Host, legacy: &mut bool) -> Result<Self> {
         if !*legacy {
-            match host.api("/workspace/changes/paths", &[]) {
+            match host.deferred_api("/workspace/changes/paths", &[]) {
                 Ok(changes) => return Ok(Self::parse(changes)),
                 Err(error)
                     if error.downcast_ref::<ApiError>().is_some_and(|error| {
@@ -65,7 +65,8 @@ impl Git {
                 Err(error) => return Err(error),
             }
         }
-        host.api("/workspace/changes", &[]).map(Self::parse)
+        host.deferred_api("/workspace/changes", &[])
+            .map(Self::parse)
     }
 
     pub fn parse(mut changes: Value) -> Self {

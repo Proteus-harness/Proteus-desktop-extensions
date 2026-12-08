@@ -33,6 +33,7 @@ struct Files {
     stale: bool,
     /// Failure of the last file operation, shown above the tree.
     error: Option<String>,
+    mutation: Option<(proteus_extension::PendingHttp, operations::Mutation)>,
     /// Fetched documents by path and mode (`file` or `diff`).
     documents: document::Documents,
     /// Live document views in this session, shared across its windows.
@@ -44,6 +45,7 @@ struct Files {
     last_panel_root: WeakRoot<Value>,
     modes: HashMap<String, String>,
     legacy_git_status: bool,
+    expanding_subtree: Option<String>,
 }
 
 /// Inputs to a panel's rows and menus. Comparing these on a timer avoids
@@ -61,7 +63,15 @@ struct PanelInputs {
 
 impl Extension for Files {
     fn poll(&self) -> Option<Duration> {
-        Some(POLL)
+        Some(if self.mutation.is_some() {
+            proteus_extension::HTTP_POLL
+        } else {
+            POLL
+        })
+    }
+
+    fn poll_during_input() -> bool {
+        true
     }
 
     fn session_changed(&mut self, _: &mut Host) {
@@ -110,6 +120,8 @@ impl Extension for Files {
             host.show(view, Self::tree("files-preview", rows));
             return Ok(());
         }
+        self.finish_mutation(host);
+        self.continue_expansion(host);
         let has_session = host
             .session
             .as_deref()
@@ -181,7 +193,11 @@ impl Files {
             return false;
         }
         // Without Git (or when status fails) the tree simply stays uncoloured.
-        self.git = Git::poll(host, &mut self.legacy_git_status).unwrap_or_default();
+        match Git::poll(host, &mut self.legacy_git_status) {
+            Ok(git) => self.git = git,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => return false,
+            Err(_) => self.git = Git::default(),
+        }
         self.project.invalidate(std::mem::take(&mut self.stale));
         self.deadline = Some(Instant::now() + POLL);
         true
@@ -196,7 +212,7 @@ impl Files {
 
     // Retained Core versions do not send the root in the listing.
     fn legacy_workspace_path(host: &Host) -> Option<String> {
-        let sessions = host.api("/sessions/current", &[]).ok()?;
+        let sessions = host.deferred_api("/sessions/current", &[]).ok()?;
         sessions
             .as_array()?
             .iter()
@@ -452,7 +468,7 @@ impl Files {
 
 fn workspace_listing(host: &Host) -> impl FnMut(&str) -> Result<tree::Listing> + '_ {
     |path| {
-        host.api("/workspace/list", &[("path", path)])
+        host.deferred_api("/workspace/list", &[("path", path)])
             .map(tree::Listing::parse)
     }
 }

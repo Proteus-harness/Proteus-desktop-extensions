@@ -13,7 +13,7 @@ use crate::widget_primitives::{Node as _, SharedColumn, button, row, text};
 use crate::{Extension, Result, Surface, ValueExt};
 
 /// HTTP status with the server's existing user-facing error message.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     pub status: u16,
     pub message: String,
@@ -29,6 +29,8 @@ impl std::error::Error for ApiError {}
 
 #[cfg(feature = "http-api")]
 mod api;
+#[cfg(feature = "http-api")]
+pub(crate) mod background_http;
 mod content_requests;
 mod documents;
 mod inbox;
@@ -117,6 +119,10 @@ pub struct Host {
     counter: u64,
     #[cfg(feature = "http-api")]
     agent: ureq::Agent,
+    #[cfg(feature = "http-api")]
+    deferred_http: bool,
+    #[cfg(feature = "http-api")]
+    http_reads: std::cell::RefCell<background_http::Reads>,
     current_context: Option<String>,
     current_view: Option<String>,
     empty_preferences: crate::Preferences,
@@ -161,6 +167,10 @@ impl Default for Host {
             counter: 0,
             #[cfg(feature = "http-api")]
             agent,
+            #[cfg(feature = "http-api")]
+            deferred_http: false,
+            #[cfg(feature = "http-api")]
+            http_reads: Default::default(),
             current_context: None,
             current_view: None,
             empty_preferences: crate::Preferences::default(),
@@ -505,6 +515,14 @@ impl Host {
 
     pub fn close_popup(&self) {
         self.send(json!({"type": "close_popup", "context": self.current_context}));
+    }
+
+    pub fn close_popup_for(&self, view: &str) {
+        if self.surface(view) == Some(Surface::Popup)
+            && let Some(context) = self.view_contexts.get(view)
+        {
+            self.send(json!({"type": "close_popup", "context": context}));
+        }
     }
 
     /// Фокус на контрол поверхности `view` (`None` — на саму поверхность).
@@ -928,12 +946,38 @@ pub fn run<E: Extension + Default>(extension: E) {
     let inbox = inbox::start();
     let mut host = Host {
         session_state_render_key: E::session_state_render_key(),
+        #[cfg(feature = "http-api")]
+        deferred_http: true,
         ..Host::default()
     };
     let poll_during_input = E::poll_during_input();
     let mut poll_deadline: Option<Instant> = None;
     loop {
+        #[cfg(feature = "http-api")]
+        if host.http_reads.get_mut().pending() {
+            let sessions = host
+                .poll_views()
+                .map(|view| host.view_session_key(view))
+                .cloned()
+                .collect::<HashSet<_>>();
+            if host
+                .http_reads
+                .get_mut()
+                .tick(|session, _| sessions.iter().any(|live| live.as_deref() == session))
+            {
+                host.render_poll_ready(&mut extension);
+            }
+        }
         let mut poll = host.poll(&extension);
+        #[cfg(feature = "http-api")]
+        if host.http_reads.get_mut().pending() {
+            poll = Some(
+                poll.unwrap_or(background_http::HTTP_POLL)
+                    .min(background_http::HTTP_POLL),
+            );
+        }
+        #[cfg(feature = "http-api")]
+        let poll_during_input = poll_during_input || host.http_reads.get_mut().pending();
         if poll_during_input {
             let now = Instant::now();
             poll_deadline = poll
@@ -996,6 +1040,8 @@ pub fn run<E: Extension + Default>(extension: E) {
 fn guard(call: impl FnOnce() -> Result) -> std::result::Result<(), String> {
     match catch_unwind(AssertUnwindSafe(call)) {
         Ok(Ok(())) => Ok(()),
+        #[cfg(feature = "http-api")]
+        Ok(Err(error)) if error.is::<background_http::HttpPending>() => Ok(()),
         Ok(Err(error)) => Err(error.to_string()),
         Err(panic) => Err(panic
             .downcast_ref::<String>()

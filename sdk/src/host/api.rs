@@ -31,6 +31,42 @@ impl Host {
         })
     }
 
+    pub(super) fn prepare_http(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
+        let server = self
+            .server
+            .clone()
+            .ok_or_else(|| anyhow!("сервер ещё не подключён"))?;
+        let agent = self.agent.clone();
+        let session = self.session.clone();
+        let path = path.to_owned();
+        let query = query
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<Vec<_>>();
+        Ok(move || {
+            let borrowed = query
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>();
+            let text = Self::call_with(
+                &agent,
+                &server,
+                &path,
+                &borrowed,
+                body,
+                session.as_deref(),
+                timeout,
+            )?;
+            Ok(serde_json::from_str(&text)?)
+        })
+    }
+
     /// GET для выбранной сессии (`None` — без `session_dir`).
     pub fn api_for(
         &self,

@@ -5,6 +5,13 @@ use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::{Files, paths, workspace_listing};
 
+pub(super) enum Mutation {
+    Refresh,
+    Create { path: String, file: bool },
+    Rename { from: String, to: String },
+    Delete(String),
+}
+
 impl Files {
     pub fn operation(&mut self, host: &mut Host, action: &str, value: &Value) {
         let path = value
@@ -30,21 +37,28 @@ impl Files {
             "new-file" | "new-folder" => self.create(host, path, typed, action == "new-file"),
             "rename" => self.rename(host, path, typed),
             "delete" => self.delete(host, path),
-            "restore" => self.write(host, "/workspace/discard", json!({"paths": [path]})),
+            "restore" => self.write(
+                host,
+                "/workspace/discard",
+                json!({"paths": [path]}),
+                Mutation::Refresh,
+            ),
             "ignore" => {
                 let (path, target) = (value[0].as_str().unwrap_or(""), value[1].as_str());
                 self.write(
                     host,
                     "/workspace/ignore",
                     json!({"paths": [path], "target": target.unwrap_or("gitignore")}),
+                    Mutation::Refresh,
                 )
             }
             "expand-all" => {
-                let mut load = workspace_listing(host);
-                self.project.expand_all(path, &mut load);
+                self.expanding_subtree = Some(path.to_owned());
+                self.continue_expansion(host);
                 Ok(())
             }
             "collapse-all" => {
+                self.expanding_subtree = None;
                 self.project.clear_expanded_subtree(path);
                 Ok(())
             }
@@ -52,6 +66,24 @@ impl Files {
         };
         if let Err(error) = result {
             self.error = Some(error.to_string());
+        }
+    }
+
+    pub(super) fn continue_expansion(&mut self, host: &Host) {
+        let Some(path) = self.expanding_subtree.take() else {
+            return;
+        };
+        let mut pending = false;
+        let mut load = workspace_listing(host);
+        self.project.expand_all(&path, &mut |folder| {
+            let result = load(folder);
+            pending |= result
+                .as_ref()
+                .is_err_and(|error| error.is::<proteus_extension::HttpPending>());
+            result
+        });
+        if pending {
+            self.expanding_subtree = Some(path);
         }
     }
 
@@ -64,17 +96,69 @@ impl Files {
     }
 
     /// A POST that changes the workspace; the tree and documents reload after it.
-    fn write(&mut self, host: &Host, endpoint: &str, body: Value) -> Result {
+    fn write(&mut self, host: &Host, endpoint: &str, body: Value, mutation: Mutation) -> Result {
+        if self.mutation.is_some() {
+            proteus_extension::bail!("Дождитесь завершения текущей операции с файлами.");
+        }
         let mut payload = json!({"session_dir": host.session});
         if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), body) {
             payload.extend(fields);
         }
-        let result = host.post(endpoint, payload);
+        let request =
+            host.background_post(endpoint, payload, std::time::Duration::from_secs(15))?;
+        self.mutation = Some((request, mutation));
+        Ok(())
+    }
+
+    pub(super) fn finish_mutation(&mut self, host: &mut Host) {
+        let Some(result) = self
+            .mutation
+            .as_ref()
+            .and_then(|(request, _)| request.try_result())
+        else {
+            return;
+        };
+        let (_, mutation) = self.mutation.take().expect("completed file request");
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
+            return;
+        }
+        host.invalidate_http_reads();
         self.changed();
         self.documents.clear();
-        result?;
         self.error = None;
-        Ok(())
+        match mutation {
+            Mutation::Refresh => {}
+            Mutation::Create { path, file } => {
+                self.project.reveal(&path);
+                self.selected = Some(path.clone());
+                if file {
+                    self.show(host, &path, "file", true);
+                }
+            }
+            Mutation::Rename { from, to } => {
+                self.project.moved(&from, &to);
+                self.project.reveal(&to);
+                if let Some(selected) = &self.selected
+                    && let Some(moved) = paths::moved(selected, &from, &to)
+                {
+                    self.selected = Some(moved);
+                }
+                if let Err(error) = self.retarget_documents(host, &from, &to) {
+                    self.error = Some(error.to_string());
+                }
+            }
+            Mutation::Delete(path) => {
+                self.project.clear_expanded_subtree(&path);
+                if self
+                    .selected
+                    .as_deref()
+                    .is_some_and(|selected| paths::within(selected, &path))
+                {
+                    self.selected = None;
+                }
+            }
+        }
     }
 
     fn create(&mut self, host: &Host, folder: &str, typed: &str, file: bool) -> Result {
@@ -87,13 +171,8 @@ impl Files {
             host,
             "/workspace/create",
             json!({"path": path, "kind": kind}),
-        )?;
-        self.project.reveal(&path);
-        self.selected = Some(path.clone());
-        if file {
-            self.show(host, &path, "file", true);
-        }
-        Ok(())
+            Mutation::Create { path, file },
+        )
     }
 
     fn rename(&mut self, host: &mut Host, from: &str, typed: &str) -> Result {
@@ -107,16 +186,15 @@ impl Files {
         if !host.has_feature("documents.retarget.v1") {
             proteus_extension::bail!("Клиент не поддерживает переименование открытых документов");
         }
-        self.write(host, "/workspace/rename", json!({"from": from, "to": to}))?;
-        self.project.moved(from, &to);
-        self.project.reveal(&to);
-        if let Some(selected) = &self.selected
-            && let Some(moved) = paths::moved(selected, from, &to)
-        {
-            self.selected = Some(moved);
-        }
-        self.retarget_documents(host, from, &to)?;
-        Ok(())
+        self.write(
+            host,
+            "/workspace/rename",
+            json!({"from": from, "to": to}),
+            Mutation::Rename {
+                from: from.to_owned(),
+                to,
+            },
+        )
     }
 
     fn retarget_documents(&mut self, host: &mut Host, from: &str, to: &str) -> Result {
@@ -155,16 +233,12 @@ impl Files {
         if path.is_empty() {
             return Ok(());
         }
-        self.write(host, "/workspace/delete", json!({"paths": [path]}))?;
-        self.project.clear_expanded_subtree(path);
-        if self
-            .selected
-            .as_deref()
-            .is_some_and(|selected| paths::within(selected, path))
-        {
-            self.selected = None;
-        }
-        Ok(())
+        self.write(
+            host,
+            "/workspace/delete",
+            json!({"paths": [path]}),
+            Mutation::Delete(path.to_owned()),
+        )
     }
 }
 

@@ -224,7 +224,7 @@ impl Documents {
             return Ok(Arc::clone(&saved.body));
         }
         let diff = mode == "diff";
-        let document = host.api(
+        let document = host.deferred_api(
             if diff {
                 "/workspace/diff"
             } else {
