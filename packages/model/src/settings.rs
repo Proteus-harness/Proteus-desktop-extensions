@@ -76,39 +76,6 @@ impl<'a> CatalogEfforts<'a> {
             .opt_str("default_reasoning_effort")
             .filter(|effort| !effort.is_empty())
     }
-
-    fn minimum(&self) -> Option<&'a str> {
-        let options = self.options();
-        let mut enabled = options.iter().copied().filter(|effort| *effort != "none");
-        let first = enabled.next()?;
-        if enabled.next().is_none() {
-            return Some(first);
-        }
-        ["minimal", "low", "medium", "high", "xhigh", "max"]
-            .into_iter()
-            .find(|effort| options.contains(effort))
-    }
-}
-
-pub fn minimum_effort_value(host: &Host, model: &SelectedModel<'_>) -> Option<Value> {
-    let state = host.state.as_ref()?;
-    if !state.bool("connected")
-        || state.at("activity").str("status") != "idle"
-        || catalog_error(host).is_some()
-        || host.pending_setting("model").is_some()
-        || host.pending_setting("reasoning_effort").is_some()
-        || !by_profile(host)
-    {
-        return None;
-    }
-    let catalog = catalog_efforts(host, model);
-    if catalog.default().is_some() {
-        return None;
-    }
-    let minimum = catalog.minimum()?;
-    effort_options(host)
-        .find(|option| option.str("value").strip_prefix("effort:") == Some(minimum))
-        .map(|option| option.at("value").clone())
 }
 
 /// Keep the bare name accepted by older Core versions when the current

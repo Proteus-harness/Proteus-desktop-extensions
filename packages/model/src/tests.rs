@@ -35,48 +35,41 @@ fn steps(root: &Value) -> &Value {
 }
 
 #[test]
-fn minimum_effort_requires_the_live_model_and_a_matching_control() {
+fn opening_the_popup_does_not_change_automatic_effort() {
     let mut host = fixture(settings::DEFAULT);
+    host.features.insert(STEPS_STATE.into());
     let state = host.state.as_mut().unwrap();
     state["connected"] = true.into();
     state["activity"] = json!({"status":"idle"});
+    state["config"]["model_options"][0]["default_reasoning_effort"] = Value::Null;
     state["config"]["model_options"][0]["reasoning_efforts"] = json!(["high", "none", "low"]);
-
-    let minimum = |host: &Host| {
-        settings::minimum_effort_value(host, &settings::selected_model(host).unwrap())
-    };
-    assert_eq!(minimum(&host), None);
-    host.state.as_mut().unwrap()["config"]["model_options"][0]["default_reasoning_effort"] =
-        Value::Null;
-    assert_eq!(minimum(&host), Some(json!("effort:low")));
+    let initial = state.clone();
+    let root = popup::render(&host, false);
+    assert!(steps(&root)["selected"].is_null());
+    assert!(root.to_string().contains("Уровень выбирает провайдер"));
 
     let mut extension = Model::default();
-    extension.initialize_effort(&mut host).unwrap();
+    extension
+        .render(&mut host, "popup", Surface::Popup, None)
+        .unwrap();
+    extension.closed(&mut host, "popup");
+    assert_eq!(host.state.as_ref(), Some(&initial));
+    assert!(host.pending_setting("reasoning_effort").is_none());
+    assert_eq!(
+        host.setting_value("reasoning_effort"),
+        Some(json!(settings::DEFAULT))
+    );
+
+    let low = settings::unique_efforts(&host)
+        .position(|option| option.str("value") == "effort:low")
+        .unwrap();
+    extension
+        .action(&mut host, "popup", "effort", &json!(low))
+        .unwrap();
     assert_eq!(
         host.pending_setting("reasoning_effort"),
         Some(&json!("effort:low"))
     );
-    assert_eq!(badge(&host).0["text"], "astra · low");
-    extension.initialize_effort(&mut host).unwrap();
-    assert_eq!(extension.minimum_attempted.len(), 1);
-
-    let mut other = fixture(settings::DEFAULT);
-    other.state = host.state.clone();
-    extension.initialize_effort(&mut other).unwrap();
-    assert!(other.pending_setting("reasoning_effort").is_none());
-
-    other.session = Some("/other".into());
-    other.state.as_mut().unwrap()["config"]["model_options"][0]["reasoning_efforts"] =
-        json!(["minimal", "low", "high"]);
-    assert_eq!(minimum(&other), None);
-    other.state.as_mut().unwrap()["config"]["model_options"][0]["reasoning_efforts"] =
-        json!(["none", "low", "high"]);
-    other.state.as_mut().unwrap()["activity"]["status"] = "running".into();
-    assert_eq!(minimum(&other), None);
-    other.state.as_mut().unwrap()["activity"]["status"] = "idle".into();
-    other.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
-        "effort:none".into();
-    assert_eq!(minimum(&other), None);
 }
 
 #[test]

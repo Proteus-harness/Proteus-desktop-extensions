@@ -77,6 +77,9 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     let mut rows = vec![row(header)];
     if stepper {
         let shown = settings::effort_position(host, &efforts, selected.as_ref());
+        if shown.is_none() && settings::by_profile(host) {
+            rows.push(note("Уровень выбирает провайдер"));
+        }
         let options: Vec<&Value> = efforts.iter().map(|option| option.at("name")).collect();
         rows.push(steps(
             json!(options),
