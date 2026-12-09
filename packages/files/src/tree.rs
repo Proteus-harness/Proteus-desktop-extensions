@@ -54,14 +54,14 @@ enum EntryName {
 }
 
 impl Entry {
-    fn new(name: &str, path: String, kind: Kind) -> Self {
+    fn new(name: String, path: String, kind: Kind) -> Self {
         // Reuse bytes only when the exact display name is already in the
         // immutable normalized path. An alias keeps its original label.
-        let name = match path.strip_suffix(name) {
+        let name = match path.strip_suffix(name.as_str()) {
             Some(prefix) if prefix.is_empty() || prefix.ends_with(['/', '\\']) => {
                 EntryName::PathSuffix(prefix.len())
             }
-            _ => EntryName::Override(name.into()),
+            _ => EntryName::Override(name.into_boxed_str()),
         };
         Self { name, path, kind }
     }
@@ -82,6 +82,13 @@ pub struct Listing {
     pub truncated: bool,
 }
 
+fn take_text(value: &mut Value, key: &str) -> Option<String> {
+    match value.get_mut(key).map(Value::take) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
 fn take_path(entry: &mut Value) -> String {
     match entry.get_mut("path") {
         // Keep the same path capacity as the former normalized copy.
@@ -96,10 +103,9 @@ fn take_path(entry: &mut Value) -> String {
 impl Listing {
     pub fn parse(mut value: Value) -> Self {
         let mut listing = Self {
-            workspace_path: value
-                .opt_str("workspace_path")
+            workspace_path: take_text(&mut value, "workspace_path")
                 .filter(|path| !path.is_empty())
-                .map(str::to_owned),
+                .map(|path| path.into_boxed_str().into_string()),
             truncated: value.bool("truncated"),
             ..Self::default()
         };
@@ -108,7 +114,8 @@ impl Listing {
         };
         drop(value);
         for mut entry in entries {
-            if EXCLUDED.contains(&entry.str("name")) {
+            let name = take_text(&mut entry, "name").unwrap_or_default();
+            if EXCLUDED.contains(&name.as_str()) {
                 continue;
             }
             let kind = match entry.str("kind") {
@@ -119,9 +126,7 @@ impl Listing {
             };
             // Release the decoded object as soon as its typed row is built.
             let path = take_path(&mut entry);
-            listing
-                .entries
-                .push(Entry::new(entry.str("name"), path, kind));
+            listing.entries.push(Entry::new(name, path, kind));
         }
         listing
     }

@@ -23,12 +23,16 @@ enum Measurement {
 }
 
 impl Measurement {
-    fn display(&self) -> (Option<&Sample>, Option<&str>) {
+    fn display(&self, model_selected: bool) -> (Option<&Sample>, Option<&str>) {
         match self {
             Self::Loading => (None, Some("Загрузка…")),
             Self::Loaded(None) => (
                 None,
-                Some("Появится после завершённого запроса выбранной модели."),
+                Some(if model_selected {
+                    "Появится после завершённого запроса выбранной модели."
+                } else {
+                    "Появится после завершённого запроса."
+                }),
             ),
             Self::Loaded(Some(sample)) => (Some(sample), None),
             Self::Unmeasured(message) => (None, Some(message)),
@@ -108,27 +112,16 @@ impl Extension for Tps {
             };
             self.deadline = Some(Instant::now() + POLL);
         }
+        let model_selected = self.model.is_some();
         let (sample, status) = if self.session.is_none() {
             (None, Some("Нет активной сессии."))
         } else {
-            self.measurement.display()
+            self.measurement.display(model_selected)
         };
         if surface == Surface::Popup {
             host.show(view, popup(sample, status));
         } else {
-            let lines = match sample {
-                Some(sample) => vec![
-                    "Последний завершённый запрос выбранной модели.".into(),
-                    sample.model.label(),
-                    format!(
-                        "{} выходных токенов за {} с",
-                        sample.output,
-                        decimal(sample.elapsed_ms as f64 / 1000.)
-                    ),
-                    EXPLANATION.into(),
-                ],
-                None => vec![status.unwrap_or_default().into()],
-            };
+            let lines = badge_lines(sample, status, model_selected);
             let hidden = sample.is_none()
                 && !matches!(self.measurement, Measurement::FetchFailed(_))
                 && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT);
@@ -188,6 +181,76 @@ impl Tps {
     }
 }
 
+fn badge_lines(sample: Option<&Sample>, status: Option<&str>, model_selected: bool) -> Vec<String> {
+    match sample {
+        Some(sample) => vec![
+            if model_selected {
+                "Последний завершённый запрос выбранной модели."
+            } else {
+                "Последний завершённый запрос без фильтра по модели."
+            }
+            .into(),
+            sample.model.label(),
+            format!(
+                "{} выходных токенов за {} с",
+                sample.output,
+                decimal(sample.elapsed_ms as f64 / 1000.)
+            ),
+            EXPLANATION.into(),
+        ],
+        None => vec![status.unwrap_or_default().into()],
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_completed_request_without_a_selection_is_not_labelled_selected() {
+        let sample = sample::latest(
+            json!({"requests":[{
+                "origin":"direct", "status":"completed",
+                "started_at_ms":1000, "finished_at_ms":3000,
+                "model":{"provider":"fixture","model":"earlier"},
+                "usage":{"output_tokens":40}
+            }]}),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sample.rate(), 20.);
+        let unfiltered = badge_lines(Some(&sample), None, false);
+        assert_eq!(
+            unfiltered[0],
+            "Последний завершённый запрос без фильтра по модели."
+        );
+        assert_eq!(unfiltered[1], "fixture/earlier");
+        assert_eq!(unfiltered[2], "40 выходных токенов за 2,0 с");
+        assert_eq!(
+            badge_lines(Some(&sample), None, true)[0],
+            "Последний завершённый запрос выбранной модели.",
+        );
+    }
+
+    #[test]
+    fn empty_unfiltered_popup_does_not_promise_a_selected_model() {
+        let empty = Measurement::Loaded(None);
+        let (sample, status) = empty.display(false);
+        let root = popup(sample, status);
+        assert_eq!(
+            root["children"][1]["text"],
+            "Появится после завершённого запроса."
+        );
+        let (sample, status) = empty.display(true);
+        assert_eq!(
+            popup(sample, status)["children"][1]["text"],
+            "Появится после завершённого запроса выбранной модели.",
+        );
+        assert_eq!(Measurement::Loading.display(false).1, Some("Загрузка…"));
+    }
+}
+
 fn badge_face(sample: Option<&Sample>) -> Value {
     let text = sample.map_or_else(
         || "— TPS".into(),
@@ -231,4 +294,34 @@ fn preview() -> Sample {
 
 fn main() {
     run(Tps::default());
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn popup_does_not_display_a_separator_for_missing_model_metadata() {
+        for (provider, name, expected) in [
+            ("fixture", "test-model", "fixture/test-model"),
+            ("", "test-model", "test-model"),
+            ("fixture", "", "fixture · модель не указана"),
+            (" \t", "", "—"),
+        ] {
+            let sample = Sample {
+                model: Model {
+                    provider: provider.into(),
+                    name: name.into(),
+                },
+                output: 24,
+                elapsed_ms: 1000,
+            };
+            let root = popup(Some(&sample), None);
+            assert_eq!(root["children"][2]["rows"][0], json!(["Модель", expected]));
+            assert_eq!(
+                root["children"][1]["text"],
+                badge_face(Some(&sample))["text"]
+            );
+        }
+    }
 }

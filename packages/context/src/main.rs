@@ -87,13 +87,13 @@ fn present(host: &Host, view: &str) {
 }
 
 fn usage_face(host: &Host, used: f64, maximum: f64, trigger: Option<f64>) -> (f64, Value) {
-    let percent = (used / maximum * 100.).min(100.);
+    let percent = window::percent_of(used, maximum);
     let tone = match trigger {
         Some(trigger) if used >= trigger => "danger",
         Some(trigger) if used >= trigger * 0.8 => "warning",
         _ => "muted",
     };
-    (percent, metric_badge::ring(host, percent, tone))
+    (percent, metric_badge::ring(host, percent.min(100.), tone))
 }
 
 fn preview_snapshot() -> Value {

@@ -38,6 +38,9 @@ struct Segment {
 struct Definitions<'a> {
     prefix: &'a [String],
     tail: &'a [super::references::Definition],
+    // Reused only while rendering this update; never retained in Document.
+    resolved: String,
+    header_len: usize,
 }
 
 impl Definitions<'_> {
@@ -50,6 +53,22 @@ impl Definitions<'_> {
             .iter()
             .map(String::as_str)
             .chain(self.tail.iter().map(|item| item.source.as_str()))
+    }
+
+    fn for_prose<'a>(&'a mut self, source: &'a str) -> &'a str {
+        // The table emits no HTML and preserves first-definition-wins across
+        // separate segments. Build it only if a segment might use references.
+        if self.len() == 0 || !source.contains('[') {
+            return source;
+        }
+        if self.header_len == 0 {
+            self.resolved = resolved_prose(self, source);
+            self.header_len = self.resolved.len() - source.len();
+        } else {
+            self.resolved.truncate(self.header_len);
+            self.resolved.push_str(source);
+        }
+        &self.resolved
     }
 }
 
@@ -121,9 +140,11 @@ impl Document {
         let reuse = boundary > 0;
         let ordinal = if reuse { prefix.blocks } else { 0 };
         let prefix_definitions = if reuse { prefix.definitions } else { 0 };
-        let definitions = Definitions {
+        let mut definitions = Definitions {
             prefix: &self.definitions[..prefix_definitions],
             tail: &parsed.definitions,
+            resolved: String::new(),
+            header_len: 0,
         };
         let definition_count = definitions.len();
         // Retained prefix strings match by construction; only compare the tail.
@@ -150,7 +171,7 @@ impl Document {
                     .as_deref()
                     .filter(|source| source.contains('['))
                 {
-                    piece.node = prose_node(&piece.id, source, &definitions, policy.math)?;
+                    piece.node = prose_node(&piece.id, source, &mut definitions, policy.math)?;
                 }
             }
         }
@@ -188,7 +209,7 @@ impl Document {
                     &mut old,
                     prose_id(blocks, start, inside_prose),
                     &source[start..cut],
-                    &definitions,
+                    &mut definitions,
                     policy.math,
                 )?);
                 start = cut;
@@ -201,7 +222,7 @@ impl Document {
                     &mut old,
                     prose_id(blocks, start, inside_prose),
                     &source[start..begin],
-                    &definitions,
+                    &mut definitions,
                     policy.math,
                 )?);
             }
@@ -231,6 +252,7 @@ impl Document {
                 anchor = Some((end, pieces.len(), blocks, inside_prose));
             }
         }
+        drop(definitions);
         // Hash the last verified boundary once per update.
         if let Some((end, segments, blocks, inside_prose)) = anchor {
             let definitions_before = parsed
@@ -285,7 +307,7 @@ fn segment(
     old: &mut Vec<Segment>,
     id: String,
     source: &str,
-    definitions: &Definitions<'_>,
+    definitions: &mut Definitions<'_>,
     math_language: Option<&str>,
 ) -> Result<Segment> {
     // A prose id occurs at most once (before its fence ordinal or at the
@@ -308,15 +330,10 @@ fn segment(
 fn prose_node(
     id: &str,
     source: &str,
-    definitions: &Definitions<'_>,
+    definitions: &mut Definitions<'_>,
     math_language: Option<&str>,
 ) -> Result<Option<Arc<Value>>> {
-    // Definitions emit no HTML. Prepending the document's source-ordered
-    // table also preserves first-definition-wins across separate segments.
-    // Ordinary prose incurs no extra buffer or parse work for this table.
-    let use_definitions = definitions.len() != 0 && source.contains('[');
-    let resolved = use_definitions.then(|| resolved_prose(definitions, source));
-    let node = super::inlines::render(id, resolved.as_deref().unwrap_or(source), math_language)?;
+    let node = super::inlines::render(id, definitions.for_prose(source), math_language)?;
     let invisible = node["type"] == "rich_text"
         && node["html"]
             .as_str()
@@ -911,6 +928,27 @@ mod tests {
         );
         assert!(document.parsed_bytes < 128);
         assert_eq!(result, Document::default().render(&last, &[]).unwrap());
+    }
+
+    #[test]
+    fn reference_table_updates_long_and_short_prose_around_closed_code() {
+        let prefix = format!(
+            "{} [doc].\n\n```text\ncode\n```\n\n[doc].\n\n```text\nother\n```\n\n",
+            "Длинный префикс. ".repeat(100)
+        );
+        let first = format!("{prefix}[doc]: /old\n");
+        let last = format!("{prefix}[doc]: /new\n");
+        let mut document = Document::default();
+        assert_eq!(
+            all_html(&document.render(&first, &[]).unwrap())
+                .matches("href=\"/old\"")
+                .count(),
+            2
+        );
+        let updated = document.render(&last, &[]).unwrap();
+        assert_eq!(all_html(&updated).matches("href=\"/new\"").count(), 2);
+        assert!(!all_html(&updated).contains("/old"));
+        assert_eq!(updated, Document::default().render(&last, &[]).unwrap());
     }
 
     #[test]

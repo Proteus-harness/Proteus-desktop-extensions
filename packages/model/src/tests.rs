@@ -106,6 +106,77 @@ fn catalog_failure_keeps_the_active_model_and_replaces_the_empty_picker() {
 }
 
 #[test]
+fn partial_catalog_keeps_advertised_choices_in_the_legacy_picker() {
+    let mut host = host(json!({
+        "model": {"provider": "fixture", "name": "a"},
+        "model_catalog_error": "other provider unavailable",
+        "session_settings": [select("model", "a", &["a", "b"])],
+    }));
+    host.features.insert("widgets.picker.v3".into());
+    let root = popup::render(&host, false);
+    let rows = root.list("children");
+    assert_eq!(root["transition"], "models");
+    assert_eq!(rows[0]["type"], "picker");
+    assert_eq!(rows[0]["options"][1]["value"], "b");
+    assert_eq!(rows[1]["type"], "disclosure");
+    assert_eq!(badge(&host).1[1], "Часть моделей недоступна");
+}
+
+#[test]
+fn empty_catalog_returns_the_other_controls_even_from_an_open_model_list() {
+    for catalog_error in [Some("provider unavailable"), None] {
+        let mut host = host(json!({
+            "model_catalog_error": catalog_error,
+            "session_settings": [
+                select("model", "a", &[]),
+                select("org.example/style", "short", &["short", "long"]),
+            ],
+        }));
+        host.features.insert(GROUPED_PICKER.into());
+        host.features.insert("widgets.popup_layout.v1".into());
+        for open in [false, true] {
+            let root = popup::render(&host, open);
+            assert_eq!(root["transition"], "summary");
+            assert_eq!(root["popup_layout"]["page"], "home");
+            let rows = root.list("children");
+            assert!(rows[0]["children"][0].get("action").is_none());
+            assert!(
+                rows.iter()
+                    .any(|row| row.str("action") == "setting:org.example/style")
+            );
+            assert_eq!(
+                rows.iter().any(|row| row.str("type") == "disclosure"),
+                catalog_error.is_some(),
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_catalog_warning_keeps_summary_and_child_picker() {
+    let mut host = host(json!({
+        "model_catalog_error": "other provider unavailable",
+        "model_options": [{"provider":"fixture","name":"available"}],
+        "session_settings": [select("org.example/style", "short", &["short", "long"])],
+    }));
+    host.features.insert(GROUPED_PICKER.into());
+    host.features.insert("widgets.popup_layout.v1".into());
+    let home = popup::render(&host, false);
+    assert_eq!(home["popup_layout"]["page"], "home");
+    assert_eq!(home["children"][0]["children"][0]["action"], "models");
+    assert_eq!(home["children"][1]["type"], "disclosure");
+    assert_eq!(home["children"][2]["action"], "setting:org.example/style");
+    let child = popup::render(&host, true);
+    assert_eq!(child["popup_layout"]["page"], "child");
+    assert_eq!(child["children"][0]["back_action"], "back");
+    assert_eq!(
+        child["children"][0]["options"][0]["value"]["model"],
+        "available"
+    );
+    assert_eq!(child["children"][1]["type"], "disclosure");
+}
+
+#[test]
 fn selected_model_stays_visible_without_a_model_selector() {
     let host = host(json!({"model": {"name": "astra"}, "session_settings": []}));
     assert!(!badge(&host).2);

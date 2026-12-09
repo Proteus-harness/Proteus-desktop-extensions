@@ -10,6 +10,11 @@ const PALETTE: [&str; 6] = [
 const FREE: &str = "#2e2e2e";
 const RESERVE: &str = "#54383d";
 
+// Fill can exceed the window limit; only a bounded visual primitive clamps it.
+pub fn percent_of(tokens: f64, limit: f64) -> f64 {
+    tokens / limit * 100.
+}
+
 fn category(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "instructions" => ("инструкции", "#6b9eff"),
@@ -113,8 +118,14 @@ pub fn segments(
             .unwrap_or(0.)
             .min((maximum - used).max(0.));
         let free = (maximum - used - reserve).max(0.);
+        // The summary already calls the full headroom «Свободно».
+        let free_label = if reserve > 0. {
+            "до автокомпакта"
+        } else {
+            "свободно"
+        };
         for (label, color, value) in [
-            ("свободно", FREE, free),
+            (free_label, FREE, free),
             ("резерв автокомпакта", RESERVE, reserve),
         ] {
             if value > 0. {
@@ -137,7 +148,7 @@ pub fn segments(
                 ("value".into(), tokens(Some(value.round())).into()),
                 (
                     "detail".into(),
-                    format!("{:.1}%", value / basis * 100.).into(),
+                    format!("{:.1}%", percent_of(value, basis)).into(),
                 ),
             ]))
         })
@@ -161,7 +172,7 @@ mod tests {
             [
                 "история сообщений",
                 "tiny",
-                "свободно",
+                "до автокомпакта",
                 "резерв автокомпакта"
             ]
         );

@@ -56,7 +56,7 @@ fn segments(segments: &[Segment]) -> Vec<Value> {
 }
 
 /// Rows of the `lanes` widget for commits newest first.
-pub fn rows(entries: &[LogEntry], selected: Option<&str>, _now: f64) -> Vec<Value> {
+pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
     let layout = graph::layout(entries.iter().map(|entry| {
         let parents = entry.parents.ids();
         (entry.hash.as_str(), parents)
@@ -71,7 +71,7 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>, _now: f64) -> Vec<Valu
                 .iter()
                 .map(|chip| json!({"label": chip.name.as_str(), "tone": tone(chip.kind)}))
                 .collect();
-            let time = proteus_extension::local_time(entry.time.unwrap_or(0.));
+            let time = crate::history_data::commit_time(entry.time);
             let menu = commit_menu(hash);
             lane_row(hash, entry.summary(), lane.lane, lane.color)
                 .with("up", segments(&lane.up))
@@ -303,13 +303,32 @@ mod tests {
                    "refs": [{"name": "HEAD", "kind": "head"}, {"name": "origin/main", "kind": "remote"}]}),
             json!({"hash": "a", "short": "a", "parents": [], "summary": "Init", "author": "Y", "time": 0}),
         ].map(LogEntry::from);
-        let rows = rows(&entries, Some("a"), 120.);
+        let rows = rows(&entries, Some("a"));
         assert_eq!(rows[0].str("label"), "(без описания)");
         assert_eq!(rows[0]["refs"][1]["tone"], "muted");
         assert_eq!(rows[0]["down"], json!([{"from": 0, "to": 0, "color": 0}]));
         assert_eq!(rows[1]["up"], rows[0]["down"]);
         assert!(rows[1].bool("selected"));
         assert_eq!(rows[1]["cells"][3], "Y");
+    }
+
+    #[test]
+    fn graph_dates_do_not_invent_a_timestamp_for_missing_metadata() {
+        let entries = [
+            json!({"hash":"missing"}),
+            json!({"hash":"invalid","time":"unknown"}),
+            json!({"hash":"epoch","time":0}),
+            json!({"hash":"valid","time":1_700_000_000}),
+        ]
+        .map(LogEntry::from);
+        let rows = rows(&entries, None);
+        assert_eq!(rows[0]["cells"][2], "—");
+        assert_eq!(rows[1]["cells"][2], "—");
+        assert_eq!(rows[2]["cells"][2], proteus_extension::local_time(0.));
+        assert_eq!(
+            rows[3]["cells"][2],
+            proteus_extension::local_time(1_700_000_000.)
+        );
     }
 
     #[test]
@@ -381,7 +400,7 @@ mod tests {
             ..Git::default()
         };
         assert!(git.head_has_parent(&Host::default(), "broken"));
-        let graph = rows(&page.entries, None, 7200.);
+        let graph = rows(&page.entries, None);
         assert_eq!(
             graph[0]["refs"],
             json!([

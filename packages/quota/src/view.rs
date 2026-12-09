@@ -4,8 +4,8 @@ use proteus_extension::ui::{Node, card, kv, note, progress, text};
 use proteus_extension::{Value, ValueExt, local_time};
 
 use crate::describe::{
-    BucketStatus, credit_value, credits, decimal_comma, duration, include_window, number, overage,
-    remaining, reset_label,
+    BucketStatus, bucket_name, credit_value, credits, decimal_comma, duration, include_window,
+    number, overage, remaining, reset_label,
 };
 
 /// Detail nodes and the enforced remainder for a preview's badge.
@@ -18,7 +18,7 @@ pub fn render(
     let mut children = Vec::new();
     let mut limiting = None;
     for bucket in snapshot.list("buckets") {
-        let name = bucket.opt_str("name").unwrap_or(bucket.str("id"));
+        let name = bucket_name(bucket);
         let informational = bucket.bool("informational");
         let mut windows = Vec::new();
         if let Some((message, tone)) = BucketStatus::reported(bucket).notice() {
@@ -70,7 +70,7 @@ pub fn metadata(snapshot: &Value, model: Option<&str>) -> Option<Value> {
     let populated = |part: &&str| !part.trim().is_empty();
     let model = model.filter(populated);
     let plan = snapshot.opt_str("plan").filter(populated);
-    let observed = snapshot.f64("observed_at").map(local_time);
+    let observed = crate::describe::observed_at(snapshot).map(local_time);
 
     let mut line = String::new();
     for (prefix, part) in [
@@ -142,6 +142,30 @@ mod tests {
                     .iter()
                     .any(|node| node["text"] == "Лимит исчерпан")
             );
+        }
+    }
+
+    #[test]
+    fn blank_bucket_names_use_the_same_id_in_badge_and_details() {
+        for (name, expected) in [
+            (Value::Null, "bucket-a"),
+            (json!(""), "bucket-a"),
+            (json!(" \t"), "bucket-a"),
+            (json!(" Лимит β "), " Лимит β "),
+        ] {
+            let snapshot = json!({"observed_at": 1700000000, "buckets": [{
+                "id": "bucket-a",
+                "name": name,
+                "allowed": false
+            }]});
+            let (cards, _) = render(&snapshot, None, 1700000000., true);
+            let summary = crate::describe::describe(&snapshot, 1700000000., true);
+            assert_eq!(cards[0]["title"], expected);
+            assert_eq!(
+                summary.lines[0],
+                format!("{expected}: использование недоступно")
+            );
+            assert_eq!(cards[0]["children"][0]["text"], "Использование недоступно");
         }
     }
 
@@ -246,6 +270,28 @@ mod tests {
             ),
         ] {
             assert_eq!(metadata(&snapshot, model), expected.map(note));
+        }
+    }
+
+    #[test]
+    fn badge_and_details_show_the_same_optional_observation_time() {
+        for (snapshot, time) in [
+            (json!({}), None),
+            (json!({"observed_at":null}), None),
+            (json!({"observed_at":"invalid"}), None),
+            (json!({"observed_at":0}), Some(0.)),
+            (json!({"observed_at":1_700_000_000}), Some(1_700_000_000.)),
+        ] {
+            let expected = time.map(|time| format!("Данные на {}", local_time(time)));
+            let badge = crate::describe::describe(&snapshot, 10., true);
+            let lines = badge
+                .lines
+                .iter()
+                .filter(|line| line.starts_with("Данные на "))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            assert_eq!(lines, expected.as_deref().into_iter().collect::<Vec<_>>());
+            assert_eq!(metadata(&snapshot, None), expected.map(note));
         }
     }
 

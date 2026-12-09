@@ -222,7 +222,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_listing_budget() {
             workspace_path: None,
             entries: if folder == path {
                 (0..EXPAND_ALL)
-                    .map(|i| Entry::new(&format!("d{i}"), format!("{path}/d{i}"), Kind::Directory))
+                    .map(|i| Entry::new(format!("d{i}"), format!("{path}/d{i}"), Kind::Directory))
                     .collect()
             } else {
                 Vec::new()
@@ -248,7 +248,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_descendant_depth() {
         Ok(Listing {
             workspace_path: None,
             entries: vec![Entry::new(
-                "child",
+                "child".into(),
                 format!("{folder}/child"),
                 Kind::Directory,
             )],
@@ -499,7 +499,7 @@ fn failed_collapsed_lookahead_still_obeys_per_render_budget() {
         entries: (0..LOOKAHEAD + 8)
             .map(|index| {
                 let path = format!("folder-{index}");
-                Entry::new(&path, path.clone(), Kind::Directory)
+                Entry::new(path.clone(), path, Kind::Directory)
             })
             .collect(),
         truncated: false,
@@ -644,6 +644,29 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
         Some("/fixture/project")
     );
     assert!(malformed.truncated);
+}
+
+#[test]
+fn listing_reuses_owned_root_and_alias_allocations() {
+    let source: Value = serde_json::from_str(
+        r#"{"workspace_path":"/fixture/проект","entries":[
+            {"name":"Редактор","path":"src/editor.rs","kind":"file"},
+            {"name":"README","path":"README","kind":"file"}
+        ]}"#,
+    )
+    .unwrap();
+    let root = source["workspace_path"].as_str().unwrap().as_ptr();
+    let alias = source["entries"][0]["name"].as_str().unwrap().as_ptr();
+    let listed = Listing::parse(source);
+    assert_eq!(listed.workspace_path.as_deref(), Some("/fixture/проект"));
+    assert_eq!(listed.entries[0].name(), "Редактор");
+    assert_eq!(listed.entries[1].name(), "README");
+    assert_eq!(listed.workspace_path.unwrap().as_ptr(), root);
+    assert_eq!(listed.entries[0].name().as_ptr(), alias);
+    assert_eq!(
+        listed.entries[1].name().as_ptr(),
+        listed.entries[1].path.as_ptr()
+    );
 }
 
 #[test]

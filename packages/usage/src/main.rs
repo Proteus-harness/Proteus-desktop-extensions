@@ -93,10 +93,9 @@ fn summary(snapshot: &Value) -> Vec<Value> {
     if totals.requests == 0 {
         return vec![muted("В этом чате ещё нет запросов к модели.")];
     }
-    let reported = totals.reported > 0;
     let mut metrics = vec![
-        metric("Вход", exact(reported.then_some(totals.input))),
-        metric("Выход", exact(reported.then_some(totals.output))),
+        metric("Вход", exact(totals.input)),
+        metric("Выход", exact(totals.output)),
         metric("Запросы", totals.requests),
     ];
     if let Some(rate) = totals.cache_hit_rate() {
@@ -123,10 +122,10 @@ fn summary(snapshot: &Value) -> Vec<Value> {
             totals.requests
         )));
     }
-    if totals.reported < totals.requests {
+    if totals.fully_reported < totals.requests {
         body.push(note(format!(
-            "Токены известны для {} из {} запросов.",
-            totals.reported, totals.requests
+            "Полные данные о токенах есть для {} из {} запросов.",
+            totals.fully_reported, totals.requests
         )));
     }
     body
@@ -168,6 +167,46 @@ mod tests {
         );
         assert_eq!(metrics[3].str("detail"), "3\u{202f}600 токенов");
         assert!(body[1].str("text").contains("≈ $0.0361"));
+    }
+
+    #[test]
+    fn input_only_report_has_neither_an_output_count_nor_a_price() {
+        let body = summary(&json!({"requests":[
+            {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":2400}}
+        ]}));
+        let metrics = body[0].list("children");
+        assert_eq!(metrics[0]["value"], "2\u{202f}400");
+        assert_eq!(metrics[1]["value"], "—");
+        assert_eq!(body.len(), 2);
+        assert!(body[1].str("text").contains("0 из 1"));
+    }
+
+    #[test]
+    fn an_explicit_zero_counts_as_reported_and_can_be_priced() {
+        let body = summary(&json!({"requests":[
+            {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":2400,"output_tokens":0}}
+        ]}));
+        let metrics = body[0].list("children");
+        assert_eq!(metrics[1]["value"], "0");
+        assert!(body[1].str("text").contains("≈ $0.024"));
+    }
+
+    #[test]
+    fn cache_count_requires_consistency_only_when_input_is_known() {
+        let model = json!({"model":"gpt-6-astra"});
+        let invalid = summary(&json!({"requests":[{
+            "model": model,
+            "usage":{"input_tokens":3,"output_tokens":0,"cached_input_tokens":5}
+        }]}));
+        assert_eq!(invalid[0].list("children").len(), 3);
+        assert_eq!(invalid.len(), 1, "invalid raw cache must not become priced");
+
+        let unknown_input = summary(&json!({"requests":[{
+            "model": model, "usage":{"output_tokens":1,"cached_input_tokens":4}
+        }]}));
+        let cache = &unknown_input[0]["children"][3];
+        assert_eq!(cache["value"], "4");
+        assert_eq!(cache["detail"], "доля неизвестна");
     }
 
     #[test]

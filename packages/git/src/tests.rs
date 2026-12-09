@@ -20,6 +20,31 @@ fn changes() -> Value {
         {"path": "both.txt", "original": null, "status": "conflict", "staged": "conflict", "unstaged": "conflict"}]})
 }
 
+#[test]
+fn git_badge_distinguishes_an_incomplete_change_count() {
+    for (record, line) in [
+        (json!({"count": 0}), "Изменений: 0"),
+        (json!({"count": 9, "truncated": false}), "Изменений: 9"),
+        (
+            json!({"count": 9, "truncated": true}),
+            "Изменений: не менее 9 (список обрезан)",
+        ),
+        (
+            json!({"count": 0, "truncated": true}),
+            "Число изменений неизвестно: список обрезан",
+        ),
+        (
+            json!({"entries": [{"path": "a"}, {"path": "b"}], "truncated": true}),
+            "Изменений: не менее 2 (список обрезан)",
+        ),
+    ] {
+        assert_eq!(
+            super::BadgeSummary::from_changes(&record).lines(),
+            [line, "Ветка не опубликована"]
+        );
+    }
+}
+
 fn reply(path: &str) -> Value {
     match path {
         "/workspace/branches" => {

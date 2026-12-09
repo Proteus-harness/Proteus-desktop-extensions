@@ -20,7 +20,7 @@
       "id": "context",
       "kind": "client_extension",
       "title": "Context",
-      "description": "Заполненность окна контекста: карта по категориям, лимит и порог автокомпакта.",
+      "description": "Карта окна контекста по категориям: занято, свободно, лимит и порог автокомпакта.",
       "category": "panels",
       "version": "0.1.0",
       "path": "packages/context",

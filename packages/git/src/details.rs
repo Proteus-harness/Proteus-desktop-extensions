@@ -7,7 +7,7 @@ use proteus_extension::ui::{
     Node, bar, button, disclosure, divider, empty, fill, note, person, search, spacer, split,
     stats, text, tree,
 };
-use proteus_extension::{Host, Result, Value, ValueExt, json, local_time};
+use proteus_extension::{Host, Result, Value, ValueExt, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::Write as _;
@@ -137,7 +137,7 @@ impl Git {
             .with("disabled", count == 0),
             note(format!("{current}/{count}")).with("single_line", true),
         ])];
-        let rows = history::rows(&log.entries, self.commit.as_deref(), history::now());
+        let rows = history::rows(&log.entries, self.commit.as_deref());
         left.push(history::widget("graph", "graph_log", rows));
         if log.more {
             left.push(bar(vec![
@@ -191,7 +191,7 @@ impl Git {
             .with("border", false),
             person(
                 commit.str("author"),
-                &local_time(commit.f64("time").unwrap_or(0.)),
+                &history_data::commit_time(commit.f64("time")),
             ),
             bar(vec![
                 icon_button("mail", "copy", commit.str("email"), "Копировать email")
@@ -266,11 +266,15 @@ impl Git {
                 text.clear();
                 write!(text, "{} {} {} {}", e.hash, e.summary(), e.author, e.email)
                     .expect("writing to a String");
-                if self.graph_case {
-                    text.contains(query.as_ref())
-                } else {
-                    text.to_lowercase().contains(query.as_ref())
+                if !self.graph_case {
+                    if !text.is_ascii() {
+                        // Unicode lowercasing can change length and depends on
+                        // context (e.g. final sigma). Keep the whole-string rule.
+                        return text.to_lowercase().contains(query.as_ref());
+                    }
+                    text.make_ascii_lowercase();
                 }
+                text.contains(query.as_ref())
             })
             .map(|e| e.hash.as_str())
     }
@@ -429,6 +433,27 @@ mod tests {
             };
             assert_eq!(git.graph_matches(&entries).collect::<Vec<_>>(), expected);
         }
+    }
+
+    #[test]
+    fn graph_query_crosses_fields_when_ascii_and_unicode_entries_are_mixed() {
+        let entries = [
+            json!({"hash":"a", "summary":"Fix", "author":"ALICE"}),
+            json!({"hash":"b", "summary":"Ж Fix", "author":"ALICE"}),
+            json!({"hash":"c", "summary":"HotFIX", "author":"ALICE"}),
+            json!({"hash":"d", "summary":"Fix", "author":"BOB"}),
+        ]
+        .map(LogEntry::from);
+        let mut git = Git {
+            graph_query: "FIX ALICE".into(),
+            ..Git::default()
+        };
+        assert_eq!(
+            git.graph_matches(&entries).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        git.graph_case = true;
+        assert_eq!(git.graph_matches(&entries).collect::<Vec<_>>(), ["c"]);
     }
 
     #[test]

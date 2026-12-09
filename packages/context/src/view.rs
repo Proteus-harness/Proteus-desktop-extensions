@@ -23,7 +23,7 @@ pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
             "Занято {} / {} · {:.1}%",
             exact(Some(used)),
             exact(Some(maximum)),
-            used as f64 / maximum as f64 * 100.
+            crate::window::percent_of(used as f64, maximum as f64)
         ),
         None => format!("Занято {}", exact(Some(used))),
     };
@@ -69,6 +69,11 @@ mod tests {
         });
         let body = render(&snapshot, true);
         assert_eq!(body[0]["text"], "Занято 150 / 100 · 150.0%");
+        let (badge_percent, ring) =
+            crate::usage_face(&proteus_extension::Host::default(), 150., 100., Some(80.));
+        assert_eq!(badge_percent, 150.);
+        assert_eq!(ring["percent"], 100.);
+        assert_eq!(ring["tone"], "danger");
         assert_eq!(body[1]["text"], "Свободно 0 · Автокомпакт 80");
         assert_eq!(body[2]["segments"][0]["cells"], 96);
         assert_eq!(body[2]["columns"], 16);
@@ -82,5 +87,26 @@ mod tests {
                 .iter()
                 .any(|node| node.to_string().contains("not-in-context"))
         );
+    }
+
+    #[test]
+    fn labels_total_headroom_and_distance_to_compaction_separately() {
+        let mut snapshot = json!({
+            "latest_usage": {"actual": {"input_tokens": 20},
+                "max_input_tokens": 100, "compaction_trigger_tokens": 80}
+        });
+        let body = render(&snapshot, true);
+        assert_eq!(body[1]["text"], "Свободно 80 · Автокомпакт 80");
+        let segments = &body[2]["segments"];
+        assert_eq!(segments[1]["label"], "до автокомпакта");
+        assert_eq!(segments[1]["value"], "60");
+        assert_eq!(segments[2]["label"], "резерв автокомпакта");
+        assert_eq!(segments[2]["value"], "20");
+
+        snapshot["latest_usage"]["compaction_trigger_tokens"] = Value::Null;
+        let body = render(&snapshot, false);
+        assert_eq!(body[1]["text"], "Свободно 80");
+        assert_eq!(body[2]["segments"][1]["label"], "свободно");
+        assert_eq!(body[2]["segments"][1]["value"], "80");
     }
 }

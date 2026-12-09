@@ -11,14 +11,14 @@ pub const PRICE_DATE: &str = "2026-09-10";
 
 #[derive(Default)]
 pub struct Totals {
-    pub input: i64,
-    pub output: i64,
+    pub input: Option<i64>,
+    pub output: Option<i64>,
     pub cached: Option<i64>,
     cache_input: u128,
     cache_hits: u128,
     pub cache_reported: usize,
     pub requests: usize,
-    pub reported: usize,
+    pub fully_reported: usize,
     pub cost: f64,
     pub priced: usize,
 }
@@ -42,6 +42,12 @@ impl Totals {
     }
 }
 
+fn add_count(total: &mut Option<i64>, count: Option<i64>) {
+    if let Some(count) = count {
+        *total = Some(total.unwrap_or(0).saturating_add(count));
+    }
+}
+
 pub fn summarize(requests: &[Value]) -> Totals {
     let mut total = Totals {
         requests: requests.len(),
@@ -54,32 +60,29 @@ pub fn summarize(requests: &[Value]) -> Totals {
         if input.is_none() && output.is_none() {
             continue;
         }
-        let cached = count("cached_input_tokens");
-        if let (Some(input), Some(cached)) = (input, cached)
-            && cached <= input
-        {
+        let raw_cached = count("cached_input_tokens");
+        // Use the same display sample for the fallback count and the rate.
+        let cached = raw_cached.filter(|cached| input.is_none_or(|input| *cached <= input));
+        if let (Some(input), Some(cached)) = (input, cached) {
             total.cache_input += input as u128;
             total.cache_hits += cached as u128;
             total.cache_reported += 1;
         }
-        let (input, output) = (input.unwrap_or(0), output.unwrap_or(0));
-        let written = count("cache_creation_input_tokens").unwrap_or(0);
-        total.reported += 1;
-        total.input = total.input.saturating_add(input);
-        total.output = total.output.saturating_add(output);
-        if let Some(cached) = cached {
-            let sum = total.cached.get_or_insert(0);
-            *sum = sum.saturating_add(cached);
-        }
-        if let Some(cost) = price(
-            request.at("model").str("model"),
-            input,
-            output,
-            cached.unwrap_or(0),
-            written,
-        ) {
-            total.cost += cost;
-            total.priced += 1;
+        add_count(&mut total.input, input);
+        add_count(&mut total.output, output);
+        add_count(&mut total.cached, cached);
+        if let (Some(input), Some(output)) = (input, output) {
+            total.fully_reported += 1;
+            if let Some(cost) = price(
+                request.at("model").str("model"),
+                input,
+                output,
+                raw_cached.unwrap_or(0),
+                count("cache_creation_input_tokens").unwrap_or(0),
+            ) {
+                total.cost += cost;
+                total.priced += 1;
+            }
         }
     }
     total
@@ -123,10 +126,13 @@ mod tests {
             {"model":{"model":"gpt-6-astra"}, "usage":{}}
         ]);
         let total = summarize(requests.as_array().unwrap());
-        assert_eq!((total.requests, total.reported, total.priced), (4, 2, 1));
+        assert_eq!(
+            (total.requests, total.fully_reported, total.priced),
+            (4, 1, 1)
+        );
         assert_eq!(
             (total.input, total.output, total.cached),
-            (1040, 10, Some(600))
+            (Some(1040), Some(10), Some(600))
         );
         assert_eq!(money(total.cost), "$0.0056");
         assert_eq!(total.cache_hit_rate().as_deref(), Some("60 %"));

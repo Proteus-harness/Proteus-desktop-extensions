@@ -12,6 +12,11 @@ pub fn details<'a>(steps: impl IntoIterator<Item = impl Into<Step<'a>>>) -> Valu
             .into_iter()
             .map(|step| {
                 let Step { text, status } = step.into();
+                let label = if text.trim().is_empty() {
+                    Cow::Borrowed("Шаг без описания")
+                } else {
+                    text
+                };
                 let (icon, tone) = match status {
                     Status::Completed => ("circle-check", "success"),
                     Status::InProgress => ("circle-dot", "warning"),
@@ -20,7 +25,7 @@ pub fn details<'a>(steps: impl IntoIterator<Item = impl Into<Step<'a>>>) -> Valu
                 ui::bar(vec![
                     ui::icon(icon).with("tone", tone),
                     ui::text("")
-                        .with("text", Value::String(text.into_owned()))
+                        .with("text", Value::String(label.into_owned()))
                         .with(
                             "tone",
                             if status == Status::Completed {

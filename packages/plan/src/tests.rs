@@ -174,14 +174,20 @@ fn options_and_individual_reset_follow_the_effective_mode() {
     );
     let default = settings::page(Visibility::Current);
     let row = &default["children"][0];
-    assert_eq!(row["control"]["label"], "По наличию");
+    assert_eq!(
+        row["control"],
+        json!({
+            "type": "select",
+            "id": "visibility",
+            "label": "По наличию",
+            "action": "visibility",
+            "options": [
+                {"label": "По наличию", "value": "current", "selected": true},
+                {"label": "Всегда", "value": "always", "selected": false}
+            ]
+        })
+    );
     assert!(row.get("reset").is_none());
-    let options = row["control"].list("options");
-    assert_eq!(options.len(), 2);
-    assert_eq!(options[0]["value"], "current");
-    assert_eq!(options[0]["selected"], true);
-    assert_eq!(options[1]["value"], "always");
-    assert_eq!(options[1]["selected"], false);
     let always = settings::page(Visibility::Always);
     assert_eq!(always["children"][0]["control"]["label"], "Всегда");
     assert_eq!(always["children"][0]["reset"]["action"], "reset_visibility");
@@ -234,6 +240,36 @@ fn not_ready_has_visible_recovery_without_a_fabricated_empty_plan() {
     assert_eq!(root["children"][1]["label"], "Повторить");
     assert!(!root.to_string().contains("0/0"));
     assert_eq!(UNAVAILABLE, "План недоступен");
+}
+
+#[test]
+fn blank_step_text_keeps_a_labeled_row_without_changing_progress() {
+    let entries = [call(json!({"plan":[
+        {"step":"","status":"completed"},
+        {"step":"\t\u{2003}","status":"in_progress"},
+        {"step":"  named step  ","status":"pending"}
+    ]}))];
+    let turn = current(&entries, true).unwrap();
+    let latest = Snapshot::from_tool_owned(entries[0]["tool"].clone());
+    assert_eq!(turn.summary(), "План 1/3");
+    assert_eq!(turn, latest);
+    assert_eq!(latest.steps[0].text, "");
+    assert_eq!(latest.steps[1].text, "\t\u{2003}");
+
+    let rendered = presentation::details(turn.steps);
+    assert_eq!(rendered, presentation::details(&latest.steps));
+    let rows = rendered.list("children");
+    for (index, (text, icon)) in [
+        ("Шаг без описания", "circle-check"),
+        ("Шаг без описания", "circle-dot"),
+        ("  named step  ", "minus"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(rows[index]["children"][0]["name"], icon);
+        assert_eq!(rows[index]["children"][1]["text"], text);
+    }
 }
 
 #[test]

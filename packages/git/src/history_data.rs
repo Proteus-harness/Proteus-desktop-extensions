@@ -152,6 +152,11 @@ impl Log {
     }
 }
 
+/// Missing commit metadata is not a timestamp at the Unix epoch.
+pub(super) fn commit_time(timestamp: Option<f64>) -> String {
+    timestamp.map_or_else(|| "—".to_owned(), proteus_extension::local_time)
+}
+
 pub fn summary(entry: &Value) -> &str {
     summary_or_placeholder(entry.str("summary"))
 }

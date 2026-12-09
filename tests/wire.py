@@ -516,17 +516,22 @@ def exercise_metric_widget(process, identity):
 
     if identity == "context":
         popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
-        assert {node["type"] for node in walk(popup)} == {"stack", "metric", "cells"}, popup
-        grid = next(node for node in walk(popup) if node["type"] == "cells")
+        assert popup["type"] == "stack", popup
+        assert [node["type"] for node in popup["children"]] == ["text", "text", "cells"], popup
+        headline, footer, grid = popup["children"]
+        assert headline["text"] == "Занято 10\u202f000 / 200\u202f000 · 5.0%", headline
+        assert footer["text"] == "Свободно 190\u202f000 · Автокомпакт 180\u202f000", footer
+        assert grid["columns"] == 16, grid
         if "widgets.cells.legend.v1" in process.features:
             assert grid["legend"] is False, grid
         else:
             assert "legend" not in grid, grid
         segments = grid["segments"]
-        assert [part["label"] for part in segments] == ["история сообщений", "свободно", "резерв автокомпакта"], popup
-        assert [node["label"] for node in walk(popup) if node["type"] == "metric"] == [
-            "Занято", "Свободно", "Лимит", "Автокомпакт при"
-        ], popup
+        assert [(part["label"], part["value"]) for part in segments] == [
+            ("история сообщений", "10k"),
+            ("до автокомпакта", "170k"),
+            ("резерв автокомпакта", "20k"),
+        ], grid
         # Equal badge counters do not imply an equal detailed report after a turn.
         start = len(READS)
         for event in ("navigation_changed", "run_settled"):
@@ -918,8 +923,11 @@ def exercise(packages=PACKAGES):
                     badge = process.render("badge")
                     assert badge["face"]["text"] == "Объём" and READS[start:] == [], badge
                     popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
-                    metrics = {node["label"]: node["value"] for node in walk(popup) if node["type"] == "metric"}
-                    assert metrics == {"Вход": "10 000", "Выход": "1 000", "Запросы": "1", "Из кэша": "2 000"}, popup
+                    metrics = {node["label"]: node for node in walk(popup) if node["type"] == "metric"}
+                    assert {label: node["value"] for label, node in metrics.items()} == {
+                        "Вход": "10 000", "Выход": "1 000", "Запросы": "1", "Из кэша": "20 %",
+                    }, popup
+                    assert metrics["Из кэша"]["detail"] == "2 000 токенов", popup
                     assert {node["type"] for node in walk(popup)} == {"stack", "metric", "text"}, popup
                     assert READS[read_start:].count(("/usage", "/session")) == 1, READS[read_start:]
                     assert not any(path == "/context" for path, _ in READS[read_start:]), READS[read_start:]

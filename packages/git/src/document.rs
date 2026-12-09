@@ -5,7 +5,7 @@ use std::rc::Rc;
 use proteus_extension::ui::{
     Node, button, confirm, diff, fill, muted, note, row, spacer, stack, text,
 };
-use proteus_extension::{Host, Value, ValueExt, json, local_time};
+use proteus_extension::{Host, Value, ValueExt, json};
 
 use crate::details::icon_button;
 use crate::model::{self, Document, Staging};
@@ -213,7 +213,7 @@ impl Git {
                 "{} <{}>  ·  {}",
                 commit.str("author"),
                 commit.str("email"),
-                local_time(commit.f64("time").unwrap_or(0.))
+                history_data::commit_time(commit.f64("time"))
             )),
             spacer(),
             text(commit.str("short")).with("mono", true),

@@ -136,6 +136,21 @@ test('style materialization keeps forward aliases, declaration order and geometr
   );
 });
 
+test('aliases for currentColor inherit the parent color in presentation attributes', () => {
+  const source = '<svg color="#123456">'
+    + '<g style="--tone:CurrentColor;color:var(--tone)"><path fill="currentColor"/>'
+    + '<text>currentColor var(--tone)</text></g>'
+    + '<g color="var(--absent,currentColor)"><path stroke="currentColor"/></g>'
+    + '<g style="color:var(--pele-accent)"><path stroke="currentColor"/></g></svg>';
+  const expected = '<svg color="#123456">'
+    + '<g style="color:#123456"><path fill="#123456"/>'
+    + '<text>currentColor var(--tone)</text></g>'
+    + '<g color="#123456"><path stroke="#123456"/></g>'
+    + '<g style="color:#8aabff"><path stroke="#8aabff"/></g></svg>';
+  assert.equal(materializeSvg(source, theme), expected);
+  assert.equal(prepareRenderTheme(theme).materialize(source), expected);
+});
+
 test('literal attributes keep canonical escapes and normalize only the original characters', () => {
   const input = '<svg id="A&apos;&quot;&amp;&lt;&gt;&#39;&unknown;&amp;apos;<Ж"'
     + ' color="var(--pele-fg)"><path d="M 0 1 L2-3" data-label="a&&apos; &lt;x&gt;"'

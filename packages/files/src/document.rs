@@ -78,6 +78,7 @@ fn preview_body(mut document: Value, path: &str, diff: bool) -> Value {
         .get_mut(if diff { "patch" } else { "text" })
         .map(Value::take);
     match source {
+        Some(Value::String(source)) if diff && source.is_empty() => muted("Изменений нет"),
         Some(Value::String(source)) => {
             let language = if diff { "diff" } else { paths::language(path) };
             if language == "markdown" {
@@ -87,10 +88,11 @@ fn preview_body(mut document: Value, path: &str, diff: bool) -> Value {
             widget["text"] = Value::String(String::from(source.into_boxed_str()));
             widget
         }
-        _ => muted(match document.str("kind") {
-            "binary" => "Двоичный файл",
-            "too_large" => "Файл превышает предел предпросмотра 512 КБ",
-            "unavailable" => "Изменений нет",
+        _ => muted(match (diff, document.str("kind")) {
+            (_, "binary") => "Двоичный файл",
+            (false, "too_large") => "Файл превышает предел предпросмотра",
+            (true, "too_large") => "Изменения слишком велики для предпросмотра",
+            (true, "unavailable") => "Сравнение недоступно",
             _ => "Нет текстового содержимого",
         }),
     }
@@ -303,6 +305,39 @@ mod tests {
             assert_eq!(patch["language"], "diff");
             assert_eq!(patch["text"], "+# Heading");
         }
+    }
+
+    #[test]
+    fn preview_distinguishes_empty_unavailable_and_oversized_diffs() {
+        for (payload, diff, expected) in [
+            (
+                json!({"kind": "unavailable", "patch": null}),
+                true,
+                "Сравнение недоступно",
+            ),
+            (json!({"kind": "text", "patch": ""}), true, "Изменений нет"),
+            (
+                json!({"kind": "too_large", "patch": null}),
+                true,
+                "Изменения слишком велики для предпросмотра",
+            ),
+            (
+                json!({"kind": "too_large", "text": null}),
+                false,
+                "Файл превышает предел предпросмотра",
+            ),
+            (
+                json!({"kind": "binary", "patch": null}),
+                true,
+                "Двоичный файл",
+            ),
+        ] {
+            assert_eq!(preview_body(payload, "sample.rs", diff), muted(expected));
+        }
+        assert_eq!(
+            preview_body(json!({"kind": "text", "text": ""}), "empty.rs", false),
+            code("content", "", "rust")
+        );
     }
 
     #[test]

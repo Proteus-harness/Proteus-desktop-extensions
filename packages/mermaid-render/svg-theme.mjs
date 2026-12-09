@@ -182,8 +182,10 @@ function materializeWithTheme(svg, variables, color) {
     }
     let color = parent.color;
     declaredColor ??= inlineColor;
-    if (declaredColor && declaredColor.toLowerCase() !== 'currentcolor') {
-      color = resolveVariables(declaredColor, variables);
+    if (declaredColor) {
+      const resolvedColor = resolveVariables(declaredColor, variables);
+      // On the color property itself, currentColor means the inherited color.
+      if (resolvedColor.toLowerCase() !== 'currentcolor') color = resolvedColor;
     }
     const resolve = value => resolveVariables(value, variables).replace(/\bcurrentColor\b/gi, color);
     // Most tags have no emitted style. Only allocate output scratch for

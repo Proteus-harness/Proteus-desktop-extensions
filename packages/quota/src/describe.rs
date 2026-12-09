@@ -6,6 +6,14 @@ use proteus_extension::{Value, ValueExt, local_time};
 
 pub const INFORMATIONAL_SCOPE: &str = "Справочный лимит · применимость к модели неизвестна";
 
+/// Give the same stable title to a bucket even if no useful name was reported.
+pub(crate) fn bucket_name(bucket: &Value) -> &str {
+    bucket
+        .opt_str("name")
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| bucket.str("id"))
+}
+
 /// Replace the first decimal point in an already formatted string.
 pub(crate) fn decimal_comma(mut text: String) -> String {
     if let Some(dot) = text.find('.') {
@@ -67,6 +75,11 @@ pub fn reset_label(timestamp: Option<f64>, now: f64) -> Cow<'static, str> {
         Some(timestamp) if timestamp <= now => "Время сброса прошло · ожидаем новые данные".into(),
         Some(timestamp) => format!("Сброс {}", local_time(timestamp)).into(),
     }
+}
+
+/// No timestamp means the provider did not date this snapshot.
+pub(crate) fn observed_at(snapshot: &Value) -> Option<f64> {
+    snapshot.f64("observed_at")
 }
 
 fn display(value: &Value) -> String {
@@ -155,10 +168,7 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
         lines.push(format!("План: {}", display(plan)));
     }
     for bucket in snapshot.list("buckets") {
-        let name = bucket
-            .opt_str("name")
-            .filter(|name| !name.is_empty())
-            .unwrap_or(bucket.str("id"));
+        let name = bucket_name(bucket);
         let reported = BucketStatus::reported(bucket);
         let informational = bucket.bool("informational");
         if informational {
@@ -193,10 +203,9 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
     if let Some(credits) = credits(snapshot, hide_zero_credits) {
         lines.push(format!("Кредиты: {}", credit_value(credits)));
     }
-    lines.push(format!(
-        "Данные на {}",
-        local_time(snapshot.f64("observed_at").unwrap_or(0.))
-    ));
+    if let Some(time) = observed_at(snapshot) {
+        lines.push(format!("Данные на {}", local_time(time)));
+    }
     BadgeSummary {
         remaining: limiting,
         status,

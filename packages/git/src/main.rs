@@ -90,6 +90,7 @@ struct BadgeSummary {
     symbolic: bool,
     repository: bool,
     count: u64,
+    truncated: bool,
     sync: String,
 }
 
@@ -103,6 +104,7 @@ impl BadgeSummary {
             count: changes["count"]
                 .as_u64()
                 .unwrap_or_else(|| changes.list("entries").len() as u64),
+            truncated: changes.bool("truncated"),
             sync: match changes.opt_str("upstream").filter(|up| !up.is_empty()) {
                 None => "Ветка не опубликована".to_owned(),
                 Some(upstream) => format!(
@@ -112,6 +114,16 @@ impl BadgeSummary {
                 ),
             },
         }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        // The summary count bounds the observed records, not the whole worktree.
+        let changes = match (self.truncated, self.count) {
+            (false, count) => format!("Изменений: {count}"),
+            (true, 0) => "Число изменений неизвестно: список обрезан".to_owned(),
+            (true, count) => format!("Изменений: не менее {count} (список обрезан)"),
+        };
+        vec![changes, self.sync.clone()]
     }
 
     fn symbolic_branch(&self) -> Option<&str> {
@@ -229,7 +241,7 @@ impl Extension for Git {
             host.send_badge(
                 view,
                 &format!("Branch {}", badge.label),
-                vec![format!("Изменений: {}", badge.count), badge.sync.clone()],
+                badge.lines(),
                 Some(badge_face(&badge.label)),
                 !badge.repository,
             );

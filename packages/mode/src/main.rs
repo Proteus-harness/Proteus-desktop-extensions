@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use proteus_extension::ui::{Node, badge_preview, picker_from, stack};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
@@ -91,7 +93,7 @@ impl Extension for Mode {
     }
 }
 
-fn badge_face(text: String) -> Value {
+fn badge_face(text: Cow<'_, str>) -> Value {
     json!({"type":"text", "caret":true, "text":text, "tone":"muted"})
 }
 
@@ -170,7 +172,7 @@ fn popup(options: &[Value], current: &Value, behavior: Option<(&[Value], &Value)
 fn selector(id: &str, title: &str, options: &[Value], current: &Value, action: &str) -> Value {
     let choices = options
         .iter()
-        .map(|option| (option.at("value"), option.str("name")));
+        .map(|option| (option.at("value"), option_label(option)));
     picker_from(id, choices, current, action)
         .with("title", title)
         .with("search", false)
@@ -189,18 +191,31 @@ fn behavior_preview() -> Vec<Value> {
     ]
 }
 
-/// Name of the current mode, its exact raw value when no option matches.
-fn label(options: &[Value], current: &Value) -> String {
-    let name = options
+/// Keep the server's label when present; show the stable value rather than
+/// leaving either the badge or a picker row blank for an unnamed option.
+fn option_label(option: &Value) -> Cow<'_, str> {
+    match option
+        .opt_str("name")
+        .filter(|name| !name.trim().is_empty())
+    {
+        Some(name) => Cow::Borrowed(name),
+        None => raw_label(option.at("value")),
+    }
+}
+
+fn label<'a>(options: &'a [Value], current: &'a Value) -> Cow<'a, str> {
+    options
         .iter()
         .find(|option| option.at("value") == current)
-        .map(|option| option.at("name"))
-        .unwrap_or(current);
-    match name {
-        Value::Null => "—".to_owned(),
-        Value::String(name) if name.is_empty() => "—".to_owned(),
-        Value::String(name) => name.clone(),
-        other => other.to_string(),
+        .map_or_else(|| raw_label(current), option_label)
+}
+
+fn raw_label(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::Null => Cow::Borrowed("—"),
+        Value::String(name) if name.is_empty() => Cow::Borrowed("—"),
+        Value::String(name) => Cow::Borrowed(name),
+        other => Cow::Owned(other.to_string()),
     }
 }
 fn main() {
@@ -228,6 +243,26 @@ mod tests {
         assert_eq!(label(&[], &Value::Null), "—");
         assert_eq!(label(&[], &json!("")), "—");
     }
+    #[test]
+    fn unnamed_behavior_uses_the_same_label_in_badge_and_picker() {
+        let options = [
+            json!({"value":"review"}),
+            json!({"value":"notes","name":"  "}),
+            json!({"value":"diff","name":null}),
+            json!({"value":"write","name":"Draft"}),
+        ];
+        for (index, expected) in ["review", "notes", "diff", "Draft"].into_iter().enumerate() {
+            let value = options[index].at("value");
+            let picker = popup(&[], &Value::Null, Some((&options, value)));
+            let row = &picker["children"][0]["options"][index];
+            let badge = badge_face(label(&options, value));
+            assert_eq!(row["label"], expected);
+            assert_eq!(badge["text"], expected);
+            assert_eq!(&row["value"], value);
+            assert_eq!(row["selected"], true);
+        }
+    }
+
     #[test]
     fn baseline_only_hides_behavior_but_keeps_permission_and_named_modes_use_distinct_actions() {
         let baseline = host(vec![behavior_preview().remove(0)]);

@@ -100,8 +100,8 @@ pub(super) fn parse<'a>(
             let range = position.start.offset..position.end.offset;
             let raw = text.get(range.clone())?;
             let closed = closed_source(raw);
-            let (language, claimed) = if let Some(language) = code_language {
-                let language = language.to_ascii_lowercase();
+            let (language, claimed) = if let Some(mut language) = code_language {
+                language.make_ascii_lowercase();
                 let claimed = closed.is_some() && languages.can_embed(&language);
                 (language, claimed)
             } else {
@@ -252,7 +252,7 @@ mod line_ending_tests {
     #[test]
     fn registered_fences_keep_parser_offsets_and_original_payload() {
         for separator in ["\n", "\r\n", "\r"] {
-            let source = format!("```mermaid{separator}α --> β{separator}```");
+            let source = format!("```MeRmAiD{separator}α --> β{separator}```");
             let document = parse(
                 &source,
                 true,
@@ -262,6 +262,7 @@ mod line_ending_tests {
             assert_eq!(document.blocks.len(), 1);
             let fence = &document.blocks[0];
             assert!(fence.claimed && fence.closed);
+            assert_eq!(fence.language, "mermaid");
             assert_eq!(fence.code, format!("α --> β{separator}"));
             assert_eq!(&source[fence.range.clone()], source);
         }

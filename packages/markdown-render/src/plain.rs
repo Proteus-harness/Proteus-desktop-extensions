@@ -8,7 +8,12 @@ use std::ops::Range;
 
 pub(super) fn render(id: &str, source: &str) -> Result<Value> {
     let links = links(source)?;
-    let mut html = String::from("<div style=\"white-space: pre-wrap\">");
+    const OPEN: &str = "<div style=\"white-space: pre-wrap\">";
+    const CLOSE: &str = "</div>";
+    // Even when escaping and links enlarge the result, this entire minimum
+    // is needed. Ordinary messages fit without growing a header-only String.
+    let mut html = String::with_capacity(OPEN.len() + source.len() + CLOSE.len());
+    html.push_str(OPEN);
     let mut cursor = 0;
     for range in links {
         escape(&source[cursor..range.start], &mut html, "");
@@ -21,7 +26,7 @@ pub(super) fn render(id: &str, source: &str) -> Result<Value> {
         html.push_str("</a>");
         cursor = range.end;
     }
-    escape(&source[cursor..], &mut html, "</div>");
+    escape(&source[cursor..], &mut html, CLOSE);
     Ok(ui::rich_text(id, html))
 }
 
@@ -180,6 +185,16 @@ mod tests {
         assert!(!html.contains("<strong>"));
         assert!(!html.contains("<code>"));
         assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn plain_wrapper_preserves_empty_and_literal_unicode_messages() {
+        for source in ["", "  Привет 🧪\r\n\nещё строка  "] {
+            assert_eq!(
+                render("plain", source).unwrap()["html"],
+                format!("<div style=\"white-space: pre-wrap\">{source}</div>")
+            );
+        }
     }
 
     #[test]

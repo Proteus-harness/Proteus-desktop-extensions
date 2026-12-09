@@ -15,6 +15,39 @@ pub fn config(host: &Host) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
+pub fn grouped_routes<'a>(
+    host: &'a Host,
+    selected: Option<&'a SelectedModel<'a>>,
+) -> Option<impl Iterator<Item = (&'a str, &'a str, &'a Value)>> {
+    if !host.has_feature(GROUPED_PICKER) {
+        return None;
+    }
+    let mut routes = config(host)
+        .list("model_options")
+        .iter()
+        .filter_map(move |entry| {
+            let provider = entry.opt_str("provider").filter(|id| !id.is_empty())?;
+            let model = entry.opt_str("name").filter(|id| !id.is_empty())?;
+            let current = selected.is_some_and(|current| current.matches(provider, model));
+            (!entry.bool("hidden") || current).then_some((provider, model, entry))
+        })
+        .peekable();
+    // Keep the first visible route rather than scanning the hidden prefix again.
+    routes.peek().is_some().then_some(routes)
+}
+
+pub fn model_choices(control: Option<&Value>) -> &[Value] {
+    control.map(|model| model.list("options")).unwrap_or(&[])
+}
+
+pub fn catalog_problem_title(has_choices: bool) -> &'static str {
+    if has_choices {
+        "Часть моделей недоступна"
+    } else {
+        "Каталог моделей недоступен"
+    }
+}
+
 pub fn catalog_error(host: &Host) -> Option<&str> {
     config(host)
         .opt_str("model_catalog_error")

@@ -173,21 +173,20 @@ fn preview_model(host: &mut Host, value: &Value) -> Option<Value> {
 
 fn badge(host: &Host) -> (Value, Vec<String>, bool) {
     let selected = settings::selected_model(host);
-    let error = settings::catalog_error(host).is_some();
     let pending = host.pending_setting("model").is_some();
-    let catalog_notice = error.then(|| {
-        if popup::has_groups(host, selected.as_ref()) {
-            "Часть моделей недоступна"
-        } else {
-            "Каталог моделей недоступен"
-        }
+    let catalog_notice = settings::catalog_error(host).map(|_| {
+        settings::catalog_problem_title(
+            settings::grouped_routes(host, selected.as_ref()).is_some()
+                || !settings::model_choices(host.setting("model")).is_empty(),
+        )
     });
+    let error = catalog_notice.is_some();
     let hidden = selected.is_none()
         && !error
         && host.setting("model").is_none()
         && settings::effort_options(host).next().is_none()
         && settings::extra(host).next().is_none()
-        && !popup::has_groups(host, None);
+        && settings::grouped_routes(host, None).is_none();
     let (text, pending_default) = badge_label(host, selected, pending);
     let mut lines = vec![format!("Профиль {}", settings::config(host).str("profile"))];
     if pending {

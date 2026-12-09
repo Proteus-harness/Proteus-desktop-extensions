@@ -18,24 +18,25 @@ pub fn save(host: &mut Host, visibility: Visibility) -> Result {
     )
 }
 
+fn label(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Current => "По наличию",
+        Visibility::Always => "Всегда",
+    }
+}
+
 pub fn page(visibility: Visibility) -> Value {
-    let choices = [
-        (json!("current"), "По наличию".to_owned()),
-        (json!("always"), "Всегда".to_owned()),
-    ];
-    let selected = json!(visibility.value());
-    let label = choices
-        .iter()
-        .find(|(value, _)| value == &selected)
-        .map(|(_, label)| label.as_str())
-        .expect("visibility has a matching option");
+    let choices = [Visibility::Current, Visibility::Always]
+        .into_iter()
+        .map(|mode| (Value::from(mode.value()), label(mode).to_owned()));
+    let selected = Value::from(visibility.value());
     let mut row = ui::setting_row(
         "visibility-row",
         "Показывать план",
-        ui::select(
+        ui::select_owned(
             "visibility",
-            label,
-            &choices,
+            label(visibility),
+            choices,
             &selected,
             "visibility",
         ),

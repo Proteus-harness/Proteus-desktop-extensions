@@ -119,9 +119,16 @@ pub fn language(path: &str) -> &'static str {
         return "bash";
     }
     let suffix = match name.rfind('.') {
-        Some(dot) if dot > 0 && dot + 1 < name.len() => name[dot + 1..].to_lowercase(),
+        Some(dot) if dot > 0 && dot + 1 < name.len() => &name[dot + 1..],
         _ => return "text",
     };
+    // Borrow suffixes already in catalog form. Keep the Unicode fold for
+    // uncommon names such as a Markdown suffix containing a Kelvin sign.
+    let normalized = suffix
+        .bytes()
+        .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
+        .then(|| suffix.to_lowercase());
+    let suffix = normalized.as_deref().unwrap_or(suffix);
     LANGUAGES
         .iter()
         .find(|(_, extensions)| extensions.split(' ').any(|extension| extension == suffix))
@@ -170,6 +177,9 @@ mod tests {
     fn languages_follow_names_and_suffixes() {
         assert_eq!(language("Cargo.lock"), "toml");
         assert_eq!(language("src/X.HPP"), "cpp");
+        assert_eq!(language("заметки.md"), "markdown");
+        assert_eq!(language("заметки.marKdown"), "markdown");
+        assert_eq!(language("src/unknown.ｍｄ"), "text");
         assert_eq!(language("LICENSE"), "text");
     }
 }
