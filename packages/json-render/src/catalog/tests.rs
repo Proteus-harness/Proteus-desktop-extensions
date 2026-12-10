@@ -273,3 +273,26 @@ fn bounded_sources_depth_and_node_count_are_explicit() {
     let source = format!(r#"{{"type":"stack","children":[{leaves}{leaf}]}}"#);
     assert!(render("json-render", &source, true).is_err());
 }
+
+#[test]
+fn named_containers_do_not_synthesize_unwritten_empty_children() {
+    for (source_type, widget_type) in [("Stack", "stack"), ("Card", "card")] {
+        let mut document = json!({"root":"parent", "elements":{
+            "parent":{"type":source_type}
+        }});
+        let view = render("json-render", &document.to_string(), true).unwrap();
+        assert_eq!(view, json!({"type":widget_type}));
+
+        document["elements"]["parent"]["children"] = json!([]);
+        let explicit_empty = render("json-render", &document.to_string(), true).unwrap();
+        assert_eq!(explicit_empty, json!({"type":widget_type,"children":[]}));
+
+        document["elements"]["parent"]["children"] = json!(["child"]);
+        document["elements"]["child"] = json!({"type":"Text", "props":{"text":"Visible"}});
+        let with_child = render("json-render", &document.to_string(), true).unwrap();
+        assert_eq!(
+            with_child["children"][0],
+            json!({"type":"text","text":"Visible"})
+        );
+    }
+}

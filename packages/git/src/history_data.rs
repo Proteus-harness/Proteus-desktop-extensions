@@ -7,6 +7,9 @@ use proteus_extension::{Value, ValueExt};
 pub struct Log {
     pub entries: Vec<LogEntry>,
     pub more: bool,
+    head: Option<String>,
+    // An older or incomplete reply cannot prove that its offset still applies.
+    unverified_branch_tail: bool,
 }
 
 /// The top-level log record has a fixed set of fields used by History and Graph.
@@ -140,6 +143,15 @@ impl LogEntry {
 impl Log {
     pub(super) fn from_page(mut page: Value) -> Self {
         let more = page.bool("has_more");
+        let head = match page.get_mut("head").map(Value::take) {
+            Some(Value::String(oid))
+                if matches!(oid.len(), 40 | 64)
+                    && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                Some(oid)
+            }
+            _ => None,
+        };
         let entries = match page.get_mut("entries").map(Value::take) {
             Some(Value::Array(items)) => {
                 let mut entries = Vec::with_capacity(items.len());
@@ -148,7 +160,32 @@ impl Log {
             }
             _ => Vec::new(),
         };
-        Self { entries, more }
+        Self {
+            entries,
+            more,
+            head,
+            unverified_branch_tail: false,
+        }
+    }
+
+    pub(super) fn can_page_branch(&self) -> bool {
+        self.more && self.head.is_some() && !self.unverified_branch_tail
+    }
+
+    pub(super) fn append_page(&mut self, page: Self) {
+        self.entries.extend(page.entries);
+        self.more = page.more;
+    }
+
+    /// A page with a changed full HEAD belongs to a different offset space.
+    /// Clear the ordinary log so its next render starts from page zero.
+    pub(super) fn append_branch_page(slot: &mut Option<Self>, page: Self) {
+        let log = slot.as_mut().expect("branch history was loaded");
+        match (log.head.as_deref(), page.head.as_deref()) {
+            (Some(current), Some(incoming)) if current == incoming => log.append_page(page),
+            (Some(_), Some(_)) => *slot = None,
+            _ => log.unverified_branch_tail = true,
+        }
     }
 }
 
@@ -166,5 +203,54 @@ fn summary_or_placeholder(summary: &str) -> &str {
         "(без описания)"
     } else {
         summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_extension::json;
+
+    fn page(head: Value, row: &str, more: bool) -> Log {
+        Log::from_page(
+            json!({"head":head, "entries":[{"hash":row,"summary":row}], "has_more":more}),
+        )
+    }
+
+    #[test]
+    fn branch_pages_share_only_the_same_full_head() {
+        let a = json!(format!("1234567{}", "a".repeat(57)));
+        let b = json!(format!("1234567{}", "b".repeat(57)));
+        let mut slot = Some(page(a.clone(), "first", true));
+        let first = slot.as_ref().unwrap().entries[0].summary().as_ptr();
+        assert!(slot.as_ref().unwrap().can_page_branch());
+        Log::append_branch_page(&mut slot, page(a, "second", true));
+        let log = slot.as_ref().unwrap();
+        assert_eq!(log.entries.len(), 2);
+        assert_eq!(log.entries[0].summary().as_ptr(), first);
+        assert!(log.can_page_branch());
+        Log::append_branch_page(&mut slot, page(b, "other-branch", false));
+        assert!(
+            slot.is_none(),
+            "same short prefix does not make offsets compatible"
+        );
+    }
+
+    #[test]
+    fn unknown_head_keeps_the_confirmed_prefix_without_offering_more() {
+        let old = Log::from_page(json!({"entries":[{"hash":"first"}],"has_more":true}));
+        assert_eq!(old.entries.len(), 1);
+        assert!(old.more);
+        assert!(!old.can_page_branch());
+        let a = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        for bad in [Value::Null, json!("1234567"), json!(123)] {
+            let mut slot = Some(page(a.clone(), "first", true));
+            Log::append_branch_page(&mut slot, page(bad, "unconfirmed", false));
+            let log = slot.as_ref().unwrap();
+            assert_eq!(log.head.as_deref(), a.as_str());
+            assert_eq!(log.entries.len(), 1);
+            assert!(log.more, "retained prefix is visibly incomplete");
+            assert!(!log.can_page_branch());
+        }
     }
 }

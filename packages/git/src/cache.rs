@@ -6,6 +6,7 @@
 //! serde's tree and active view roots have their own allocations. Closing a
 //! preview does not invalidate an immutable snapshot needed by a sibling view.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -135,11 +136,17 @@ pub(crate) fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
     Some(limit - counter.0)
 }
 
+struct WorkingEntry {
+    path: String,
+    value: Rc<Value>,
+    patch_bytes: Cell<Option<usize>>,
+}
+
 /// Mutable worktree snapshots have their own shared per-session retention
 /// budget; immutable commit records cannot crowd them out (or vice versa).
 #[derive(Default)]
 pub(crate) struct WorkingCache {
-    retention: Retention<(String, Rc<Value>)>,
+    retention: Retention<WorkingEntry>,
 }
 
 impl WorkingCache {
@@ -149,8 +156,8 @@ impl WorkingCache {
 
     pub(crate) fn get(&mut self, path: &str) -> Option<Rc<Value>> {
         self.retention
-            .access(|(key, _)| key == path)
-            .map(|(_, diff)| Rc::clone(diff))
+            .access(|entry| entry.path == path)
+            .map(|entry| Rc::clone(&entry.value))
     }
 
     pub(crate) fn insert(&mut self, path: String, value: Rc<Value>) {
@@ -164,11 +171,36 @@ impl WorkingCache {
             return;
         };
         let cost = path.len() + bytes;
-        self.retention.insert((path, value), cost, None);
+        self.retention.insert(
+            WorkingEntry {
+                path,
+                value,
+                patch_bytes: Cell::new(None),
+            },
+            cost,
+            None,
+        );
+    }
+
+    pub(crate) fn encoded_patch_bytes(&self, diff: &Rc<Value>, limit: usize) -> Option<usize> {
+        // A lookup or admission just made the response the newest entry. An
+        // unretained response still uses the same bounded exact measurement.
+        let saved = self.retention.entries.back().and_then(|record| {
+            Rc::ptr_eq(&record.entry.value, diff).then_some(&record.entry.patch_bytes)
+        });
+        if let Some(bytes) = saved.and_then(Cell::get) {
+            return (bytes <= limit).then_some(bytes);
+        }
+        let bytes = encoded_text_bytes(diff.str("patch"), limit)?;
+        // A failed measurement could fit a different remaining budget later.
+        if let Some(saved) = saved {
+            saved.set(Some(bytes));
+        }
+        Some(bytes)
     }
 
     pub(crate) fn remove(&mut self, path: &str) {
-        self.retention.retain(|(key, _)| key != path);
+        self.retention.retain(|entry| entry.path != path);
     }
 
     pub(crate) fn retain_revisions<'a>(&mut self, entries: impl IntoIterator<Item = &'a Value>) {
@@ -185,8 +217,11 @@ impl WorkingCache {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, cached)| {
-                    let (path, diff) = &cached.entry;
-                    Some(((path.as_str(), diff.opt_str("revision")?), index))
+                    let entry = &cached.entry;
+                    Some((
+                        (entry.path.as_str(), entry.value.opt_str("revision")?),
+                        index,
+                    ))
                 })
                 .collect();
             if !pending.is_empty() {
@@ -222,7 +257,7 @@ impl WorkingCache {
         self.retention
             .entries
             .iter()
-            .any(|entry| entry.entry.0 == path)
+            .any(|entry| entry.entry.path == path)
     }
 }
 
@@ -343,6 +378,32 @@ mod tests {
     }
 
     #[test]
+    fn measured_patch_bytes_follow_the_retained_diff_not_an_earlier_budget_or_payload() {
+        let saved = |cache: &WorkingCache| cache.retention.entries.back()?.entry.patch_bytes.get();
+        let mut cache = WorkingCache::default();
+        let text = "+Ю\t\"\n";
+        let size = serde_json::to_vec(text).unwrap().len();
+        let original = Rc::new(json!({"patch":text,"revision":"original"}));
+        cache.insert("one".into(), Rc::clone(&original));
+
+        assert_eq!(cache.encoded_patch_bytes(&original, size - 1), None);
+        assert_eq!(saved(&cache), None);
+        assert_eq!(cache.encoded_patch_bytes(&original, size), Some(size));
+        assert_eq!(saved(&cache), Some(size));
+        assert_eq!(cache.encoded_patch_bytes(&original, size - 1), None);
+
+        cache.insert(
+            "one".into(),
+            json!({"patch":"new","revision":"replacement"}).into(),
+        );
+        let replacement = cache.get("one").unwrap();
+        assert_eq!(cache.encoded_patch_bytes(&original, size), Some(size));
+        assert_eq!(saved(&cache), None);
+        assert_eq!(cache.encoded_patch_bytes(&replacement, 5), Some(5));
+        assert_eq!(cache.encoded_patch_bytes(&replacement, 4), None);
+    }
+
+    #[test]
     fn working_diffs_have_an_independent_lru_byte_budget() {
         let mut cache = WorkingCache::default();
         for n in 0..100 {
@@ -390,8 +451,9 @@ mod tests {
             .entries
             .iter()
             .filter_map(|item| {
-                let (path, diff) = &item.entry;
-                let revision = diff.opt_str("revision")?;
+                let entry = &item.entry;
+                let path = &entry.path;
+                let revision = entry.value.opt_str("revision")?;
                 rows.iter()
                     .inspect(|_| old_visits += 1)
                     .any(|row| row.str("path") == path && row.opt_str("revision") == Some(revision))
@@ -407,7 +469,7 @@ mod tests {
                 .retention
                 .entries
                 .iter()
-                .map(|x| x.entry.0.as_str())
+                .map(|x| x.entry.path.as_str())
                 .collect::<Vec<_>>(),
             expected
         );

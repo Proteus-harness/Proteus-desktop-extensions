@@ -380,12 +380,28 @@ impl Host {
         &self,
         view: &str,
         title: &str,
-        mut lines: Vec<String>,
+        lines: Vec<String>,
         face: Option<Value>,
         hidden: bool,
     ) {
-        lines.extend(self.command_error.clone());
-        lines.extend(self.visual_preferences_error().map(str::to_owned));
+        struct Lines<'a> {
+            base: &'a [String],
+            errors: [Option<&'a str>; 2],
+        }
+
+        impl Serialize for Lines<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_seq(
+                    self.base
+                        .iter()
+                        .map(String::as_str)
+                        .chain(self.errors.into_iter().flatten()),
+                )
+            }
+        }
         #[derive(Serialize)]
         struct Badge<'a> {
             #[serde(rename = "type")]
@@ -394,7 +410,7 @@ impl Host {
             session_dir: Option<&'a str>,
             hidden: bool,
             title: &'a str,
-            lines: &'a [String],
+            lines: Lines<'a>,
             face: &'a Value,
         }
         let face = face.unwrap_or_else(|| json!({"type": "icon", "tone": "muted"}));
@@ -404,7 +420,13 @@ impl Host {
             session_dir: self.session.as_deref(),
             hidden,
             title,
-            lines: &lines,
+            lines: Lines {
+                base: &lines,
+                errors: [
+                    self.command_error.as_deref(),
+                    self.visual_preferences_error(),
+                ],
+            },
             face: &face,
         });
     }
@@ -531,7 +553,16 @@ impl Host {
     }
 
     pub fn clipboard(&self, text: &str) {
-        self.send(json!({"type": "clipboard", "text": text}));
+        #[derive(Serialize)]
+        struct Clipboard<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            text: &'a str,
+        }
+        self.send_ref(&Clipboard {
+            kind: "clipboard",
+            text,
+        });
     }
 
     fn select_settings(&self) -> impl Iterator<Item = (&Value, &Value)> {
@@ -590,7 +621,7 @@ impl Host {
         self.setting_value_ref(id).cloned()
     }
 
-    fn failed(&mut self, view: &str, error: &str) {
+    fn failed(&self, view: &str, error: &str) {
         if self.surface(view) == Some(Surface::Content) {
             self.send(json!({"type":"content_error", "session_dir":self.session,
                 "view":view, "error":error, "sequence":self.sequence(view),"source_revision":self.content(view).and_then(|content| content.source_revision)}));
@@ -629,9 +660,9 @@ impl Host {
             }
         }
         if surface != Surface::Badge
-            && let Some(error) = self.visual_preferences_error().map(str::to_owned)
+            && let Some(error) = self.visual_preferences_error()
         {
-            self.failed(view, &error);
+            self.failed(view, error);
         }
         self.current_view = previous_view;
         self.content_requests.rendering = previous_rendering;

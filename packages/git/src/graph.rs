@@ -166,6 +166,8 @@ struct LaneSlot {
     active: Lane,
     // Palette color survives the active line and belongs to this lane index.
     palette: Option<usize>,
+    // Exclusive end of the last commit placed on this lane (0 if unused).
+    last_commit_end: usize,
 }
 
 enum Incoming {
@@ -196,6 +198,8 @@ impl Incoming {
 #[derive(Default)]
 struct Graph<'a> {
     lanes: Vec<LaneSlot>,
+    // Every lane strictly before this index is active. The candidate itself may be empty.
+    first_candidate: usize,
     parent_to_lanes: HashMap<&'a str, Incoming>,
     next_color: usize,
     /// Lane of every commit row.
@@ -205,16 +209,21 @@ struct Graph<'a> {
 
 impl<'a> Graph<'a> {
     fn first_empty_lane(&mut self) -> usize {
-        self.lanes
+        let start = self.first_candidate;
+        let candidate = self.lanes[start..]
             .iter()
             .position(|slot| matches!(slot.active, Lane::Empty))
+            .map(|offset| start + offset)
             .unwrap_or_else(|| {
                 self.lanes.push(LaneSlot {
                     active: Lane::Empty,
                     palette: None,
+                    last_commit_end: 0,
                 });
                 self.lanes.len() - 1
-            })
+            });
+        self.first_candidate = candidate;
+        candidate
     }
 
     fn lane_color(&mut self, lane: usize) -> usize {
@@ -234,7 +243,10 @@ impl<'a> Graph<'a> {
             .min()
             .copied()
             .unwrap_or_else(|| self.first_empty_lane());
+        // Closing incoming lines may make a lower slot available again.
+        self.first_candidate = self.first_candidate.min(lane);
         let color = self.lane_color(lane);
+        let last_commit_end = self.lanes[lane].last_commit_end;
         for &column in columns {
             let state = &mut self.lanes[column].active;
             if let Lane::Active {
@@ -250,12 +262,7 @@ impl<'a> Graph<'a> {
             {
                 // The merge curve would cross commits drawn on the parent's lane.
                 let curve_row = *starting_row + 1;
-                if column != lane
-                    && curve_row < row
-                    && self.commits[curve_row..row]
-                        .iter()
-                        .any(|(at, _)| *at == lane)
-                {
+                if column != lane && curve_row < last_commit_end {
                     *to_column = column;
                 }
             }
@@ -286,11 +293,13 @@ impl<'a> Graph<'a> {
                 .and_modify(|lanes| lanes.push(column))
                 .or_insert(Incoming::One(column));
         }
+        self.lanes[lane].last_commit_end = row + 1;
         self.commits.push((lane, color));
     }
 
     /// Lines to parents outside the loaded commits run off the bottom edge.
     fn finish(&mut self) {
+        self.first_candidate = 0;
         let end = self.commits.len();
         for column in 0..self.lanes.len() {
             if matches!(self.lanes[column].active, Lane::Empty) {

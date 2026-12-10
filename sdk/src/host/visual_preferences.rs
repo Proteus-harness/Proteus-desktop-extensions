@@ -205,8 +205,9 @@ impl Host {
         };
         let mut values = state.preferences.values().clone();
         apply(&mut values, &write.key, write.value.as_ref());
-        let message = json!({"type":"set_visual_preferences", "context":context,
-            "view":write.view, "id":write.id, "expected_revision":state.revision, "values":values});
+        let mut message = json!({"type":"set_visual_preferences", "context":context,
+            "view":write.view, "id":write.id, "expected_revision":state.revision, "values":null});
+        message["values"] = Value::Object(values);
         state.inflight = Some((write.id.clone(), state.revision));
         self.send(message);
     }

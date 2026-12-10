@@ -2,7 +2,7 @@ mod view;
 mod window;
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use proteus_extension::ui::{Node, badge_preview, metric_badge, muted, stack};
 use proteus_extension::{
@@ -17,8 +17,8 @@ const PREVIEW_TRIGGER: u32 = 56_000;
 
 #[derive(Default)]
 struct Context {
-    /// The rendered view with the session and window usage it was read for.
-    popup_root: Option<(String, Arc<Value>)>,
+    /// Share the rendered view without retaining it after its last mount.
+    popup_root: Option<(String, Weak<Value>)>,
 }
 
 impl Extension for Context {
@@ -67,7 +67,7 @@ fn present(host: &Host, view: &str) {
         host.send_badge(
             view,
             "Context",
-            vec!["Появится после первого запроса к модели.".into()],
+            vec!["Нет данных о расходе токенов или размере окна контекста.".into()],
             None,
             metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
         );
@@ -120,8 +120,9 @@ impl Context {
         if host.is_shown(view)
             && let Some((known, root)) = &self.popup_root
             && key_matches(known, session, usage)
+            && let Some(root) = root.upgrade()
         {
-            return Ok(Arc::clone(root));
+            return Ok(root);
         }
         // A new view still fetches, even if a previous popup used the same key.
         let snapshot = host.api("/context", &[])?;
@@ -130,7 +131,7 @@ impl Context {
             Some(usage) => format!("{session}\n{usage}"),
             None => format!("{session}\n"),
         };
-        self.popup_root = Some((key, Arc::clone(&root)));
+        self.popup_root = Some((key, Arc::downgrade(&root)));
         Ok(root)
     }
 }

@@ -21,8 +21,9 @@ pub fn details<'a>(steps: impl IntoIterator<Item = impl Into<Step<'a>>>) -> Valu
                     Status::Completed => ("circle-check", "success"),
                     Status::InProgress => ("circle-dot", "warning"),
                     Status::Pending => ("minus", "muted"),
+                    Status::Unknown => ("triangle-alert", "warning"),
                 };
-                ui::bar(vec![
+                let mut content = vec![
                     ui::icon(icon).with("tone", tone),
                     ui::text("")
                         .with("text", Value::String(label.into_owned()))
@@ -34,8 +35,11 @@ pub fn details<'a>(steps: impl IntoIterator<Item = impl Into<Step<'a>>>) -> Valu
                                 "default"
                             },
                         ),
-                ])
-                .with("border", false)
+                ];
+                if status == Status::Unknown {
+                    content.push(ui::muted("Статус неизвестен"));
+                }
+                ui::bar(content).with("border", false)
             })
             .collect(),
     )

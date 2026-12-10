@@ -5,7 +5,7 @@ mod view;
 use std::cell::Cell;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use describe::{BadgeSummary, credits, describe, number};
+use describe::{BadgeSummary, describe, remaining_number};
 use proteus_extension::ui::{
     Node as _, badge_preview, button, checkbox, metric_badge, note, row, setting_reset,
     setting_row, stack, text,
@@ -251,6 +251,7 @@ impl Quota {
         let BadgeSummary {
             remaining,
             status,
+            has_visible_quota,
             lines,
         } = describe(&self.snapshot, now(), hide_zero);
         if let Some((title, tone)) = status.notice() {
@@ -264,20 +265,17 @@ impl Quota {
         }
         let (title, face) = match remaining {
             Some(left) => (
-                format!("Лимиты: осталось {}%", number(left)),
+                format!("Лимиты: осталось {}%", remaining_number(left)),
                 Some(badge_face(host, left)),
             ),
             None => ("Лимиты модели".to_owned(), None),
         };
-        let empty = self.snapshot.list("buckets").is_empty()
-            && self.snapshot.list("notices").is_empty()
-            && !credits(&self.snapshot, hide_zero).is_some_and(Value::is_object);
         host.send_badge(
             view,
             &title,
             lines,
             face,
-            empty && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
+            !has_visible_quota && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
         );
     }
 }

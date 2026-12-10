@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use proteus_extension::ui::{Node, item, lane_row, lane_segment, lanes, list, list_row};
+use proteus_extension::ui::{Node, item, lane_row, lane_segment, lanes, list, list_row, note};
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::Git;
@@ -121,14 +121,11 @@ fn commit_menu(hash: &str) -> Vec<Value> {
     ]
 }
 
-/// Rows of the panel history like Zed's: the subject with its tags and an
-/// arrow on the first `ahead` commits, which are not pushed yet, over the
-/// author, the age and the short hash.
-pub fn panel_rows(entries: &[LogEntry], ahead: usize, now: f64) -> Vec<Value> {
+/// Rows show only properties of the displayed commit, not branch-level counts.
+fn panel_rows(entries: &[LogEntry], now: f64) -> Vec<Value> {
     entries
         .iter()
-        .enumerate()
-        .map(|(index, entry)| {
+        .map(|entry| {
             let (hash, short) = (entry.hash.as_str(), entry.short.as_str());
             let tags: Vec<&str> = entry
                 .refs
@@ -136,14 +133,8 @@ pub fn panel_rows(entries: &[LogEntry], ahead: usize, now: f64) -> Vec<Value> {
                 .filter(|chip| chip.kind == RefKind::Tag)
                 .map(|chip| chip.name.as_str())
                 .collect();
-            let unpushed = index < ahead;
-            let detail = if unpushed {
-                format!("Есть неотправленные изменения — {short}")
-            } else {
-                short.to_owned()
-            };
             let time = entry.time.map(|time| ago(time, now)).unwrap_or_default();
-            let row = list_row(hash, entry.summary())
+            list_row(hash, entry.summary())
                 .with("chips", tags)
                 .with("avatar", true)
                 .with(
@@ -155,19 +146,22 @@ pub fn panel_rows(entries: &[LogEntry], ahead: usize, now: f64) -> Vec<Value> {
                     ]),
                 )
                 .with("hint", "View Commit")
-                .with("hint_detail", detail)
-                .with("menu", commit_menu(hash));
-            if unpushed {
-                row.with("mark", "arrow-up")
-            } else {
-                row
-            }
+                .with("hint_detail", short)
+                .with("menu", commit_menu(hash))
         })
         .collect()
 }
 
-pub fn panel_list(rows: Vec<Value>) -> Value {
-    list("log", rows, "log")
+pub fn panel_contents(entries: &[LogEntry], changes: &Value, now: f64) -> Vec<Value> {
+    let mut children = Vec::new();
+    // An aggregate ahead count cannot identify the first N log rows after a merge.
+    if let Some(upstream) = changes.opt_str("upstream").filter(|name| !name.is_empty())
+        && let Some(ahead) = changes.at("ahead").as_u64().filter(|count| *count > 0)
+    {
+        children.push(note(format!("Коммитов впереди {upstream}: {ahead}.")));
+    }
+    children.push(list("log", panel_rows(entries, now), "log"));
+    children
 }
 
 impl Git {
@@ -193,10 +187,16 @@ impl Git {
     pub fn more(&mut self, host: &Host, all: bool) -> Result {
         self.ensure_history(host, all)?;
         let slot = if all { &mut self.graph } else { &mut self.log };
-        let log = slot.as_mut().expect("history was loaded");
+        let log = slot.as_ref().expect("history was loaded");
+        if !all && !log.can_page_branch() {
+            return Ok(());
+        }
         let page = Self::fetch_log(host, all, log.entries.len())?;
-        log.entries.extend(page.entries);
-        log.more = page.more;
+        if all {
+            slot.as_mut().expect("history was loaded").append_page(page);
+        } else {
+            Log::append_branch_page(slot, page);
+        }
         Ok(())
     }
 
@@ -339,16 +339,38 @@ mod tests {
                    "refs": [{"name": "main", "kind": "branch"}, tag("v1"), tag("v2"), tag("v3"), tag("v4")]}),
             json!({"hash": "a", "short": "aaaaaaa", "parents": [], "summary": "Init", "author": "Y", "time": 0}),
         ].map(LogEntry::from);
-        let rows = panel_rows(&entries, 1, 7200.);
+        let rows = panel_rows(&entries, 7200.);
         assert_eq!(rows[0]["chips"], json!(["v1", "v2", "v3", "v4"]));
-        assert_eq!(rows[0].str("mark"), "arrow-up");
+        assert!(rows[0].get("mark").is_none());
         assert_eq!(rows[0]["meta"], json!(["X", "2 ч", "bbbbbbb"]));
-        assert_eq!(
-            rows[0].str("hint_detail"),
-            "Есть неотправленные изменения — bbbbbbb"
-        );
+        assert_eq!(rows[0].str("hint_detail"), "bbbbbbb");
         assert!(rows[1].get("mark").is_none());
         assert_eq!(rows[1].str("hint_detail"), "aaaaaaa");
+    }
+
+    #[test]
+    fn normal_log_order_does_not_identify_commits_ahead_of_upstream() {
+        // M merges P (tracking tip) and L (local). Both P and L descend from B.
+        // Newest-first HEAD order can be M, P, L, B. Commits ahead are M and L,
+        // not M and P.
+        let entries = [
+            json!({"hash":"M", "short":"M", "parents":["L","P"], "time":400}),
+            json!({"hash":"P", "short":"P", "parents":["B"], "time":300,
+                   "refs":[{"name":"origin/main", "kind":"remote"}]}),
+            json!({"hash":"L", "short":"L", "parents":["B"], "time":200}),
+            json!({"hash":"B", "short":"B", "parents":[], "time":100}),
+        ]
+        .map(LogEntry::from);
+        let changes = json!({"upstream":"origin/main", "ahead":2});
+        let body = panel_contents(&entries, &changes, 700.);
+        assert_eq!(body[0]["text"], "Коммитов впереди origin/main: 2.");
+        let rows = body[1]["rows"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.str("id")).collect::<Vec<_>>(),
+            ["M", "P", "L", "B"]
+        );
+        assert!(rows.iter().all(|row| row.get("mark").is_none()));
+        assert_eq!(rows[1]["hint_detail"], "P");
     }
 
     #[test]
@@ -407,7 +429,7 @@ mod tests {
                 {"label":"v2","tone":"warning"},{"label":"","tone":"muted"},{"label":"v1","tone":"warning"}
             ])
         );
-        let panel = panel_rows(&page.entries, 0, 7200.);
+        let panel = panel_rows(&page.entries, 7200.);
         assert_eq!(panel[0]["chips"], json!(["v2", "v1"]));
         assert_eq!(panel[1]["meta"][1], "");
         assert!(

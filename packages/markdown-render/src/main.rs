@@ -36,11 +36,11 @@ struct Markdown {
 }
 
 impl Markdown {
-    fn document_root(
+    fn document_root<'a>(
         &mut self,
         view: &str,
         source: &str,
-        languages: &[&str],
+        languages: impl Iterator<Item = &'a str> + Clone,
     ) -> Result<proteus_extension::ui::SharedColumn> {
         // A streamed update normally targets an existing view. Only a new
         // document needs an owned ID; keep the existing render/cache state.
@@ -60,7 +60,7 @@ impl Extension for Markdown {
         if surface == Surface::Preview {
             // Render this package's own sample directly: competing language
             // registrations must never choose another renderer for the demo.
-            let root = self.document_root(view, SAMPLE, &[])?;
+            let root = self.document_root(view, SAMPLE, std::iter::empty())?;
             host.show_shared_column(view, root);
             return Ok(());
         }
@@ -82,9 +82,8 @@ impl Extension for Markdown {
             .and_then(|value| value.as_array())
             .into_iter()
             .flatten()
-            .filter_map(|value| value.as_str())
-            .collect::<Vec<_>>();
-        let root = self.document_root(view, &content.source, &languages)?;
+            .filter_map(|value| value.as_str());
+        let root = self.document_root(view, &content.source, languages)?;
         host.show_shared_column(view, root);
         Ok(())
     }

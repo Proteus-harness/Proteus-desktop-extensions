@@ -35,6 +35,35 @@ fn steps(root: &Value) -> &Value {
 }
 
 #[test]
+fn preview_choices_are_owned_by_the_view_and_discarded_on_close() {
+    fn choose(model: &mut Model, view: &str, name: &str) {
+        let sample = model.preview_for(view, true);
+        let choice = preview_model(sample, &json!(name)).unwrap();
+        sample.state.as_mut().unwrap()["config"]["session_settings"][0]["control"]["value"] =
+            choice;
+    }
+
+    fn label(model: &mut Model, view: &str) -> String {
+        let sample = model.preview_for(view, true);
+        badge_label(sample, settings::selected_model(sample), false)
+            .0
+            .into_owned()
+    }
+
+    let mut model = Model::default();
+    assert_eq!(label(&mut model, "preview@1"), "Модель A · high");
+    assert_eq!(label(&mut model, "preview@2"), "Модель A · high");
+    choose(&mut model, "preview@1", "Модель B");
+    assert_eq!(label(&mut model, "preview@1"), "Модель B · low");
+    assert_eq!(label(&mut model, "preview@2"), "Модель A · high");
+
+    choose(&mut model, "preview@2", "Модель B");
+    model.closed(&mut Host::default(), "preview@1");
+    assert_eq!(label(&mut model, "preview@2"), "Модель B · low");
+    assert_eq!(label(&mut model, "preview@1"), "Модель A · high");
+}
+
+#[test]
 fn opening_the_popup_does_not_change_automatic_effort() {
     let mut host = fixture(settings::DEFAULT);
     host.features.insert(STEPS_STATE.into());

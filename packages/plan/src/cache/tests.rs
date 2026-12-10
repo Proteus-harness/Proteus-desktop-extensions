@@ -95,6 +95,69 @@ fn only_the_newest_plan_but_all_user_boundaries_affect_the_key() {
 }
 
 #[test]
+fn rejected_newer_update_does_not_mask_changes_to_the_accepted_plan() {
+    for status in ["failed", "denied", "interrupted", "running", "unknown", ""] {
+        let mut host = host();
+        let mut rejected = tool("rejected draft");
+        rejected["status"] = json!(status);
+        rejected["call_id"] = json!("rejected");
+        host.entries = vec![
+            json!({"role":"assistant", "tool":tool("before")}),
+            json!({"role":"assistant", "tool":rejected}),
+        ];
+        let mut cache = Cache::default();
+        let plan = cache
+            .lookup(key(&host), 1, || Ok(Some(tool("before"))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.steps[0].text, "before");
+
+        // The saved projection ignores the rejected row. Updating the
+        // earlier accepted row must invalidate both badge and popup.
+        let accepted = &mut host.entries[0]["tool"];
+        accepted["effective_args"] = json!({"plan":[{"step":"after","status":"completed"}]});
+        let updated = accepted.clone();
+        let plan = cache
+            .lookup(key(&host), 2, || Ok(Some(updated)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.steps[0].text, "after");
+
+        host.entries[1]["tool"]["args"] = json!({"plan":[]});
+        let plan = cache
+            .lookup(key(&host), 3, || panic!("rejected input changed the key"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.steps[0].text, "after");
+    }
+}
+
+#[test]
+fn compact_reply_must_confirm_success_but_successful_empty_is_known_absence() {
+    let host = host();
+    for status in ["failed", "denied", "interrupted", "running", "unknown", ""] {
+        let mut cache = Cache::default();
+        let mut unconfirmed = tool("old server draft");
+        unconfirmed["status"] = json!(status);
+        assert_eq!(
+            cache
+                .lookup(key(&host), 1, || Ok(Some(unconfirmed)))
+                .unwrap_err(),
+            "Сохранённое обновление плана не подтверждено."
+        );
+        cache.retry();
+        let mut clear = tool("ignored");
+        clear["args"] = json!({"plan":[]});
+        assert!(
+            cache
+                .lookup(key(&host), 2, || Ok(Some(clear)))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn stale_viewport_plan_cannot_replace_authoritative_newest_plan() {
     let mut host = host();
     let mut cache = Cache::default();

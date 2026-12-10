@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 
 use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
-use crate::model::Snapshot;
+use crate::model::{Snapshot, accepted_plan_update};
 
 pub(super) const NOT_READY: &str = "История чата ещё не готова. Повторите запрос.";
 type Lookup<'a> = std::result::Result<Option<&'a Snapshot<'static>>, &'a str>;
@@ -36,7 +36,7 @@ impl Write for HashWriter<'_> {
 fn key(host: &Host) -> Key {
     let mut fingerprint = DefaultHasher::new();
     let mut latest = None;
-    // Visit the resident entries once. Once the newest plan is known, older
+    // Visit the resident entries once. Once the newest accepted plan is known, older
     // entries can affect this key only through their user-turn boundaries.
     for (index, entry) in host.entries.iter().enumerate().rev() {
         if entry.str("role") == "user" {
@@ -44,7 +44,7 @@ fn key(host: &Host) -> Key {
         }
         if latest.is_none() {
             let tool = entry.at("tool");
-            if tool.str("name") == "update_plan" {
+            if accepted_plan_update(tool) {
                 latest = Some(tool);
             }
         }
@@ -136,6 +136,11 @@ impl Cache {
             // Discard the previous session/projection before making a new read.
             self.clear();
             let outcome = match load() {
+                Ok(Some(tool)) if !accepted_plan_update(&tool) => {
+                    // An older server may have indexed an unfinished update.
+                    // Its reply cannot supply the previous successful plan.
+                    Outcome::Failed("Сохранённое обновление плана не подтверждено.".into())
+                }
                 Ok(tool) => Outcome::Ready(tool.and_then(|tool| {
                     let plan = Snapshot::from_tool_owned(tool);
                     (!plan.steps.is_empty()).then_some(plan)

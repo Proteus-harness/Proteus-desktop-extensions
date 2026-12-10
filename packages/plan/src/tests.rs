@@ -4,7 +4,7 @@ use proteus_extension::json;
 
 fn call(args: Value) -> Value {
     json!({"role":"assistant", "tool":{
-        "name":"update_plan", "status":"completed", "args":args
+        "name":"update_plan", "status":"done", "args":args
     }})
 }
 
@@ -75,13 +75,30 @@ fn immediate_plan_borrows_typed_step_text_but_decoded_and_cached_plans_own_it() 
 }
 
 #[test]
-fn failed_and_denied_updates_cannot_replace_the_last_accepted_plan() {
-    for rejected in ["failed", "denied"] {
-        let mut next = plan("rejected", "pending");
-        next["tool"]["status"] = json!(rejected);
-        let entries = [plan("accepted", "pending"), next];
-        assert_eq!(current(&entries, false).unwrap().steps[0].text, "accepted");
+fn unsuccessful_updates_cannot_replace_or_clear_the_last_accepted_plan() {
+    let accepted = plan("accepted", "pending");
+    for rejected in ["failed", "denied", "interrupted", "unknown", ""] {
+        for mut next in [plan("rejected", "pending"), call(json!({"plan":[]}))] {
+            next["tool"]["status"] = json!(rejected);
+            let entries = [accepted.clone(), next];
+            assert_eq!(current(&entries, false).unwrap().steps[0].text, "accepted");
+        }
     }
+}
+
+#[test]
+fn live_update_can_preview_a_draft_but_interruption_restores_the_accepted_step() {
+    let confirmed = plan("confirmed", "pending");
+    let mut draft = plan("draft", "in_progress");
+    draft["tool"]["status"] = json!("running");
+    let mut entries = [confirmed, draft];
+    assert_eq!(current(&entries, true).unwrap().steps[0].text, "draft");
+    entries[1]["tool"]["status"] = json!("interrupted");
+    assert_eq!(current(&entries, false).unwrap().steps[0].text, "confirmed");
+
+    // A successful empty update, unlike an interrupted draft, still clears.
+    entries[1] = call(json!({"plan":[]}));
+    assert!(current(&entries, false).is_none());
 }
 
 #[test]
@@ -95,7 +112,12 @@ fn live_updates_and_native_status_fallback_remain_visible() {
     let entries = [live, unrelated];
     let snapshot = current(&entries, true).unwrap();
     assert_eq!(snapshot.steps[0].text, "live");
-    assert_eq!(snapshot.steps[0].status, Status::Pending);
+    let root = presentation::details(&snapshot.steps);
+    let widgets = root["children"][0].list("children");
+    assert_eq!(widgets[0].str("name"), "triangle-alert");
+    assert_eq!(widgets[2].str("text"), "Статус неизвестен");
+    assert_eq!(snapshot.summary(), "План 0/1");
+    assert_eq!(snapshot.steps[0].status, Status::Unknown);
 }
 
 #[test]
@@ -305,8 +327,8 @@ fn projected_completed_rows_keep_typed_status_and_duplicates_in_order() {
             ("".to_owned(), Status::Completed),
             ("repeat".to_owned(), Status::Completed),
             ("later".to_owned(), Status::InProgress),
-            ("case".to_owned(), Status::Pending),
-            ("blank status".to_owned(), Status::Pending),
+            ("case".to_owned(), Status::Unknown),
+            ("blank status".to_owned(), Status::Unknown),
         ]
     );
 
@@ -323,4 +345,24 @@ fn projected_completed_rows_keep_typed_status_and_duplicates_in_order() {
     let entries = [entry];
     assert!(current(&entries, false).is_none());
     assert_eq!(current(&entries, true).unwrap().summary(), "План 1/1");
+}
+
+#[test]
+fn idle_execution_does_not_keep_an_unchanged_running_plan_row() {
+    let confirmed = plan("accepted", "pending");
+    let mut draft = call(json!({"plan":[
+        {"step":"draft first","status":"completed"},
+        {"step":"draft second","status":"in_progress"}
+    ]}));
+    draft["tool"]["status"] = json!("running");
+    let entries = [user(), confirmed, draft];
+    assert_eq!(current(&entries, true).unwrap().summary(), "План 1/2");
+    let restored = current(&entries, false).unwrap();
+    assert_eq!(restored.summary(), "План 0/1");
+    assert_eq!(restored.steps[0].text, "accepted");
+
+    assert!(current(&entries[2..], false).is_none());
+    let mut cleared = entries;
+    cleared[1]["tool"]["effective_args"] = json!({"plan":[]});
+    assert!(current(&cleared, false).is_none());
 }

@@ -54,24 +54,31 @@ pub fn latest(
         .get_mut("requests")
         .and_then(Value::as_array_mut)
         .ok_or("Журнал скорости недоступен для этого чата.")?;
-    let request = requests
-        .iter_mut()
-        .filter_map(|request| {
-            if request.str("origin") != "direct" || request.str("status") != "completed" {
-                return None;
+    let mut latest = None;
+    for request in requests.iter_mut().rev() {
+        if request.str("origin") != "direct" || request.str("status") != "completed" {
+            continue;
+        }
+        let Some(finished_at) = request.at("finished_at_ms").as_i64() else {
+            continue;
+        };
+        // The last row wins an equal finish. An older or tied row cannot
+        // replace a matched request, whatever its model is.
+        if latest
+            .as_ref()
+            .is_some_and(|(_, known)| finished_at <= *known)
+        {
+            continue;
+        }
+        if let Some(selected) = selected {
+            let model = request.at("model");
+            if model.str("provider") != selected.provider || model.str("model") != selected.name {
+                continue;
             }
-            let finished_at = request.at("finished_at_ms").as_i64()?;
-            if let Some(selected) = selected {
-                let model = request.at("model");
-                if model.str("provider") != selected.provider || model.str("model") != selected.name
-                {
-                    return None;
-                }
-            }
-            Some((request, finished_at))
-        })
-        .max_by_key(|&(_, finished_at)| finished_at);
-    let Some((request, finished_at)) = request else {
+        }
+        latest = Some((request, finished_at));
+    }
+    let Some((request, finished_at)) = latest else {
         return Ok(None);
     };
     let start = request
@@ -109,7 +116,11 @@ pub fn decimal(value: f64) -> String {
     if value > 0.0 && value < 0.05 {
         return "<0,1".into();
     }
-    format!("{value:.1}").replace('.', ",")
+    let mut text = format!("{value:.1}");
+    if let Some(separator) = text.find('.') {
+        text.replace_range(separator..separator + 1, ",");
+    }
+    text
 }
 
 #[cfg(test)]

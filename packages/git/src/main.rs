@@ -83,11 +83,18 @@ enum Mutation {
     Commit(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkout {
+    Branch,
+    Detached,
+    Unknown,
+}
+
 /// The badge owns only its display data, not the detailed status payload
 /// that older or partial server replies may still include.
 struct BadgeSummary {
     label: String,
-    symbolic: bool,
+    checkout: Checkout,
     repository: bool,
     count: u64,
     truncated: bool,
@@ -96,23 +103,36 @@ struct BadgeSummary {
 
 impl BadgeSummary {
     fn from_changes(changes: &Value) -> Self {
-        let branch = changes.str("branch");
+        let (label, checkout) = checkout_label(changes);
         Self {
-            label: branch_name(changes).to_owned(),
-            symbolic: !branch.is_empty(),
+            label: label.to_owned(),
+            checkout,
             repository: changes.bool("repository"),
             count: changes["count"]
                 .as_u64()
                 .unwrap_or_else(|| changes.list("entries").len() as u64),
             truncated: changes.bool("truncated"),
             sync: match changes.opt_str("upstream").filter(|up| !up.is_empty()) {
-                None => "Ветка не опубликована".to_owned(),
+                None => match checkout {
+                    Checkout::Branch => "Ветка не опубликована",
+                    Checkout::Detached => "HEAD не привязан к ветке",
+                    Checkout::Unknown => "Нет данных о ветке",
+                }
+                .to_owned(),
                 Some(upstream) => format!(
                     "{upstream}: ↑{} ↓{}",
                     changes.at("ahead"),
                     changes.at("behind")
                 ),
             },
+        }
+    }
+
+    fn title(&self) -> String {
+        match self.checkout {
+            Checkout::Branch => format!("Branch {}", self.label),
+            Checkout::Detached => format!("Commit {}", self.label),
+            Checkout::Unknown => "Git".to_owned(),
         }
     }
 
@@ -127,14 +147,25 @@ impl BadgeSummary {
     }
 
     fn symbolic_branch(&self) -> Option<&str> {
-        self.symbolic.then_some(&self.label)
+        (self.checkout == Checkout::Branch).then_some(&self.label)
     }
 }
 
 struct BranchSnapshot {
     current: Option<String>,
     names: Vec<String>,
+    truncated: bool,
     refresh_at: Instant,
+}
+
+impl BranchSnapshot {
+    fn inventory_note(&self, empty: &'static str) -> Option<&'static str> {
+        if self.truncated {
+            Some("Список веток неполный.")
+        } else {
+            self.names.is_empty().then_some(empty)
+        }
+    }
 }
 
 fn branch_names(mut reply: Value) -> Vec<String> {
@@ -240,7 +271,7 @@ impl Extension for Git {
             };
             host.send_badge(
                 view,
-                &format!("Branch {}", badge.label),
+                &badge.title(),
                 badge.lines(),
                 Some(badge_face(&badge.label)),
                 !badge.repository,
@@ -490,14 +521,33 @@ fn badge_face(branch: &str) -> Value {
 }
 
 fn branch_name(changes: &Value) -> &str {
-    [
-        changes.str("branch"),
-        changes.str("detached_head"),
-        changes.at("head").str("short"),
-    ]
-    .into_iter()
-    .find(|name| !name.is_empty())
-    .unwrap_or("—")
+    checkout_label(changes).0
+}
+
+fn checkout_label(changes: &Value) -> (&str, Checkout) {
+    let branch = changes.get("branch");
+    if let Some(name) = branch
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        return (name, Checkout::Branch);
+    }
+    let detached = changes.str("detached_head");
+    if !detached.is_empty() {
+        return (detached, Checkout::Detached);
+    }
+    let short = changes.at("head").str("short");
+    if short.is_empty() {
+        return ("—", Checkout::Unknown);
+    }
+    // Full status has an explicit null branch in a detached checkout. A
+    // partial response with no branch field only gives us the short hash.
+    let checkout = if branch.is_some_and(Value::is_null) {
+        Checkout::Detached
+    } else {
+        Checkout::Unknown
+    };
+    (short, checkout)
 }
 
 fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
@@ -778,6 +828,7 @@ impl Git {
             };
             self.branches = Some(BranchSnapshot {
                 current,
+                truncated: reply.bool("truncated"),
                 names: branch_names(reply),
                 refresh_at: Instant::now() + POLL,
             });

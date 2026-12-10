@@ -2,7 +2,7 @@
 
 use crate::{Host, Result, Value, json};
 
-use super::{Node, select, setting_reset, setting_row, stack};
+use super::{Node, select_owned, setting_reset, setting_row, stack};
 
 const HIDE: &str = "hide_when_empty";
 const DISPLAY: &str = "ring_display";
@@ -45,14 +45,14 @@ pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
     let visibility = setting_row(
         "badge-visibility",
         "При отсутствии данных",
-        select(
+        select_owned(
             HIDE,
             if hide {
                 "Скрывать"
             } else {
                 "Показывать"
             },
-            &choices,
+            choices,
             &json!(hide),
             HIDE,
         ),
@@ -69,7 +69,7 @@ pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
             setting_row(
                 "badge-display",
                 "Вид индикатора",
-                select(DISPLAY, label, &choices, &json!(selected), DISPLAY),
+                select_owned(DISPLAY, label, choices, &json!(selected), DISPLAY),
             )
             .maybe(
                 "reset",

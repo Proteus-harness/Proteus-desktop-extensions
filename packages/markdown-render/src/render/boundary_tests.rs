@@ -143,14 +143,14 @@ fn repeated_appends_keep_the_completed_segment_buffer_in_place() {
     let mut source = "```rust\nlet n = 1;\n```\n".repeat(400);
     source.push_str("Tail");
     let mut document = Document::default();
-    document.render_shared(&source, &[]).unwrap();
+    document.render_shared(&source, std::iter::empty()).unwrap();
     let prefix = document.prefix.bytes;
     assert_eq!(document.prefix.segments, 799);
     let storage = document.segments.as_ptr();
 
     for _ in 0..32 {
         source.push_str(" word");
-        document.render_shared(&source, &[]).unwrap();
+        document.render_shared(&source, std::iter::empty()).unwrap();
         assert_eq!(document.segments.as_ptr(), storage);
         assert_eq!(document.parsed_bytes, source.len() - prefix);
     }

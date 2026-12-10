@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use proteus_extension::{Extension, Host, Server, Value, ValueExt, json};
 
 use crate::Git;
-use crate::history_data::{Log, LogEntry};
+use crate::history_data::Log;
 
 fn changes() -> Value {
     json!({"repository": true, "refs_revision": "refs-1", "branch": "main", "head": {"short": "abc1234", "summary": "Last"}, "upstream": null,
@@ -40,8 +40,30 @@ fn git_badge_distinguishes_an_incomplete_change_count() {
     ] {
         assert_eq!(
             super::BadgeSummary::from_changes(&record).lines(),
-            [line, "Ветка не опубликована"]
+            [line, "Нет данных о ветке"]
         );
+    }
+}
+
+#[test]
+fn truncated_branch_inventory_does_not_claim_it_is_empty() {
+    for (truncated, names, expected) in [
+        (false, vec![], Some("Веток нет")),
+        (false, vec!["main".to_owned()], None),
+        (true, vec![], Some("Список веток неполный.")),
+        (
+            true,
+            vec!["main".to_owned()],
+            Some("Список веток неполный."),
+        ),
+    ] {
+        let snapshot = super::BranchSnapshot {
+            current: None,
+            names,
+            truncated,
+            refresh_at: std::time::Instant::now(),
+        };
+        assert_eq!(snapshot.inventory_note("Веток нет"), expected);
     }
 }
 
@@ -50,9 +72,11 @@ fn reply(path: &str) -> Value {
         "/workspace/branches" => {
             json!({"current":"main","branches": [{"name": "main"}, {"name": "topic"}]})
         }
-        "/workspace/log" => json!({"head": "abc1234", "has_more": true, "entries": [
+        "/workspace/log" => {
+            json!({"head": "abc1234000000000000000000000000000000000", "has_more": true, "entries": [
             {"hash": "abc1234", "short": "abc1234", "parents": ["0000000"], "summary": "Last", "author": "A",
-             "email": "a@x", "time": 0, "refs": [{"name": "main", "kind": "branch"}]}]}),
+             "email": "a@x", "time": 0, "refs": [{"name": "main", "kind": "branch"}]}]})
+        }
         "/workspace/commit" => {
             json!({"commit": {"short": "x", "summary": "y"}, "changes": changes(),
                    "hash": "abc1234000000000000000000000000000000000", "short": "abc1234", "summary": "Last", "body": "Body", "parents": ["0000000"]})
@@ -242,7 +266,7 @@ fn pagination_preserves_the_owned_history_on_success_and_error() {
     fake.fail.store(false, Ordering::SeqCst);
     fake.responses.lock().unwrap().insert(
         "/workspace/log".into(),
-        json!({"has_more":false,"entries":[{"hash":"older","summary":"старый"}]}),
+        json!({"head":"abc1234000000000000000000000000000000000","has_more":false,"entries":[{"hash":"older","summary":"старый"}]}),
     );
     fake.git.more(&fake.host, false).unwrap();
     let log = fake.git.log.as_ref().unwrap();
@@ -843,16 +867,14 @@ fn server_errors_are_shown() {
 #[test]
 fn a_changed_graph_query_starts_at_first_match_and_navigation_wraps() {
     let mut fake = Fake::new();
-    fake.git.graph = Some(Log {
-        entries: [
+    fake.git.graph = Some(Log::from_page(json!({
+        "entries": [
             json!({"hash":"a", "summary":"Fix parser"}),
             json!({"hash":"b", "summary":"Fix picker"}),
             json!({"hash":"c", "summary":"fix lower"}),
-        ]
-        .map(LogEntry::from)
-        .into(),
-        more: false,
-    });
+        ],
+        "has_more": false
+    })));
     fake.git.commit = Some("b".into());
     fake.act("graph_search", json!("Fi"));
     assert_eq!(fake.git.commit.as_deref(), Some("a"));
@@ -1255,21 +1277,17 @@ fn non_history_action_values_remain_inactive_for_only_the_addressed_view() {
 #[test]
 fn compact_log_preserves_head_parent_presence_and_short_lookup_order() {
     let mut fake = Fake::new();
-    fake.git.log = Some(Log {
-        entries: [
+    fake.git.log = Some(Log::from_page(json!({
+        "entries": [
             json!({"hash":"duplicate","short":"head","parents":[null]}),
             json!({"hash":"duplicate","short":"later"}),
-        ]
-        .map(LogEntry::from)
-        .into(),
-        more: true,
-    });
-    fake.git.graph = Some(Log {
-        entries: [json!({"hash":"duplicate","short":"graph"})]
-            .map(LogEntry::from)
-            .into(),
-        more: false,
-    });
+        ],
+        "has_more": true
+    })));
+    fake.git.graph = Some(Log::from_page(json!({
+        "entries": [json!({"hash":"duplicate","short":"graph"})],
+        "has_more": false
+    })));
     let reads = fake.calls.lock().unwrap().len();
     assert!(fake.git.head_has_parent(&fake.host, "head"));
     assert_eq!(fake.calls.lock().unwrap().len(), reads);
@@ -1337,6 +1355,33 @@ fn badge_summary_is_shared_until_panel_requests_full_changes() {
 }
 
 #[test]
+fn git_badge_uses_the_published_checkout_identity_instead_of_inventing_a_branch() {
+    let changes_summary = json!({"repository":true,"branch":null,
+        "detached_head":"abcd123","upstream":null,"count":0});
+    let full_status = json!({"repository":true,"branch":null,
+        "head":{"short":"abcd123"},"upstream":null,"entries":[]});
+    for payload in [changes_summary, full_status] {
+        let badge = super::BadgeSummary::from_changes(&payload);
+        assert_eq!(super::branch_name(&payload), "abcd123");
+        assert_eq!(badge.title(), "Commit abcd123");
+        assert_eq!(badge.symbolic_branch(), None);
+        assert_eq!(badge.lines()[1], "HEAD не привязан к ветке");
+    }
+
+    let partial = json!({"repository":true,"head":{"short":"abcd123"}});
+    let badge = super::BadgeSummary::from_changes(&partial);
+    assert_eq!(badge.label, "abcd123");
+    assert_eq!(badge.title(), "Git");
+    assert_eq!(badge.lines()[1], "Нет данных о ветке");
+
+    let named = json!({"repository":true,"branch":"main","head":{"short":"abcd123"}});
+    let badge = super::BadgeSummary::from_changes(&named);
+    assert_eq!(badge.title(), "Branch main");
+    assert_eq!(badge.symbolic_branch(), Some("main"));
+    assert_eq!(badge.lines()[1], "Ветка не опубликована");
+}
+
+#[test]
 fn badge_projection_keeps_legacy_count_and_distinguishes_detached_from_symbolic() {
     let cases = [
         (
@@ -1353,7 +1398,7 @@ fn badge_projection_keeps_legacy_count_and_distinguishes_detached_from_symbolic(
             "baf010",
             None,
             3,
-            "Ветка не опубликована",
+            "HEAD не привязан к ветке",
         ),
         (
             json!({"branch":"","detached_head":"abcd123","head":{"short":"ignored"},

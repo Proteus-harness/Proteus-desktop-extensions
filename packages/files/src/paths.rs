@@ -1,25 +1,5 @@
 //! Workspace-relative paths (`""` is the session folder) and syntax names.
 
-const LANGUAGES: &[(&str, &str)] = &[
-    ("rust", "rs"),
-    ("python", "py pyi"),
-    ("javascript", "js mjs cjs jsx"),
-    ("typescript", "ts mts cts"),
-    ("tsx", "tsx"),
-    ("json", "json jsonc jsonl"),
-    ("toml", "toml"),
-    ("yaml", "yaml yml"),
-    ("bash", "sh bash zsh"),
-    ("c", "c h"),
-    ("cpp", "cc cpp cxx hpp hh hxx"),
-    ("go", "go"),
-    ("css", "css scss"),
-    ("html", "html htm"),
-    ("markdown", "md markdown"),
-    ("sql", "sql"),
-    ("diff", "diff patch"),
-];
-
 /// Ancestors from the nearest one up to the session folder: `a/b/c` → `a/b`, `a`, `""`.
 pub fn parents(path: &str) -> impl Iterator<Item = &str> {
     let mut current = path.trim_end_matches('/');
@@ -91,15 +71,15 @@ pub fn join(folder: &str, typed: &str) -> Option<String> {
 
 /// Absolute path of a workspace entry in the session folder `cwd`.
 pub fn absolute(cwd: &str, path: &str) -> String {
-    let cwd = match cwd.trim_end_matches('/') {
-        "" => "/",
-        cwd => cwd,
-    };
-    match (cwd, path) {
-        (cwd, "") => cwd.to_owned(),
-        ("/", path) => format!("/{path}"),
-        (cwd, path) => format!("{cwd}/{path}"),
+    let cwd = cwd.trim_end_matches('/');
+    if path.is_empty() && !cwd.is_empty() {
+        return cwd.to_owned();
     }
+    let mut absolute = String::with_capacity(cwd.len() + 1 + path.len());
+    absolute.push_str(cwd);
+    absolute.push('/');
+    absolute.push_str(path);
+    absolute
 }
 
 /// `path` moved from `from` to `to` when it lies below `from`.
@@ -129,11 +109,26 @@ pub fn language(path: &str) -> &'static str {
         .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
         .then(|| suffix.to_lowercase());
     let suffix = normalized.as_deref().unwrap_or(suffix);
-    LANGUAGES
-        .iter()
-        .find(|(_, extensions)| extensions.split(' ').any(|extension| extension == suffix))
-        .map(|(language, _)| *language)
-        .unwrap_or("text")
+    match suffix {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "json" | "jsonc" | "jsonl" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "sh" | "bash" | "zsh" => "bash",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "go" => "go",
+        "css" | "scss" => "css",
+        "html" | "htm" => "html",
+        "md" | "markdown" => "markdown",
+        "sql" => "sql",
+        "diff" | "patch" => "diff",
+        _ => "text",
+    }
 }
 
 #[cfg(test)]

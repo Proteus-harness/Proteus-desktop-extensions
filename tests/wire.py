@@ -53,7 +53,7 @@ def state():
 
 
 def entry():
-    return {"role":"assistant","tool":{"call_id":"fixture-plan","name":"update_plan","args":{"plan":[{"step":"One","status":"completed"},{"step":"Two","status":"pending"}]},"effective_args":None,"status":"completed"},"subagent":None}
+    return {"role":"assistant","tool":{"call_id":"fixture-plan","name":"update_plan","args":{"plan":[{"step":"One","status":"completed"},{"step":"Two","status":"pending"}]},"effective_args":None,"status":"done"},"subagent":None}
 
 
 def usage():
@@ -528,10 +528,11 @@ def exercise_metric_widget(process, identity):
             assert "legend" not in grid, grid
         segments = grid["segments"]
         assert [(part["label"], part["value"]) for part in segments] == [
-            ("история сообщений", "10k"),
+            ("история сообщений", "≈ 10k"),
             ("до автокомпакта", "170k"),
             ("резерв автокомпакта", "20k"),
         ], grid
+        assert segments[0]["detail"] == "≈ 5.0%", segments[0]
         # Equal badge counters do not imply an equal detailed report after a turn.
         start = len(READS)
         for event in ("navigation_changed", "run_settled"):
@@ -927,13 +928,14 @@ def exercise(packages=PACKAGES):
                     assert {label: node["value"] for label, node in metrics.items()} == {
                         "Вход": "10 000", "Выход": "1 000", "Запросы": "1", "Из кэша": "20 %",
                     }, popup
+                    assert metrics["Запросы"]["detail"] == "Только эта сессия, без дочерних.", popup
                     assert metrics["Из кэша"]["detail"] == "2 000 токенов", popup
                     assert {node["type"] for node in walk(popup)} == {"stack", "metric", "text"}, popup
                     assert READS[read_start:].count(("/usage", "/session")) == 1, READS[read_start:]
                     assert not any(path == "/context" for path, _ in READS[read_start:]), READS[read_start:]
                     process.action("page", "session", "/empty-metrics")
                     page = process.wait(lambda message: message.get("view") == "page" and message.get("sequence") == 1)["root"]
-                    assert any(node.get("text") == "В этом чате ещё нет запросов к модели." for node in walk(page)), page
+                    assert any(node.get("text") == "В этой сессии ещё нет запросов к модели." for node in walk(page)), page
                     popup = process.render("popup")["root"]
                     assert any(node.get("value") == "10 000" for node in walk(popup)), popup
                 elif identity=="markdown-render":
@@ -979,7 +981,9 @@ def exercise(packages=PACKAGES):
                     process.action("panel","tab",1,sequence=4)
                     history=process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==4 and '"type": "list"' in json.dumps(message))
                     rows=next(node for node in walk(history["root"]) if node["type"]=="list")["rows"]
-                    assert rows[0]["mark"]=="arrow-up" and "mark" not in rows[1] and rows[1]["chips"]==["v1"],rows
+                    assert all("mark" not in row for row in rows) and rows[1]["chips"]==["v1"],rows
+                    assert any(node.get("text")=="Коммитов впереди origin/main: 1."
+                               for node in walk(history["root"])),history
                     assert rows[0]["meta"][0]=="Fixture" and rows[0]["meta"][2]=="bbbbbbb",rows
                     for event,preview,focus in (("preview",True,False),("open",False,True)):
                         process.action("panel","log",{"id":"b"*40,"event":event})

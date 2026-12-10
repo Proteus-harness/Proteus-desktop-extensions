@@ -1,33 +1,58 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use proteus_extension::ui::{Node, badge_preview, picker_from, stack};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
 #[derive(Default)]
 struct Mode {
-    preview_permission: Option<Value>,
-    preview_behavior: Option<Value>,
+    previews: HashMap<String, DemoChoices>,
+}
+
+#[derive(Default)]
+struct DemoChoices {
+    permission: Option<Value>,
+    behavior: Option<Value>,
+}
+
+impl Mode {
+    fn preview(&self, host: &Host, view: &str) -> Value {
+        let choices = self.previews.get(view);
+        let permission_options = permission_preview();
+        let behavior_options = behavior_preview();
+        let default_permission = json!("normal");
+        let default_behavior = json!("_default");
+        let permission = choices
+            .and_then(|choices| choices.permission.as_ref())
+            .unwrap_or(&default_permission);
+        let behavior = choices
+            .and_then(|choices| choices.behavior.as_ref())
+            .unwrap_or(&default_behavior);
+        let face = badge_face(label(&behavior_options, behavior));
+        let body = popup(
+            &permission_options,
+            permission,
+            Some((&behavior_options, behavior)),
+        );
+        badge_preview(host, face, body)
+    }
+
+    fn preview_choice(&mut self, view: &str, action: &str, value: &Value) {
+        if !matches!(action, "mode" | "behavior_mode") {
+            return;
+        }
+        let choices = self.previews.entry(view.to_owned()).or_default();
+        if action == "mode" {
+            choices.permission = Some(value.clone());
+        } else {
+            choices.behavior = Some(value.clone());
+        }
+    }
 }
 
 impl Extension for Mode {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         if surface == Surface::Preview {
-            let permission_options = permission_preview();
-            let behavior_options = behavior_preview();
-            let default_permission = json!("normal");
-            let default_behavior = json!("_default");
-            let permission = self
-                .preview_permission
-                .as_ref()
-                .unwrap_or(&default_permission);
-            let behavior = self.preview_behavior.as_ref().unwrap_or(&default_behavior);
-            let face = badge_face(label(&behavior_options, behavior));
-            let body = popup(
-                &permission_options,
-                permission,
-                Some((&behavior_options, behavior)),
-            );
-            host.show(view, badge_preview(host, face, body));
+            host.show(view, self.preview(host, view));
             return Ok(());
         }
         let (permission, behavior_setting) = controls(host);
@@ -70,13 +95,13 @@ impl Extension for Mode {
         Ok(())
     }
 
+    fn closed(&mut self, _: &mut Host, view: &str) {
+        self.previews.remove(view);
+    }
+
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Preview) {
-            match action {
-                "mode" => self.preview_permission = Some(value.clone()),
-                "behavior_mode" => self.preview_behavior = Some(value.clone()),
-                _ => {}
-            }
+            self.preview_choice(view, action, value);
             return Ok(());
         }
         if matches!(action, "mode" | "behavior_mode")
@@ -233,6 +258,45 @@ mod tests {
         ]}}));
         host
     }
+    #[test]
+    fn each_mode_preview_owns_its_demo_choices_until_closed() {
+        fn selected(root: &Value, picker: usize) -> &Value {
+            root["children"][1]["children"][picker]
+                .list("options")
+                .iter()
+                .find(|option| option.bool("selected"))
+                .unwrap()
+                .at("value")
+        }
+
+        let mut host = host(behavior_preview());
+        host.features.insert("widgets.badge_preview.v1".into());
+        let mut mode = Mode::default();
+        let initial = mode.preview(&host, "left");
+        assert_eq!(selected(&initial, 0), "_default");
+        assert_eq!(selected(&initial, 1), "normal");
+
+        mode.preview_choice("left", "behavior_mode", &json!("review"));
+        mode.preview_choice("left", "mode", &json!("plan"));
+        let chosen = mode.preview(&host, "left");
+        assert_eq!(selected(&chosen, 0), "review");
+        assert_eq!(selected(&chosen, 1), "plan");
+        assert_eq!(
+            chosen["children"][0]["children"][0]["face"]["text"],
+            "Ревью"
+        );
+        assert_eq!(mode.preview(&host, "right"), initial);
+
+        mode.preview_choice("right", "behavior_mode", &json!("review"));
+        mode.closed(&mut host, "left");
+        assert_eq!(mode.preview(&host, "left"), initial);
+        let right = mode.preview(&host, "right");
+        assert_eq!(selected(&right, 0), "review");
+        assert_eq!(selected(&right, 1), "normal");
+        assert_eq!(host.setting_value("mode"), Some(json!("normal")));
+        assert_eq!(host.setting_value("behavior_mode"), Some(json!("_default")));
+    }
+
     #[test]
     fn badge_names_the_current_mode_and_preserves_unknown_values() {
         assert_eq!(

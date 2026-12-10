@@ -74,10 +74,16 @@ impl Cache {
             owners: HashSet::from([view.to_owned()]),
             bytes,
         });
-        while self.entries.len() > MAX_ENTRIES
-            || self.entries.iter().map(|entry| entry.bytes).sum::<usize>() > MAX_BYTES
-        {
+        while self.entries.len() > MAX_ENTRIES {
             self.entries.pop_front();
+        }
+        let mut retained_bytes = self.entries.iter().map(|entry| entry.bytes).sum::<usize>();
+        while retained_bytes > MAX_BYTES {
+            let evicted = self
+                .entries
+                .pop_front()
+                .expect("over-budget cache is nonempty");
+            retained_bytes -= evicted.bytes;
         }
     }
 

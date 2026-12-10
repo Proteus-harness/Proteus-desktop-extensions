@@ -132,18 +132,35 @@ impl Git {
     fn changes_document(&mut self, host: &Host) -> proteus_extension::Result<Vec<Value>> {
         let changes = Rc::clone(&self.changes);
         let entries = changes.list("entries");
+        let truncated = changes.bool("truncated");
         let (added, deleted) = (
             changes.i64("added").unwrap_or(0),
             changes.i64("deleted").unwrap_or(0),
         );
+        let count = if truncated {
+            "Загружено изменений"
+        } else {
+            "Изменения"
+        };
+        let lines = if truncated {
+            format!("По загруженным: +{added} −{deleted}")
+        } else {
+            format!("+{added} −{deleted}")
+        };
+        const INCOMPLETE: &str = "Список изменений неполный.";
         let header = row(vec![
-            text(format!("Изменения: {}", entries.len())),
-            note(format!("+{added} −{deleted}")),
+            text(format!("{count}: {}", entries.len())),
+            note(lines),
             spacer(),
             icon_button("refresh-cw", "diff_all", Value::Null, "Обновить"),
         ]);
         if entries.is_empty() {
-            return Ok(vec![header, muted("Нет изменений для коммита")]);
+            let message = if truncated {
+                INCOMPLETE
+            } else {
+                "Нет изменений для коммита"
+            };
+            return Ok(vec![header, muted(message)]);
         }
         let mut patch = String::new();
         let mut files = Vec::new();
@@ -171,9 +188,7 @@ impl Git {
                 .map(|size| size + 32);
             let patch_bytes = overhead
                 .and_then(|size| (CHANGES_BYTES - bytes).checked_sub(size))
-                .and_then(|limit| {
-                    crate::cache::encoded_text_bytes(text.unwrap_or_default(), limit)
-                });
+                .and_then(|limit| self.diffs.encoded_patch_bytes(&data, limit));
             let Some(cost) = overhead
                 .zip(patch_bytes)
                 .and_then(|(file, patch)| file.checked_add(patch))
@@ -190,9 +205,17 @@ impl Git {
             }
         }
         let mut children = vec![header];
+        if truncated {
+            children.push(note(INCOMPLETE));
+        }
         if entries.len() > files.len() {
+            let scope = if truncated {
+                " загруженных"
+            } else {
+                ""
+            };
             children.push(note(format!(
-                "Показаны первые {} файлов из {} (предел объёма или числа файлов)",
+                "Показаны первые {} файлов из {}{scope} (предел объёма или числа файлов)",
                 files.len(),
                 entries.len()
             )));
@@ -274,6 +297,28 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_changes_do_not_present_loaded_files_as_the_whole_worktree() {
+        let mut git = Git::default();
+        let patch =
+            json!({"kind":"text","path":"demo.txt","patch":"+report\n","revision":"fixture"});
+        git.diffs.insert("demo.txt".into(), Rc::new(patch));
+        git.changes = Rc::new(json!({
+            "repository": true, "truncated": true, "added": 1, "deleted": 0,
+            "entries": [{"path":"demo.txt", "status":"modified"}]
+        }));
+        let body = git.changes_document(&Host::default()).unwrap();
+        assert_eq!(body[0]["children"][0]["text"], "Загружено изменений: 1");
+        assert_eq!(body[1]["text"], "Список изменений неполный.");
+        assert_eq!(body[2]["files"][0]["path"], "demo.txt");
+        assert_eq!(body[2]["patch"], "+report\n");
+
+        git.changes = Rc::new(json!({"repository": true, "truncated": true, "entries": []}));
+        let empty = git.changes_document(&Host::default()).unwrap();
+        assert_eq!(empty[0]["children"][0]["text"], "Загружено изменений: 0");
+        assert_eq!(empty[1]["text"], "Список изменений неполный.");
+    }
 
     #[test]
     fn aggregate_diff_keeps_wire_shape_and_drops_spare_capacity() {

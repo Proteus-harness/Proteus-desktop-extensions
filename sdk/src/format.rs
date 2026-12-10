@@ -13,32 +13,23 @@ pub fn exact(value: Option<i64>) -> String {
     let Some(value) = value else {
         return "—".to_owned();
     };
-    let digits = value.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
-            out.push('\u{202f}');
-        }
-        out.push(digit);
+    let digits = value.to_string();
+    let sign = usize::from(value < 0);
+    let separators = (digits.len() - sign - 1) / 3;
+    if separators == 0 {
+        return digits;
     }
-    if value < 0 { format!("-{out}") } else { out }
+    const SEPARATOR: char = '\u{202f}';
+    let first_group = digits.len() - separators * 3;
+    let mut out = String::with_capacity(digits.len() + separators * SEPARATOR.len_utf8());
+    out.push_str(&digits[..first_group]);
+    // The decimal digits are ASCII, so these are also UTF-8 boundaries.
+    for start in (first_group..digits.len()).step_by(3) {
+        out.push(SEPARATOR);
+        out.push_str(&digits[start..start + 3]);
+    }
+    out
 }
-
-const ICONS: &[(&str, &str)] = &[
-    (
-        "file-code",
-        "rs py pyi js mjs cjs jsx ts mts cts tsx c h cc cpp cxx hpp hh hxx go java kt swift rb php lua zig css scss html htm vue svelte",
-    ),
-    ("file-braces", "json jsonc jsonl"),
-    ("file-cog", "toml yaml yml ini cfg conf env"),
-    ("file-text", "md markdown txt rst adoc"),
-    ("file-terminal", "sh bash zsh fish ps1"),
-    ("file-image", "png jpg jpeg gif svg webp ico bmp"),
-    ("file-archive", "zip tar gz xz bz2 7z zst"),
-    ("file-spreadsheet", "csv tsv xlsx ods"),
-    ("file-diff", "diff patch"),
-    ("file-lock", "lock"),
-];
 
 /// Lucide icon for a file by its name and extension.
 pub fn file_icon(path: &str) -> &'static str {
@@ -56,14 +47,32 @@ pub fn file_icon(path: &str) -> &'static str {
         return "file-cog";
     }
     let suffix = match name.rfind('.') {
-        Some(dot) if dot > 0 => name[dot + 1..].to_lowercase(),
+        Some(dot) if dot > 0 => &name[dot + 1..],
         _ => return "file",
     };
-    ICONS
-        .iter()
-        .find(|(_, extensions)| extensions.split(' ').any(|extension| extension == suffix))
-        .map(|(icon, _)| *icon)
-        .unwrap_or("file")
+    // The ordinary spelling already matches the catalog. Keep Unicode
+    // lowercase mappings for names such as `app.Kt`.
+    let lower = suffix
+        .bytes()
+        .any(|b| !b.is_ascii() || b.is_ascii_uppercase())
+        .then(|| suffix.to_lowercase());
+    match lower.as_deref().unwrap_or(suffix) {
+        "rs" | "py" | "pyi" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "c"
+        | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "go" | "java" | "kt" | "swift"
+        | "rb" | "php" | "lua" | "zig" | "css" | "scss" | "html" | "htm" | "vue" | "svelte" => {
+            "file-code"
+        }
+        "json" | "jsonc" | "jsonl" => "file-braces",
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "env" => "file-cog",
+        "md" | "markdown" | "txt" | "rst" | "adoc" => "file-text",
+        "sh" | "bash" | "zsh" | "fish" | "ps1" => "file-terminal",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "bmp" => "file-image",
+        "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "zst" => "file-archive",
+        "csv" | "tsv" | "xlsx" | "ods" => "file-spreadsheet",
+        "diff" | "patch" => "file-diff",
+        "lock" => "file-lock",
+        _ => "file",
+    }
 }
 
 #[cfg(test)]
@@ -78,6 +87,10 @@ mod tests {
         assert_eq!(exact(Some(1_234_567)), "1\u{202f}234\u{202f}567");
         assert_eq!(exact(Some(12)), "12");
         assert_eq!(file_icon("src/main.rs"), "file-code");
+        assert_eq!(file_icon("src/app.TSX"), "file-code");
+        assert_eq!(file_icon("app.Kt"), "file-code");
+        assert_eq!(file_icon("app.ＪＳ"), "file");
+        assert_eq!(file_icon(".rs"), "file");
         assert_eq!(file_icon("Cargo.lock"), "file-lock");
         assert_eq!(file_icon(".gitignore"), "file-cog");
         assert_eq!(file_icon("LICENSE"), "file");

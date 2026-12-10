@@ -5,7 +5,7 @@ use proteus_extension::{Value, ValueExt, local_time};
 
 use crate::describe::{
     BucketStatus, bucket_name, credit_value, credits, decimal_comma, duration, include_window,
-    number, overage, remaining, reset_label,
+    overage, remaining, remaining_number, reset_label,
 };
 
 /// Detail nodes and the enforced remainder for a preview's badge.
@@ -36,7 +36,7 @@ pub fn render(
             // remainder once, together with the window and reset time.
             windows.push(note(format!(
                 "{label} · осталось {}%{} · {}",
-                number(left),
+                remaining_number(left),
                 overage(used),
                 reset_label(window.f64("resets_at"), now)
             )));
@@ -206,6 +206,8 @@ mod tests {
         };
         for (used, expected) in [
             (99.0, "1%"),
+            (99.94, "0,1%"),
+            (99.96, "<0,1%"),
             (92.5, "7,5%"),
             (100.0, "0%"),
             (100.04, "0% · сверх лимита <0,1%"),

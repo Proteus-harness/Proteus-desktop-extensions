@@ -29,6 +29,13 @@ impl Totals {
             return None;
         }
         let tenths = (self.cache_hits * 1000 + self.cache_input / 2) / self.cache_input;
+        // Keep exact endpoints distinct when a partial share rounds to them.
+        if tenths == 0 && self.cache_hits > 0 {
+            return Some("<0,1 %".into());
+        }
+        if tenths == 1000 && self.cache_hits < self.cache_input {
+            return Some(">99,9 %".into());
+        }
         let (whole, fraction) = (tenths / 10, tenths % 10);
         Some(if fraction == 0 {
             format!("{whole} %")
@@ -78,7 +85,7 @@ pub fn summarize(requests: &[Value]) -> Totals {
                 input,
                 output,
                 raw_cached.unwrap_or(0),
-                count("cache_creation_input_tokens").unwrap_or(0),
+                || count("cache_creation_input_tokens").unwrap_or(0),
             ) {
                 total.cost += cost;
                 total.priced += 1;
@@ -88,8 +95,17 @@ pub fn summarize(requests: &[Value]) -> Totals {
     total
 }
 
-fn price(model: &str, input: i64, output: i64, cached: i64, written: i64) -> Option<f64> {
+fn price(
+    model: &str,
+    input: i64,
+    output: i64,
+    cached: i64,
+    written: impl FnOnce() -> i64,
+) -> Option<f64> {
     let (_, rate) = RATES.iter().find(|(name, _)| *name == model)?;
+    // This field is only used for pricing. Unknown models still contribute
+    // displayed token totals without examining their cache-write counter.
+    let written = written();
     let fresh = input.checked_sub(cached)?.checked_sub(written)?;
     if fresh < 0 {
         return None;
@@ -161,12 +177,38 @@ mod tests {
     }
 
     #[test]
+    fn rounding_does_not_turn_a_partial_cache_hit_into_an_exact_endpoint() {
+        for (rows, expected) in [
+            ([(200_000, 0), (200_000, 0)], "0 %"),
+            ([(200_000, 128), (200_000, 0)], "<0,1 %"),
+            ([(200_000, 200), (200_000, 0)], "0,1 %"),
+            ([(200_000, 100_000), (200_000, 100_000)], "50 %"),
+            ([(200_000, 199_872), (200_000, 200_000)], ">99,9 %"),
+            ([(200_000, 200_000), (200_000, 200_000)], "100 %"),
+        ] {
+            let requests = rows.map(|(input, cached)| {
+                json!({"usage":{"input_tokens":input,"output_tokens":1,"cached_input_tokens":cached}})
+            });
+            let total = summarize(&requests);
+            assert_eq!(total.cache_hit_rate().as_deref(), Some(expected));
+            assert_eq!(
+                total.cache_hit_tokens(),
+                rows.iter()
+                    .map(|(_, cached)| i64::from(*cached))
+                    .sum::<i64>()
+            );
+        }
+        let no_input = json!({"usage":{"input_tokens":0,"cached_input_tokens":0}});
+        assert_eq!(summarize(&[no_input]).cache_hit_rate(), None);
+    }
+
+    #[test]
     fn long_context_keeps_tariff_and_invalid_cache_has_no_price() {
         assert_eq!(
-            money(price("gpt-6-astra", 300_000, 100, 0, 0).unwrap()),
+            money(price("gpt-6-astra", 300_000, 100, 0, || 0).unwrap()),
             "$6.0075"
         );
-        assert_eq!(price("gpt-6-astra", 5, 1, 6, 0), None);
-        assert_eq!(price("gpt-6-astra", 5, 1, 4, 2), None);
+        assert_eq!(price("gpt-6-astra", 5, 1, 6, || 0), None);
+        assert_eq!(price("gpt-6-astra", 5, 1, 4, || 2), None);
     }
 }

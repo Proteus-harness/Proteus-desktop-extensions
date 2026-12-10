@@ -39,7 +39,7 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         bail!("catalog entry must be an object");
     };
     validate_fields(&entry, &["type", "props", "children"])?;
-    let Some((type_key, Value::String(type_name))) = entry.swap_remove_entry("type") else {
+    let Some((type_key, Value::String(mut type_name))) = entry.swap_remove_entry("type") else {
         bail!("type must be a string");
     };
     let kind = match type_name.as_str() {
@@ -61,7 +61,9 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
     if props.contains_key("type") || props.contains_key("children") {
         bail!("type and children belong on the element, outside props");
     }
-    let children = match entry.swap_remove("children") {
+    let children = entry.swap_remove("children");
+    let written_children = children.is_some();
+    let children = match children {
         Some(Value::Array(children)) => children,
         None => Vec::new(),
         _ => bail!("children must be an array"),
@@ -73,7 +75,8 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         widget(child, elements, depth + 1)
     };
     match kind {
-        "stack" | "card" => {
+        // The native widget defaults omitted children to an empty list.
+        "stack" | "card" if written_children => {
             let children = children
                 .into_iter()
                 .map(resolve_child)
@@ -108,11 +111,35 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         _ if !children.is_empty() => bail!("widget {kind:?} cannot have children"),
         _ => {}
     }
-    let type_name = if type_name == kind {
-        type_name
-    } else {
-        kind.into()
-    };
+    if type_name != kind {
+        // Reuse the decoded buffer when it fits exactly, without retaining
+        // spare capacity or growing the old buffer for a longer alias.
+        if type_name.capacity() == kind.len() {
+            type_name.clear();
+            type_name.push_str(kind);
+        } else {
+            type_name = kind.into();
+        }
+    }
     props.insert(type_key, Value::String(type_name));
     Ok(Value::Object(props))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalization_reuses_the_owned_name_when_the_capacity_matches() {
+        let mut document = json!({"root":"row", "elements":{
+            "row":{"props":{"text":"Alpha"}}
+        }});
+        let name: Box<str> = Box::from("Text");
+        let original = name.as_ptr();
+        document["elements"]["row"]["type"] = Value::String(name.into_string());
+        let widget = resolve(document).unwrap();
+        assert_eq!(widget, json!({"text":"Alpha","type":"text"}));
+        assert_eq!(widget["type"].as_str().unwrap().as_ptr(), original);
+    }
 }

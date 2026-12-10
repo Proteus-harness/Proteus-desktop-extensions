@@ -230,44 +230,91 @@ impl Analytics {
 }
 
 fn session_label(session: &Value) -> String {
-    format!(
-        "{} · {} сообщ.",
-        session_preview(session),
-        session.i64("message_count").unwrap_or(0)
-    )
+    let count = session.i64("message_count").unwrap_or(0);
+    if let Some(preview) = session_preview(session) {
+        return format!("{preview} · {count} сообщ.");
+    }
+    let label = session
+        .opt_str("workspace_path")
+        .and_then(|path| std::path::Path::new(path).file_name()?.to_str())
+        .unwrap_or("Сессия без превью");
+    // The roster can return neither a preview nor a count for a chat whose
+    // history has not been read. That does not mean the chat is new or empty.
+    if count > 0 {
+        format!("{label} · {count} сообщ.")
+    } else {
+        label.to_owned()
+    }
 }
 
 fn session_select(sessions: &[Value], selected: &Value) -> Value {
-    let mut title = None;
-    let options = sessions
+    let mut picked = None;
+    let mut options: Vec<_> = sessions
         .iter()
-        .map(|session| {
+        .enumerate()
+        .map(|(index, session)| {
             let value = session.at("session_dir");
             let selected = value == selected;
-            let label = session_label(session);
-            if selected && title.is_none() {
-                title = Some(label.clone());
+            if selected && picked.is_none() {
+                picked = Some(index);
             }
-            ui::select_option(value.clone(), label, selected)
+            ui::select_option(value.clone(), session_label(session), selected)
         })
         .collect();
-    ui::select_options(
-        "session",
-        title.unwrap_or_else(|| "Сохранённая сессия".to_owned()),
-        options,
-        "session",
-    )
+    distinguish_session_labels(&mut options);
+    let title = picked.map_or_else(
+        || "Сохранённая сессия".to_owned(),
+        |index| options[index].str("label").to_owned(),
+    );
+    ui::select_options("session", title, options, "session")
 }
 
-fn session_preview(session: &Value) -> &str {
-    let text = session
-        .opt_str("preview")
-        .filter(|text| !text.is_empty())
-        .unwrap_or("Новая сессия");
-    match text.char_indices().nth(59) {
+fn distinguish_session_labels(options: &mut [Value]) {
+    use std::collections::HashMap;
+
+    if options.len() < 2 {
+        return;
+    }
+    let mut counts = HashMap::<&str, usize>::with_capacity(options.len());
+    let mut repeated = false;
+    for option in options.iter() {
+        let count = counts.entry(option.str("label")).or_default();
+        *count += 1;
+        repeated |= *count == 2;
+    }
+    if !repeated {
+        return;
+    }
+    // Keep ordinals at the visible start of a truncated label. Reserve
+    // authored labels so numbering never introduces another collision.
+    let mut ordinal = 0;
+    let mut replacements = Vec::new();
+    for (index, option) in options.iter().enumerate() {
+        let label = option.str("label");
+        if counts[label] < 2 {
+            continue;
+        }
+        loop {
+            ordinal += 1;
+            let numbered = format!("№{ordinal} · {label}");
+            if !counts.contains_key(numbered.as_str()) {
+                replacements.push((index, numbered));
+                break;
+            }
+        }
+    }
+    drop(counts);
+    for (index, label) in replacements {
+        options[index]["label"] = Value::String(label);
+    }
+}
+
+fn session_preview(session: &Value) -> Option<&str> {
+    let text = session.opt_str("preview").filter(|text| !text.is_empty())?;
+    Some(match text.char_indices().nth(59) {
         Some((start, scalar)) => &text[..start + scalar.len_utf8()],
         None => text,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -288,7 +335,7 @@ mod session_preview_tests {
             "first 🧪 · 2 сообщ.".to_owned(),
             "second · 4 сообщ.".to_owned(),
             "missing identifier · 3 сообщ.".to_owned(),
-            "Новая сессия · 0 сообщ.".to_owned(),
+            "Сессия без превью".to_owned(),
             format!("{} · 0 сообщ.", "λ".repeat(60)),
         ];
         let choices: Vec<_> = [
@@ -325,6 +372,79 @@ mod session_preview_tests {
     }
 
     #[test]
+    fn absent_preview_does_not_claim_an_uncached_session_is_new_or_empty() {
+        let sessions = [
+            json!({"session_dir":"/sessions/one", "workspace_path":"/private/team/alpha",
+                "preview":null, "message_count":0}),
+            json!({"session_dir":"/sessions/two", "workspace_path":"/private/other/beta",
+                "preview":"", "message_count":7}),
+            json!({"session_dir":"/sessions/three", "workspace_path":"/",
+                "preview":null, "message_count":0}),
+            json!({"session_dir":"/sessions/four", "workspace_path":"/private/team/alpha",
+                "preview":"Existing title", "message_count":4}),
+        ];
+        let selected = json!("/sessions/one");
+        let display = session_select(&sessions, &selected);
+        assert_eq!(display["label"], "alpha");
+        assert_eq!(
+            display["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| option.str("label"))
+                .collect::<Vec<_>>(),
+            [
+                "alpha",
+                "beta · 7 сообщ.",
+                "Сессия без превью",
+                "Existing title · 4 сообщ."
+            ],
+        );
+        for (row, option) in sessions.iter().zip(display["options"].as_array().unwrap()) {
+            assert_eq!(option["value"], row["session_dir"]);
+            assert_eq!(option["selected"], row["session_dir"] == selected);
+        }
+        assert!(!display.to_string().contains("/private/"));
+    }
+
+    #[test]
+    fn identical_summaries_distinguish_chats_without_renaming_other_choices() {
+        let sessions = [
+            json!({"session_dir":"/s/a", "workspace_path":"/private/team/alpha",
+                "preview":null, "message_count":0, "updated_at_ms":100}),
+            json!({"session_dir":"/s/b", "workspace_path":"/private/other/alpha",
+                "preview":null, "message_count":0, "updated_at_ms":100}),
+            json!({"session_dir":"/s/reserved", "workspace_path":"/private/№1 · alpha",
+                "preview":null, "message_count":0}),
+            json!({"session_dir":"/s/anonymous", "preview":null, "message_count":0}),
+            json!({"session_dir":"/s/another", "preview":null, "message_count":0}),
+            json!({"session_dir":"/s/known", "workspace_path":"/private/alpha",
+                "preview":"Known title", "message_count":5}),
+        ];
+        let selected = json!("/s/b");
+        let picker = session_select(&sessions, &selected);
+        let options = picker["options"].as_array().unwrap();
+        let labels: Vec<_> = options.iter().map(|o| o.str("label")).collect();
+        assert_eq!(
+            labels,
+            [
+                "№2 · alpha",
+                "№3 · alpha",
+                "№1 · alpha",
+                "№4 · Сессия без превью",
+                "№5 · Сессия без превью",
+                "Known title · 5 сообщ.",
+            ]
+        );
+        assert_eq!(picker["label"], labels[1]);
+        for (row, option) in sessions.iter().zip(options) {
+            assert_eq!(option["value"], row["session_dir"]);
+            assert_eq!(option["selected"], row["session_dir"] == selected);
+        }
+        assert!(!picker.to_string().contains("/private/"));
+    }
+
+    #[test]
     fn preview_prefix_borrows_exact_sixty_scalar_prefix() {
         for session in [
             json!({}),
@@ -332,7 +452,7 @@ mod session_preview_tests {
             json!({"preview":false}),
             json!({"preview":""}),
         ] {
-            assert_eq!(session_preview(&session), "Новая сессия");
+            assert_eq!(session_preview(&session), None);
         }
         for text in [
             "  \n".to_owned(),
@@ -343,7 +463,7 @@ mod session_preview_tests {
         ] {
             let session = json!({"preview":text});
             let original = session.str("preview");
-            let preview = session_preview(&session);
+            let preview = session_preview(&session).unwrap();
             assert_eq!(preview, original.chars().take(60).collect::<String>());
             assert_eq!(preview.as_ptr(), original.as_ptr());
         }

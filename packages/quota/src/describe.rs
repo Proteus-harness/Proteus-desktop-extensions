@@ -29,6 +29,15 @@ pub fn number(value: f64) -> String {
     decimal_comma(text)
 }
 
+/// A positive remainder below display precision is not an exhausted window.
+pub fn remaining_number(left: f64) -> Cow<'static, str> {
+    if left > 0. && left < 0.05 {
+        "<0,1".into()
+    } else {
+        number(left).into()
+    }
+}
+
 pub fn remaining(used: f64) -> f64 {
     (100. - used).clamp(0., 100.)
 }
@@ -82,11 +91,11 @@ pub(crate) fn observed_at(snapshot: &Value) -> Option<f64> {
     snapshot.f64("observed_at")
 }
 
-fn display(value: &Value) -> String {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string())
+fn display(value: &Value) -> Cow<'_, str> {
+    match value.as_str() {
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Owned(value.to_string()),
+    }
 }
 
 /// An explicit zero balance may be hidden. A missing balance and an
@@ -98,10 +107,11 @@ pub fn credits(snapshot: &Value, hide_zero: bool) -> Option<&Value> {
         balance.as_f64() == Some(0.)
             || balance.as_str().is_some_and(|text| {
                 let text = text.trim();
-                // Parsing alone can underflow a nonzero decimal to zero.
+                // A nonzero significand cannot be an explicit zero, even
+                // if floating-point parsing would underflow it.
                 let significand = text.split_once(['e', 'E']).map_or(text, |(value, _)| value);
-                text.parse::<f64>().ok() == Some(0.)
-                    && !significand.bytes().any(|byte| matches!(byte, b'1'..=b'9'))
+                !significand.bytes().any(|byte| matches!(byte, b'1'..=b'9'))
+                    && text.parse::<f64>().ok() == Some(0.)
             })
     };
     if credits.is_null() || hide_zero && !credits.bool("unlimited") && zero(balance) {
@@ -111,15 +121,15 @@ pub fn credits(snapshot: &Value, hide_zero: bool) -> Option<&Value> {
     }
 }
 
-pub fn credit_value(credits: &Value) -> String {
+pub fn credit_value(credits: &Value) -> Cow<'_, str> {
     if credits.bool("unlimited") {
-        "без ограничений".to_owned()
+        "без ограничений".into()
     } else if !credits.at("balance").is_null() {
         display(credits.at("balance"))
     } else if credits.bool("available") {
-        "доступны".to_owned()
+        "доступны".into()
     } else {
-        "нет доступных".to_owned()
+        "нет доступных".into()
     }
 }
 
@@ -155,6 +165,7 @@ impl BucketStatus {
 pub(crate) struct BadgeSummary {
     pub(crate) remaining: Option<f64>,
     pub(crate) status: BucketStatus,
+    pub(crate) has_visible_quota: bool,
     pub(crate) lines: Vec<String>,
 }
 
@@ -163,6 +174,8 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
     let mut lines = Vec::new();
     let mut limiting: Option<f64> = None;
     let mut status = BucketStatus::default();
+    // Plan and timestamp describe the snapshot, not a reported quota.
+    let mut has_visible_quota = false;
     let plan = snapshot.at("plan");
     if !plan.is_null() {
         lines.push(format!("План: {}", display(plan)));
@@ -171,6 +184,9 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
         let name = bucket_name(bucket);
         let reported = BucketStatus::reported(bucket);
         let informational = bucket.bool("informational");
+        has_visible_quota |= informational
+            || bucket.at("allowed").as_bool().is_some()
+            || bucket.at("limit_reached").as_bool().is_some();
         if informational {
             lines.push(format!("{name}: {INFORMATIONAL_SCOPE}"));
         } else {
@@ -185,6 +201,7 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
             let Some(used) = window.f64("used_percent") else {
                 continue;
             };
+            has_visible_quota = true;
             let left = remaining(used);
             let seconds = window.i64("duration_seconds");
             include_window(&mut limiting, left, informational);
@@ -192,15 +209,17 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
             let reset = reset_label(window.f64("resets_at"), now);
             lines.push(format!(
                 "{name} · {label}: осталось {}%{} · {reset}",
-                number(left),
+                remaining_number(left),
                 overage(used)
             ));
         }
     }
     for notice in snapshot.list("notices").iter().filter_map(Value::as_str) {
+        has_visible_quota = true;
         lines.push(notice.to_owned());
     }
     if let Some(credits) = credits(snapshot, hide_zero_credits) {
+        has_visible_quota |= credits.is_object();
         lines.push(format!("Кредиты: {}", credit_value(credits)));
     }
     if let Some(time) = observed_at(snapshot) {
@@ -209,6 +228,7 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
     BadgeSummary {
         remaining: limiting,
         status,
+        has_visible_quota,
         lines,
     }
 }
@@ -254,6 +274,43 @@ mod tests {
         assert_eq!(remaining(130.), 0.);
         assert_eq!(reset_label(None, 10.), "Время сброса не указано");
         assert!(reset_label(Some(5.), 10.).contains("прошло"));
+    }
+
+    #[test]
+    fn metadata_only_bucket_does_not_keep_the_badge_visible() {
+        let missing = json!({
+            "observed_at": 1_700_000_000, "plan": "pro", "credits": null,
+            "buckets": [{"id":"codex", "name":"Codex", "windows": [],
+                         "allowed":null, "limit_reached":null}]
+        });
+        let summary = describe(&missing, 1_700_000_000., true);
+        assert!(!summary.has_visible_quota);
+        assert_eq!(summary.remaining, None);
+        assert_eq!(summary.status, BucketStatus::NoNotice);
+
+        let mut changed = missing.clone();
+        changed["buckets"][0]["windows"] = json!([{"id":"daily","used_percent":100}]);
+        let exhausted = describe(&changed, 1_700_000_000., true);
+        assert!(exhausted.has_visible_quota);
+        assert_eq!(exhausted.remaining, Some(0.));
+
+        changed = missing.clone();
+        changed["buckets"][0]["allowed"] = json!(true);
+        assert!(describe(&changed, 1_700_000_000., true).has_visible_quota);
+        changed["buckets"][0]["allowed"] = json!(false);
+        assert_eq!(
+            describe(&changed, 1_700_000_000., true).status,
+            BucketStatus::Unavailable
+        );
+
+        changed = missing.clone();
+        changed["notices"] = json!(["Часть данных недоступна"]);
+        assert!(describe(&changed, 1_700_000_000., true).has_visible_quota);
+
+        changed = missing;
+        changed["credits"] = json!({"available":false,"unlimited":false,"balance":"0"});
+        assert!(!describe(&changed, 1_700_000_000., true).has_visible_quota);
+        assert!(describe(&changed, 1_700_000_000., false).has_visible_quota);
     }
 
     #[test]
@@ -354,6 +411,8 @@ mod tests {
             (json!(" -0.00 "), false, true),
             (json!(0), false, true),
             (json!("0e-3"), false, true),
+            (json!("+0.000E+10"), false, true),
+            (json!("0e-"), false, false),
             (json!("1e-400"), false, false),
             (json!("0.01"), false, false),
             (Value::Null, false, false),

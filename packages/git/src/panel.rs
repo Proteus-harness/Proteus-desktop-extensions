@@ -315,8 +315,8 @@ impl Git {
         let snapshot = self.branch_snapshot(host)?;
         let current = snapshot.current.as_deref();
         let branches = &snapshot.names;
-        if branches.is_empty() {
-            items.push(item("Веток нет", "noop").with("disabled", true));
+        if let Some(label) = snapshot.inventory_note("Веток нет") {
+            items.push(item(label, "noop").with("disabled", true));
         }
         for name in branches.iter().take(60).map(String::as_str) {
             items.push(
@@ -352,8 +352,8 @@ impl Git {
         let mut children = vec![note("Переключить ветку")];
         children.extend(self.error.as_ref().map(danger));
         let snapshot = self.branch_snapshot(host)?;
-        if snapshot.names.is_empty() {
-            children.push(muted("Веток нет."));
+        if let Some(label) = snapshot.inventory_note("Веток нет.") {
+            children.push(muted(label));
         }
         let choices: Vec<_> = snapshot
             .names
@@ -368,7 +368,14 @@ impl Git {
                 "checkout",
             )
             .with("placeholder", "Поиск Branch")
-            .with("empty", "Подходящих Branch нет"),
+            .with(
+                "empty",
+                if snapshot.truncated {
+                    "Нет совпадений в загруженной части"
+                } else {
+                    "Подходящих Branch нет"
+                },
+            ),
         );
         let ask = prompt("Новая ветка")
             .with("placeholder", "Имя ветки")
@@ -468,16 +475,15 @@ impl Git {
         if log.entries.is_empty() {
             return vec![empty("Коммитов пока нет")];
         }
-        let ahead = match changes.opt_str("upstream") {
-            Some(upstream) if !upstream.is_empty() => changes.i64("ahead").unwrap_or(0).max(0),
-            _ => 0,
-        } as usize;
-        let rows = history::panel_rows(&log.entries, ahead, history::now());
-        let mut children = vec![history::panel_list(rows)];
-        if log.more {
+        let mut children = history::panel_contents(&log.entries, changes, history::now());
+        if log.can_page_branch() {
             children.push(bar(vec![
                 button("Загрузить ещё", "more").with("variant", "ghost"),
             ]));
+        } else if log.more {
+            children.push(note(
+                "Показаны только загруженные коммиты: продолжение не подтверждено.",
+            ));
         }
         children
     }

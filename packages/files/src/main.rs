@@ -27,8 +27,10 @@ struct Files {
     git: Git,
     /// Absolute folder of the addressed session.
     cwd: Option<String>,
+    /// Highlighted document; expanding folders does not change it.
     selected: Option<String>,
     deadline: Option<Instant>,
+    git_pending: bool,
     /// The next refresh lists every folder again, not only the open ones.
     stale: bool,
     /// Failure of the last file operation, shown above the tree.
@@ -103,6 +105,9 @@ impl Extension for Files {
         surface: Surface,
         argument: Option<&str>,
     ) -> Result {
+        if surface != Surface::Panel {
+            self.panel_inputs.remove(view);
+        }
         if surface == Surface::Preview {
             let mut load = |path: &str| {
                 Ok(tree::Listing::parse(match path {
@@ -186,20 +191,26 @@ impl Files {
     }
 
     fn refresh(&mut self, host: &Host) {
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() < deadline)
-        {
+        self.refresh_with(Instant::now(), |legacy| Git::poll(host, legacy));
+    }
+
+    fn refresh_with(&mut self, now: Instant, poll_git: impl FnOnce(&mut bool) -> Result<Git>) {
+        // File discovery must not wait for optional Git decorations.
+        if self.deadline.is_none_or(|deadline| now >= deadline) {
+            self.project.invalidate(std::mem::take(&mut self.stale));
+            self.deadline = Some(now + POLL);
+        } else if !self.git_pending {
             return;
         }
-        // Without Git (or when status fails) the tree simply stays uncoloured.
-        match Git::poll(host, &mut self.legacy_git_status) {
+        match poll_git(&mut self.legacy_git_status) {
             Ok(git) => self.git = git,
-            Err(error) if error.is::<proteus_extension::HttpPending>() => return,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => {
+                self.git_pending = true;
+                return;
+            }
             Err(_) => self.git = Git::default(),
         }
-        self.project.invalidate(std::mem::take(&mut self.stale));
-        self.deadline = Some(Instant::now() + POLL);
+        self.git_pending = false;
     }
 
     fn root_label(folder: Option<&str>) -> String {
@@ -315,8 +326,8 @@ impl Files {
                 "Часть папок показана не полностью: слишком много файлов.",
             ));
         }
-        if inputs.rows.len() == 1 && inputs.rows[0].0.expanded == Some(true) {
-            children.push(muted("Папка пуста."));
+        if !inputs.truncated && inputs.rows.len() == 1 && inputs.rows[0].0.expanded == Some(true) {
+            children.push(muted("Нет видимых файлов и папок."));
         }
         let rows = inputs
             .rows
@@ -443,7 +454,6 @@ impl Files {
 
     fn file(&mut self, host: &Host, id: &str, event: &str) {
         let path = if id == ROOT { "" } else { id };
-        self.selected = Some(path.to_owned());
         if matches!(event, "select" | "open") {
             self.error = None;
         }
@@ -458,6 +468,7 @@ impl Files {
                 _ => {}
             }
         } else if matches!(event, "select" | "preview" | "open") && !path.is_empty() {
+            self.selected = Some(path.to_owned());
             self.modes.insert(path.to_owned(), "file".to_owned());
             host.browse_document(path, event);
         }
@@ -491,6 +502,102 @@ mod tests {
             kind,
             expanded,
         }
+    }
+
+    #[test]
+    fn the_empty_panel_requires_a_complete_open_listing() {
+        let hidden = json!([{"name":".git","path":".git","kind":"directory"}]);
+        let visible = json!([{"name":"README.md","path":"README.md","kind":"file"}]);
+        for (entries, truncated, expanded, expected_notice) in [
+            (
+                hidden.clone(),
+                true,
+                true,
+                Some("Часть папок показана не полностью: слишком много файлов."),
+            ),
+            (
+                hidden.clone(),
+                false,
+                true,
+                Some("Нет видимых файлов и папок."),
+            ),
+            (hidden, false, false, None),
+            (visible, false, true, None),
+        ] {
+            let snapshot = json!({ "entries": entries, "truncated": truncated });
+            let mut project = Project::default();
+            if !expanded {
+                project.collapse("");
+            }
+            let mut rows = Vec::new();
+            project
+                .visit_lines(
+                    |_| "Проект".into(),
+                    &mut |path| {
+                        assert!(path.is_empty(), "the fixture lists the root only");
+                        Ok(tree::Listing::parse(snapshot.clone()))
+                    },
+                    |line| rows.push((line, (None, false, false))),
+                )
+                .unwrap();
+            let row_count = rows.len();
+            let root = Files::panel(&PanelInputs {
+                rows,
+                cwd: None,
+                selected: None,
+                error: None,
+                repository: false,
+                truncated: project.truncated,
+            });
+            let children = root.list("children");
+            let (tree, notices) = children.split_last().unwrap();
+            assert_eq!(tree["type"], "tree");
+            assert_eq!(tree.list("rows").len(), row_count);
+            assert_eq!(
+                notices
+                    .iter()
+                    .map(|notice| notice.str("text"))
+                    .collect::<Vec<_>>(),
+                expected_notice.into_iter().collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn pending_git_does_not_hold_or_reinvalidate_the_directory_listing() {
+        fn rows(files: &mut Files, file: &str, reads: &mut usize) -> Vec<String> {
+            let mut paths = Vec::new();
+            files
+                .project
+                .visit_lines(
+                    |_| "root".into(),
+                    &mut |_| {
+                        *reads += 1;
+                        Ok(tree::Listing::parse(json!({"entries": [
+                            {"name": file, "path": file, "kind": "file"}
+                        ]})))
+                    },
+                    |line| paths.push(line.path),
+                )
+                .unwrap();
+            paths
+        }
+        let now = Instant::now();
+        let mut files = Files::default();
+        let mut reads = 0;
+        files.refresh_with(now, |_| Ok(Git::parse(json!({"repository": true}))));
+        assert_eq!(rows(&mut files, "old", &mut reads), ["", "old"]);
+
+        files.changed();
+        files.refresh_with(now, |_| Err(proteus_extension::HttpPending.into()));
+        assert_eq!(rows(&mut files, "new", &mut reads), ["", "new"]);
+        assert!(files.git.repository);
+
+        files.refresh_with(now, |_| Ok(Git::default()));
+        assert!(!files.git.repository);
+        files.refresh_with(now, |_| panic!("Git already completed for this interval"));
+        assert_eq!(rows(&mut files, "ignored", &mut reads), ["", "new"]);
+        assert_eq!(reads, 2);
     }
 
     #[test]
@@ -553,6 +660,44 @@ mod tests {
         drop(changed);
         drop(sibling);
         assert!(files.last_panel_inputs.upgrade().is_none());
+    }
+
+    #[test]
+    fn toggling_a_sibling_folder_keeps_the_active_file_highlighted() {
+        let mut files = Files::default();
+        files.selected = Some("README.md".into());
+        files.project.expanded.insert("src".into());
+        let mut load = |path: &str| {
+            Ok(tree::Listing::parse(match path {
+                "" => json!({"entries": [
+                    {"name":"README.md","path":"README.md","kind":"file"},
+                    {"name":"src","path":"src","kind":"directory"}
+                ]}),
+                "src" => json!({"entries": [
+                    {"name":"main.rs","path":"src/main.rs","kind":"file"}
+                ]}),
+                _ => panic!("unexpected fixture path {path}"),
+            }))
+        };
+        files
+            .project
+            .visit_lines(|_| "Проект".into(), &mut load, |_| {})
+            .unwrap();
+
+        // Both actions use the already listed folder and never navigate.
+        let host = Host::default();
+        files.file(&host, "src", "select");
+        assert!(!files.project.is_expanded("src"));
+        files.file(&host, "src", "expand");
+        assert!(files.project.is_expanded("src"));
+        let row = Files::project_row(
+            line("README.md", "README.md", Kind::File, None),
+            (None, false, false),
+            false,
+            None,
+            files.selected.as_deref(),
+        );
+        assert!(row.bool("selected"));
     }
 
     #[test]

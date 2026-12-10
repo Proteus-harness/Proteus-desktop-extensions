@@ -31,6 +31,7 @@ pub enum Status {
     Pending,
     InProgress,
     Completed,
+    Unknown,
 }
 
 impl Status {
@@ -38,7 +39,8 @@ impl Status {
         match value {
             "completed" => Self::Completed,
             "in_progress" => Self::InProgress,
-            _ => Self::Pending,
+            "pending" => Self::Pending,
+            _ => Self::Unknown,
         }
     }
 }
@@ -116,6 +118,7 @@ impl<'a> Snapshot<'a> {
                 done: 0,
             };
         };
+        drop(args);
         Self::from_steps(steps.into_iter().filter_map(|mut step| {
             let status = Status::parse(step.opt_str("status")?);
             let Value::String(mut text) = step.get_mut("step")?.take() else {
@@ -152,6 +155,7 @@ impl Snapshot<'static> {
     pub fn from_tool_owned(mut tool: Value) -> Self {
         let key = args_key(&tool);
         let args = tool.get_mut(key).map(Value::take).unwrap_or_default();
+        drop(tool);
         let args = match args {
             Value::String(encoded) => serde_json::from_str(&encoded).unwrap_or_default(),
             other => other,
@@ -160,27 +164,40 @@ impl Snapshot<'static> {
     }
 }
 
-/// The latest accepted update is authoritative, even if it clears the plan.
-/// Read only the current turn. Whole-chat mode has a separate authoritative
-/// history source; the resident window must never stand in for it.
-fn current_tool(entries: &[Value]) -> Option<&Value> {
+fn plan_update(tool: &Value, allow_running: bool) -> bool {
+    tool.str("name") == "update_plan"
+        && match tool.str("status") {
+            "done" => true,
+            "running" => allow_running,
+            _ => false,
+        }
+}
+
+/// Match the compact saved-plan projection: only a successful tool result.
+pub(super) fn accepted_plan_update(tool: &Value) -> bool {
+    plan_update(tool, false)
+}
+
+/// Read only the current turn. Preview a draft only while execution is active:
+/// the execution state can settle before the retained tool rows change.
+/// A successful empty update still clears the plan.
+/// Whole-chat mode has its own authoritative history source.
+fn current_tool(entries: &[Value], running: bool) -> Option<&Value> {
     entries
         .iter()
         .rev()
         .take_while(|entry| entry.str("role") != "user")
         .map(|entry| entry.at("tool"))
-        .find(|tool| {
-            tool.str("name") == "update_plan" && !matches!(tool.str("status"), "failed" | "denied")
-        })
+        .find(|tool| plan_update(tool, running))
 }
 
 pub fn current_turn(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
-    let plan = Snapshot::from_tool(current_tool(entries)?);
+    let plan = Snapshot::from_tool(current_tool(entries, running)?);
     visible(plan.done, plan.steps.len(), running).then_some(plan)
 }
 
 pub fn current_summary(entries: &[Value], running: bool) -> Option<String> {
-    let args = parsed_args(current_tool(entries)?);
+    let args = parsed_args(current_tool(entries, running)?);
     // The badge needs the same validated counts, but no owned rows.
     let (done, total) = borrowed_steps(&args).fold((0, 0), |(done, total), step| {
         (

@@ -50,19 +50,15 @@ impl Host {
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect::<Vec<_>>();
         Ok(move || {
-            let borrowed = query
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str()))
-                .collect::<Vec<_>>();
-            let text = Self::call_with(
-                &agent,
-                &server,
+            let url = request_url(
+                &server.origin,
                 &path,
-                &borrowed,
-                body,
+                query
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
                 session.as_deref(),
-                timeout,
-            )?;
+            );
+            let text = Self::send_http(&agent, &server, &url, body, timeout)?;
             Ok(serde_json::from_str(&text)?)
         })
     }
@@ -180,22 +176,22 @@ impl Host {
         session: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<String> {
-        let mut url = server.origin.clone() + path;
-        let pairs = query
-            .iter()
-            .copied()
-            .chain(session.map(|session| ("session_dir", session)));
-        for (index, (key, value)) in pairs.enumerate() {
-            url.push(if index == 0 { '?' } else { '&' });
-            push_encoded(&mut url, key);
-            url.push('=');
-            push_encoded(&mut url, value);
-        }
+        let url = request_url(&server.origin, path, query.iter().copied(), session);
+        Self::send_http(agent, server, &url, body, timeout)
+    }
+
+    fn send_http(
+        agent: &ureq::Agent,
+        server: &Server,
+        url: &str,
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
         let authorization = format!("Bearer {}", server.token);
         let timeout = Some(timeout.unwrap_or(Duration::from_secs(15)));
         let mut response = match body {
             Some(body) => agent
-                .post(&url)
+                .post(url)
                 .config()
                 .timeout_global(timeout)
                 .build()
@@ -203,7 +199,7 @@ impl Host {
                 .header("Content-Type", "application/json")
                 .send(body.to_string())?,
             None => agent
-                .get(&url)
+                .get(url)
                 .config()
                 .timeout_global(timeout)
                 .build()
@@ -225,6 +221,23 @@ impl Host {
         }
         Ok(text)
     }
+}
+
+fn request_url<'q>(
+    origin: &str,
+    path: &str,
+    query: impl Iterator<Item = (&'q str, &'q str)>,
+    session: Option<&'q str>,
+) -> String {
+    let mut url = origin.to_owned() + path;
+    let pairs = query.chain(session.map(|session| ("session_dir", session)));
+    for (index, (key, value)) in pairs.enumerate() {
+        url.push(if index == 0 { '?' } else { '&' });
+        push_encoded(&mut url, key);
+        url.push('=');
+        push_encoded(&mut url, value);
+    }
+    url
 }
 
 fn push_encoded(out: &mut String, text: &str) {

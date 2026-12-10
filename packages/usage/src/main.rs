@@ -1,6 +1,10 @@
 mod report;
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use proteus_extension::ui::{Node, metric, muted, note, row, stack};
 use proteus_extension::{
@@ -9,10 +13,12 @@ use proteus_extension::{
 
 const POLL: Duration = Duration::from_secs(5);
 const TITLE: &str = "Объём сессии";
+const SESSION_SCOPE: &str = "Только эта сессия, без дочерних.";
 
 struct Usage {
     analytics: Analytics,
     views: HashSet<String>,
+    summary: SummaryCache,
 }
 
 impl Default for Usage {
@@ -20,6 +26,7 @@ impl Default for Usage {
         Self {
             analytics: Analytics::new(Some(POLL)),
             views: HashSet::new(),
+            summary: SummaryCache::default(),
         }
     }
 }
@@ -34,7 +41,7 @@ impl Extension for Usage {
             Surface::Badge => host.badge(
                 view,
                 TITLE,
-                vec!["Токены за весь чат".into()],
+                vec![SESSION_SCOPE.into()],
                 Some(json!({"type":"text", "text":"Объём", "icon":true, "tone":"muted"})),
             ),
             Surface::Preview => host.show(
@@ -57,7 +64,7 @@ impl Extension for Usage {
                     body.push(muted("Нет выбранной сессии."));
                 } else {
                     let snapshot = self.analytics.fetch_shared(host, "/usage", &[], popup)?;
-                    body.extend(summary(&snapshot));
+                    body.extend(render_summary(self.summary.read(&snapshot)));
                 }
                 host.show(view, stack(body).with("gap", "small"));
             }
@@ -81,22 +88,48 @@ impl Extension for Usage {
         self.views.remove(view);
         if self.views.is_empty() {
             self.analytics.clear();
+            self.summary = SummaryCache::default();
         }
     }
 }
 
-fn summary(snapshot: &Value) -> Vec<Value> {
-    if snapshot.is_null() {
-        return vec![muted("Журнал расхода недоступен для этого чата.")];
+#[derive(Default)]
+struct SummaryCache {
+    // Analytics alone owns the full reply and its freshness. A weak pointer
+    // safely identifies its immutable snapshot without keeping the data alive.
+    snapshot: Weak<Value>,
+    totals: Option<report::Totals>,
+}
+
+impl SummaryCache {
+    fn read(&mut self, snapshot: &Arc<Value>) -> Option<&report::Totals> {
+        if self.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
+            self.snapshot = Arc::downgrade(snapshot);
+            self.totals = summarize_snapshot(snapshot);
+        }
+        self.totals.as_ref()
     }
-    let totals = report::summarize(snapshot.list("requests"));
+}
+
+fn summarize_snapshot(snapshot: &Value) -> Option<report::Totals> {
+    (!snapshot.is_null()).then(|| report::summarize(snapshot.list("requests")))
+}
+
+fn summary(snapshot: &Value) -> Vec<Value> {
+    render_summary(summarize_snapshot(snapshot).as_ref())
+}
+
+fn render_summary(totals: Option<&report::Totals>) -> Vec<Value> {
+    let Some(totals) = totals else {
+        return vec![muted("Журнал расхода недоступен для этой сессии.")];
+    };
     if totals.requests == 0 {
-        return vec![muted("В этом чате ещё нет запросов к модели.")];
+        return vec![muted("В этой сессии ещё нет запросов к модели.")];
     }
     let mut metrics = vec![
         metric("Вход", exact(totals.input)),
         metric("Выход", exact(totals.output)),
-        metric("Запросы", totals.requests),
+        metric("Запросы", totals.requests).with("detail", SESSION_SCOPE),
     ];
     if let Some(rate) = totals.cache_hit_rate() {
         let tokens = exact(Some(totals.cache_hit_tokens()));
@@ -145,6 +178,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_metric_names_one_session_and_does_not_roll_up_children() {
+        let parent = json!({"requests":[
+            {"usage":{"input_tokens":20,"output_tokens":2}},
+            {"usage":{"input_tokens":12,"output_tokens":1}},
+        ]});
+        let child = json!({"requests":[{"usage":{"input_tokens":91,"output_tokens":7}}]});
+        for (snapshot, expected) in [(parent, ["32", "3", "2"]), (child, ["91", "7", "1"])] {
+            let body = summary(&snapshot);
+            let metrics = body[0].list("children");
+            for (metric, value) in metrics.iter().zip(expected) {
+                assert_eq!(metric["value"], value);
+            }
+            assert_eq!(metrics[2]["detail"], "Только эта сессия, без дочерних.");
+        }
+    }
 
     #[test]
     fn preview_shows_only_chat_totals_with_cache_and_estimated_cost() {

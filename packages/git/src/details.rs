@@ -26,6 +26,10 @@ enum FileGroup<'a> {
     Many(Vec<&'a Value>),
 }
 
+fn line_counts(file: &Value) -> Option<(u64, u64)> {
+    Some((file.at("added").as_u64()?, file.at("deleted").as_u64()?))
+}
+
 fn files_in<'a>(
     files: impl IntoIterator<Item = &'a Value>,
     prefix: &str,
@@ -73,11 +77,11 @@ fn files_in<'a>(
             path.push_str(prefix);
             path.push_str(name);
             let expanded = closed.is_empty() || !closed.contains(&format!("{hash}:{path}"));
-            rows.push(
-                json!({"id":format!("dir:{path}"),"label":name,"depth":depth,"expanded":expanded}),
-            );
+            // Git file paths have no trailing slash. The folder row owns
+            // the same disjoint identity used as its descendant prefix.
+            path.push('/');
+            rows.push(json!({"id":path,"label":name,"depth":depth,"expanded":expanded}));
             if expanded {
-                path.push('/');
                 files_in(
                     items.iter().copied(),
                     &path,
@@ -92,7 +96,7 @@ fn files_in<'a>(
             let status = file.str("status");
             let (icon, tone) = panel::status_icon(status);
             let mut entry = json!({"id":leaf_path,"label":name,"depth":depth,"icon":icon,"icon_tone":tone,"selected":picked == Some(leaf_path),"strike":status=="deleted","hint":leaf_path});
-            if let (Some(a), Some(d)) = (file.at("added").as_u64(), file.at("deleted").as_u64()) {
+            if let Some((a, d)) = line_counts(file) {
                 entry["stats"] = stats(a, d);
             }
             rows.push(entry);
@@ -176,13 +180,36 @@ impl Git {
             self.commit_files.get(short).map(String::as_str),
             &mut rows,
         );
-        let added: u64 = files.iter().filter_map(|f| f.at("added").as_u64()).sum();
-        let deleted: u64 = files.iter().filter_map(|f| f.at("deleted").as_u64()).sum();
+        // The file list and patch body can be truncated independently. Git
+        // also omits line counts for e.g. binaries, even in a complete list.
+        let partial = commit.bool("files_truncated");
+        let count = files.len();
+        let (counted, added, deleted) = files
+            .iter()
+            .filter_map(line_counts)
+            .fold((0, 0, 0), |(counted, added, deleted), (a, d)| {
+                (counted + 1, added + a, deleted + d)
+            });
+        let mut totals = vec![
+            note(if partial {
+                format!("Показано файлов: {count} (список неполный)")
+            } else {
+                format!("{count} изменённых файлов")
+            }),
+            spacer(),
+        ];
+        let has_line_stats = counted > 0 || (count == 0 && !partial);
+        if has_line_stats {
+            totals.extend([
+                json!({"type":"text","text":format!("+{added}"),"tone":"success"}),
+                json!({"type":"text","text":format!("−{deleted}"),"tone":"danger"}),
+            ]);
+        }
         let mut message = vec![text(history_data::summary(commit))];
         if !commit.str("body").is_empty() {
             message.push(text(commit.str("body")));
         }
-        fill(vec![
+        let mut content = vec![
             bar(vec![
                 note("Commit Details"),
                 spacer(),
@@ -205,13 +232,14 @@ impl Git {
             divider(),
             disclosure("commit-message", "Message", message),
             divider(),
-            bar(vec![
-                note(format!("{} изменённых файлов", files.len())),
-                spacer(),
-                json!({"type":"text","text":format!("+{added}"),"tone":"success"}),
-                json!({"type":"text","text":format!("−{deleted}"),"tone":"danger"}),
-            ])
-            .with("border", false),
+            bar(totals).with("border", false),
+        ];
+        if !has_line_stats {
+            content.push(note("Построчная статистика недоступна."));
+        } else if partial || counted < count {
+            content.push(note("Статистика строк неполная."));
+        }
+        content.extend([
             tree("commit-detail-files", rows, "detail_file").with("chevrons", false),
             bar(vec![
                 button("View Commit", "open_commit")
@@ -221,14 +249,15 @@ impl Git {
                 spacer(),
                 icon_button("pin", "keep_commit", hash, "Открыть и закрепить коммит"),
             ]),
-        ])
+        ]);
+        fill(content)
     }
 
     pub(crate) fn detail_file(&mut self, host: &Host, id: &str, event: &str) {
         let Some(hash) = self.commit.as_deref() else {
             return;
         };
-        if let Some(path) = id.strip_prefix("dir:") {
+        if let Some(path) = id.strip_suffix('/') {
             let key = format!("{hash}:{path}");
             let open = match event {
                 "expand" => true,
@@ -392,15 +421,55 @@ mod tests {
             ids,
             [
                 "README.md",
-                "dir:src",
+                "src/",
                 "src/a.rs",
-                "dir:src/util",
+                "src/util/",
                 "src/util/b.rs"
             ]
         );
         assert_eq!(rows[1]["expanded"], true);
         assert_eq!(rows[2]["strike"], true);
         assert_eq!(rows[4]["selected"], true);
+    }
+
+    #[test]
+    fn commit_tree_keeps_folder_ids_disjoint_from_file_paths() {
+        let files = [
+            json!({"path":"src/readme.md","status":"modified"}),
+            json!({"path":"dir:src","status":"added"}),
+        ];
+        let mut rows = Vec::new();
+        let mut git = Git {
+            commit: Some("commit".into()),
+            ..Git::default()
+        };
+        files_in(
+            &files,
+            "",
+            0,
+            "commit",
+            &git.detail_folders,
+            None,
+            &mut rows,
+        );
+
+        let leaf = rows
+            .iter()
+            .find(|row| row.str("label") == "dir:src")
+            .unwrap();
+        let folder = rows.iter().find(|row| row.str("label") == "src").unwrap();
+        assert_eq!(leaf.str("id"), "dir:src");
+        assert_ne!(folder.str("id"), leaf.str("id"));
+
+        let host = Host::default();
+        git.detail_file(&host, folder.str("id"), "collapse");
+        assert!(git.detail_folders.contains("commit:src"));
+        git.detail_file(&host, leaf.str("id"), "select");
+        assert_eq!(
+            git.commit_files.get("commit").map(String::as_str),
+            Some("dir:src"),
+        );
+        assert!(git.detail_folders.contains("commit:src"));
     }
 
     #[test]
@@ -487,5 +556,56 @@ mod tests {
             assert_eq!(adjacent_match([].into_iter(), None, dir), None);
             assert_eq!(adjacent_match(["x"].into_iter(), Some("x"), dir), Some("x"));
         }
+    }
+
+    fn inspector_labels(commit: &Value) -> Vec<String> {
+        let inspector = Git::default().commit_inspector(commit);
+        inspector
+            .list("children")
+            .iter()
+            .flat_map(|node| std::iter::once(node).chain(node.list("children")))
+            .filter_map(|node| node.opt_str("text").map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn commit_inspector_uses_the_file_list_scope_not_the_patch_scope() {
+        let mut commit = json!({"files_truncated":false, "truncated":true,
+            "files":[{"path":"notes.txt", "added":6, "deleted":0}]});
+        let complete = inspector_labels(&commit).join("\n");
+        assert!(complete.contains("1 изменённых файлов"));
+        assert!(complete.contains("+6\n−0"));
+        assert!(!complete.contains("Статистика строк неполная."));
+
+        commit["files_truncated"] = json!(true);
+        commit["truncated"] = json!(false);
+        let partial = inspector_labels(&commit).join("\n");
+        assert!(partial.contains("Показано файлов: 1 (список неполный)"));
+        assert!(!partial.contains("1 изменённых файлов"));
+        assert!(partial.contains("+6\n−0"));
+        assert!(partial.contains("Статистика строк неполная."));
+    }
+
+    #[test]
+    fn commit_inspector_distinguishes_missing_line_counts_from_zero() {
+        let mut commit = json!({"files_truncated":false,
+            "files":[{"path":"binary.img", "added":null, "deleted":null}]});
+        let unsupported = inspector_labels(&commit).join("\n");
+        assert!(unsupported.contains("1 изменённых файлов"));
+        assert!(unsupported.contains("Построчная статистика недоступна."));
+        assert!(!unsupported.contains("+0\n−0"));
+
+        commit["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":"renamed.txt", "status":"renamed", "added":0, "deleted":0}));
+        let mixed = inspector_labels(&commit).join("\n");
+        assert!(mixed.contains("2 изменённых файлов"));
+        assert!(mixed.contains("+0\n−0"));
+        assert!(mixed.contains("Статистика строк неполная."));
+
+        let empty = inspector_labels(&json!({"files_truncated":true, "files":[]})).join("\n");
+        assert!(empty.contains("Показано файлов: 0 (список неполный)"));
+        assert!(!empty.contains("+0\n−0"));
     }
 }

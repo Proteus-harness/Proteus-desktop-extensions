@@ -48,7 +48,7 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
     // slots instead of assuming all parser nodes survive in source order.
     let mut output = String::new();
     let mut cursor = 0;
-    let mut inlines = vec![Value::Null; maths.len()];
+    let mut inlines = Vec::new();
     for (start, _) in html.match_indices(&prefix) {
         let index_start = start + prefix.len();
         let Some(length) = html[index_start..].find(':') else {
@@ -60,10 +60,11 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
         let Some(math) = maths.get(index) else {
             continue;
         };
-        // Unreferenced footnote bodies may yield no visible slots. In that
-        // case keep the compiled HTML instead of copying all of it.
+        // Unreferenced footnotes may yield no slots at all. In that case keep
+        // the compiled HTML and the empty wire array without a slot buffer.
         if cursor == 0 {
             output.reserve_exact(html.len());
+            inlines = vec![Value::Null; maths.len()];
         }
         let inline = &mut inlines[index];
         if inline.is_null() {
@@ -442,6 +443,25 @@ mod tests {
         assert!(!html.contains("PROTEUSINLINE"), "{html}");
         assert!(!html.contains("$z$"), "{html}");
         assert!(root["inlines"].as_array().unwrap().is_empty(), "{root}");
+    }
+
+    #[test]
+    fn unused_footnotes_do_not_leave_an_allocated_empty_slot_array() {
+        let mut source = String::new();
+        for index in 0..64 {
+            writeln!(&mut source, "[^note-{index}]: Hidden $z$\n").unwrap();
+        }
+        source.push_str("Body paragraph.");
+        let hidden = math(&source);
+        assert_eq!(hidden["html"], "<p>Body paragraph.</p>");
+        assert_eq!(hidden["inlines"].as_array().unwrap().capacity(), 0);
+
+        source.push_str("[^note-63]");
+        let revealed = math(&source);
+        let slots = revealed["inlines"].as_array().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0]["id"], "inline-63");
+        assert_eq!(slots[0]["source"], "z");
     }
 
     #[test]

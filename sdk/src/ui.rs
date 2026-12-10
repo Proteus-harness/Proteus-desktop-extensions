@@ -128,17 +128,29 @@ pub fn bar(children: Vec<Value>) -> Value {
 /// The editor area at the bottom of a panel: a line on top and the editor
 /// background behind a flush [`input`] and the [`bar`] under it.
 pub fn panel_editor(children: Vec<Value>) -> Value {
-    json!({"type": "panel_editor", "children": children})
+    json!({"type": "panel_editor"}).with("children", Value::Array(children))
+}
+
+// Formatting owns the label already. Move its compact storage into the
+// final node instead of asking serde's Value serializer to copy it again.
+fn status_text(kind: &str, text: String) -> Value {
+    Value::Object(Map::from_iter([
+        ("type".into(), kind.into()),
+        (
+            "text".into(),
+            Value::String(text.into_boxed_str().into_string()),
+        ),
+    ]))
 }
 
 /// Shared delayed spinner; no custom animation is needed in a package.
 pub fn loading(text: impl ToString) -> Value {
-    json!({"type":"loading", "text":text.to_string()})
+    status_text("loading", text.to_string())
 }
 
 /// A muted message centered in the room left, for an empty list.
 pub fn empty(text: impl ToString) -> Value {
-    json!({"type": "empty", "text": text.to_string()})
+    status_text("empty", text.to_string())
 }
 
 /// A small Lucide icon; option `tone` (muted by default).
@@ -481,13 +493,15 @@ pub fn list_row(id: &str, label: &str) -> Value {
 /// Native whole-row hold-and-drag order. A confirmed drop sends
 /// `{id, before: string|null}`; `null` means the end, cancellation sends nothing.
 pub fn sortable(id: &str, items: Vec<Value>, action: &str) -> Value {
-    json!({"type":"sortable","id":id,"items":items,"action":action})
+    json!({"type":"sortable","id":id})
+        .with("items", Value::Array(items))
+        .with("action", action)
 }
 
 /// A stable sortable identity, full-width drag label and arbitrary native
 /// children. Nested controls keep their own ordinary input/keyboard behavior.
 pub fn sortable_item(id: &str, label: &str, children: Vec<Value>) -> Value {
-    json!({"id":id,"label":label,"children":children})
+    json!({"id":id,"label":label}).with("children", Value::Array(children))
 }
 
 /// A context window map: segments of square cells with a legend.
@@ -498,6 +512,26 @@ pub fn cells(segments: Vec<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_widgets_move_the_already_formatted_text() {
+        struct Formatted(std::cell::RefCell<Option<String>>);
+        impl ToString for Formatted {
+            fn to_string(&self) -> String {
+                self.0.borrow_mut().take().unwrap()
+            }
+        }
+
+        let cases: [(&str, fn(Formatted) -> Value); 2] = [("loading", loading), ("empty", empty)];
+        for (kind, render) in cases {
+            let label = String::from("Загрузка \"данных\"… 🧪\n");
+            let expected = json!({"type":kind,"text":label}).to_string();
+            let ptr = label.as_ptr();
+            let node = render(Formatted(std::cell::RefCell::new(Some(label))));
+            assert_eq!(node.to_string(), expected);
+            assert_eq!(node["text"].as_str().unwrap().as_ptr(), ptr);
+        }
+    }
 
     #[test]
     fn cells_move_segments_and_keep_exact_wire_order() {

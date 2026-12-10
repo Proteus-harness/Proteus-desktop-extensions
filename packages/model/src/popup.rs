@@ -22,9 +22,10 @@ pub fn render(host: &Host, models_open: bool) -> Value {
     let error = settings::catalog_error(host);
     let pending = host.pending_setting("model").is_some();
     let steps_state = host.has_feature(STEPS_STATE);
-    let efforts: Vec<_> = settings::unique_efforts(host).collect();
+    let mut efforts = settings::unique_efforts(host).peekable();
+    let first_effort = efforts.next();
+    let stepper = first_effort.is_some() && efforts.peek().is_some();
     let mut extra = settings::extra(host).peekable();
-    let stepper = efforts.len() >= 2;
     let has_summary = pending || stepper || extra.peek().is_some();
     if let Some(error) = error
         && !can_choose_model
@@ -72,13 +73,14 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         ));
     }
     if pending {
-        if let Some(efforts) = selected
-            .as_ref()
-            .map(|model| settings::catalog_efforts(host, model))
+        if steps_state
+            && let Some(efforts) = selected
+                .as_ref()
+                .map(|model| settings::catalog_efforts(host, model))
         {
             let options = efforts.options();
             let default = efforts.default();
-            if steps_state && options.len() >= 2 {
+            if options.len() >= 2 {
                 let shown = default
                     .and_then(|default| options.iter().position(|option| *option == default));
                 rows.push(
@@ -90,6 +92,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         return page(host, "summary", false, rows);
     }
     if stepper {
+        let efforts: Vec<_> = first_effort.into_iter().chain(efforts).collect();
         let shown = settings::effort_position(host, &efforts, selected.as_ref());
         if shown.is_none() && settings::by_profile(host) {
             rows.push(note("Уровень выбирает провайдер"));
@@ -107,14 +110,28 @@ pub fn render(host: &Host, models_open: bool) -> Value {
             },
         ));
     }
-    for setting in extra {
+    let mut first_values = None;
+    while let Some(setting) = extra.next() {
         let id = setting.str("id");
-        let choices = setting
-            .at("control")
+        let control = setting.at("control");
+        let choices = control
             .list("options")
             .iter()
             .map(|option| (option.at("value").clone(), option.str("name").to_owned()));
-        let selected = host.setting_value_ref(id).unwrap_or(&Value::Null);
+        let effective = || {
+            host.pending_setting(id)
+                .unwrap_or_else(|| control.at("value"))
+        };
+        // The first select for an ID owns the fallback value, even when the
+        // popup shows a repeated ID. A single row needs no temporary index.
+        let selected = if first_values.is_none() && extra.peek().is_none() {
+            effective()
+        } else {
+            *first_values
+                .get_or_insert_with(HashMap::new)
+                .entry(id)
+                .or_insert_with(effective)
+        };
         rows.push(select_owned(
             id,
             setting.str("name"),
