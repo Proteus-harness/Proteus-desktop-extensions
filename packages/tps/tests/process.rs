@@ -37,6 +37,7 @@ fn serve() -> Api {
             assert!(path.starts_with("/usage/latest?"));
             let query = path.split_once('?').unwrap().1;
             let has = |pair| query.split('&').any(|part| part == pair);
+            assert!(has("source=cache"));
             assert!(
                 request
                     .to_lowercase()

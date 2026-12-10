@@ -1,3 +1,4 @@
+mod badge;
 mod report;
 
 use std::{
@@ -14,6 +15,7 @@ use proteus_extension::{
 const POLL: Duration = Duration::from_secs(5);
 const TITLE: &str = "Объём сессии";
 const SESSION_SCOPE: &str = "Только эта сессия, без дочерних.";
+const CACHED_USAGE: &[(&str, &str)] = &[("source", "cache")];
 
 struct Usage {
     analytics: Analytics,
@@ -38,12 +40,33 @@ impl Extension for Usage {
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         match surface {
-            Surface::Badge => host.badge(
-                view,
-                TITLE,
-                vec![SESSION_SCOPE.into()],
-                Some(json!({"type":"text", "text":"Объём", "icon":true, "tone":"muted"})),
-            ),
+            Surface::Badge => {
+                let mode = badge::Mode::read(host);
+                let snapshot = if mode == badge::Mode::Title {
+                    if self.views.contains(view) {
+                        self.closed(host, view);
+                    }
+                    None
+                } else {
+                    self.views.insert(view.to_owned());
+                    if host.session.as_deref().is_none_or(str::is_empty) {
+                        None
+                    } else {
+                        self.analytics
+                            .fetch_shared(host, "/usage", CACHED_USAGE, true)
+                            .ok()
+                    }
+                };
+                let totals = snapshot
+                    .as_ref()
+                    .and_then(|snapshot| self.summary.read(snapshot));
+                host.badge(
+                    view,
+                    TITLE,
+                    vec![SESSION_SCOPE.into()],
+                    Some(mode.face(totals)),
+                );
+            }
             Surface::Preview => host.show(
                 view,
                 stack(summary(&preview_snapshot())).with("gap", "small"),
@@ -63,8 +86,16 @@ impl Extension for Usage {
                 if session.as_deref().is_none_or(str::is_empty) {
                     body.push(muted("Нет выбранной сессии."));
                 } else {
-                    let snapshot = self.analytics.fetch_shared(host, "/usage", &[], popup)?;
-                    body.extend(render_summary(self.summary.read(&snapshot)));
+                    let query = if popup { CACHED_USAGE } else { &[] };
+                    let totals = match self.analytics.fetch_shared(host, "/usage", query, popup) {
+                        Ok(snapshot) => self.summary.read(&snapshot),
+                        Err(_) if popup => None,
+                        Err(error) => return Err(error),
+                    };
+                    body.extend(render_summary(totals));
+                }
+                if popup && host.has_feature(badge::PREFERENCES) {
+                    body.push(badge::Mode::read(host).select());
                 }
                 host.show(view, stack(body).with("gap", "small"));
             }
@@ -73,7 +104,10 @@ impl Extension for Usage {
         Ok(())
     }
 
-    fn action(&mut self, _: &mut Host, _: &str, action: &str, value: &Value) -> Result {
+    fn action(&mut self, host: &mut Host, _: &str, action: &str, value: &Value) -> Result {
+        if action == badge::DISPLAY {
+            return badge::Mode::save(host, value);
+        }
         self.analytics.action(action, value);
         Ok(())
     }

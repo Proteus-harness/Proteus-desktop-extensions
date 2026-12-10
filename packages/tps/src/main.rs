@@ -5,12 +5,11 @@ use std::time::{Duration, Instant};
 use proteus_extension::ui::{
     Node, badge_preview, button, kv, metric_badge, note, row, stack, text,
 };
-use proteus_extension::{
-    ApiError, Extension, Host, Result, Surface, Value, ValueExt, bail, json, run,
-};
+use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
 use sample::{EXPLANATION, Model, Sample, decimal};
 
 const POLL: Duration = Duration::from_secs(2);
+const CACHED_USAGE_RETRIES: u8 = 8;
 const HIDE_BY_DEFAULT: bool = true;
 
 #[derive(Default)]
@@ -49,12 +48,12 @@ struct Tps {
     stale: bool,
     running: bool,
     deadline: Option<Instant>,
-    legacy_usage: bool,
+    usage_retries: u8,
 }
 
 impl Extension for Tps {
     fn poll(&self) -> Option<Duration> {
-        if self.session.is_none() || !self.running {
+        if self.session.is_none() || (!self.running && self.usage_retries == 0) {
             return None;
         }
         Some(self.deadline.map_or(POLL, |deadline| {
@@ -87,6 +86,7 @@ impl Extension for Tps {
                     provider: provider.to_owned(),
                     name: name.to_owned(),
                 }),
+                usage_retries: CACHED_USAGE_RETRIES,
                 ..Self::default()
             };
         }
@@ -95,21 +95,32 @@ impl Extension for Tps {
                 .at("activity")
                 .i64("running_runs")
                 .is_some_and(|count| count > 0);
-        let due = matches!(self.measurement, Measurement::Loading)
+        let due = self.deadline.is_none()
             || self.stale
-            || self.running
+            || (self.running || self.usage_retries > 0)
                 && self
                     .deadline
                     .is_none_or(|deadline| Instant::now() >= deadline);
         if due && self.session.is_some() && host.server.is_some() {
             self.stale = false;
-            self.measurement = match self.usage(host) {
-                Ok(snapshot) => sample::latest(snapshot, self.model.as_ref())
-                    .map_or_else(Measurement::Unmeasured, Measurement::Loaded),
-                Err(error) => {
-                    Measurement::FetchFailed(format!("Не удалось получить скорость: {error}"))
+            match self.usage(host) {
+                Ok(Value::Null) => {
+                    self.usage_retries = self.usage_retries.saturating_sub(1);
+                    if self.usage_retries == 0 && matches!(self.measurement, Measurement::Loading) {
+                        self.measurement = Measurement::Loaded(None);
+                    }
                 }
-            };
+                Ok(snapshot) => {
+                    self.usage_retries = 0;
+                    self.measurement = sample::latest(snapshot, self.model.as_ref())
+                        .map_or_else(Measurement::Unmeasured, Measurement::Loaded);
+                }
+                Err(error) => {
+                    self.usage_retries = 0;
+                    self.measurement =
+                        Measurement::FetchFailed(format!("Не удалось получить скорость: {error}"));
+                }
+            }
             self.deadline = Some(Instant::now() + POLL);
         }
         let model_selected = self.model.is_some();
@@ -139,6 +150,7 @@ impl Extension for Tps {
     fn event(&mut self, _: &mut Host, event: &str) {
         if matches!(event, "session_opened" | "run_settled") {
             self.stale = true;
+            self.usage_retries = CACHED_USAGE_RETRIES;
         }
     }
 
@@ -148,36 +160,27 @@ impl Extension for Tps {
         }
         if action == "refresh" {
             self.stale = true;
+            self.usage_retries = CACHED_USAGE_RETRIES;
         }
         Ok(())
     }
 }
 
 impl Tps {
-    fn usage(&mut self, host: &Host) -> Result<Value> {
-        if !self.legacy_usage {
-            let query = self.model.as_ref().map(|model| {
-                [
-                    ("provider", model.provider.as_str()),
-                    ("model", model.name.as_str()),
-                ]
-            });
-            match host.api(
+    fn usage(&self, host: &Host) -> Result<Value> {
+        let cached = ("source", "cache");
+        if let Some(model) = &self.model {
+            host.api(
                 "/usage/latest",
-                query.as_ref().map_or(&[], |query| query.as_slice()),
-            ) {
-                Ok(snapshot) => return Ok(snapshot),
-                Err(error)
-                    if error.downcast_ref::<ApiError>().is_some_and(|error| {
-                        error.status == 404 && error.message == "unknown app-server HTTP endpoint"
-                    }) =>
-                {
-                    self.legacy_usage = true;
-                }
-                Err(error) => return Err(error),
-            }
+                &[
+                    cached,
+                    ("provider", &model.provider),
+                    ("model", &model.name),
+                ],
+            )
+        } else {
+            host.api("/usage/latest", &[cached])
         }
-        host.api("/usage", &[])
     }
 }
 
