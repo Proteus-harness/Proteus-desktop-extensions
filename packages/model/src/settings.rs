@@ -111,6 +111,40 @@ impl<'a> CatalogEfforts<'a> {
     }
 }
 
+pub fn fallback_effort<'a>(host: &'a Host, model: &SelectedModel<'_>) -> Option<&'a str> {
+    let state = host.state.as_ref()?;
+    // A connected draft has no activity entry until its first turn.
+    if !state.bool("connected")
+        || state
+            .at("activity")
+            .opt_str("status")
+            .is_some_and(|status| status != "idle")
+        || host.pending_setting("model").is_some()
+        || host.pending_setting("reasoning_effort").is_some()
+        || !by_profile(host)
+    {
+        return None;
+    }
+    let catalog = catalog_efforts(host, model);
+    if catalog.default().is_some() {
+        return None;
+    }
+    let options = catalog.options();
+    let rank = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    effort_options(host)
+        .filter_map(|option| {
+            let value = option.str("value");
+            let effort = value.strip_prefix("effort:")?;
+            (effort != "none" && options.contains(&effort)).then_some((value, effort))
+        })
+        .min_by_key(|(_, effort)| {
+            rank.iter()
+                .position(|level| level == effort)
+                .unwrap_or(rank.len())
+        })
+        .map(|(value, _)| value)
+}
+
 /// Keep the bare name accepted by older Core versions when the current
 /// provider and its advertised control establish an unambiguous route.
 pub fn changed_model_value(host: &Host, value: &Value) -> Option<Value> {
@@ -191,8 +225,10 @@ pub fn effort_position(
 }
 
 fn explicit_effort(host: &Host) -> Option<&str> {
-    host.setting_value_ref("reasoning_effort")?
+    let value = host.setting_value_ref("reasoning_effort")?;
+    value
         .as_str()
+        .or_else(|| value.opt_str("if_unset"))
         .filter(|value| *value != DEFAULT)
 }
 

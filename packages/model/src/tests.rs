@@ -64,12 +64,11 @@ fn preview_choices_are_owned_by_the_view_and_discarded_on_close() {
 }
 
 #[test]
-fn opening_the_popup_does_not_change_automatic_effort() {
+fn badge_applies_minimum_when_the_provider_has_no_default() {
     let mut host = fixture(settings::DEFAULT);
     host.features.insert(STEPS_STATE.into());
     let state = host.state.as_mut().unwrap();
     state["connected"] = true.into();
-    state["activity"] = json!({"status":"idle"});
     state["config"]["model_options"][0]["default_reasoning_effort"] = Value::Null;
     state["config"]["model_options"][0]["reasoning_efforts"] = json!(["high", "none", "low"]);
     let initial = state.clone();
@@ -89,16 +88,58 @@ fn opening_the_popup_does_not_change_automatic_effort() {
         Some(json!(settings::DEFAULT))
     );
 
-    let low = settings::unique_efforts(&host)
-        .position(|option| option.str("value") == "effort:low")
-        .unwrap();
     extension
-        .action(&mut host, "popup", "effort", &json!(low))
+        .render(&mut host, "badge", Surface::Badge, None)
         .unwrap();
     assert_eq!(
         host.pending_setting("reasoning_effort"),
-        Some(&json!("effort:low"))
+        Some(
+            &json!({"model": {"provider": "fixture", "model": "astra"}, "if_unset": "effort:low"})
+        )
     );
+    assert_eq!(steps(&popup::render(&host, false))["selected"], 0);
+
+    let high = settings::unique_efforts(&host)
+        .position(|option| option.str("value") == "effort:high")
+        .unwrap();
+    extension
+        .action(&mut host, "popup", "effort", &json!(high))
+        .unwrap();
+    assert_eq!(
+        host.pending_setting("reasoning_effort"),
+        Some(&json!("effort:high"))
+    );
+}
+
+#[test]
+fn badge_preserves_manual_and_provider_defaults() {
+    for (status, selected, provider_default, efforts) in [
+        ("idle", "effort:high", Value::Null, json!(["low", "high"])),
+        (
+            "idle",
+            settings::DEFAULT,
+            json!("high"),
+            json!(["low", "high"]),
+        ),
+        ("idle", settings::DEFAULT, Value::Null, json!([])),
+        (
+            "running",
+            settings::DEFAULT,
+            Value::Null,
+            json!(["low", "high"]),
+        ),
+    ] {
+        let mut host = fixture(selected);
+        let state = host.state.as_mut().unwrap();
+        state["connected"] = true.into();
+        state["activity"] = json!({"status":status});
+        state["config"]["model_options"][0]["default_reasoning_effort"] = provider_default;
+        state["config"]["model_options"][0]["reasoning_efforts"] = efforts;
+        Model::default()
+            .render(&mut host, "badge", Surface::Badge, None)
+            .unwrap();
+        assert!(host.pending_setting("reasoning_effort").is_none());
+    }
 }
 
 #[test]
@@ -260,7 +301,12 @@ fn new_select_settings_need_no_native_client_change() {
         .unwrap();
     assert_eq!(host.setting_value("org.example/style"), Some(json!("long")));
     model
-        .action(&mut host, "popup", "setting:behavior_mode", &json!("review"))
+        .action(
+            &mut host,
+            "popup",
+            "setting:behavior_mode",
+            &json!("review"),
+        )
         .unwrap();
     assert!(host.pending_setting("behavior_mode").is_none());
     host.features.clear();

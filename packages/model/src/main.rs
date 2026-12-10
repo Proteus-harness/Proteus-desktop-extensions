@@ -13,6 +13,8 @@ use settings::GROUPED_PICKER;
 struct Model {
     /// Only views that entered the model list hold navigation state.
     models_open: HashSet<String>,
+    /// Keep one rejected fallback from being resent on every snapshot.
+    fallback_attempts: HashMap<String, (String, String, String)>,
     /// Each preview owns its own synthetic selection until it is closed.
     previews: HashMap<String, Host>,
 }
@@ -22,6 +24,43 @@ impl Model {
         self.previews
             .entry(view.to_owned())
             .or_insert_with(|| preview_host(grouped))
+    }
+
+    fn apply_fallback_effort(&mut self, host: &mut Host, view: &str) -> Result {
+        if host
+            .setting("reasoning_effort")
+            .and_then(|setting| setting.opt_str("value"))
+            .is_some_and(|value| value != settings::DEFAULT)
+        {
+            self.fallback_attempts.remove(view);
+            return Ok(());
+        }
+        if !host.has_feature("session.settings.v1") {
+            return Ok(());
+        }
+        let Some((session, model)) = host.session.as_ref().zip(settings::selected_model(host))
+        else {
+            return Ok(());
+        };
+        let Some(provider) = model.provider else {
+            return Ok(());
+        };
+        let Some(effort) = settings::fallback_effort(host, &model) else {
+            return Ok(());
+        };
+        if self
+            .fallback_attempts
+            .get(view)
+            .is_some_and(|key| key.0 == *session && key.1 == provider && key.2 == model.name)
+        {
+            return Ok(());
+        }
+        let key = (session.clone(), provider.into(), model.name.into());
+        let update =
+            json!({"model": {"provider": provider, "model": model.name}, "if_unset": effort});
+        host.set_session("reasoning_effort", update)?;
+        self.fallback_attempts.insert(view.into(), key);
+        Ok(())
     }
 }
 
@@ -38,6 +77,7 @@ impl Extension for Model {
                 host.show(view, badge_preview(host, badge_face(&text, false), body));
             }
             Surface::Badge => {
+                self.apply_fallback_effort(host, view)?;
                 let (face, lines, hidden) = badge(host);
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
@@ -58,6 +98,7 @@ impl Extension for Model {
 
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.models_open.remove(view);
+        self.fallback_attempts.remove(view);
         self.previews.remove(view);
     }
 
