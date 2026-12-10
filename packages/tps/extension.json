@@ -10,7 +10,7 @@
   "surfaces": {
     "badge": {"place": "composer_end", "initially_hidden": true},
     "page": {"embedded": true},
-    "popup": {"width": 440, "height": 340},
+    "popup": {"width": 320},
     "preview": {}
   },
   "author": "Proteus Project",

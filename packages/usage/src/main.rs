@@ -7,15 +7,13 @@ use std::{
     time::Duration,
 };
 
-use proteus_extension::ui::{Node, metric, muted, note, row, stack};
+use proteus_extension::ui::{Node, row, text};
 use proteus_extension::{
     Analytics, Extension, Host, Result, Surface, Value, ValueExt, exact, json, run,
 };
 
 const POLL: Duration = Duration::from_secs(5);
 const TITLE: &str = "Объём сессии";
-const SESSION_SCOPE: &str = "Только эта сессия, без дочерних.";
-const CACHED_USAGE: &[(&str, &str)] = &[("source", "cache")];
 
 struct Usage {
     analytics: Analytics,
@@ -33,82 +31,62 @@ impl Default for Usage {
     }
 }
 
+impl Usage {
+    fn totals(&mut self, host: &Host, view: &str) -> Option<&report::Totals> {
+        if host.session.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        self.views.insert(view.to_owned());
+        if let Ok(snapshot) =
+            self.analytics
+                .fetch_shared(host, "/usage", &[("source", "cache")], true)
+        {
+            self.summary.update(&snapshot);
+        }
+        self.summary.totals.as_ref()
+    }
+}
+
 impl Extension for Usage {
+    fn poll_during_input() -> bool {
+        true
+    }
+
     fn poll(&self) -> Option<Duration> {
-        Some(POLL)
+        (!self.views.is_empty()).then_some(POLL)
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         match surface {
             Surface::Badge => {
-                let mode = badge::Mode::read(host);
-                let snapshot = if mode == badge::Mode::Title {
+                let totals = if badge::needs_usage(host) {
+                    self.totals(host, view)
+                } else {
                     if self.views.contains(view) {
                         self.closed(host, view);
                     }
                     None
-                } else {
-                    self.views.insert(view.to_owned());
-                    if host.session.as_deref().is_none_or(str::is_empty) {
-                        None
-                    } else {
-                        self.analytics
-                            .fetch_shared(host, "/usage", CACHED_USAGE, true)
-                            .ok()
-                    }
                 };
-                let totals = snapshot
-                    .as_ref()
-                    .and_then(|snapshot| self.summary.read(snapshot));
-                host.badge(
-                    view,
-                    TITLE,
-                    vec![SESSION_SCOPE.into()],
-                    Some(mode.face(totals)),
-                );
+                host.badge(view, TITLE, vec![], Some(badge::face(host, totals)));
             }
             Surface::Preview => host.show(
                 view,
-                stack(summary(&preview_snapshot())).with("gap", "small"),
+                render_summary(summarize_snapshot(&preview_snapshot()).as_ref()),
             ),
-            Surface::Popup | Surface::Page => {
-                self.views.insert(view.to_owned());
-                let popup = surface == Surface::Popup;
-                let mut body = vec![];
-                if !popup {
-                    body.push(self.analytics.session_picker(host)?);
-                }
-                let session = if popup {
-                    host.session.clone()
-                } else {
-                    self.analytics.selected_session(host)
-                };
-                if session.as_deref().is_none_or(str::is_empty) {
-                    body.push(muted("Нет выбранной сессии."));
-                } else {
-                    let query = if popup { CACHED_USAGE } else { &[] };
-                    let totals = match self.analytics.fetch_shared(host, "/usage", query, popup) {
-                        Ok(snapshot) => self.summary.read(&snapshot),
-                        Err(_) if popup => None,
-                        Err(error) => return Err(error),
-                    };
-                    body.extend(render_summary(totals));
-                }
-                if popup && host.has_feature(badge::PREFERENCES) {
-                    body.push(badge::Mode::read(host).select());
-                }
-                host.show(view, stack(body).with("gap", "small"));
+            Surface::Page => host.show(view, badge::settings(host)),
+            Surface::Popup => {
+                let totals = self.totals(host, view);
+                host.show(view, render_summary(totals));
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn action(&mut self, host: &mut Host, _: &str, action: &str, value: &Value) -> Result {
-        if action == badge::DISPLAY {
-            return badge::Mode::save(host, value);
+    fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
+        if host.surface(view) == Some(Surface::Page) {
+            badge::save(host, action, value)?;
         }
-        self.analytics.action(action, value);
         Ok(())
     }
 
@@ -122,7 +100,6 @@ impl Extension for Usage {
         self.views.remove(view);
         if self.views.is_empty() {
             self.analytics.clear();
-            self.summary = SummaryCache::default();
         }
     }
 }
@@ -136,12 +113,11 @@ struct SummaryCache {
 }
 
 impl SummaryCache {
-    fn read(&mut self, snapshot: &Arc<Value>) -> Option<&report::Totals> {
-        if self.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
+    fn update(&mut self, snapshot: &Arc<Value>) {
+        if !snapshot.is_null() && self.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
             self.snapshot = Arc::downgrade(snapshot);
             self.totals = summarize_snapshot(snapshot);
         }
-        self.totals.as_ref()
     }
 }
 
@@ -149,53 +125,26 @@ fn summarize_snapshot(snapshot: &Value) -> Option<report::Totals> {
     (!snapshot.is_null()).then(|| report::summarize(snapshot.list("requests")))
 }
 
-fn summary(snapshot: &Value) -> Vec<Value> {
-    render_summary(summarize_snapshot(snapshot).as_ref())
-}
-
-fn render_summary(totals: Option<&report::Totals>) -> Vec<Value> {
-    let Some(totals) = totals else {
-        return vec![muted("Журнал расхода недоступен для этой сессии.")];
-    };
-    if totals.requests == 0 {
-        return vec![muted("В этой сессии ещё нет запросов к модели.")];
-    }
+fn render_summary(totals: Option<&report::Totals>) -> Value {
+    let metric =
+        |label: &str, value: String| text(format!("{label} {value}")).with("size", "small");
     let mut metrics = vec![
-        metric("Вход", exact(totals.input)),
-        metric("Выход", exact(totals.output)),
-        metric("Запросы", totals.requests).with("detail", SESSION_SCOPE),
+        metric("Вход", exact(totals.and_then(|totals| totals.input))),
+        metric("Выход", exact(totals.and_then(|totals| totals.output))),
+        metric(
+            "Cache hit",
+            totals
+                .and_then(report::Totals::cache_hit_rate)
+                .unwrap_or_else(|| "—".into()),
+        ),
     ];
-    if let Some(rate) = totals.cache_hit_rate() {
-        let tokens = exact(Some(totals.cache_hit_tokens()));
-        let detail = if totals.cache_reported < totals.requests {
-            format!(
-                "{tokens} токенов · {} из {} запросов",
-                totals.cache_reported, totals.requests
-            )
-        } else {
-            format!("{tokens} токенов")
-        };
-        metrics.push(metric("Из кэша", rate).with("detail", detail));
-    } else if let Some(cached) = totals.cached {
-        metrics.push(metric("Из кэша", exact(Some(cached))).with("detail", "доля неизвестна"));
+    if let Some(totals) = totals.filter(|totals| totals.priced > 0) {
+        metrics.push(metric(
+            "Стоимость",
+            format!("≈ {}", report::money(totals.cost)),
+        ));
     }
-    let mut body = vec![row(metrics).with("gap", "medium")];
-    if totals.priced > 0 {
-        body.push(note(format!(
-            "≈ {} · оценка по тарифам API на {} ({} из {} запросов)",
-            report::money(totals.cost),
-            report::PRICE_DATE,
-            totals.priced,
-            totals.requests
-        )));
-    }
-    if totals.fully_reported < totals.requests {
-        body.push(note(format!(
-            "Полные данные о токенах есть для {} из {} запросов.",
-            totals.fully_reported, totals.requests
-        )));
-    }
-    body
+    row(metrics).with("gap", "medium")
 }
 
 fn preview_snapshot() -> Value {
@@ -213,44 +162,47 @@ fn main() {
 mod tests {
     use super::*;
 
+    fn summary(snapshot: &Value) -> Value {
+        render_summary(summarize_snapshot(snapshot).as_ref())
+    }
+
     #[test]
-    fn the_request_metric_names_one_session_and_does_not_roll_up_children() {
+    fn totals_are_for_one_session() {
         let parent = json!({"requests":[
             {"usage":{"input_tokens":20,"output_tokens":2}},
             {"usage":{"input_tokens":12,"output_tokens":1}},
         ]});
         let child = json!({"requests":[{"usage":{"input_tokens":91,"output_tokens":7}}]});
-        for (snapshot, expected) in [(parent, ["32", "3", "2"]), (child, ["91", "7", "1"])] {
+        for (snapshot, expected) in [
+            (parent, ["Вход 32", "Выход 3", "Cache hit —"]),
+            (child, ["Вход 91", "Выход 7", "Cache hit —"]),
+        ] {
             let body = summary(&snapshot);
-            let metrics = body[0].list("children");
+            let metrics = body.list("children");
+            assert_eq!(metrics.len(), expected.len());
             for (metric, value) in metrics.iter().zip(expected) {
-                assert_eq!(metric["value"], value);
+                assert_eq!(metric["text"], value);
             }
-            assert_eq!(metrics[2]["detail"], "Только эта сессия, без дочерних.");
         }
     }
 
     #[test]
     fn preview_shows_only_chat_totals_with_cache_and_estimated_cost() {
         let body = summary(&preview_snapshot());
-        assert_eq!(body.len(), 2);
-        let metrics = body[0].list("children");
+        let metrics = body.list("children");
         assert_eq!(
             metrics
                 .iter()
-                .map(|item| item.str("label"))
+                .map(|item| item.str("text"))
                 .collect::<Vec<_>>(),
-            ["Вход", "Выход", "Запросы", "Из кэша"]
+            [
+                "Вход 5\u{202f}500",
+                "Выход 270",
+                "Cache hit 65,5 %",
+                "Стоимость ≈ $0.0361"
+            ]
         );
-        assert_eq!(
-            metrics
-                .iter()
-                .map(|item| item.str("value"))
-                .collect::<Vec<_>>(),
-            ["5\u{202f}500", "270", "2", "65,5 %"]
-        );
-        assert_eq!(metrics[3].str("detail"), "3\u{202f}600 токенов");
-        assert!(body[1].str("text").contains("≈ $0.0361"));
+        assert!(metrics.iter().all(|metric| metric["size"] == "small"));
     }
 
     #[test]
@@ -258,11 +210,10 @@ mod tests {
         let body = summary(&json!({"requests":[
             {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":2400}}
         ]}));
-        let metrics = body[0].list("children");
-        assert_eq!(metrics[0]["value"], "2\u{202f}400");
-        assert_eq!(metrics[1]["value"], "—");
-        assert_eq!(body.len(), 2);
-        assert!(body[1].str("text").contains("0 из 1"));
+        let metrics = body.list("children");
+        assert_eq!(metrics[0]["text"], "Вход 2\u{202f}400");
+        assert_eq!(metrics[1]["text"], "Выход —");
+        assert_eq!(metrics.len(), 3);
     }
 
     #[test]
@@ -270,37 +221,49 @@ mod tests {
         let body = summary(&json!({"requests":[
             {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":2400,"output_tokens":0}}
         ]}));
-        let metrics = body[0].list("children");
-        assert_eq!(metrics[1]["value"], "0");
-        assert!(body[1].str("text").contains("≈ $0.024"));
+        let metrics = body.list("children");
+        assert_eq!(metrics[1]["text"], "Выход 0");
+        assert_eq!(metrics[3]["text"], "Стоимость ≈ $0.024");
     }
 
     #[test]
-    fn cache_count_requires_consistency_only_when_input_is_known() {
+    fn cache_hit_is_unknown_without_a_valid_input_pair() {
         let model = json!({"model":"gpt-6-astra"});
         let invalid = summary(&json!({"requests":[{
             "model": model,
             "usage":{"input_tokens":3,"output_tokens":0,"cached_input_tokens":5}
         }]}));
-        assert_eq!(invalid[0].list("children").len(), 3);
-        assert_eq!(invalid.len(), 1, "invalid raw cache must not become priced");
+        assert_eq!(invalid["children"][2]["text"], "Cache hit —");
+        assert_eq!(
+            invalid.list("children").len(),
+            3,
+            "invalid raw cache must not become priced"
+        );
 
         let unknown_input = summary(&json!({"requests":[{
             "model": model, "usage":{"output_tokens":1,"cached_input_tokens":4}
         }]}));
-        let cache = &unknown_input[0]["children"][3];
-        assert_eq!(cache["value"], "4");
-        assert_eq!(cache["detail"], "доля неизвестна");
+        assert_eq!(unknown_input["children"][2]["text"], "Cache hit —");
     }
 
     #[test]
     fn missing_telemetry_is_not_shown_as_zero_or_a_price() {
         let body = summary(&json!({"requests":[{"usage":null}]}));
-        let metrics = body[0].list("children");
+        let metrics = body.list("children");
         assert_eq!(metrics.len(), 3);
-        assert_eq!(metrics[0]["value"], "—");
-        assert_eq!(metrics[1]["value"], "—");
-        assert!(body[1].str("text").contains("0 из 1"));
-        assert_ne!(summary(&Value::Null), summary(&json!({"requests":[]})));
+        assert_eq!(metrics[0]["text"], "Вход —");
+        assert_eq!(metrics[1]["text"], "Выход —");
+    }
+
+    #[test]
+    fn a_cache_miss_keeps_the_last_confirmed_totals() {
+        let mut cache = SummaryCache::default();
+        cache.update(&Arc::new(preview_snapshot()));
+        cache.update(&Arc::new(Value::Null));
+        assert_eq!(cache.totals.as_ref().unwrap().output, Some(270));
+        cache.update(&Arc::new(
+            json!({"requests":[{"usage":{"output_tokens":280}}]}),
+        ));
+        assert_eq!(cache.totals.as_ref().unwrap().output, Some(280));
     }
 }

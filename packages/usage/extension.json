@@ -2,19 +2,22 @@
   "protocol": 4,
   "id": "usage",
   "title": "Объём сессии",
-  "description": "Входные и выходные токены, кэш, число запросов и оценка стоимости этой сессии, без дочерних сессий.",
+  "description": "Токены, Cache hit и оценка стоимости текущей сессии.",
   "icon": "chart-column",
   "command": [
     "bin/usage"
   ],
   "surfaces": {
     "badge": {"place": "composer_start"},
-    "popup": {"width": 440},
-    "page": {},
+    "popup": {"width": 390},
+    "page": {"embedded": true},
     "preview": {}
   },
   "author": "Proteus Project",
   "required_features": [
-    "surfaces.preview.v1"
+    "surfaces.preview.v1",
+    "surfaces.page.embedded.v1",
+    "widgets.setting_row.v1",
+    "preferences.visual.v1"
   ]
 }

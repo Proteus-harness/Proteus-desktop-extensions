@@ -7,18 +7,12 @@ const RATES: [(&str, [f64; 4]); 5] = [
     ("gpt-5.6-terra", [2., 0.2, 2.5, 12.]),
     ("gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2]),
 ];
-pub const PRICE_DATE: &str = "2026-09-10";
-
 #[derive(Default)]
 pub struct Totals {
     pub input: Option<i64>,
     pub output: Option<i64>,
-    pub cached: Option<i64>,
     cache_input: u128,
     cache_hits: u128,
-    pub cache_reported: usize,
-    pub requests: usize,
-    pub fully_reported: usize,
     pub cost: f64,
     pub priced: usize,
 }
@@ -43,10 +37,6 @@ impl Totals {
             format!("{whole},{fraction} %")
         })
     }
-
-    pub fn cache_hit_tokens(&self) -> i64 {
-        i64::try_from(self.cache_hits).unwrap_or(i64::MAX)
-    }
 }
 
 fn add_count(total: &mut Option<i64>, count: Option<i64>) {
@@ -56,10 +46,7 @@ fn add_count(total: &mut Option<i64>, count: Option<i64>) {
 }
 
 pub fn summarize(requests: &[Value]) -> Totals {
-    let mut total = Totals {
-        requests: requests.len(),
-        ..Totals::default()
-    };
+    let mut total = Totals::default();
     for request in requests {
         let usage = request.at("usage");
         let count = |field| usage.i64(field).filter(|count| *count >= 0);
@@ -68,18 +55,14 @@ pub fn summarize(requests: &[Value]) -> Totals {
             continue;
         }
         let raw_cached = count("cached_input_tokens");
-        // Use the same display sample for the fallback count and the rate.
         let cached = raw_cached.filter(|cached| input.is_none_or(|input| *cached <= input));
         if let (Some(input), Some(cached)) = (input, cached) {
             total.cache_input += input as u128;
             total.cache_hits += cached as u128;
-            total.cache_reported += 1;
         }
         add_count(&mut total.input, input);
         add_count(&mut total.output, output);
-        add_count(&mut total.cached, cached);
         if let (Some(input), Some(output)) = (input, output) {
-            total.fully_reported += 1;
             if let Some(cost) = price(
                 request.at("model").str("model"),
                 input,
@@ -142,17 +125,10 @@ mod tests {
             {"model":{"model":"gpt-6-astra"}, "usage":{}}
         ]);
         let total = summarize(requests.as_array().unwrap());
-        assert_eq!(
-            (total.requests, total.fully_reported, total.priced),
-            (4, 1, 1)
-        );
-        assert_eq!(
-            (total.input, total.output, total.cached),
-            (Some(1040), Some(10), Some(600))
-        );
+        assert_eq!(total.priced, 1);
+        assert_eq!((total.input, total.output), (Some(1040), Some(10)));
         assert_eq!(money(total.cost), "$0.0056");
         assert_eq!(total.cache_hit_rate().as_deref(), Some("60 %"));
-        assert_eq!(total.cache_reported, 1);
     }
 
     #[test]
@@ -167,8 +143,6 @@ mod tests {
         let requests = requests.as_array().unwrap();
         let total = summarize(requests);
         assert_eq!(total.cache_hit_rate().as_deref(), Some("12,5 %"));
-        assert_eq!(total.cache_hit_tokens(), 1);
-        assert_eq!(total.cache_reported, 2);
         assert_eq!(
             summarize(&requests[1..2]).cache_hit_rate().as_deref(),
             Some("0 %")
@@ -191,12 +165,6 @@ mod tests {
             });
             let total = summarize(&requests);
             assert_eq!(total.cache_hit_rate().as_deref(), Some(expected));
-            assert_eq!(
-                total.cache_hit_tokens(),
-                rows.iter()
-                    .map(|(_, cached)| i64::from(*cached))
-                    .sum::<i64>()
-            );
         }
         let no_input = json!({"usage":{"input_tokens":0,"cached_input_tokens":0}});
         assert_eq!(summarize(&[no_input]).cache_hit_rate(), None);

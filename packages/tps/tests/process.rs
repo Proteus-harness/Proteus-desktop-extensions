@@ -145,7 +145,7 @@ impl Drop for Process {
 }
 
 #[test]
-fn exact_rate_popup_session_switch_missing_and_refresh_failure() {
+fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
     let api = serve();
     let mut process = Process::start(&api.origin);
     process.render("badge", "badge", None);
@@ -154,46 +154,48 @@ fn exact_rate_popup_session_switch_missing_and_refresh_failure() {
     assert_eq!(badge["hidden"], true);
     assert_eq!(api.requests.load(Ordering::SeqCst), 0);
     process.render("badge", "badge", Some("/a"));
-    let badge = process.read(|m| m["face"]["text"] == "60,0 TPS");
-    assert!(badge.to_string().contains("Последний завершённый"));
+    let badge = process.read(|m| m["face"]["text"] == "60 TPS");
+    assert_eq!(badge["title"], "TPS последнего запроса");
+    assert_eq!(badge["lines"], json!([]));
     process.render("popup", "popup", Some("/a"));
     let popup = process.read(|m| m["view"] == "popup");
+    assert!(
+        popup["root"]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["type"] == "text")
+    );
     let body = popup.to_string();
-    for text in [
-        "60,0 TPS",
-        "fixture/model",
-        "120",
-        "2,0 с",
-        "Ожидание ответа включено",
-    ] {
+    for text in ["60 TPS", "fixture/model", "120", "2,0 с"] {
         assert!(body.contains(text), "missing {text}");
     }
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
     process.render("badge", "badge", Some("/b"));
     let badge = process.read(|m| m["session_dir"] == "/b");
-    assert_eq!(badge["face"]["text"], "30,0 TPS");
+    assert_eq!(badge["face"]["text"], "30 TPS");
     process.render("badge", "badge", Some("/zero"));
     let badge = process.read(|m| m["session_dir"] == "/zero");
-    assert_eq!(badge["face"]["text"], "0,0 TPS");
+    assert_eq!(badge["face"]["text"], "0 TPS");
     assert_eq!(badge["hidden"], false);
     process.render("badge", "badge", Some("/missing"));
     let badge = process.read(|m| m["session_dir"] == "/missing");
     assert_eq!(badge["face"]["text"], "— TPS");
     assert_eq!(badge["hidden"], true);
-    assert!(
-        badge
-            .to_string()
-            .contains("не сообщил число выходных токенов")
-    );
+    assert_eq!(badge["title"], "Нет данных TPS");
+    assert_eq!(badge["lines"], json!([]));
     process.render("badge", "badge", Some("/a"));
-    process.read(|m| m["face"]["text"] == "60,0 TPS");
+    process.read(|m| m["face"]["text"] == "60 TPS");
     api.fail.store(true, Ordering::SeqCst);
     process
-        .send(json!({"type":"action","view":"badge","action":"refresh","value":null,"sequence":1}));
+        .send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
     let badge =
-        process.read(|m| m["face"]["text"] == "— TPS" && m.to_string().contains("fixture failure"));
-    assert!(badge.to_string().contains("Не удалось получить скорость"));
+        process.read(|m| m["face"]["text"] == "— TPS" && m["title"] == "Не удалось получить TPS");
+    assert_eq!(badge["lines"], json!([]));
     assert_eq!(badge["hidden"], false);
+    process.render("failure", "popup", Some("/a"));
+    let popup = process.read(|m| m["view"] == "failure");
+    assert!(popup.to_string().contains("fixture failure"));
 }
 
 #[test]
@@ -201,7 +203,7 @@ fn state_updates_and_extra_surfaces_do_not_refetch_usage_but_settlement_does() {
     let api = serve();
     let mut process = Process::start(&api.origin);
     process.render("badge", "badge", Some("/a"));
-    process.read(|m| m["face"]["text"] == "60,0 TPS");
+    process.read(|m| m["face"]["text"] == "60 TPS");
     for _ in 0..8 {
         process.send(json!({"type":"session_update","context":"fixture","session_dir":"/a",
             "update":{"type":"state","state":{"execution":{"active":{"run_id":"r","status":"running"}}}}}));
@@ -218,7 +220,7 @@ fn state_updates_and_extra_surfaces_do_not_refetch_usage_but_settlement_does() {
     process.send(json!({"type":"session_update","context":"fixture","session_dir":"/a",
         "update":{"type":"state","state":{"config":{"model":{"provider":"fixture","name":"other"}},"execution":{"active":null}}}}));
     let badge = process.read(|m| m["view"] == "badge" && m["face"]["text"] == "— TPS");
-    assert!(badge.to_string().contains("выбранной модели"));
+    assert_eq!(badge["title"], "Нет данных TPS");
     assert_eq!(badge["hidden"], true);
     assert_eq!(api.requests.load(Ordering::SeqCst), 3);
 }

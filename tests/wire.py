@@ -88,6 +88,7 @@ def topology():
 WRITES=[]
 READS=[]
 USAGE_SOURCES=[]
+USAGE_CACHE_MISSES=set()
 ROOT_LISTS=[]
 TOOL_QUERIES=[]
 
@@ -162,7 +163,11 @@ class Api(http.server.BaseHTTPRequestHandler):
                                   {"usage":{"output_tokens":request["usage"]["output_tokens"]}}]}
         elif path=="/usage":
             USAGE_SOURCES.append(query.get("source", [None])[0])
-            data={"requests":[]} if query.get("session_dir")==["/empty-metrics"] else usage()
+            session = query.get("session_dir", [None])[0]
+            if session in USAGE_CACHE_MISSES and USAGE_SOURCES[-1] == "cache":
+                data = None
+            else:
+                data = {"requests": []} if session == "/empty-metrics" else usage()
         elif path=="/context": data=context()
         elif path=="/model/quota":
             session = query.get("session_dir")
@@ -249,8 +254,6 @@ def hello_contract(manifest, supplied):
         optional = ["widgets.badge_preview.v1"] if manifest["id"] in BADGE_PREVIEW_FIXTURES else []
         if manifest["id"] == "context":
             optional.append("widgets.cells.legend.v1")
-        if manifest["id"] == "usage":
-            optional.append("preferences.visual.v1")
         if manifest["id"] == "model":
             optional.extend([
                 "widgets.steps.state.v1", "widgets.steps.empty_label.v1", "widgets.popup_layout.v1",
@@ -361,8 +364,8 @@ class Process:
         if response["type"]=="content_error":raise AssertionError(f"{self.manifest['id']}: {response['error']}")
         return response
 
-    def acknowledge_visual(self, write, view="page"):
-        assert write["context"]=="fixture" and write["view"]==view,write
+    def acknowledge_visual(self, write):
+        assert write["context"]=="fixture" and write["view"]=="page",write
         assert write["expected_revision"]==self.visual_revision,write
         self.visual_revision+=1
         self.visual_values=write["values"]
@@ -548,11 +551,19 @@ def exercise_metric_widget(process, identity):
 
     if identity == "tps":
         regular = next(message for message in process.wire if message.get("type") == "badge")
-        assert regular["face"]["text"] == "1000,0 TPS", regular
+        assert regular["face"]["text"] == "1000 TPS", regular
+        popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
+        assert all(node["size"] == "small" for node in walk(popup) if node["type"] == "text"), popup
+        change_setting("precision", "decimal", {"precision": "decimal"}, 1)
+        badge("/session", lambda message: message["face"]["text"] == "1000,0 TPS")
+        popup = process.render("popup", lambda message: any(
+            node.get("text") == "1000,0 TPS" for node in walk(message["root"])))
+        change_setting("precision", "whole", {}, 2)
+        badge("/session", lambda message: message["face"]["text"] == "1000 TPS")
         for session,expected in (("/tps-legacy","— TPS"),("/tps-missing","— TPS")):
             process.send({"type":"context","session_dir":session,"workspace":"/workspace"})
             process.send({"type":"session_snapshot","session_dir":session,"state":state(),"entries":[]})
-            response = badge(session, lambda message: "Загрузка…" not in message["lines"])
+            response = badge(session, lambda message: message["title"] == "Не удалось получить TPS")
             assert response["face"]["text"] == expected,response
         assert ("/usage/latest","/session") in READS,READS
         assert ("/usage","/tps-legacy") not in READS,READS
@@ -561,7 +572,9 @@ def exercise_metric_widget(process, identity):
     page = next(message for message in process.wire if message.get("view") == "page")
     selectors = {node["id"]: node for node in walk(page["root"]) if node["type"] == "select"}
     assert [option["value"] for option in selectors["hide_when_empty"]["options"]] == [True, False]
-    if identity != "tps":
+    if identity == "tps":
+        assert [option["value"] for option in selectors["precision"]["options"]] == ["whole", "decimal"]
+    else:
         assert [option["value"] for option in selectors["ring_display"]["options"]] == ["ring_number", "ring", "number"]
         change_setting("ring_display", "number", {"ring_display": "number"}, 1)
         response = badge("/session", lambda message: message["face"].get("display") == "number")
@@ -751,7 +764,7 @@ def exercise_badge_preview(preview, response, identity):
         if identity == "quota":
             assert any(node.get("title") == "Кредиты" for node in walk(updated["root"]))
     else:
-        expected = {"git": "main", "mode": "По умолчанию", "model": "Модель A", "tps": "48,0 TPS"}
+        expected = {"git": "main", "mode": "По умолчанию", "model": "Модель A", "tps": "48 TPS"}
         assert sample["type"] == "text" and expected[identity] in sample["text"], sample
         if identity == "mode":
             preview.action("preview", "behavior_mode", "review")
@@ -847,6 +860,8 @@ def exercise(packages=PACKAGES):
                 for surface in surfaces:
                     if surface not in ("preview", "activity") and not (
                         identity=="git" and surface in ("badge", "popup")
+                    ) and not (
+                        identity=="usage" and surface=="page"
                     ):
                         if identity=="files" and surface=="panel":
                             process.render(surface, lambda message: any(
@@ -926,56 +941,96 @@ def exercise(packages=PACKAGES):
                     assert not any(path=="/workspace/changes" and session!="/git-legacy"
                                    for path,session in git_reads),git_reads
                 elif identity=="usage":
-                    visual = "preferences.visual.v1" in process.features
                     start = len(READS)
                     badge = process.render("badge")
                     assert badge["face"]["text"] == "Объём" and badge["face"]["icon"] is True, badge
+                    assert badge.get("lines", []) == [], badge
                     assert READS[start:] == [], READS[start:]
                     popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
-                    metrics = {node["label"]: node for node in walk(popup) if node["type"] == "metric"}
-                    assert {label: node["value"] for label, node in metrics.items()} == {
-                        "Вход": "10 000", "Выход": "1 000", "Запросы": "1", "Из кэша": "20 %",
-                    }, popup
-                    assert metrics["Запросы"]["detail"] == "Только эта сессия, без дочерних.", popup
-                    assert metrics["Из кэша"]["detail"] == "2 000 токенов", popup
-                    expected_types = {"stack", "metric", "text"} | ({"select"} if visual else set())
-                    assert {node["type"] for node in walk(popup)} == expected_types, popup
-                    assert READS[read_start:].count(("/usage", "/session")) == 2, READS[read_start:]
-                    assert {None, "cache"} <= set(USAGE_SOURCES), USAGE_SOURCES
+                    assert [node["text"] for node in popup["children"]] == [
+                        "Вход 10 000", "Выход 1 000", "Cache hit 20 %", "Стоимость ≈ $0.132",
+                    ], popup
+                    assert all(node["type"] == "text" and node["size"] == "small" for node in popup["children"]), popup
+                    assert READS[read_start:].count(("/usage", "/session")) == 1, READS[read_start:]
+                    assert USAGE_SOURCES[-1] == "cache", USAGE_SOURCES
                     assert not any(path == "/context" for path, _ in READS[read_start:]), READS[read_start:]
-                    process.action("page", "session", "/empty-metrics")
-                    page = process.wait(lambda message: message.get("view") == "page" and message.get("sequence") == 1)["root"]
-                    assert any(node.get("text") == "В этой сессии ещё нет запросов к модели." for node in walk(page)), page
-                    popup = process.render("popup")["root"]
-                    assert any(node.get("value") == "10 000" for node in walk(popup)), popup
-                    if visual:
-                        options = next(node["options"] for node in walk(popup) if node.get("id") == "badge_display")
-                        assert [option["value"] for option in options] == ["title", "cache", "input", "output", "all"], options
+                    assert "document" not in surfaces, surfaces
+                    assert surfaces["page"]["embedded"] is True, surfaces
+                    settings = Process(package, "", preview=True, manifest=manifest)
+                    try:
+                        start = len(READS)
+                        settings.send({"type":"render", "surface":"page", "view":"page", "session_dir":None})
+                        page = settings.wait(lambda message: message.get("view") == "page" and message["type"] == "view")["root"]
+                        assert {node["type"] for node in walk(page)} == {"stack", "setting_row", "select"}, page
+                        selects = {node["id"]: node["options"] for node in walk(page) if node["type"] == "select"}
+                        assert set(selects) == {"badge_display", "badge_length", "badge_labels"}, selects
+                        options = selects["badge_display"]
+                        assert [option["value"] for option in options] == ["title", "icon", "cache", "input", "output", "all"], options
+                        assert options[2]["label"] == "Cache hit", options
                         assert [option["value"] for option in options if option["selected"]] == ["title"], options
-                        for sequence, (mode, text) in enumerate([
-                            ("cache", "20%"), ("input", "10k"), ("output", "1k"),
-                            ("all", "Кэш 20% · Вх 10k · Вых 1k"), ("title", "Объём"),
+                        assert READS[start:] == [], READS[start:]
+                        expected = {}
+                        defaults = {"badge_display": "title", "badge_length": "compact", "badge_labels": "named"}
+                        for sequence, (key, value, text) in enumerate([
+                            ("badge_display", "icon", None),
+                            ("badge_display", "cache", "20%"),
+                            ("badge_display", "input", "10k"),
+                            ("badge_display", "output", "1k"),
+                            ("badge_display", "all", "Cache hit 20% · Вх 10k · Вых 1k"),
+                            ("badge_length", "exact", "Cache hit 20% · Вх 10 000 · Вых 1 000"),
+                            ("badge_labels", "bare", "20% · 10 000 · 1 000"),
+                            ("badge_length", "compact", "20% · 10k · 1k"),
+                            ("badge_labels", "named", "Cache hit 20% · Вх 10k · Вых 1k"),
+                            ("badge_display", "title", "Объём"),
                         ], start=1):
-                            process.action("popup", "badge_display", mode, sequence=sequence)
-                            write = process.wait(lambda message: message["type"] == "set_visual_preferences")
-                            assert write["values"] == ({} if mode == "title" else {"badge_display": mode}), write
-                            process.acknowledge_visual(write, view="popup")
-                            badge = process.wait(lambda message: message["type"] == "badge"
-                                                 and message.get("face", {}).get("text") == text)
-                            assert badge["face"]["icon"] is (mode == "title"), badge
-                        restored = Process(package, f"http://127.0.0.1:{server.server_port}", manifest=manifest)
+                            settings.action("page", key, value, sequence=sequence)
+                            write = settings.wait(lambda message: message["type"] == "set_visual_preferences")
+                            if value == defaults[key]:
+                                expected.pop(key)
+                            else:
+                                expected[key] = value
+                            assert write["values"] == expected, write
+                            settings.acknowledge_visual(write)
+                            settings.wait(lambda message: message.get("view") == "page" and message["type"] == "view"
+                                          and any(option["selected"] and option["value"] == value
+                                                  for node in walk(message["root"]) if node.get("id") == key and node["type"] == "select"
+                                                  for option in node["options"]))
+                            process.send({"type":"context", "session_dir":"/session", "workspace":"/workspace",
+                                          "window_visual":{"revision":settings.visual_revision,"preferences":settings.visual_values}})
+                            badge = process.wait(lambda message: message["type"] == "badge" and (
+                                message["face"]["type"] == "icon" if text is None else message["face"].get("text") == text))
+                            if text is not None:
+                                assert badge["face"]["icon"] is (text == "Объём"), badge
+                    finally:
+                        settings.close()
+                    restored = Process(package, f"http://127.0.0.1:{server.server_port}", manifest=manifest)
+                    try:
+                        restored.send({"type":"context", "session_dir":"/session", "workspace":"/workspace",
+                                       "window_visual":{"revision":1,"preferences":{"badge_display":"all"}}})
+                        start = len(READS)
+                        source_start = len(USAGE_SOURCES)
+                        badge = restored.render("badge")
+                        assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
+                        restored.render("popup")
+                        assert READS[start:] == [("/usage", "/session")], READS[start:]
+                        assert USAGE_SOURCES[source_start:] == ["cache"], USAGE_SOURCES
+                        USAGE_CACHE_MISSES.update(["/session", "/cold-usage"])
                         try:
-                            restored.send({"type":"context", "session_dir":"/session", "workspace":"/workspace",
-                                           "window_visual":{"revision":1,"preferences":{"badge_display":"all"}}})
                             start = len(READS)
-                            source_start = len(USAGE_SOURCES)
-                            badge = restored.render("badge")
-                            assert badge["face"]["text"] == "Кэш 20% · Вх 10k · Вых 1k", badge
-                            restored.render("popup")
+                            restored.send({"type":"event", "event":"run_settled", "session_dir":"/session"})
+                            restored.send({"type":"render", "surface":"badge", "view":"still-running", "session_dir":"/session"})
+                            badge = restored.wait(lambda message: message["type"] == "badge" and message.get("view") == "still-running")
                             assert READS[start:] == [("/usage", "/session")], READS[start:]
-                            assert USAGE_SOURCES[source_start:] == ["cache"], USAGE_SOURCES
+                            assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
+                            restored.send({"type":"context", "session_dir":"/cold-usage", "workspace":"/workspace",
+                                           "window_visual":{"revision":1,"preferences":{"badge_display":"all"}}})
+                            restored.send({"type":"render", "surface":"badge", "view":"cold-badge", "session_dir":"/cold-usage"})
+                            badge = restored.wait(lambda message: message["type"] == "badge" and message.get("view") == "cold-badge")
+                            assert badge["face"]["text"] == "Объём", badge
                         finally:
-                            restored.close()
+                            USAGE_CACHE_MISSES.difference_update(["/session", "/cold-usage"])
+                    finally:
+                        restored.close()
                 elif identity=="markdown-render":
                     rendered=next(message for message in process.wire if message.get("type")=="view" and message.get("view")=="content")
                     prose=next(node for node in walk(rendered["root"]) if node.get("inlines"))

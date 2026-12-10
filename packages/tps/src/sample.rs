@@ -2,8 +2,6 @@
 
 use proteus_extension::{Value, ValueExt};
 
-pub const EXPLANATION: &str = "Выходные токены провайдера / полное время запроса. Ожидание ответа включено, работа инструментов — нет. Это средняя скорость последнего завершённого запроса, не скорость в реальном времени.";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub provider: String,

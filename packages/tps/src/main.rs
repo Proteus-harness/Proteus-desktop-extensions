@@ -3,14 +3,67 @@ mod sample;
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{
-    Node, badge_preview, button, kv, metric_badge, note, row, stack, text,
+    Node, badge_preview, metric_badge, note, select_owned, setting_row, stack, text,
 };
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
-use sample::{EXPLANATION, Model, Sample, decimal};
+use sample::{Model, Sample, decimal};
 
 const POLL: Duration = Duration::from_secs(2);
 const CACHED_USAGE_RETRIES: u8 = 8;
 const HIDE_BY_DEFAULT: bool = true;
+const PRECISION: &str = "precision";
+const PRECISIONS: [(&str, &str); 2] = [
+    ("whole", "Целое число"),
+    ("decimal", "Один знак после запятой"),
+];
+
+#[derive(Clone, Copy, Default)]
+enum Precision {
+    #[default]
+    Whole,
+    Decimal,
+}
+
+impl Precision {
+    fn read(host: &Host) -> Self {
+        match host.preferences().get(PRECISION).and_then(Value::as_str) {
+            Some("decimal") => Self::Decimal,
+            _ => Self::Whole,
+        }
+    }
+
+    fn setting(self) -> Value {
+        let (id, label) = match self {
+            Self::Whole => PRECISIONS[0],
+            Self::Decimal => PRECISIONS[1],
+        };
+        setting_row(
+            "tps-precision",
+            "Точность",
+            select_owned(
+                PRECISION,
+                label,
+                PRECISIONS.map(|(value, label)| (json!(value), label.into())),
+                &json!(id),
+                PRECISION,
+            ),
+        )
+    }
+
+    fn rate(self, sample: Option<&Sample>) -> String {
+        let number = match sample {
+            Some(sample) => match self {
+                Self::Whole => match sample.rate() {
+                    rate if rate > 0.0 && rate < 0.5 => "<1".into(),
+                    rate => format!("{:.0}", rate.round()),
+                },
+                Self::Decimal => decimal(sample.rate()),
+            },
+            None => "—".into(),
+        };
+        format!("{number} TPS")
+    }
+}
 
 #[derive(Default)]
 enum Measurement {
@@ -64,14 +117,25 @@ impl Extension for Tps {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        let precision = Precision::read(host);
         if surface == Surface::Preview {
             let sample = preview();
-            let root = badge_preview(host, badge_face(Some(&sample)), popup(Some(&sample), None));
+            let root = badge_preview(
+                host,
+                badge_face(Some(&sample), precision),
+                popup(Some(&sample), None, precision),
+            );
             host.show(view, root);
             return Ok(());
         }
         if surface == Surface::Page {
-            host.show(view, metric_badge::page(host, HIDE_BY_DEFAULT, false));
+            host.show(
+                view,
+                stack(vec![
+                    metric_badge::page(host, HIDE_BY_DEFAULT, false),
+                    precision.setting(),
+                ]),
+            );
             return Ok(());
         }
         if !matches!(surface, Surface::Badge | Surface::Popup) {
@@ -130,17 +194,22 @@ impl Extension for Tps {
             self.measurement.display(model_selected)
         };
         if surface == Surface::Popup {
-            host.show(view, popup(sample, status));
+            host.show(view, popup(sample, status, precision));
         } else {
-            let lines = badge_lines(sample, status, model_selected);
+            let tooltip = match &self.measurement {
+                Measurement::Loaded(Some(_)) => "TPS последнего запроса",
+                Measurement::FetchFailed(_) => "Не удалось получить TPS",
+                Measurement::Loading if self.session.is_some() => "Загрузка TPS…",
+                _ => "Нет данных TPS",
+            };
             let hidden = sample.is_none()
                 && !matches!(self.measurement, Measurement::FetchFailed(_))
                 && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT);
             host.send_badge(
                 view,
-                "Средний TPS модели",
-                lines,
-                Some(badge_face(sample)),
+                tooltip,
+                vec![],
+                Some(badge_face(sample, precision)),
                 hidden,
             );
         }
@@ -156,11 +225,16 @@ impl Extension for Tps {
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Page) {
+            if action == PRECISION {
+                return match value.as_str() {
+                    Some("whole") => host.set_visual_preference(PRECISION, None),
+                    Some("decimal") => {
+                        host.set_visual_preference(PRECISION, Some(json!("decimal")))
+                    }
+                    _ => Ok(()),
+                };
+            }
             return metric_badge::action(host, action, value, HIDE_BY_DEFAULT, false);
-        }
-        if action == "refresh" {
-            self.stale = true;
-            self.usage_retries = CACHED_USAGE_RETRIES;
         }
         Ok(())
     }
@@ -184,104 +258,45 @@ impl Tps {
     }
 }
 
-fn badge_lines(sample: Option<&Sample>, status: Option<&str>, model_selected: bool) -> Vec<String> {
-    match sample {
-        Some(sample) => vec![
-            if model_selected {
-                "Последний завершённый запрос выбранной модели."
-            } else {
-                "Последний завершённый запрос без фильтра по модели."
-            }
-            .into(),
-            sample.model.label(),
-            format!(
-                "{} выходных токенов за {} с",
-                sample.output,
-                decimal(sample.elapsed_ms as f64 / 1000.)
-            ),
-            EXPLANATION.into(),
-        ],
-        None => vec![status.unwrap_or_default().into()],
-    }
-}
-
 #[cfg(test)]
 mod scope_tests {
     use super::*;
 
     #[test]
-    fn a_completed_request_without_a_selection_is_not_labelled_selected() {
-        let sample = sample::latest(
-            json!({"requests":[{
-                "origin":"direct", "status":"completed",
-                "started_at_ms":1000, "finished_at_ms":3000,
-                "model":{"provider":"fixture","model":"earlier"},
-                "usage":{"output_tokens":40}
-            }]}),
-            None,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(sample.rate(), 20.);
-        let unfiltered = badge_lines(Some(&sample), None, false);
-        assert_eq!(
-            unfiltered[0],
-            "Последний завершённый запрос без фильтра по модели."
-        );
-        assert_eq!(unfiltered[1], "fixture/earlier");
-        assert_eq!(unfiltered[2], "40 выходных токенов за 2,0 с");
-        assert_eq!(
-            badge_lines(Some(&sample), None, true)[0],
-            "Последний завершённый запрос выбранной модели.",
-        );
-    }
-
-    #[test]
     fn empty_unfiltered_popup_does_not_promise_a_selected_model() {
         let empty = Measurement::Loaded(None);
         let (sample, status) = empty.display(false);
-        let root = popup(sample, status);
+        let root = popup(sample, status, Precision::Whole);
         assert_eq!(
             root["children"][1]["text"],
             "Появится после завершённого запроса."
         );
         let (sample, status) = empty.display(true);
         assert_eq!(
-            popup(sample, status)["children"][1]["text"],
+            popup(sample, status, Precision::Whole)["children"][1]["text"],
             "Появится после завершённого запроса выбранной модели.",
         );
         assert_eq!(Measurement::Loading.display(false).1, Some("Загрузка…"));
     }
 }
 
-fn badge_face(sample: Option<&Sample>) -> Value {
-    let text = sample.map_or_else(
-        || "— TPS".into(),
-        |sample| format!("{} TPS", decimal(sample.rate())),
-    );
-    json!({"type":"text", "text":text, "tone":"muted"})
+fn badge_face(sample: Option<&Sample>, precision: Precision) -> Value {
+    json!({"type":"text", "text":precision.rate(sample), "tone":"muted"})
 }
 
-fn popup(sample: Option<&Sample>, status: Option<&str>) -> Value {
-    let mut children = vec![row(vec![
-        text("Скорость модели").with("size", "large"),
-        button("Обновить", "refresh").with("icon", "refresh-cw"),
-    ])];
+fn popup(sample: Option<&Sample>, status: Option<&str>, precision: Precision) -> Value {
+    let mut children = vec![text(precision.rate(sample)).with("size", "small")];
     if let Some(sample) = sample {
-        children.push(text(format!("{} TPS", decimal(sample.rate()))).with("size", "large"));
-        children.push(kv(vec![
-            ("Модель", sample.model.label()),
-            ("Выходные токены", sample.output.to_string()),
-            (
-                "Время запроса",
-                format!("{} с", decimal(sample.elapsed_ms as f64 / 1000.)),
-            ),
-        ]));
+        children.push(note(sample.model.label()));
+        children.push(note(format!(
+            "{} выходных токенов · {} с",
+            sample.output,
+            decimal(sample.elapsed_ms as f64 / 1000.)
+        )));
     } else if let Some(status) = status {
         children.push(note(status));
     }
-    children.push(note(EXPLANATION));
-    stack(children).with("gap", "medium")
+    stack(children).with("gap", "small")
 }
 
 fn preview() -> Sample {
@@ -319,12 +334,25 @@ mod presentation_tests {
                 output: 24,
                 elapsed_ms: 1000,
             };
-            let root = popup(Some(&sample), None);
-            assert_eq!(root["children"][2]["rows"][0], json!(["Модель", expected]));
+            let root = popup(Some(&sample), None, Precision::Whole);
+            assert_eq!(root["children"][1]["text"], expected);
             assert_eq!(
-                root["children"][1]["text"],
-                badge_face(Some(&sample))["text"]
+                root["children"][0]["text"],
+                badge_face(Some(&sample), Precision::Whole)["text"]
             );
         }
+    }
+
+    #[test]
+    fn rate_defaults_to_a_rounded_integer_but_can_show_one_decimal() {
+        let mut sample = preview();
+        sample.output = 243;
+        assert_eq!(Precision::default().rate(Some(&sample)), "49 TPS");
+        assert_eq!(Precision::Decimal.rate(Some(&sample)), "48,6 TPS");
+        sample.output = 1;
+        assert_eq!(Precision::Whole.rate(Some(&sample)), "<1 TPS");
+        sample.output = 0;
+        assert_eq!(Precision::Whole.rate(Some(&sample)), "0 TPS");
+        assert_eq!(Precision::Whole.rate(None), "— TPS");
     }
 }
