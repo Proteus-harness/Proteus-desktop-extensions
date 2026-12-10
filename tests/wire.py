@@ -708,25 +708,31 @@ def exercise_model(process, initial_effort):
     update["config"] = config
     process.send({"type": "session_update", "session_dir": "/session",
                   "update": {"type": "state", "state": update}})
+    fallback = process.wait(lambda message: message["type"] == "set_session")
+    assert fallback["setting"] == {
+        "id": "reasoning_effort",
+        "value": {
+            "model": {"provider": "opencode", "model": "confirmed-choice"},
+            "if_unset": "effort:medium",
+        },
+    }, fallback
+    effort["value"] = "effort:medium"
+    result(fallback, config)
     automatic = process.wait(lambda message: message.get("view") == "popup" and any(
-        node.get("text") == "Уровень выбирает провайдер" for node in walk(message["root"])))
+        node["type"] == "steps" and "medium" in node["options"]
+        and ("widgets.steps.state.v1" not in process.features
+             or node["selected"] == node["options"].index("medium"))
+        for node in walk(message["root"])))
     steps = next(node for node in walk(automatic["root"]) if node["type"] == "steps")
-    if "widgets.steps.state.v1" in process.features:
-        assert steps["selected"] is None, automatic
-    if "widgets.steps.empty_label.v1" in process.features:
-        assert steps["empty_label"] == "Effort не выбран", automatic
     assert all(node.get("action") != "setting:behavior_mode" for node in walk(automatic["root"])), automatic
-    assert [message["id"] for message in process.wire if message["type"] == "set_session"] == [
-        command["id"] for command in [initial_effort, first, latest, confirmed]
-    ]
-    process.action("popup", "effort", steps["options"].index("medium"), sequence=6)
+    process.action("popup", "effort", steps["options"].index("high"), sequence=6)
     explicit = process.wait(lambda message: message["type"] == "set_session")
     assert explicit["view"] == "popup" and explicit["setting"] == {
-        "id": "reasoning_effort", "value": "effort:medium"
+        "id": "reasoning_effort", "value": "effort:high"
     }, explicit
-    effort["value"] = "effort:medium"
+    effort["value"] = "effort:high"
     result(explicit, config)
-    badge("confirmed-choice · medium")
+    badge("confirmed-choice · high")
     process.action("popup", "models", None, sequence=7)
     models = process.wait(lambda message: message.get("view") == "popup" and message.get("sequence") == 7)
     if "widgets.popup_layout.v1" in process.features:
@@ -735,7 +741,7 @@ def exercise_model(process, initial_effort):
     summary = process.wait(lambda message: message.get("view") == "popup" and message.get("sequence") == 8)
     assert any(node["type"] == "steps" for node in walk(summary["root"])), summary
     assert [message["id"] for message in process.wire if message["type"] == "set_session"] == [
-        command["id"] for command in [initial_effort, first, latest, confirmed, explicit]
+        command["id"] for command in [initial_effort, first, latest, confirmed, fallback, explicit]
     ]
 
 
