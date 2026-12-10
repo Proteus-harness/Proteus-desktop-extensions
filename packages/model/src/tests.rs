@@ -771,3 +771,38 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
     assert!(std::ptr::eq(extra.next().unwrap(), &raw[4]));
     assert!(extra.next().is_none());
 }
+
+#[test]
+fn reusing_a_view_for_another_surface_releases_only_its_old_picker_state() {
+    let mut host = fixture("effort:low");
+    let live_config = host.state.clone();
+    let mut model = Model::default();
+    for view in ["moving", "sibling"] {
+        model
+            .render(&mut host, view, Surface::Preview, None)
+            .unwrap();
+        model
+            .action(&mut host, view, "models", &Value::Null)
+            .unwrap();
+    }
+    model
+        .render(&mut host, "moving", Surface::Preview, None)
+        .unwrap();
+    assert!(model.models_open.contains("moving"));
+    model
+        .render(&mut host, "moving", Surface::Popup, None)
+        .unwrap();
+    assert!(!model.previews.contains_key("moving"));
+    assert!(!model.models_open.contains("moving"));
+
+    model
+        .action(&mut host, "moving", "models", &Value::Null)
+        .unwrap();
+    model
+        .render(&mut host, "moving", Surface::Preview, None)
+        .unwrap();
+    assert!(model.previews.contains_key("moving"));
+    assert!(!model.models_open.contains("moving"));
+    assert!(model.previews.contains_key("sibling") && model.models_open.contains("sibling"));
+    assert_eq!(host.state, live_config);
+}

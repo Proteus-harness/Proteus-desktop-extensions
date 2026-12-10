@@ -202,9 +202,7 @@ struct Graph<'a> {
     first_candidate: usize,
     parent_to_lanes: HashMap<&'a str, Incoming>,
     next_color: usize,
-    /// Lane of every commit row.
-    commits: Vec<(usize, usize)>,
-    lines: Vec<Line>,
+    rows: Vec<Row>,
 }
 
 impl<'a> Graph<'a> {
@@ -235,7 +233,7 @@ impl<'a> Graph<'a> {
     }
 
     fn add(&mut self, hash: &'a str, parents: impl IntoIterator<Item = &'a str>) {
-        let row = self.commits.len();
+        let row = self.rows.len();
         let incoming = self.parent_to_lanes.remove(hash);
         let columns = incoming.as_ref().map_or(&[][..], Incoming::as_slice);
         let lane = columns
@@ -246,6 +244,13 @@ impl<'a> Graph<'a> {
         // Closing incoming lines may make a lower slot available again.
         self.first_candidate = self.first_candidate.min(lane);
         let color = self.lane_color(lane);
+        // Every incoming line ends at this commit. Materialize this row first,
+        // then draw closed lines in their original order and release their pieces.
+        self.rows.push(Row {
+            lane: lane.min(LANES - 1),
+            color,
+            ..Row::default()
+        });
         let last_commit_end = self.lanes[lane].last_commit_end;
         for &column in columns {
             let state = &mut self.lanes[column].active;
@@ -267,7 +272,7 @@ impl<'a> Graph<'a> {
                 }
             }
             if let Some(line) = state.close(row, column, lane, color) {
-                self.lines.push(line);
+                draw(&mut self.rows, &line);
             }
         }
         drop(incoming);
@@ -294,20 +299,19 @@ impl<'a> Graph<'a> {
                 .or_insert(Incoming::One(column));
         }
         self.lanes[lane].last_commit_end = row + 1;
-        self.commits.push((lane, color));
     }
 
     /// Lines to parents outside the loaded commits run off the bottom edge.
     fn finish(&mut self) {
         self.first_candidate = 0;
-        let end = self.commits.len();
+        let end = self.rows.len();
         for column in 0..self.lanes.len() {
             if matches!(self.lanes[column].active, Lane::Empty) {
                 continue;
             }
             let color = self.lane_color(column);
             if let Some(line) = self.lanes[column].active.close(end, column, column, color) {
-                self.lines.push(line);
+                draw(&mut self.rows, &line);
             }
         }
     }
@@ -426,26 +430,16 @@ pub fn layout<'a, Parents>(commits: impl IntoIterator<Item = (&'a str, Parents)>
 where
     Parents: IntoIterator<Item = &'a str>,
 {
-    let (positions, lines) = {
-        let mut graph = Graph::default();
-        for (hash, parents) in commits {
-            graph.add(hash, parents);
-        }
-        graph.finish();
-        (graph.commits, graph.lines)
+    let commits = commits.into_iter();
+    let mut graph = Graph {
+        rows: Vec::with_capacity(commits.size_hint().0),
+        ..Graph::default()
     };
-    let mut rows: Vec<Row> = positions
-        .into_iter()
-        .map(|(lane, color)| Row {
-            lane: lane.min(LANES - 1),
-            color,
-            ..Row::default()
-        })
-        .collect();
-    for line in lines {
-        draw(&mut rows, &line);
+    for (hash, parents) in commits {
+        graph.add(hash, parents);
     }
-    rows
+    graph.finish();
+    graph.rows
 }
 
 #[cfg(test)]

@@ -55,12 +55,17 @@ impl<E> Retention<E> {
     }
 
     fn access(&mut self, mut matches: impl FnMut(&E) -> bool) -> Option<&E> {
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| matches(&entry.entry))?;
-        let entry = self.entries.remove(index)?;
-        self.entries.push_back(entry);
+        let newest = self.entries.len().checked_sub(1)?;
+        // Redrawing the same diff or commit already has the right LRU order.
+        // Each worktree path / (history kind, alias) identifies at most one entry.
+        if !matches(&self.entries[newest].entry) {
+            let index = self
+                .entries
+                .range(..newest)
+                .position(|e| matches(&e.entry))?;
+            let entry = self.entries.remove(index)?;
+            self.entries.push_back(entry);
+        }
         self.entries.back().map(|entry| &entry.entry)
     }
 

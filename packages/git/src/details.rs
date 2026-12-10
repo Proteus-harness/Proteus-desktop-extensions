@@ -39,10 +39,18 @@ fn files_in<'a>(
     picked: Option<&str>,
     rows: &mut Vec<Value>,
 ) {
-    let mut groups = BTreeMap::<&str, FileGroup<'_>>::new();
+    // A diff can remove a file and add descendants under the same name
+    // (or the reverse). File and directory occupy distinct row identities.
+    let mut groups = BTreeMap::<(&str, bool), FileGroup<'_>>::new();
     for file in files {
-        let relative = file.str("path").strip_prefix(prefix).unwrap_or("");
-        match groups.entry(relative.split('/').next().unwrap_or("")) {
+        let Some(relative) = file.str("path").strip_prefix(prefix) else {
+            continue;
+        };
+        let key = match relative.split_once('/') {
+            Some((directory, _)) => (directory, true),
+            None => (relative, false),
+        };
+        match groups.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(FileGroup::One(file));
             }
@@ -59,19 +67,12 @@ fn files_in<'a>(
             }
         }
     }
-    for (name, group) in groups {
+    for ((name, directory), group) in groups {
         let items = match &group {
             FileGroup::One(file) => std::slice::from_ref(file),
             FileGroup::Many(files) => files.as_slice(),
         };
-        let Some((file, rest)) = items.split_first() else {
-            continue;
-        };
-        let leaf_path = file.str("path");
-        let is_leaf = |path: &str| {
-            path.len() == prefix.len() + name.len() && path.strip_prefix(prefix) == Some(name)
-        };
-        if !is_leaf(leaf_path) || rest.iter().any(|file| !is_leaf(file.str("path"))) {
+        if directory {
             // Reserve the descendant separator in the same path buffer.
             let mut path = String::with_capacity(prefix.len() + name.len() + 1);
             path.push_str(prefix);
@@ -92,7 +93,8 @@ fn files_in<'a>(
                     rows,
                 );
             }
-        } else {
+        } else if let Some(file) = items.first() {
+            let leaf_path = file.str("path");
             let status = file.str("status");
             let (icon, tone) = panel::status_icon(status);
             let mut entry = json!({"id":leaf_path,"label":name,"depth":depth,"icon":icon,"icon_tone":tone,"selected":picked == Some(leaf_path),"strike":status=="deleted","hint":leaf_path});
@@ -160,7 +162,11 @@ impl Git {
                     spacer(),
                     icon_button("x", "close_commit_details", Value::Null, "Закрыть сведения"),
                 ]),
-                text(error).with("tone", "danger"),
+                if error.is::<proteus_extension::HttpPending>() {
+                    proteus_extension::ui::loading("Загрузка сведений о коммите…")
+                } else {
+                    panel::danger(error)
+                },
             ]),
         };
         Ok(vec![split(vec![fill(left), right], vec![None, Some(320.)])])
@@ -285,13 +291,20 @@ impl Git {
         } else {
             Cow::Owned(self.graph_query.to_lowercase())
         };
-        // Match the same combined text, including matches spanning fields.
+        // Only a literal space can cross the separator between commit fields.
+        let separate_fields = self.graph_case && !query.contains(' ');
+        // Other searches keep full-text Unicode casing and cross-field matches.
         // One scratch buffer serves all commits examined by this search.
         let mut text = String::new();
         entries
             .iter()
             .take(if query.is_empty() { 0 } else { entries.len() })
             .filter(move |e| {
+                if separate_fields {
+                    return [e.hash.as_str(), e.summary(), &e.author, &e.email]
+                        .iter()
+                        .any(|field| field.contains(query.as_ref()));
+                }
                 text.clear();
                 write!(text, "{} {} {} {}", e.hash, e.summary(), e.author, e.email)
                     .expect("writing to a String");
@@ -430,6 +443,60 @@ mod tests {
         assert_eq!(rows[1]["expanded"], true);
         assert_eq!(rows[2]["strike"], true);
         assert_eq!(rows[4]["selected"], true);
+    }
+
+    #[test]
+    fn commit_tree_keeps_both_sides_when_a_file_becomes_a_directory_or_back() {
+        fn ids(rows: &[Value]) -> Vec<&str> {
+            rows.iter().map(|row| row.str("id")).collect()
+        }
+        let host = Host::default();
+        for (leaf_status, child_status) in [("deleted", "added"), ("added", "deleted")] {
+            let leaf = json!({"path":"doc/guide","status":leaf_status});
+            let child = json!({"path":"doc/guide/start.md","status":child_status});
+            for files in [[&leaf, &child], [&child, &leaf]] {
+                let mut rows = Vec::new();
+                files_in(
+                    files,
+                    "",
+                    0,
+                    "commit",
+                    &Default::default(),
+                    Some("doc/guide"),
+                    &mut rows,
+                );
+                assert_eq!(
+                    ids(&rows),
+                    ["doc/", "doc/guide", "doc/guide/", "doc/guide/start.md"]
+                );
+                assert_eq!(rows[1]["selected"], true);
+                assert_eq!(rows[1]["strike"], leaf_status == "deleted");
+                assert_eq!(rows[2]["expanded"], true);
+                assert_eq!(rows[3]["strike"], child_status == "deleted");
+
+                let mut git = Git {
+                    commit: Some("commit".into()),
+                    ..Git::default()
+                };
+                git.detail_file(&host, rows[1].str("id"), "select");
+                git.detail_file(&host, rows[2].str("id"), "collapse");
+                let picked = git.commit_files.get("commit").map(String::as_str);
+                assert_eq!(picked, Some("doc/guide"));
+                rows.clear();
+                files_in(
+                    files,
+                    "",
+                    0,
+                    "commit",
+                    &git.detail_folders,
+                    picked,
+                    &mut rows,
+                );
+                assert_eq!(ids(&rows), ["doc/", "doc/guide", "doc/guide/"]);
+                assert_eq!(rows[1]["selected"], true);
+                assert_eq!(rows[2]["expanded"], false);
+            }
+        }
     }
 
     #[test]

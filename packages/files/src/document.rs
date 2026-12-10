@@ -1,12 +1,12 @@
 //! A workspace file or its diff in a document tab.
 
-use proteus_extension::ui::{Node, button, code, content, muted, row, text};
+use proteus_extension::ui::{Node, button, code, content, loading, muted, row, text};
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::{Files, paths};
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{Arc, LazyLock, Weak},
     time::Instant,
 };
 
@@ -104,6 +104,12 @@ pub(super) struct DocumentView {
 }
 
 impl DocumentView {
+    fn shows(&self, body: &Arc<Value>, toolbar: Toolbar) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|(last, old)| last.as_ptr() == Arc::as_ptr(body) && *old == toolbar)
+    }
+
     pub(super) fn retarget(&mut self, path: String) -> String {
         self.shown = None;
         std::mem::replace(&mut self.path, path)
@@ -173,16 +179,16 @@ impl Files {
     }
 
     pub(super) fn show_document(&mut self, host: &mut Host, view: &str, path: &str) {
-        let document = self.document(host, path);
+        let Some(document) = self.document(host, view, path) else {
+            return;
+        };
         if let Some(owner) = self.document_views.get_mut(view) {
             // A cache hit can avoid resending a large body only to this already
             // mounted view and only when its toolbar did not change. Explicit
             // renders/actions still acknowledge their input.
             if host.is_poll_render()
                 && host.is_shown(view)
-                && owner.shown.as_ref().is_some_and(|(body, toolbar)| {
-                    body.as_ptr() == Arc::as_ptr(&document.body) && *toolbar == document.toolbar
-                })
+                && owner.shows(&document.body, document.toolbar)
             {
                 return;
             }
@@ -191,7 +197,7 @@ impl Files {
         host.show_shared_fill(view, document.into_children(path));
     }
 
-    fn document(&mut self, host: &Host, path: &str) -> Document {
+    fn document(&mut self, host: &Host, view: &str, path: &str) -> Option<Document> {
         // A plain preview needs the change list for its toolbar even if the
         // tree is closed. A diff already has its own endpoint and a back button.
         let diff = self.modes.get(path).is_some_and(|mode| mode == "diff");
@@ -199,10 +205,6 @@ impl Files {
             self.refresh(host);
         }
         let mode = self.modes.get(path).map_or("file", String::as_str);
-        let body = self
-            .documents
-            .body(host, path, mode)
-            .unwrap_or_else(|error| Arc::new(text(error).with("tone", "danger")));
         let toolbar = if diff {
             Toolbar::Back
         } else if self.git.row(path, false).1 {
@@ -210,7 +212,27 @@ impl Files {
         } else {
             Toolbar::Plain
         };
-        Document { body, toolbar }
+        let body = match self.documents.body(host, path, mode) {
+            Ok(body) => body,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => {
+                // On a timer, leave the exact already mounted body alone. Never
+                // send old bytes in response to a new view, explicit render or mode.
+                if host.is_poll_render()
+                    && host.is_shown(view)
+                    && let Some(saved) = self.documents.get(path, mode)
+                    && self.document_views.get(view).is_some_and(|owner| {
+                        owner.path == path && owner.shows(&saved.body, toolbar)
+                    })
+                {
+                    return None;
+                }
+                static LOADING: LazyLock<Arc<Value>> =
+                    LazyLock::new(|| Arc::new(loading("Загрузка…")));
+                Arc::clone(&LOADING)
+            }
+            Err(error) => Arc::new(text(error).with("tone", "danger")),
+        };
+        Some(Document { body, toolbar })
     }
 }
 
@@ -242,6 +264,19 @@ impl Documents {
 mod tests {
     use super::*;
     use proteus_extension::{Extension, Surface};
+
+    #[test]
+    fn publication_reuse_requires_the_identical_body_and_toolbar() {
+        let body = Arc::new(text("preview"));
+        let other = Arc::new((*body).clone());
+        let view = DocumentView {
+            path: "one.rs".to_owned(),
+            shown: Some((Arc::downgrade(&body), Toolbar::Changes)),
+        };
+        assert!(view.shows(&body, Toolbar::Changes));
+        assert!(!view.shows(&other, Toolbar::Changes));
+        assert!(!view.shows(&body, Toolbar::Back));
+    }
 
     #[test]
     fn retarget_drops_previous_document_publication_identity() {
@@ -353,15 +388,24 @@ mod tests {
         seed(&mut files, "dirty.md", "diff");
         let mut host = host();
 
-        let clean = files.document(&host, "clean.md").into_children("clean.md");
+        let clean = files
+            .document(&host, "fixture-view", "clean.md")
+            .unwrap()
+            .into_children("clean.md");
         assert_eq!(clean[0]["children"], json!([text("clean.md")]));
 
-        let changed = files.document(&host, "dirty.md").into_children("dirty.md");
+        let changed = files
+            .document(&host, "fixture-view", "dirty.md")
+            .unwrap()
+            .into_children("dirty.md");
         assert_eq!(changed[0]["children"].as_array().unwrap().len(), 2);
         assert_eq!(changed[0]["children"][1]["label"], "Изменения");
         let action = &changed[0]["children"][1]["value"];
         files.operation(&mut host, "document-mode", action);
-        let changes = files.document(&host, "dirty.md").into_children("dirty.md");
+        let changes = files
+            .document(&host, "fixture-view", "dirty.md")
+            .unwrap()
+            .into_children("dirty.md");
         assert_eq!(changes[0]["children"].as_array().unwrap().len(), 2);
         assert_eq!(changes[0]["children"][1]["label"], "К файлу");
         assert_eq!(
@@ -379,12 +423,15 @@ mod tests {
         seed(&mut files, "dirty.md", "file");
         files.modes.insert("dirty.md".into(), "diff".into());
 
-        let view = files.document(&host, "dirty.md").into_children("dirty.md");
+        let view = files
+            .document(&host, "fixture-view", "dirty.md")
+            .unwrap()
+            .into_children("dirty.md");
         assert_eq!(view[0]["children"][1]["label"], "К файлу");
         assert!(files.deadline.is_none() && files.stale);
 
         files.modes.remove("dirty.md");
-        files.document(&host, "dirty.md");
+        files.document(&host, "fixture-view", "dirty.md").unwrap();
         assert!(files.deadline.is_some() && !files.stale);
     }
 
@@ -424,6 +471,31 @@ mod tests {
             files.modes.get("shared.rs").map(String::as_str),
             Some("diff")
         );
+    }
+
+    #[test]
+    fn rebinding_to_the_settings_demo_releases_only_the_last_document_owner() {
+        let (mut files, mut host) = (Files::default(), host());
+        for mode in ["file", "diff"] {
+            seed(&mut files, "shared.rs", mode);
+        }
+        seed(&mut files, "other.rs", "file");
+        for view in ["first", "last"] {
+            files.track_document_view(view, Some("shared.rs"));
+        }
+        files.track_document_view("other", Some("other.rs"));
+        let old = Arc::downgrade(&files.documents.get("shared.rs", "file").unwrap().body);
+
+        files
+            .render(&mut host, "first", Surface::Preview, None)
+            .unwrap();
+        assert!(!files.document_views.contains_key("first"));
+        assert!(old.upgrade().is_some() && contains(&files, "shared.rs", "diff"));
+        files
+            .render(&mut host, "last", Surface::Preview, None)
+            .unwrap();
+        assert!(old.upgrade().is_none() && !contains(&files, "shared.rs", "diff"));
+        assert!(contains(&files, "other.rs", "file"));
     }
 
     #[test]

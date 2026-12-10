@@ -70,6 +70,38 @@ fn relevant_plan_update_snapshot_execution_and_session_invalidate_once() {
 }
 
 #[test]
+fn only_the_selected_argument_invalidates_the_accepted_plan() {
+    let mut host = host();
+    let mut item = tool("original");
+    item["effective_args"] = tool("accepted")["args"].take();
+    host.entries = vec![json!({"role":"assistant","tool":item})];
+    let mut cache = Cache::default();
+    let calls = Cell::new(0);
+    let mut read = |host: &Host, epoch| {
+        let current = &host.entries[0]["tool"];
+        cache
+            .lookup(key(host), epoch, || {
+                calls.set(calls.get() + 1);
+                Ok(Some(current.clone()))
+            })
+            .unwrap()
+            .map(|plan| plan.steps[0].text.to_string())
+    };
+    assert_eq!(read(&host, 1).as_deref(), Some("accepted"));
+    host.entries[0]["tool"]["args"] = tool("edited original")["args"].take();
+    assert_eq!(read(&host, 2).as_deref(), Some("accepted"));
+    assert_eq!(calls.get(), 1);
+    // An explicit empty update still clears the plan; null restores the fallback.
+    host.entries[0]["tool"]["effective_args"] = json!({"plan":[]});
+    assert_eq!(read(&host, 3), None);
+    host.entries[0]["tool"]["effective_args"] = Value::Null;
+    assert_eq!(read(&host, 4).as_deref(), Some("edited original"));
+    host.entries[0]["tool"]["args"] = tool("next")["args"].take();
+    assert_eq!(read(&host, 5).as_deref(), Some("next"));
+    assert_eq!(calls.get(), 4);
+}
+
+#[test]
 fn only_the_newest_plan_but_all_user_boundaries_affect_the_key() {
     let mut host = host();
     host.entries = vec![

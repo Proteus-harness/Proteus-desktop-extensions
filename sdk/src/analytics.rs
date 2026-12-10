@@ -108,7 +108,10 @@ impl Analytics {
         session: Option<&str>,
         query: &[(&str, &str)],
     ) -> Option<usize> {
-        self.cached.iter().position(|entry| {
+        // Probe the most recent key first for repeated renders. Keep forward
+        // traversal for other keys so a cold hit costs at most one extra probe.
+        let recent = self.cached.len().checked_sub(1)?;
+        let matches = |entry: &Cached| {
             let (key_path, key_session, key_query) = &entry.key;
             key_path.as_str() == path
                 && key_session.as_deref() == session
@@ -119,7 +122,12 @@ impl Analytics {
                     .all(|((key, value), &(name, expected))| {
                         key.as_ref() == name && value.as_ref() == expected
                     })
-        })
+        };
+        if matches(&self.cached[recent]) {
+            Some(recent)
+        } else {
+            self.cached.iter().take(recent).position(matches)
+        }
     }
 
     #[cfg(test)]
@@ -129,13 +137,17 @@ impl Analytics {
     }
 
     fn touch_cached(&mut self, index: usize) -> Option<Arc<Value>> {
-        let entry = self.cached.remove(index)?;
+        let entry = self.cached.get(index)?;
         if self.ttl.is_some_and(|ttl| entry.fetched.elapsed() >= ttl) {
             self.bytes -= entry.bytes;
+            self.cached.remove(index);
             return None;
         }
         let value = Arc::clone(&entry.value);
-        self.cached.push_back(entry);
+        if index + 1 != self.cached.len() {
+            let entry = self.cached.remove(index)?;
+            self.cached.push_back(entry);
+        }
         Some(value)
     }
 
@@ -287,6 +299,8 @@ fn distinguish_session_labels(options: &mut [Value]) {
     }
     // Keep ordinals at the visible start of a truncated label. Reserve
     // authored labels so numbering never introduces another collision.
+    let has_numbered_labels = counts.keys().any(|label| label.starts_with('№'));
+    let mut candidate = String::new();
     let mut ordinal = 0;
     let mut replacements = Vec::new();
     for (index, option) in options.iter().enumerate() {
@@ -296,15 +310,23 @@ fn distinguish_session_labels(options: &mut [Value]) {
         }
         loop {
             ordinal += 1;
-            let numbered = format!("№{ordinal} · {label}");
-            if !counts.contains_key(numbered.as_str()) {
-                replacements.push((index, numbered));
-                break;
+            if has_numbered_labels {
+                use std::fmt::Write;
+                candidate.clear();
+                write!(candidate, "№{ordinal} · {label}").expect("writing to String");
+                if counts.contains_key(candidate.as_str()) {
+                    continue;
+                }
             }
+            replacements.push((index, ordinal));
+            break;
         }
     }
     drop(counts);
-    for (index, label) in replacements {
+    // Once the original labels are no longer borrowed, replace one at a time
+    // rather than keeping both complete sets of strings alive.
+    for (index, ordinal) in replacements {
+        let label = format!("№{ordinal} · {}", options[index].str("label"));
         options[index]["label"] = Value::String(label);
     }
 }

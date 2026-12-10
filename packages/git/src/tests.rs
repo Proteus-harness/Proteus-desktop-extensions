@@ -252,6 +252,28 @@ fn button<'a>(all: &'a [Value], action: &str) -> &'a Value {
 }
 
 #[test]
+fn late_graph_more_does_not_probe_beyond_the_final_page() {
+    let mut fake = Fake::new();
+    fake.git.ensure_history(&fake.host, true).unwrap();
+    let reads = log_reads(&fake);
+    fake.responses.lock().unwrap().insert(
+        "/workspace/log".into(),
+        json!({"has_more":false,"entries":[{"hash":"older","summary":"last"}]}),
+    );
+    fake.act("graph_more", Value::Null);
+    let graph = fake.git.graph.as_ref().unwrap();
+    assert_eq!(graph.entries.len(), 2);
+    assert!(!graph.more);
+    assert_eq!(log_reads(&fake), reads + 1);
+
+    fake.fail.store(true, Ordering::SeqCst);
+    fake.act("graph_more", Value::Null);
+    assert_eq!(log_reads(&fake), reads + 1);
+    assert!(fake.git.error.is_none());
+    assert_eq!(fake.git.graph.as_ref().unwrap().entries.len(), 2);
+}
+
+#[test]
 fn pagination_preserves_the_owned_history_on_success_and_error() {
     let mut fake = Fake::new();
     fake.git.ensure_history(&fake.host, false).unwrap();
@@ -966,14 +988,14 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
         fake.git
             .document(
                 &fake.host,
-                &crate::model::Document::Diff(format!("file-{n}")),
+                &crate::model::Document::Diff(&format!("file-{n}")),
             )
             .unwrap();
         assert!(fake.git.diffs.len() <= 16);
     }
     let before = fake.calls.lock().unwrap().len();
     fake.git
-        .document(&fake.host, &crate::model::Document::Diff("file-0".into()))
+        .document(&fake.host, &crate::model::Document::Diff("file-0"))
         .unwrap();
     assert_eq!(fake.calls.lock().unwrap().len(), before + 1);
 }
@@ -1014,7 +1036,7 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
         .lock()
         .unwrap()
         .insert("/workspace/commit".into(), commit);
-    let document = crate::model::Document::Commit("abc1234".into());
+    let document = crate::model::Document::Commit("abc1234");
     for _ in 0..2 {
         let root = fake.git.document(&fake.host, &document).unwrap();
         let patch = find(&root, "diff").unwrap().str("patch").as_bytes();
@@ -1040,7 +1062,7 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
 #[test]
 fn closing_one_preview_keeps_sibling_data_and_session_change_discards_cache() {
     let mut fake = Fake::new();
-    let document = crate::model::Document::Commit("abc1234".into());
+    let document = crate::model::Document::Commit("abc1234");
     let first = fake.git.document(&fake.host, &document).unwrap();
     let sibling = fake.git.document(&fake.host, &document).unwrap();
     fake.git.closed(&mut fake.host, "first-preview");
@@ -1296,14 +1318,14 @@ fn compact_log_preserves_head_parent_presence_and_short_lookup_order() {
 
     fake.responses.lock().unwrap().insert(
         "/workspace/log".into(),
-        json!({"entries":[{"short":"not-the-query","parents":[null,false]}]}),
+        json!({"entries":[{"short":"fallback","parents":[null,false]}]}),
     );
     assert!(fake.git.head_has_parent(&fake.host, "fallback"));
     assert_eq!(fake.calls.lock().unwrap().len(), reads + 1);
-    fake.responses
-        .lock()
-        .unwrap()
-        .insert("/workspace/log".into(), json!({"entries":[{"parents":[]}]}));
+    fake.responses.lock().unwrap().insert(
+        "/workspace/log".into(),
+        json!({"entries":[{"short":"root","parents":[]}]}),
+    );
     assert!(fake.git.head_has_parent(&fake.host, "fallback"));
     assert!(!fake.git.head_has_parent(&fake.host, "root"));
     assert_eq!(fake.calls.lock().unwrap().len(), reads + 2);
@@ -1312,9 +1334,31 @@ fn compact_log_preserves_head_parent_presence_and_short_lookup_order() {
     fake.fail.store(false, Ordering::SeqCst);
     fake.responses.lock().unwrap().insert(
         "/workspace/log".into(),
-        json!({"entries":[{"parents":[null]}]}),
+        json!({"entries":[{"short":"retry","parents":[null]}]}),
     );
     assert!(fake.git.head_has_parent(&fake.host, "retry"));
+}
+
+#[test]
+fn head_parent_from_a_different_commit_is_not_shown_or_cached() {
+    let mut fake = Fake::new();
+    for first in [
+        json!({"short":"bbbbbbb", "parents":["parent"]}),
+        json!({"parents":["parent"]}),
+        json!({"short":"bbbbbbb", "parents":[]}),
+    ] {
+        fake.responses
+            .lock()
+            .unwrap()
+            .insert("/workspace/log".into(), json!({"entries":[first]}));
+        assert!(!fake.git.head_has_parent(&fake.host, "aaaaaaa"));
+        assert!(fake.git.head_parent.is_none());
+    }
+    fake.responses.lock().unwrap().insert(
+        "/workspace/log".into(),
+        json!({"entries":[{"short":"aaaaaaa", "parents":["parent"]}]}),
+    );
+    assert!(fake.git.head_has_parent(&fake.host, "aaaaaaa"));
 }
 
 #[test]

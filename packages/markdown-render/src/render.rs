@@ -1,4 +1,5 @@
 //! GFM policy, retained segment conversions and closed-fence routing.
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::{RenderLanguages, fences};
@@ -199,6 +200,9 @@ impl Document {
         if !reuse {
             prefix = Prefix::default();
         }
+        // New prose normally asks for candidates in their original order.
+        // The deque can consume the front without shifting the remaining tail.
+        let mut old = VecDeque::from(old);
         let mut start = boundary;
         let mut blocks = ordinal;
         // A closing fence is immutable only once its line has ended. Parse
@@ -296,10 +300,16 @@ impl Document {
             self.languages = languages.iter().map(|name| (*name).to_owned()).collect();
         }
         if definitions_changed {
-            let mut retained = Vec::with_capacity(definition_count);
-            retained.extend(self.definitions.drain(..prefix_definitions));
-            retained.extend(parsed.definitions.into_iter().map(|item| item.source));
-            self.definitions = retained;
+            self.definitions.truncate(prefix_definitions);
+            // A streaming edit may change a destination without adding a label.
+            // Reuse the prefix in place, but keep a tight table when its size changes.
+            if self.definitions.capacity() != definition_count {
+                let mut resized = Vec::with_capacity(definition_count);
+                resized.append(&mut self.definitions);
+                self.definitions = resized;
+            }
+            self.definitions
+                .extend(parsed.definitions.into_iter().map(|item| item.source));
         }
         self.prefix = prefix;
         Ok(self.root())
@@ -325,7 +335,7 @@ fn prose_id(block: usize, start: usize, inside_prose: bool) -> String {
 }
 
 fn segment(
-    old: &mut Vec<Segment>,
+    old: &mut VecDeque<Segment>,
     id: String,
     source: &str,
     definitions: &mut Definitions<'_>,
@@ -334,14 +344,16 @@ fn segment(
     // A prose id occurs at most once (before its fence ordinal or at the
     // final tail). If its source changed, free the old source and widget
     // before building the replacement.
+    while old.front().is_some_and(|segment| segment.prose.is_none()) {
+        old.pop_front();
+    }
     if let Some(index) = old
         .iter()
         .position(|segment| segment.prose.as_ref().is_some_and(|prose| prose.id == id))
+        && let Some(previous) = old.remove(index)
+        && previous.prose_source() == Some(source)
     {
-        let previous = old.remove(index);
-        if previous.prose_source() == Some(source) {
-            return Ok(previous);
-        }
+        return Ok(previous);
     }
     let node = prose_node(&id, source, definitions, math_language)?;
     Ok(Segment {
@@ -408,6 +420,29 @@ mod tests {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    #[test]
+    fn editing_before_fences_reuses_later_prose_in_source_order() {
+        let source = "First\n\n```rs\na\n```\n\nMiddle\n\n```rs\nb\n```\n\nLast";
+        let mut doc = Document::default();
+        doc.render(source, &[]).unwrap();
+        let prose = |doc: &Document| {
+            doc.segments
+                .iter()
+                .filter(|s| s.prose.is_some())
+                .map(|s| Arc::clone(s.node.as_ref().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let before = prose(&doc);
+        let edited = source.replacen("First", "Other", 1);
+        let actual = doc.render(&edited, &[]).unwrap();
+        let after = prose(&doc);
+        assert_eq!(actual, Document::default().render(&edited, &[]).unwrap());
+        assert_eq!(after.len(), 3);
+        assert!(!Arc::ptr_eq(&before[0], &after[0]));
+        assert!(Arc::ptr_eq(&before[1], &after[1]));
+        assert!(Arc::ptr_eq(&before[2], &after[2]));
     }
 
     #[test]

@@ -199,9 +199,15 @@ fn closed_source(raw: &str) -> Option<Range<usize>> {
     if closing_start < first_end {
         return None;
     }
-    let closing = end[closing_start..].trim_start_matches(' ');
+    // GFM permits at most three leading columns before the closing fence.
+    // A fourth space or non-ASCII trailing whitespace is literal content.
+    let line = &end[closing_start..];
+    if line.starts_with("    ") {
+        return None;
+    }
+    let closing = line.trim_start_matches(' ');
     let count = closing.bytes().take_while(|byte| *byte == marker).count();
-    if count < length || !closing[count..].trim().is_empty() {
+    if count < length || !closing[count..].trim_end_matches([' ', '\t']).is_empty() {
         return None;
     }
     Some(first_end..closing_start)
@@ -265,6 +271,32 @@ mod line_ending_tests {
             assert_eq!(fence.language, "mermaid");
             assert_eq!(fence.code, format!("α --> β{separator}"));
             assert_eq!(&source[fence.range.clone()], source);
+        }
+    }
+
+    #[test]
+    fn unfinished_fences_do_not_publish_a_child_or_lose_the_last_line() {
+        let enabled = ["mermaid", "latex"];
+        let policy = RenderLanguages::new(&enabled);
+        for eol in ["\n", "\r", "\r\n"] {
+            for (open, marker) in [("```mermaid", "```"), ("~~~mermaid", "~~~"), ("$$", "$$")] {
+                for closing in [format!("    {marker}"), format!("{marker}\u{a0}")] {
+                    let input = format!("{open}{eol}x{eol}{closing}");
+                    let doc = parse(&input, true, &policy, false);
+                    if marker == "$$" {
+                        assert!(doc.blocks.is_empty(), "{input:?}");
+                    } else {
+                        let [block] = doc.blocks.as_slice() else {
+                            panic!("{input:?}")
+                        };
+                        assert!(!block.claimed && !block.closed, "{input:?}");
+                        assert!(block.code.ends_with(&closing), "{input:?}");
+                    }
+                }
+                let valid = format!("{open}{eol}x{eol}   {marker} \t");
+                let doc = parse(&valid, true, &policy, false);
+                assert!(doc.blocks[0].closed && doc.blocks[0].claimed, "{valid:?}");
+            }
         }
     }
 

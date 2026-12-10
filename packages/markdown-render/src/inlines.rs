@@ -172,8 +172,17 @@ fn collect_text_dollars(node: &Node, source: &str, emit: &mut impl FnMut(usize, 
         if let Some(position) = &text.position {
             let start = position.start.offset;
             let raw = &source[start..position.end.offset];
+            // Long literal spans need no byte-by-byte escape bookkeeping.
+            // Keep the original text for lookbehind/lookahead at both bounds.
+            let mut dollars = raw.match_indices('$');
+            let Some((first, _)) = dollars.next() else {
+                return;
+            };
+            let last = dollars.next_back().map_or(first, |(offset, _)| offset);
+            let from = raw[..first].trim_end_matches('\\').len();
             let mut backslashes = 0;
-            for (offset, byte) in raw.bytes().enumerate() {
+            for offset in from..=last {
+                let byte = raw.as_bytes()[offset];
                 if byte == b'$' && backslashes % 2 == 0 {
                     let before = raw[..offset].chars().next_back();
                     let after = raw[offset + 1..].chars().next();
@@ -259,6 +268,9 @@ fn collect<'source>(node: &Node, source: &'source str, maths: &mut Vec<Math<'sou
     if let Some(children) = node.children() {
         for child in children {
             collect(child, source, maths);
+            if maths.len() >= MAX_INLINES {
+                break;
+            }
         }
     }
 }

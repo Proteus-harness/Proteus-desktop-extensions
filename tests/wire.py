@@ -126,7 +126,7 @@ def patch(path="sample.py"):
 def commit_details():
     return {"hash":"b"*40,"short":"bbbbbbb","summary":"Merge topic","body":"Synthetic body","author":"Fixture","email":"fixture@example.com",
             "time":1700000000,"parents":["a"*40,"c"*40],"prefix":"","files":[{"path":"sample.py","original":None,"status":"modified","added":1,"deleted":0}],
-            "files_truncated":False,"patch":patch(),"truncated":False}
+            "files_truncated":True,"patch":patch(),"truncated":False}
 
 
 class Api(http.server.BaseHTTPRequestHandler):
@@ -592,10 +592,12 @@ def exercise_metric_widget(process, identity):
     change_setting("hide_when_empty", hide, {"hide_when_empty": hide}, 3)
     badge("/empty-metrics", lambda message: message["hidden"] == hide)
     if identity == "context":
-        empty_state["context"] = {"used": 0, "max": 200000}
+        empty_state["context"] = {"used": 0, "max": 200000, "trigger": 0}
         process.send({"type": "session_snapshot", "session_dir": "/empty-metrics", "state": empty_state, "entries": []})
         response = badge("/empty-metrics", lambda message: message["face"]["type"] == "ring")
         assert not response["hidden"] and response["face"]["percent"] == 0, response
+        assert response["face"]["tone"] == "muted", response
+        assert not any("Автокомпакт" in line for line in response["lines"]), response
     if identity == "quota":
         control = next(node["control"] for node in walk(page["root"]) if node.get("id") == "zero-credits")
         assert control["checked"] is True, control
@@ -1082,11 +1084,21 @@ def exercise(packages=PACKAGES):
                         process.action("panel","log",{"id":"b"*40,"event":event})
                         opened=process.wait(lambda message:message["type"]=="open_document")
                         assert (opened["argument"],opened["preview"],opened["focus"])==("Коммит bbbbbbb",preview,focus),opened
+                    # Show the already selected commit before its object is cached. The graph
+                    # and close button stay usable; a pending read is not an error.
+                    process.send({"type":"render","surface":"document","view":"pending-graph",
+                                  "session_dir":"/session","argument":"Граф коммитов"})
+                    pending=process.wait(lambda m:m.get("view")=="pending-graph" and m["type"]=="view"
+                                         and any(n.get("action")=="close_commit_details" for n in walk(m["root"])))
+                    assert any(n["type"]=="loading" for n in walk(pending["root"])),pending
+                    process.send({"type":"close","view":"pending-graph"})
                     for argument in ("sample.py · diff","Коммит bbbbbbb","Граф коммитов","Все изменения"):
                         view="document:"+argument
                         process.send({"type":"render","surface":"document","view":view,"session_dir":"/session","argument":argument})
                         document=process.wait(lambda message:message.get("view")==view and message["type"]=="view")
-                        if argument=="Коммит bbbbbbb": assert document["title"]=="Commit bbbbbbb",document
+                        if argument=="Коммит bbbbbbb":
+                            assert document["title"]=="Commit bbbbbbb",document
+                            assert any(n.get("text")=="Список файлов коммита неполный." for n in walk(document["root"])),document
                         if argument=="Граф коммитов":
                             assert document["title"]=="Commit Graph",document
                             search=next(node for node in walk(document["root"]) if node.get("id")=="graph-search")
@@ -1104,6 +1116,7 @@ def exercise(packages=PACKAGES):
                             assert process.wait(lambda m:m["type"]=="open_document")["preview"] is True
                             commit_view="document:Коммит bbbbbbb"
                             selected_file=process.wait(lambda m:m.get("view")==commit_view and m["type"]=="view" and any(n.get("action")=="all_commit_files" for n in walk(m["root"])))
+                            assert not any(n.get("text")=="Список файлов коммита неполный." for n in walk(selected_file["root"])),selected_file
                             assert next(n for n in walk(selected_file["root"]) if n["type"]=="diff")["files"][0]["path"]=="sample.py"
                             process.action(commit_view,"all_commit_files",None)
                             process.wait(lambda m:m.get("view")==commit_view and m["type"]=="view" and not any(n.get("action")=="all_commit_files" for n in walk(m["root"])))
@@ -1113,6 +1126,11 @@ def exercise(packages=PACKAGES):
                             assert diffs[0]["patch"].startswith("diff --git "),diffs
                             if argument=="Все изменения":
                                 assert len(diffs[0]["files"])==len(changes()["entries"]),diffs
+                                start=len(READS)
+                                process.action(view,"diff_all",None,sequence=2)
+                                process.wait(lambda message:message.get("view")==view and message.get("sequence")==2
+                                             and any(n.get("patch")==diffs[0]["patch"] for n in walk(message["root"])))
+                                assert ("/workspace/changes","/session") in READS[start:],READS[start:]
                         if argument=="Граф коммитов": assert '"to": 1' in json.dumps(document),document
             finally:
                 process.close()

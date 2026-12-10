@@ -255,20 +255,16 @@ fn models(host: &Host, options: &[Value], name: &str, back: bool) -> Vec<Value> 
         Some(provider) if !provider.is_empty() => format!("Model · {provider}"),
         _ => "Model".to_owned(),
     };
-    // Values stay borrowed for this render. Repeated names keep the first
-    // catalog match, just as a per-choice linear search would.
-    let mut providers = HashMap::new();
-    if common.is_none() {
-        for item in catalog {
-            providers
-                .entry(item.at("name"))
-                .or_insert_with(|| item.str("provider"));
-        }
-    }
+    // In a mixed catalog only advertised choices need provider prefixes.
+    let providers = if common.is_none() {
+        first_providers(catalog, options)
+    } else {
+        HashMap::new()
+    };
     let choices = options.iter().map(|option| {
         let value = option.at("value");
         let name = option.str("name");
-        let label = match providers.get(value) {
+        let label = match providers.get(value).copied().flatten() {
             Some(provider) => std::borrow::Cow::Owned(format!("{provider}/{name}")),
             None => std::borrow::Cow::Borrowed(name),
         };
@@ -279,6 +275,49 @@ fn models(host: &Host, options: &[Value], name: &str, back: bool) -> Vec<Value> 
         &title,
         back,
     )]
+}
+
+/// Keep first catalog matches, but do not index an unbounded catalog for a
+/// short menu. A catalog with many duplicate names stays on the small map.
+fn first_providers<'a>(
+    catalog: &'a [Value],
+    options: &'a [Value],
+) -> HashMap<&'a Value, Option<&'a str>> {
+    let mut catalog = catalog.iter();
+    let mut providers = HashMap::new();
+    for item in catalog.by_ref() {
+        providers
+            .entry(item.at("name"))
+            .or_insert_with(|| Some(item.str("provider")));
+        if providers.len() == options.len() {
+            break;
+        }
+    }
+    if catalog.len() == 0 {
+        return providers;
+    }
+
+    // Carry resolved choices across; the remaining catalog is read only once.
+    let mut wanted = HashMap::new();
+    for option in options {
+        let value = option.at("value");
+        wanted.insert(value, providers.get(value).copied().flatten());
+    }
+    drop(providers);
+    let mut missing = wanted
+        .values()
+        .filter(|provider| provider.is_none())
+        .count();
+    for item in catalog {
+        if missing == 0 {
+            break;
+        }
+        if let Some(slot @ None) = wanted.get_mut(item.at("name")) {
+            *slot = Some(item.str("provider"));
+            missing -= 1;
+        }
+    }
+    wanted
 }
 
 fn picker_header(chooser: Value, title: &str, back: bool) -> Value {
@@ -292,6 +331,22 @@ fn picker_header(chooser: Value, title: &str, back: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_picker_keeps_first_matches_on_both_sides_of_its_index_limit() {
+        let catalog = json!([
+            {"name":"a", "provider":""}, {"name":"x","provider":"X"},
+            {"name":"y","provider":"Y"}, {"name":"z","provider":"Z"},
+            {"name":"a","provider":"later"}, {"name":"b","provider":"B"},
+            {"name":"b","provider":"later"}
+        ]);
+        let options = json!([{"value":"a"}, {"value":"b"}, {"value":"b"}, {"value":"missing"}]);
+        let labels = first_providers(catalog.as_array().unwrap(), options.as_array().unwrap());
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[&options[0]["value"]], Some(""));
+        assert_eq!(labels[&options[1]["value"]], Some("B"));
+        assert_eq!(labels[&options[3]["value"]], None);
+    }
 
     #[test]
     fn reasoning_stepper_moves_already_owned_labels() {

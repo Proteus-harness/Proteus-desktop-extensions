@@ -29,10 +29,12 @@ pub fn number(value: f64) -> String {
     decimal_comma(text)
 }
 
-/// A positive remainder below display precision is not an exhausted window.
+/// Decimal rounding must not present a partial remainder as empty or full.
 pub fn remaining_number(left: f64) -> Cow<'static, str> {
     if left > 0. && left < 0.05 {
         "<0,1".into()
+    } else if (99.95..100.).contains(&left) {
+        ">99,9".into()
     } else {
         number(left).into()
     }

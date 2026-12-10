@@ -142,13 +142,16 @@ fn queued_edits_wait_for_actual_revision_instead_of_guessing_a_future_revision()
         &mut extension,
         &first,
         10,
-        json!({"visibility":"first"}),
+        json!({"visibility":"first", "sibling":"from-client"}),
         None,
     );
     let all = writes(&host);
     assert_eq!(all.len(), 2);
     assert_eq!(all[1]["expected_revision"], 10);
-    assert_eq!(all[1]["values"]["visibility"], "second");
+    assert_eq!(
+        all[1]["values"],
+        json!({"visibility":"second", "sibling":"from-client"})
+    );
 }
 
 #[test]

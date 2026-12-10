@@ -187,20 +187,25 @@ impl Project {
         }
     }
 
-    fn listing(&mut self, path: &str, load: &mut Loader) -> Option<&Rc<Listing>> {
-        if !self.listings.contains_key(path) {
-            match load(path) {
-                Ok(listing) => {
-                    self.listings
-                        .insert(path.to_owned(), Some(Rc::new(listing)));
-                }
-                Err(error) if error.is::<proteus_extension::HttpPending>() => return None,
-                Err(_) => {
-                    self.listings.insert(path.to_owned(), None);
-                }
-            }
+    fn listing(&mut self, path: &str, load: &mut Loader) -> Option<Rc<Listing>> {
+        match self.listings.get(path) {
+            Some(cached) => cached.clone(),
+            None => self.load_missing(path, load).cloned(),
         }
-        self.listings.get(path).and_then(Option::as_ref)
+    }
+
+    /// The caller already checked the cache. A pending read must stay absent
+    /// so its completion can populate the listing on the next pass.
+    fn load_missing(&mut self, path: &str, load: &mut Loader) -> Option<&Rc<Listing>> {
+        let listing = match load(path) {
+            Ok(listing) => Some(Rc::new(listing)),
+            Err(error) if error.is::<proteus_extension::HttpPending>() => return None,
+            Err(_) => None,
+        };
+        self.listings
+            .entry(path.to_owned())
+            .or_insert(listing)
+            .as_ref()
     }
 
     fn cached(&self, path: &str) -> Option<&Listing> {
@@ -285,7 +290,7 @@ impl Project {
             let open = self.expanded.contains(&path);
             // Retain the child before moving the same path into its row.
             let child = if open {
-                self.listing(&path, load).cloned()
+                self.listing(&path, load)
             } else {
                 None
             };
@@ -315,7 +320,7 @@ impl Project {
                         break;
                     }
                     *budget = budget.saturating_sub(1);
-                    self.listing(&path, load).map(Rc::as_ref)
+                    self.load_missing(&path, load).map(Rc::as_ref)
                 }
             };
             let Some(child) = listing.and_then(Listing::single_folder) else {
@@ -344,17 +349,21 @@ impl Project {
             self.expanded.insert(path);
             return;
         }
-        for _ in 0..CHAIN {
+        // fold can follow CHAIN edges, so the row can contain CHAIN + 1 folders.
+        for depth in 0..=CHAIN {
             self.expanded.insert(path.clone());
             // A folder that failed to list before gets another try.
             if self.listings.get(&path).is_some_and(Option::is_none) {
                 self.listings.remove(&path);
             }
+            if depth == CHAIN {
+                break; // Mark the last folder open without listing one extra level.
+            }
             match self
                 .listing(&path, load)
-                .and_then(|listing| listing.single_folder())
+                .and_then(|listing| listing.single_folder().map(|child| child.path.clone()))
             {
-                Some(child) => path = child.path.clone(),
+                Some(child) => path = child,
                 None => break,
             }
         }
@@ -442,14 +451,51 @@ impl Project {
     /// Drops open folders that vanished from a complete listing of their parent.
     fn prune(&mut self) {
         let listings = &self.listings;
+        // On wide, expanded sibling sets, scanning the same complete listing
+        // for every open folder becomes quadratic. Only index those parents,
+        // and keep borrowed paths for open directories, never the full listing.
+        const MANY: usize = 16;
+        let mut shared = HashMap::new();
+        if self.expanded.len() >= MANY {
+            for open in self.expanded.iter().filter(|open| !open.is_empty()) {
+                if let Some((parent, Some(listing))) = listings.get_key_value(paths::parent(open))
+                    && !listing.truncated
+                    && listing.entries.len() >= MANY
+                {
+                    shared.entry(parent.as_str()).or_insert((listing, 0usize)).1 += 1;
+                }
+            }
+            shared.retain(|_, (_, count)| *count >= MANY);
+        }
+        let mut listed = HashSet::new();
+        for (&parent, &(listing, count)) in &shared {
+            let mut remaining = count;
+            for entry in &listing.entries {
+                if entry.kind == Kind::Directory
+                    && self.expanded.contains(&entry.path)
+                    && paths::parent(&entry.path) == parent
+                    && listed.insert(entry.path.as_str())
+                {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
         self.expanded.retain(|open| {
+            let parent = paths::parent(open);
             open.is_empty()
-                || match listings.get(paths::parent(open)) {
-                    Some(Some(listing)) if !listing.truncated => listing
-                        .entries
-                        .iter()
-                        .any(|entry| entry.path == *open && entry.kind == Kind::Directory),
-                    _ => true,
+                || if shared.contains_key(parent) {
+                    listed.contains(open.as_str())
+                } else {
+                    match listings.get(parent) {
+                        Some(Some(listing)) if !listing.truncated => listing
+                            .entries
+                            .iter()
+                            .any(|entry| entry.kind == Kind::Directory && entry.path == *open),
+                        _ => true,
+                    }
                 }
         });
     }

@@ -297,6 +297,51 @@ fn folds_single_folder_chains_into_one_row() {
 }
 
 #[test]
+fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
+    for length in [CHAIN, CHAIN + 1, CHAIN + 2] {
+        let mut load = |parent: &str| {
+            let depth = if parent.is_empty() {
+                0
+            } else {
+                parent.split('/').count()
+            };
+            let (name, kind) = if depth < length {
+                ("d", "directory")
+            } else {
+                ("leaf", "file")
+            };
+            Ok(Listing::parse(
+                json!({"entries":[{"name":name,"kind":kind,"path":paths::join(parent, name).unwrap()}]}),
+            ))
+        };
+        let mut project = Project::default();
+        let rows = project.lines("p", &mut load).unwrap();
+        let path = &rows[1].path;
+        assert_eq!(rows[1].expanded, Some(false));
+        assert_eq!(path.split('/').count(), length.min(CHAIN + 1));
+        // Up to CHAIN listings are already cached; don't eagerly load the
+        // terminal one. A failed old listing there should be retried on render.
+        if length > CHAIN {
+            project.listings.insert(path.clone(), None);
+        }
+        project.expand(path, &mut |_| {
+            panic!("expand should not list beyond the folded row")
+        });
+        let opened = project.lines("p", &mut load).unwrap();
+        assert_eq!(opened[1].path, *path);
+        assert_eq!(opened[1].expanded, Some(true));
+        assert_eq!(
+            opened[2].label,
+            if length > CHAIN + 1 { "d" } else { "leaf" }
+        );
+        assert_eq!(opened[2].expanded, (length > CHAIN + 1).then_some(false));
+        project.collapse(path);
+        assert_eq!(project.expanded, HashSet::from([String::new()]));
+        assert_eq!(project.lines("p", &mut load).unwrap(), rows);
+    }
+}
+
+#[test]
 fn a_folder_with_files_does_not_fold() {
     let folders = workspace(&[
         ("", &[("src", true)]),
@@ -785,4 +830,50 @@ fn reveal_opens_outer_ancestors_even_when_inner_folder_is_remembered() {
     assert!(project.is_expanded(""));
     assert!(project.is_expanded("sibling"));
     assert!(!project.is_expanded("папка/β/файл.rs"));
+}
+
+#[test]
+fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
+    let mut p = Project::default();
+    for parent in ["a", "b", "partial"] {
+        let mut entries = Vec::new();
+        for index in 0..32 {
+            let path = format!("{parent}/{index}");
+            p.expanded.insert(path.clone());
+            if index % 3 != 0 {
+                entries.push(Entry::new(
+                    index.to_string(),
+                    path,
+                    if index % 3 == 1 {
+                        Kind::Directory
+                    } else {
+                        Kind::File
+                    },
+                ));
+            }
+        }
+        if parent == "a" {
+            // Another parent's row is not evidence that b/0 still exists.
+            entries.push(Entry::new("alias".into(), "b/0".into(), Kind::Directory));
+        }
+        p.listings.insert(
+            parent.into(),
+            Some(Rc::new(Listing {
+                entries,
+                truncated: parent == "partial",
+                workspace_path: None,
+            })),
+        );
+    }
+    p.expanded.insert("unknown/nested".into());
+    p.prune();
+    assert!(p.expanded.contains("") && p.expanded.contains("unknown/nested"));
+    for index in 0..32 {
+        for parent in ["a", "b", "partial"] {
+            assert_eq!(
+                p.is_expanded(&format!("{parent}/{index}")),
+                parent == "partial" || index % 3 == 1
+            );
+        }
+    }
 }

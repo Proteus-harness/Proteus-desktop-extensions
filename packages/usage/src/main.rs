@@ -32,8 +32,16 @@ impl Default for Usage {
 }
 
 impl Usage {
+    fn release_view(&mut self, view: &str) {
+        if self.views.remove(view) && self.views.is_empty() {
+            self.analytics.clear();
+            self.summary = SummaryCache::default();
+        }
+    }
+
     fn totals(&mut self, host: &Host, view: &str) -> Option<&report::Totals> {
         if host.session.as_deref().is_none_or(str::is_empty) {
+            self.release_view(view);
             return None;
         }
         self.views.insert(view.to_owned());
@@ -57,16 +65,17 @@ impl Extension for Usage {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        // A view ID can be rebound without closing. Only popup and metric
+        // badges own a usage poll; settings, demos and title/icon badges do not.
+        let totals =
+            if surface == Surface::Popup || surface == Surface::Badge && badge::needs_usage(host) {
+                self.totals(host, view)
+            } else {
+                self.release_view(view);
+                None
+            };
         match surface {
             Surface::Badge => {
-                let totals = if badge::needs_usage(host) {
-                    self.totals(host, view)
-                } else {
-                    if self.views.contains(view) {
-                        self.closed(host, view);
-                    }
-                    None
-                };
                 host.badge(view, TITLE, vec![], Some(badge::face(host, totals)));
             }
             Surface::Preview => host.show(
@@ -75,7 +84,6 @@ impl Extension for Usage {
             ),
             Surface::Page => host.show(view, badge::settings(host)),
             Surface::Popup => {
-                let totals = self.totals(host, view);
                 host.show(view, render_summary(totals));
             }
             _ => {}
@@ -97,10 +105,7 @@ impl Extension for Usage {
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
-        self.views.remove(view);
-        if self.views.is_empty() {
-            self.analytics.clear();
-        }
+        self.release_view(view);
     }
 }
 
@@ -253,6 +258,23 @@ mod tests {
         assert_eq!(metrics.len(), 3);
         assert_eq!(metrics[0]["text"], "Вход —");
         assert_eq!(metrics[1]["text"], "Выход —");
+    }
+
+    #[test]
+    fn rebinding_to_settings_releases_only_that_usage_poll() {
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        let mut usage = Usage::default();
+        for view in ["a", "b"] {
+            usage.render(&mut host, view, Surface::Popup, None).unwrap();
+        }
+        usage.summary.update(&Arc::new(preview_snapshot()));
+        usage.render(&mut host, "a", Surface::Page, None).unwrap();
+        assert_eq!(usage.poll(), Some(POLL));
+        assert!(usage.summary.totals.is_some());
+        usage.closed(&mut host, "b");
+        assert_eq!(usage.poll(), None);
+        assert!(usage.summary.totals.is_none());
     }
 
     #[test]

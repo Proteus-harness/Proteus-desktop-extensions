@@ -58,7 +58,17 @@ fn definition_source(identifier: &str, url: &str, title: Option<&str>) -> String
 }
 
 fn escape_into(value: &str, result: &mut String) {
-    for character in value.chars() {
+    // Non-ASCII text and these common URL characters are literal. Copy their
+    // prefix in one go; leave unfamiliar punctuation to the normal escaper.
+    let first = value
+        .bytes()
+        .position(|byte| {
+            byte.is_ascii() && !byte.is_ascii_alphanumeric() && !b" /:.-?=_#~%".contains(&byte)
+        })
+        .unwrap_or(value.len());
+    let (literal, tail) = value.split_at(first);
+    result.push_str(literal);
+    for character in tail.chars() {
         match character {
             '&' => result.push_str("&amp;"),
             '<' => result.push_str("&lt;"),
@@ -71,4 +81,15 @@ fn escape_into(value: &str, result: &mut String) {
             _ => result.push(character),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reference_escape_preserves_safe_prefix_and_escapes_the_entire_tail() {
+    let mut output = String::new();
+    escape_into("https://例子.рф/🧭?a=1&b=<x>\"\\\n\r\tЖ", &mut output);
+    assert_eq!(
+        output,
+        "https://例子.рф/🧭?a=1&amp;b=&lt;x&gt;&quot;&#92;&#10;&#13;&#9;Ж"
+    );
 }

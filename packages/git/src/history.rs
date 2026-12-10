@@ -188,7 +188,9 @@ impl Git {
         self.ensure_history(host, all)?;
         let slot = if all { &mut self.graph } else { &mut self.log };
         let log = slot.as_ref().expect("history was loaded");
-        if !all && !log.can_page_branch() {
+        // A second click may arrive after the last page removed the button.
+        // An exhausted graph has no next offset, just like branch history.
+        if !log.more || (!all && !log.can_page_branch()) {
             return Ok(());
         }
         let page = Self::fetch_log(host, all, log.entries.len())?;
@@ -219,6 +221,11 @@ impl Git {
                 let Some(first) = reply.as_ref().and_then(|log| log.list("entries").first()) else {
                     return false;
                 };
+                // Status and log are separate reads. A checkout in between
+                // must not cache the new HEAD's parents under the old label.
+                if first.opt_str("short") != Some(short) {
+                    return false;
+                }
                 !first.list("parents").is_empty()
             }
         };

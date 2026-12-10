@@ -8,11 +8,16 @@ pub mod metric_badge;
 
 pub use crate::widget_primitives::{Node, SharedColumn, button, row, text};
 
+// Retained JSON text owns exactly its visible bytes. Let the allocator shrink
+// an existing buffer when needed rather than always copying into a new one.
+fn tight_string(text: String) -> Value {
+    Value::String(text.into_boxed_str().into_string())
+}
+
 // Serde's value serializer copies owned strings. Preserve wire order and keep
 // only a tight string in the retained widget, as the copied value used to do.
 fn with_source(mut node: Value, key: &str, value: impl Into<String>) -> Value {
-    let value = value.into().into_boxed_str().into_string();
-    *node.get_mut(key).expect("source field is present") = Value::String(value);
+    *node.get_mut(key).expect("source field is present") = tight_string(value.into());
     node
 }
 
@@ -136,10 +141,7 @@ pub fn panel_editor(children: Vec<Value>) -> Value {
 fn status_text(kind: &str, text: String) -> Value {
     Value::Object(Map::from_iter([
         ("type".into(), kind.into()),
-        (
-            "text".into(),
-            Value::String(text.into_boxed_str().into_string()),
-        ),
+        ("text".into(), tight_string(text)),
     ]))
 }
 
@@ -174,15 +176,6 @@ pub fn progress(value: f64, max: f64) -> Value {
     json!({"type": "progress", "value": value, "max": max})
 }
 
-fn table_cell(cell: String) -> Value {
-    // Keep the tight payload that serialization otherwise copies.
-    Value::String(if cell.capacity() == cell.len() {
-        cell
-    } else {
-        cell.as_str().to_owned()
-    })
-}
-
 fn table_rows(columns: &[&str], rows: Vec<Value>) -> Value {
     json!({"type": "table", "columns": columns}).with("rows", Value::Array(rows))
 }
@@ -191,7 +184,7 @@ pub fn table(columns: &[&str], rows: Vec<Vec<String>>) -> Value {
     table_rows(
         columns,
         rows.into_iter()
-            .map(|row| Value::Array(row.into_iter().map(table_cell).collect()))
+            .map(|row| Value::Array(row.into_iter().map(tight_string).collect()))
             .collect(),
     )
 }
@@ -201,7 +194,7 @@ pub fn kv(rows: Vec<(&str, String)>) -> Value {
     table_rows(
         &["Параметр", "Значение"],
         rows.into_iter()
-            .map(|(key, value)| Value::Array(vec![key.into(), table_cell(value)]))
+            .map(|(key, value)| Value::Array(vec![key.into(), tight_string(value)]))
             .collect(),
     )
 }
@@ -237,7 +230,7 @@ pub fn compact_menu(items: Vec<Value>) -> Value {
                 }
                 Value::Array(items.into_vec())
             }
-            Value::String(text) => Value::String(String::from(text.into_boxed_str())),
+            Value::String(text) => tight_string(text),
             other => other,
         }
     }
@@ -373,15 +366,35 @@ pub fn picker_from<'a, L: Into<String>>(
 ) -> Value {
     let options: Vec<_> = options
         .into_iter()
-        .map(|(value, label)| {
-            with_source(
-                json!({"value":value,"label":null,"selected":value==selected}),
-                "label",
-                label,
-            )
-        })
+        .map(|(value, label)| picker_option(value, label, value == selected))
         .collect();
     picker_options(id, options, action)
+}
+
+/// Picker whose string choices are both the displayed labels and sent values.
+pub fn string_picker<'a>(
+    id: &str,
+    names: impl IntoIterator<Item = &'a str>,
+    selected: Option<&str>,
+    action: &str,
+) -> Value {
+    let options = names
+        .into_iter()
+        .map(|name| picker_option(name, name, Some(name) == selected))
+        .collect();
+    picker_options(id, options, action)
+}
+
+fn picker_option(
+    value: &(impl serde::Serialize + ?Sized),
+    label: impl Into<String>,
+    selected: bool,
+) -> Value {
+    with_source(
+        json!({"value":value,"label":null,"selected":selected}),
+        "label",
+        label,
+    )
 }
 
 fn picker_options(id: &str, options: Vec<Value>, action: &str) -> Value {
@@ -560,6 +573,29 @@ mod tests {
         );
         assert_eq!(preview["children"][0]["children"][0]["face"], face);
         assert_eq!(preview["children"][1], body);
+    }
+
+    #[test]
+    fn string_picker_matches_general_picker_including_duplicate_and_empty_names() {
+        let names = ["main", "", "тема/🧭", "main", "quote\"", "slash\\"];
+        for current in [
+            None,
+            Some(""),
+            Some("main"),
+            Some("absent"),
+            Some("тема/🧭"),
+        ] {
+            let choices = names.map(|name| (json!(name), name.to_owned()));
+            let expected = picker("b", &choices, &json!(current), "select");
+            assert_eq!(
+                string_picker("b", names, current, "select").to_string(),
+                expected.to_string()
+            );
+        }
+        assert_eq!(
+            string_picker("b", [], None, "select").to_string(),
+            picker("b", &[], &Value::Null, "select").to_string()
+        );
     }
 
     #[test]

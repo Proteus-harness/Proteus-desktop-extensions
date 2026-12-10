@@ -26,7 +26,7 @@ impl Files {
             }
             "document-mode" => {
                 if let (Some(path), Some(mode)) = (value[0].as_str(), value[1].as_str()) {
-                    self.modes.insert(path.to_owned(), mode.to_owned());
+                    self.remember_mode(path, mode);
                 }
                 Ok(())
             }
@@ -87,10 +87,20 @@ impl Files {
         }
     }
 
+    pub(super) fn remember_mode(&mut self, path: &str, mode: &str) {
+        match self.modes.get_mut(path) {
+            Some(known) if known != mode => *known = mode.to_owned(),
+            Some(_) => {}
+            None => {
+                self.modes.insert(path.to_owned(), mode.to_owned());
+            }
+        }
+    }
+
     /// Opens a document of `path` in `mode`, permanently when `focus`.
     pub fn show(&mut self, host: &Host, path: &str, mode: &str, focus: bool) {
         self.selected = Some(path.to_owned());
-        self.modes.insert(path.to_owned(), mode.to_owned());
+        self.remember_mode(path, mode);
         self.documents.remove(path, mode);
         host.open_document(path, !focus, focus);
     }
@@ -150,6 +160,7 @@ impl Files {
             }
             Mutation::Delete(path) => {
                 self.project.clear_expanded_subtree(&path);
+                self.modes.retain(|entry, _| !paths::within(entry, &path));
                 if self
                     .selected
                     .as_deref()

@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 
 use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
-use crate::model::{Snapshot, accepted_plan_update};
+use crate::model::{Snapshot, accepted_plan_update, args_key};
 
 pub(super) const NOT_READY: &str = "История чата ещё не готова. Повторите запрос.";
 type Lookup<'a> = std::result::Result<Option<&'a Snapshot<'static>>, &'a str>;
@@ -51,7 +51,11 @@ fn key(host: &Host) -> Key {
     }
     latest.is_some().hash(&mut fingerprint);
     if let Some(tool) = latest {
-        for field in ["call_id", "status", "args", "effective_args"] {
+        // An explicit effective argument replaces the original in both readers.
+        // Keep the source transition observable, not changes to shadowed data.
+        let args = args_key(tool);
+        args.hash(&mut fingerprint);
+        for field in ["call_id", "status", args] {
             // Hash encoded bytes without allocating a second JSON string or
             // retaining arguments; values are already SDK-owned immutable input.
             serde_json::to_writer(HashWriter(&mut fingerprint), tool.at(field))

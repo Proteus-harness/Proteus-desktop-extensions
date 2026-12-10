@@ -117,6 +117,18 @@ impl Host {
         self.activate_session(session);
     }
 
+    /// Resolve the view's owner without copying an already active window ID.
+    pub(super) fn activate_view_context(&mut self, view: &str) -> bool {
+        let Some(context) = self.view_contexts.get(view) else {
+            return false;
+        };
+        if self.current_context.as_ref() != Some(context) {
+            let context = context.clone();
+            self.activate_context(&context);
+        }
+        true
+    }
+
     pub(super) fn route_message(&mut self, message: &Value) -> Result {
         let kind = message.str("type");
         if matches!(
@@ -163,12 +175,9 @@ impl Host {
             self.activate_context(context);
         } else if matches!(kind, "action" | "close") {
             let view = message.str("view");
-            let context = self
-                .view_contexts
-                .get(view)
-                .cloned()
-                .ok_or_else(|| anyhow!("{kind} requires a live addressed view"))?;
-            self.activate_context(&context);
+            if !self.activate_view_context(view) {
+                bail!("{kind} requires a live addressed view");
+            }
         }
         Ok(())
     }
@@ -201,6 +210,8 @@ impl Host {
             self.current_context = None;
             if let Some(next) = self.contexts.keys().next().cloned() {
                 self.activate_context(&next);
+            } else {
+                self.active_document = None;
             }
         }
     }

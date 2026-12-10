@@ -16,11 +16,17 @@ impl<E: Extension + Default> Instances<E> {
             sessions: HashMap::new(),
         }
     }
-    fn for_host(&mut self, host: &Host) -> &mut E {
-        let initial = &mut self.initial;
-        self.sessions
-            .entry(host.session.clone())
-            .or_insert_with(|| initial.take().unwrap_or_default())
+    fn with_host<R>(&mut self, host: &mut Host, call: impl FnOnce(&mut E, &mut Host) -> R) -> R {
+        // Most callbacks address an existing instance. Only a new session needs
+        // an owned key; invoke here so the borrowed lookup stays on the hot path.
+        let extension = match self.sessions.get_mut(&host.session) {
+            Some(extension) => extension,
+            None => self
+                .sessions
+                .entry(host.session.clone())
+                .or_insert_with(|| self.initial.take().unwrap_or_default()),
+        };
+        call(extension, host)
     }
 
     pub(super) fn session_poll(&self, session: &Option<String>) -> Option<Duration> {
@@ -50,18 +56,22 @@ impl<E: Extension + Default> Extension for Instances<E> {
         surface: Surface,
         argument: Option<&str>,
     ) -> Result {
-        self.for_host(host).render(host, view, surface, argument)
+        self.with_host(host, |extension, host| {
+            extension.render(host, view, surface, argument)
+        })
     }
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
-        self.for_host(host).action(host, view, action, value)
+        self.with_host(host, |extension, host| {
+            extension.action(host, view, action, value)
+        })
     }
     fn event(&mut self, host: &mut Host, event: &str) {
-        self.for_host(host).event(host, event);
+        self.with_host(host, |extension, host| extension.event(host, event));
     }
     fn session_changed(&mut self, host: &mut Host) {
-        self.for_host(host).session_changed(host);
+        self.with_host(host, E::session_changed);
     }
     fn closed(&mut self, host: &mut Host, view: &str) {
-        self.for_host(host).closed(host, view);
+        self.with_host(host, |extension, host| extension.closed(host, view));
     }
 }

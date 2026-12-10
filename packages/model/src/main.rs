@@ -45,9 +45,6 @@ impl Model {
         let Some(provider) = model.provider else {
             return Ok(());
         };
-        let Some(effort) = settings::fallback_effort(host, &model) else {
-            return Ok(());
-        };
         if self
             .fallback_attempts
             .get(view)
@@ -55,6 +52,9 @@ impl Model {
         {
             return Ok(());
         }
+        let Some(effort) = settings::fallback_effort(host, &model) else {
+            return Ok(());
+        };
         let key = (session.clone(), provider.into(), model.name.into());
         let update =
             json!({"model": {"provider": provider, "model": model.name}, "if_unset": effort});
@@ -66,6 +66,16 @@ impl Model {
 
 impl Extension for Model {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        // A render may rebind a live view ID without a close. Demo configuration
+        // and the real selector must never inherit each other's navigation.
+        let switched = if surface == Surface::Preview {
+            !self.previews.contains_key(view)
+        } else {
+            self.previews.remove(view).is_some()
+        };
+        if switched || !matches!(surface, Surface::Preview | Surface::Popup) {
+            self.models_open.remove(view);
+        }
         match surface {
             Surface::Preview => {
                 let grouped = host.has_feature(GROUPED_PICKER);

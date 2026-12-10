@@ -12,6 +12,7 @@ use model::Visibility;
 
 #[derive(Default)]
 struct Plan {
+    current: model::CurrentTool,
     always: cache::Cache,
     // Cache ownership follows the live views, not whichever window rendered last.
     always_views: HashSet<String>,
@@ -77,10 +78,13 @@ impl Extension for Plan {
                         .state
                         .as_ref()
                         .is_some_and(|state| !state.at("execution").at("active").is_null());
+                    let tool =
+                        self.current
+                            .find(&host.entries, host.session_event_epoch(), running);
                     if surface == Surface::Badge {
-                        show_badge(host, view, model::current_summary(&host.entries, running));
+                        show_badge(host, view, model::current_summary(tool, running));
                     } else {
-                        let root = model::current_turn(&host.entries, running).map_or_else(
+                        let root = model::current_turn(tool, running).map_or_else(
                             || ui::stack(Vec::new()),
                             |plan| presentation::details(plan.steps),
                         );
@@ -128,6 +132,7 @@ impl Extension for Plan {
     }
 
     fn session_changed(&mut self, _: &mut Host) {
+        self.current = model::CurrentTool::default();
         self.always.clear();
     }
 

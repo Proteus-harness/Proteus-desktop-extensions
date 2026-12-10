@@ -11,28 +11,28 @@ const GRAPH: &str = "Граф коммитов";
 
 /// Arguments double as tab titles (`document.label` is `{filename}`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Document {
-    Diff(String),
+pub enum Document<'a> {
+    Diff(&'a str),
     Changes,
-    Commit(String),
+    Commit(&'a str),
     Graph,
 }
 
-impl Document {
-    pub fn parse(argument: &str) -> Self {
+impl<'a> Document<'a> {
+    pub fn parse(argument: &'a str) -> Self {
         if let Some(path) = argument.strip_suffix(DIFF) {
-            return Self::Diff(path.to_owned());
+            return Self::Diff(path);
         }
         if let Some(hash) = argument.strip_prefix(COMMIT)
             && (4..=64).contains(&hash.len())
             && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
-            return Self::Commit(hash.to_owned());
+            return Self::Commit(hash);
         }
         match argument {
             CHANGES => Self::Changes,
             GRAPH => Self::Graph,
-            path => Self::Diff(path.to_owned()),
+            path => Self::Diff(path),
         }
     }
 
@@ -253,19 +253,44 @@ fn sections(
 }
 
 /// An action on one header does not need the unrelated sections.
-pub fn section_items(entries: &[Value], group: Group, section: Section) -> Vec<&Value> {
-    let Some(index) = group.section_order().iter().position(|key| *key == section) else {
-        return Vec::new();
+fn section_items(
+    entries: &[Value],
+    group: Group,
+    section: Section,
+) -> impl Iterator<Item = &Value> + Clone {
+    group
+        .section_order()
+        .into_iter()
+        .position(|key| key == section)
+        .into_iter()
+        .flat_map(move |index| {
+            entries
+                .iter()
+                .filter(move |entry| group.membership(entry)[index])
+        })
+}
+
+/// Keep only the output paths. Fixed staging headers already determine the
+/// direction; a mixed header needs only the first not-fully-staged member.
+pub fn section_paths(entries: &[Value], group: Group, section: Section) -> (bool, Vec<&str>) {
+    let items = section_items(entries, group, section);
+    let unstage = match section {
+        Section::Staged => true,
+        Section::Unstaged => false,
+        _ => items.clone().all(|entry| staging(entry) == Staging::Staged),
     };
-    entries
-        .iter()
-        .filter(|entry| group.membership(entry)[index])
-        .collect()
+    let field = if unstage { "staged" } else { "unstaged" };
+    let paths = items
+        .filter(|entry| entry.at(field).truthy())
+        .map(|entry| entry.str("path"))
+        .collect();
+    (unstage, paths)
 }
 
 /// How much of a section is in the index, for its header checkbox: a
 /// partially staged file makes the section partial.
-pub fn section_staging(section: Section, items: &[&Value]) -> Staging {
+#[cfg(test)]
+fn section_staging(section: Section, items: &[&Value]) -> Staging {
     let (full, some) = match section {
         Section::Staged => (true, true),
         Section::Unstaged => (false, false),
@@ -470,29 +495,23 @@ mod tests {
     #[test]
     fn arguments_round_trip_and_read_as_titles() {
         for document in [
-            Document::Diff("src/a.rs".into()),
+            Document::Diff("src/a.rs"),
             Document::Changes,
-            Document::Commit("abc1234".into()),
+            Document::Commit("abc1234"),
             Document::Graph,
         ] {
             assert_eq!(Document::parse(&document.argument()), document);
         }
-        assert_eq!(
-            Document::parse("sample.py"),
-            Document::Diff("sample.py".into())
-        );
-        assert_eq!(
-            Document::parse("Коммит xyz"),
-            Document::Diff("Коммит xyz".into())
-        );
+        assert_eq!(Document::parse("sample.py"), Document::Diff("sample.py"));
+        assert_eq!(Document::parse("Коммит xyz"), Document::Diff("Коммит xyz"));
     }
 
     #[test]
     fn document_arguments_keep_exact_titles_precedence_and_hash_bounds() {
         for (document, argument) in [
-            (Document::Diff("src/λ.rs".into()), "src/λ.rs · diff"),
+            (Document::Diff("src/λ.rs"), "src/λ.rs · diff"),
             (Document::Changes, "Все изменения"),
-            (Document::Commit("Ff00".into()), "Коммит Ff00"),
+            (Document::Commit("Ff00"), "Коммит Ff00"),
             (Document::Graph, "Граф коммитов"),
         ] {
             assert_eq!(document.argument(), argument);
@@ -501,7 +520,7 @@ mod tests {
         let raw = "Коммит Ff00";
         assert_eq!(
             Document::parse(&format!("{raw} · diff")),
-            Document::Diff(raw.into()),
+            Document::Diff(raw),
         );
         for hash in [
             "Ff0".to_owned(),
@@ -510,12 +529,12 @@ mod tests {
             "ab-z".into(),
         ] {
             let argument = format!("Коммит {hash}");
-            assert_eq!(Document::parse(&argument), Document::Diff(argument));
+            assert_eq!(Document::parse(&argument), Document::Diff(&argument));
         }
         let hash = "aB".repeat(32);
         assert_eq!(
             Document::parse(&format!("Коммит {hash}")),
-            Document::Commit(hash),
+            Document::Commit(&hash),
         );
     }
 
@@ -633,7 +652,7 @@ mod tests {
                     .find(|bucket| bucket.section == key)
                     .map(|bucket| bucket.items.as_slice())
                     .unwrap_or_default();
-                let selected = section_items(&entries, group, key);
+                let selected: Vec<_> = section_items(&entries, group, key).collect();
                 assert_eq!(selected.len(), expected.len());
                 assert!(
                     selected

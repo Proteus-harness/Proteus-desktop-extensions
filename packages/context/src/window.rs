@@ -54,15 +54,25 @@ fn allocate(
                 b.total_cmp(a).then_with(|| a_index.cmp(b_index))
             });
         }
-        for (index, _) in remainders.into_iter().take(missing) {
+        for &(index, _) in remainders.iter().take(missing) {
             counts[index] += 1;
         }
     }
+    let mut donors_ready = false;
     for (index, value) in values.enumerate() {
         if value > 0. && counts[index] == 0 {
-            let donor = (0..counts.len())
-                .max_by_key(|donor| (counts[*donor], usize::MAX - donor))
-                .unwrap_or(0);
+            if !donors_ready {
+                // Only initially multi-cell categories can donate. A recipient
+                // gets exactly one cell, so it can never join this set.
+                remainders.retain(|&(index, _)| counts[index] > 1);
+                donors_ready = true;
+            }
+            let Some(&(donor, _)) = remainders
+                .iter()
+                .max_by_key(|&&(index, _)| (counts[index], std::cmp::Reverse(index)))
+            else {
+                break;
+            };
             if counts[donor] <= 1 {
                 break;
             }
@@ -201,6 +211,15 @@ mod tests {
         );
         let generic = segments(80, None, None, &Value::Null);
         assert_eq!(generic[0]["value"], "80");
+    }
+
+    #[test]
+    fn donations_respect_ties_and_stop_when_no_category_can_spare_a_cell() {
+        // The two large categories start at 3 cells each. Give the first
+        // tiny categories one cell each, preferring the lower tied donor.
+        let values = [100., 1., 100., 1., 1., 1., 1.];
+        assert_eq!(allocate(values.into_iter(), 205., 6), [1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(allocate([100., 100., 1.].into_iter(), 201., 6), [2, 3, 1]);
     }
 
     #[test]

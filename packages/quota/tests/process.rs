@@ -485,3 +485,27 @@ fn unrelated_chat_state_does_not_republish_loading_quota_views() {
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
 }
+
+#[test]
+fn quota_completion_does_not_poll_a_settings_only_view() {
+    let (origin, requests) = controlled_server();
+    let mut process = Process::start(&origin);
+    let render = |surface| {
+        json!({"type":"render", "context":"fixture", "view":"slot",
+                                  "surface":surface, "session_dir":"/a"})
+    };
+    process.send(render("popup"));
+    let pending = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    process.badge(|frame| frame["view"] == "slot");
+    process.send(render("page"));
+    process.badge(|frame| frame["view"] == "slot");
+    reply(pending, 20);
+    assert!(matches!(
+        process.messages.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    // Returning to a real consumer publishes that same request, not a second GET.
+    process.send(render("popup"));
+    process.badge(|frame| frame["view"] == "slot" && frame.to_string().contains("осталось 80%"));
+    assert!(requests.try_recv().is_err());
+}

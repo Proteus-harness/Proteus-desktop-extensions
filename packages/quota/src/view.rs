@@ -199,12 +199,16 @@ mod tests {
     }
 
     #[test]
-    fn valid_percentage_overage_remains_visible_in_both_quota_surfaces() {
+    fn fractional_remainders_and_overage_remain_visible_in_both_quota_surfaces() {
         let snapshot = |used: f64| {
             json!({"observed_at": 1_700_000_000,
         "buckets": [{"id":"shared","windows":[{"id":"weekly","used_percent": used}]}]})
         };
         for (used, expected) in [
+            (0.0, "100%"),
+            (0.01, ">99,9%"),
+            (0.04, ">99,9%"),
+            (0.06, "99,9%"),
             (99.0, "1%"),
             (99.94, "0,1%"),
             (99.96, "<0,1%"),

@@ -39,21 +39,27 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
     let Some((first, _)) = source.match_indices("://").find(|&(end, _)| is_http(end)) else {
         return Ok(Vec::new());
     };
-    if !source.contains("\n\n") {
+    // For CRLF paragraphs the first newline's trailing LF precedes a full
+    // second CRLF. Keep that second line ending intact at the slice start.
+    let blank = if source.contains("\n\n") {
+        "\n\n"
+    } else if source.contains("\n\r\n") {
+        "\n\r\n"
+    } else {
         return parse_links(source);
-    }
+    };
     let last = source
         .rmatch_indices("://")
         .find(|&(end, _)| is_http(end))
         .map_or(first, |(end, _)| end)
         + 3;
-    // With only the literal autolink construct, a blank LF line cannot
-    // continue a link. Keep a leading real LF (not a fresh document BOM)
+    // With only the literal autolink construct, a blank line cannot
+    // continue a link. Keep a leading real line ending (not a fresh document BOM)
     // and the trailing blank line (not a synthetic EOF after punctuation).
-    let start = source[..first].rfind("\n\n").map_or(0, |i| i + 1);
+    let start = source[..first].rfind(blank).map_or(0, |i| i + 1);
     let end = source[last..]
-        .find("\n\n")
-        .map_or(source.len(), |i| last + i + 2);
+        .find(blank)
+        .map_or(source.len(), |i| last + i + blank.len());
     let mut ranges = parse_links(&source[start..end])?;
     if start != 0 {
         for range in &mut ranges {
@@ -63,7 +69,54 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
     Ok(ranges)
 }
 
+// Do not feed large, unrelated plain paragraphs to the Markdown parser just
+// because there are links on both sides. Keep short/dense spans in one parse.
 fn parse_links(source: &str) -> Result<Vec<Range<usize>>> {
+    const MIN_GAP: usize = 8 * 1024;
+    if source.len() < MIN_GAP {
+        return full_links(source);
+    }
+    let mut start = 0;
+    let mut ranges = Vec::new();
+    let mut separators = source.match_indices("://").map(|(i, _)| i);
+    let Some(mut previous) = separators.next() else {
+        return Ok(ranges);
+    };
+    let mut append = |start: usize, end: usize| -> Result<()> {
+        let local = full_links(&source[start..end])?;
+        ranges.extend(local.into_iter().map(|r| r.start + start..r.end + start));
+        Ok(())
+    };
+    for next in separators {
+        let gap_start = previous + 3;
+        previous = next;
+        let gap = &source[gap_start..next];
+        if gap.len() < MIN_GAP {
+            continue;
+        }
+        // Preserve a trailing blank line before each cut and a leading real
+        // line ending after it. No literal URL can span this gap.
+        let blank = if gap.contains("\n\n") {
+            "\n\n"
+        } else {
+            "\n\r\n"
+        };
+        if let (Some(left), Some(right)) = (gap.find(blank), gap.rfind(blank))
+            && right.saturating_sub(left + 1) >= MIN_GAP
+        {
+            let end = gap_start + left + blank.len();
+            append(start, end)?;
+            start = gap_start + right + 1;
+        }
+    }
+    if start == 0 {
+        return full_links(source);
+    }
+    append(start, source.len())?;
+    Ok(ranges)
+}
+
+fn full_links(source: &str) -> Result<Vec<Range<usize>>> {
     // No emphasis, escapes, code, HTML, images or authored Markdown links are
     // interpreted. Autolink literal is the only enabled construct.
     let constructs = Constructs {
@@ -188,6 +241,19 @@ mod tests {
     }
 
     #[test]
+    fn sparse_plain_ranges_match_the_complete_parser_across_large_interiors() {
+        let gap = "простая строка & < > 🦀\n".repeat(350);
+        for prefix in ["", "\u{feff}", "🌊 "] {
+            for tail in [").", "?!", "&amp;"] {
+                let source = format!(
+                    "{prefix}https://example.org/a{tail}\n\n{gap}\n\n\u{feff}http://example.ru/б{tail}\n\n{gap}\n\nhttps://example.com/z"
+                );
+                assert_eq!(links(&source).unwrap(), full_links(&source).unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn plain_wrapper_preserves_empty_and_literal_unicode_messages() {
         for source in ["", "  Привет 🧪\r\n\nещё строка  "] {
             assert_eq!(
@@ -201,7 +267,7 @@ mod tests {
     fn plain_url_crop_preserves_bom_blank_lines_and_unicode_positions() {
         let source = "ignored www.example.org 🦀\r\n\n\u{feff}[https://example.com/a](&amp;\nhttps://example.org/b(é).\n\nwww.example.org https://\n\nпосле";
         let ranges = links(source).unwrap();
-        assert_eq!(ranges, parse_links(source).unwrap());
+        assert_eq!(ranges, full_links(source).unwrap());
         assert_eq!(
             ranges
                 .iter()
@@ -209,6 +275,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["https://example.com/a", "https://example.org/b(é)"]
         );
+    }
+
+    #[test]
+    fn plain_url_crop_preserves_crlf_offsets_and_punctuation() {
+        for before in ["", "\n\n", "\r\n\r\n", "\n\r\n"] {
+            for after in ["", "\n\n", "\r\n\r\n", "\n\r\n"] {
+                let source = format!(
+                    "начало{before}\u{feff}(https://example.org/α).\r\nhttp://example.com/x?q=1&b=2!{after}конец"
+                );
+                assert_eq!(links(&source).unwrap(), parse_links(&source).unwrap());
+            }
+        }
     }
 
     #[test]

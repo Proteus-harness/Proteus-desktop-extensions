@@ -63,22 +63,32 @@ impl Mode {
     fn face(self, totals: Option<&Totals>, exact_numbers: bool, bare: bool) -> Value {
         let tokens = if exact_numbers { exact } else { compact_tokens };
         let cache = || {
-            totals
-                .and_then(Totals::cache_hit_rate)
-                .map_or_else(|| "—".into(), |rate| rate.replace(' ', ""))
+            totals.and_then(Totals::cache_hit_rate).map(|mut rate| {
+                rate.retain(|c| c != ' ');
+                rate
+            })
         };
-        let input = || tokens(totals.and_then(|totals| totals.input));
-        let output = || tokens(totals.and_then(|totals| totals.output));
+        // None selects the ordinary title face; a missing count is not zero.
         let text = match self {
-            Self::Title => "Объём".into(),
-            Self::Cache => cache(),
-            Self::Input => input(),
-            Self::Output => output(),
-            Self::All if bare => format!("{} · {} · {}", cache(), input(), output()),
-            Self::All => format!("Cache hit {} · Вх {} · Вых {}", cache(), input(), output()),
+            Self::Title => None,
             Self::Icon => return json!({"type":"icon", "tone":"muted"}),
+            Self::Cache => cache(),
+            Self::Input => totals.and_then(|t| t.input).map(|n| tokens(Some(n))),
+            Self::Output => totals.and_then(|t| t.output).map(|n| tokens(Some(n))),
+            Self::All => totals
+                .filter(|t| t.input.is_some() || t.output.is_some())
+                .map(|t| {
+                    let cache = cache().unwrap_or_else(|| "—".into());
+                    let input = tokens(t.input);
+                    let output = tokens(t.output);
+                    if bare {
+                        format!("{cache} · {input} · {output}")
+                    } else {
+                        format!("Cache hit {cache} · Вх {input} · Вых {output}")
+                    }
+                }),
         };
-        json!({"type":"text", "text":text, "icon":self == Self::Title, "tone":"muted"})
+        json!({"type":"text", "text":text.as_deref().unwrap_or("Объём"), "icon":text.is_none(), "tone":"muted"})
     }
 }
 
@@ -87,16 +97,7 @@ pub fn needs_usage(host: &Host) -> bool {
 }
 
 pub fn face(host: &Host, totals: Option<&Totals>) -> Value {
-    let mode = Mode::read(host);
-    let has_value = match mode {
-        Mode::Title | Mode::Icon => true,
-        Mode::Cache => totals.and_then(Totals::cache_hit_rate).is_some(),
-        Mode::Input => totals.is_some_and(|totals| totals.input.is_some()),
-        Mode::Output => totals.is_some_and(|totals| totals.output.is_some()),
-        Mode::All => totals.is_some_and(|totals| totals.input.is_some() || totals.output.is_some()),
-    };
-    let displayed = if has_value { mode } else { Mode::Title };
-    displayed.face(
+    Mode::read(host).face(
         totals,
         enabled(host, LENGTH, LENGTHS),
         enabled(host, LABELS, LABEL_STYLES),

@@ -48,7 +48,7 @@ impl Git {
     pub fn document(
         &mut self,
         host: &Host,
-        document: &Document,
+        document: &Document<'_>,
     ) -> proteus_extension::Result<Value> {
         let mut children = Vec::new();
         children.extend(self.error.as_ref().map(danger));
@@ -260,6 +260,7 @@ impl Git {
         let picked = self.commit_files.get(hash).cloned();
         let files = commit.list("files");
         let truncated = commit.bool("truncated");
+        let partial_list = picked.is_none() && commit.bool("files_truncated");
         if picked.is_some() {
             meta.push(
                 button("All Files", "all_commit_files")
@@ -280,16 +281,17 @@ impl Git {
                 json!({"path":file.str("path"), "status":file.str("status"), "message":message})
             }).collect::<Vec<_>>()),
         };
-        let mut right = vec![];
+        let mut children = vec![stack(header)];
+        if partial_list {
+            children.push(note("Список файлов коммита неполный."));
+        }
         if truncated {
-            right.push(row(vec![
+            children.push(row(vec![
                 note("Общий diff обрезан: выберите файл в графе"),
                 button("Commit Graph", "graph").with("variant", "ghost"),
             ]));
         }
-        right.push(patch);
-        let mut children = vec![stack(header)];
-        children.extend(right);
+        children.push(patch);
         Ok(children)
     }
 }

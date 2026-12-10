@@ -92,9 +92,9 @@ fn svg_root(mut result: Value) -> Result<Value> {
             .as_str()
             .unwrap_or("Mermaid rendering failed")
     );
-    let svg = result["svg"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Mermaid SVG is missing"))?;
+    let Some(Value::String(svg)) = result.get_mut("svg").map(Value::take) else {
+        bail!("Mermaid SVG is missing");
+    };
     ensure!(
         svg.len() <= 1024 * 1024 && svg.starts_with("<svg"),
         "invalid Mermaid SVG output"
@@ -111,12 +111,7 @@ fn svg_root(mut result: Value) -> Result<Value> {
             .all(|value| value.is_finite() && (1.0..=4096.0).contains(value)),
         "invalid Mermaid dimensions"
     );
-    // Validation already proved this is the owned SVG string. Keep the SDK's
-    // normal field order and move the payload instead of copying its bytes.
-    let mut root = ui::svg("", width, height);
-    *root.get_mut("source").expect("SVG source slot") =
-        result.get_mut("svg").expect("validated Mermaid SVG").take();
-    Ok(root)
+    Ok(ui::svg(svg, width, height))
 }
 
 impl Drop for Worker {

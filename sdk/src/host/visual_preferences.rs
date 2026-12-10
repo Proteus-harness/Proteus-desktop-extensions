@@ -95,6 +95,9 @@ impl Host {
         check_bytes(&desired)?;
         self.counter += 1;
         let id = format!("visual-{}", self.counter);
+        // An idle writer sends this exact, already validated snapshot. Queued
+        // edits must still be rebuilt from the authoritative acknowledgement.
+        let first = state.pending.is_empty() && state.inflight.is_none();
         state.pending.push_back(Write {
             id,
             view,
@@ -103,7 +106,7 @@ impl Host {
         });
         state.error = None;
         self.visual_action = true;
-        self.send_next_visual(&context);
+        self.send_next_visual(&context, first.then_some(desired));
         Ok(())
     }
 
@@ -182,12 +185,12 @@ impl Host {
         if state.error.is_some() {
             state.pending.clear();
         }
-        self.send_next_visual(&context);
+        self.send_next_visual(&context, None);
         self.render_visual_context(extension, &context, None);
         Ok(())
     }
 
-    fn send_next_visual(&mut self, context: &str) {
+    fn send_next_visual(&mut self, context: &str, prepared: Option<Map<String, Value>>) {
         let Some(scope) = self.contexts.get_mut(context) else {
             return;
         };
@@ -203,8 +206,11 @@ impl Host {
         let Some(write) = state.pending.front() else {
             return;
         };
-        let mut values = state.preferences.values().clone();
-        apply(&mut values, &write.key, write.value.as_ref());
+        let values = prepared.unwrap_or_else(|| {
+            let mut values = state.preferences.values().clone();
+            apply(&mut values, &write.key, write.value.as_ref());
+            values
+        });
         let mut message = json!({"type":"set_visual_preferences", "context":context,
             "view":write.view, "id":write.id, "expected_revision":state.revision, "values":null});
         message["values"] = Value::Object(values);
@@ -224,7 +230,7 @@ impl Host {
                 state.inflight = None;
             }
         }
-        self.send_next_visual(context);
+        self.send_next_visual(context, None);
     }
 
     pub(super) fn render_visual_context(

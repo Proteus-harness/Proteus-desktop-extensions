@@ -29,6 +29,8 @@ struct Files {
     cwd: Option<String>,
     /// Highlighted document; expanding folders does not change it.
     selected: Option<String>,
+    /// Demo selection is local to the settings preview, never the live tree.
+    preview_selection: HashMap<String, String>,
     deadline: Option<Instant>,
     git_pending: bool,
     /// The next refresh lists every folder again, not only the open ones.
@@ -106,25 +108,20 @@ impl Extension for Files {
         argument: Option<&str>,
     ) -> Result {
         if surface != Surface::Panel {
+            if surface == Surface::Preview {
+                // The settings demo returns before ordinary document tracking.
+                self.track_document_view(view, None);
+            }
             self.panel_inputs.remove(view);
         }
         if surface == Surface::Preview {
-            let mut load = |path: &str| {
-                Ok(tree::Listing::parse(match path {
-                    "" => {
-                        json!({"entries":[{"name":"src","path":"src","kind":"directory"},{"name":"README.md","path":"README.md","kind":"file"}]})
-                    }
-                    "src" => {
-                        json!({"entries":[{"name":"main.rs","path":"src/main.rs","kind":"file"},{"name":"ui.rs","path":"src/ui.rs","kind":"file"}]})
-                    }
-                    _ => json!({"entries":[]}),
-                }))
-            };
-            self.project.expanded.insert("src".into());
-            let rows = self.project_rows("Пример проекта", &mut load)?;
-            host.show(view, Self::tree("files-preview", rows));
+            host.show(
+                view,
+                Self::preview(self.preview_selection.get(view).map(String::as_str)),
+            );
             return Ok(());
         }
+        self.preview_selection.remove(view);
         self.finish_mutation(host);
         self.continue_expansion(host);
         let has_session = host
@@ -165,7 +162,12 @@ impl Extension for Files {
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Preview) {
             if action == "files" {
-                self.selected = value.opt_str("id").map(str::to_owned);
+                if let Some(id) = value.opt_str("id") {
+                    self.preview_selection
+                        .insert(view.to_owned(), id.to_owned());
+                } else {
+                    self.preview_selection.remove(view);
+                }
             }
             return Ok(());
         }
@@ -179,6 +181,7 @@ impl Extension for Files {
 
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.panel_inputs.remove(view);
+        self.preview_selection.remove(view);
         self.track_document_view(view, None);
     }
 }
@@ -312,7 +315,12 @@ impl Files {
         };
         self.last_panel_inputs = hint;
         self.last_panel_root = Arc::downgrade(&root);
-        self.panel_inputs.insert(view.to_owned(), inputs);
+        // Refreshing a mounted panel replaces its inputs, not its view ID.
+        if let Some(previous) = self.panel_inputs.get_mut(view) {
+            *previous = inputs;
+        } else {
+            self.panel_inputs.insert(view.to_owned(), inputs);
+        }
         root
     }
 
@@ -346,26 +354,32 @@ impl Files {
         fill(children)
     }
 
-    fn project_rows(&mut self, label: &str, load: &mut tree::Loader) -> Result<Vec<Value>> {
-        let mut rows = Vec::new();
-        let git = &self.git;
-        let cwd = self.cwd.as_deref();
-        let selected = self.selected.as_deref();
-        self.project.visit_lines(
-            |_| label.to_owned(),
-            load,
-            |line| {
-                let status = Self::row_status(git, &line);
-                rows.push(Self::project_row(
-                    line,
-                    status,
-                    git.repository,
-                    cwd,
-                    selected,
-                ));
-            },
-        )?;
-        Ok(rows)
+    fn preview(selected: Option<&str>) -> Value {
+        // The settings sample has a fixed layout. Reading the session Project
+        // here would reuse its cached workspace listings and expansion state.
+        let rows = [
+            ("", "Пример проекта", 0, Kind::Directory),
+            ("src", "src", 1, Kind::Directory),
+            ("src/main.rs", "main.rs", 2, Kind::File),
+            ("src/ui.rs", "ui.rs", 2, Kind::File),
+            ("README.md", "README.md", 1, Kind::File),
+        ]
+        .map(|(path, label, depth, kind)| {
+            Self::project_row(
+                Line {
+                    path: path.into(),
+                    label: label.into(),
+                    depth,
+                    kind,
+                    expanded: (kind == Kind::Directory).then_some(true),
+                },
+                (None, false, false),
+                false,
+                None,
+                selected,
+            )
+        });
+        Self::tree("files-preview", rows.into())
     }
 
     fn tree(id: &str, rows: Vec<Value>) -> Value {
@@ -469,7 +483,7 @@ impl Files {
             }
         } else if matches!(event, "select" | "preview" | "open") && !path.is_empty() {
             self.selected = Some(path.to_owned());
-            self.modes.insert(path.to_owned(), "file".to_owned());
+            self.remember_mode(path, "file");
             host.browse_document(path, event);
         }
     }

@@ -857,6 +857,28 @@ fn scoped_message(host: &mut Host, extension: &mut dyn Extension, value: Value) 
 }
 
 #[test]
+fn closing_the_last_window_discards_its_active_document() {
+    let (mut host, mut ext) = (Host::default(), Flaky::default());
+    for msg in [
+        json!({"type":"render","context":"old","session_dir":"/one","view":"page","surface":"page"}),
+        json!({"type":"event","context":"old","event":"navigation_changed","document":"old.rs"}),
+        json!({"type":"close_context","context":"old"}),
+    ] {
+        scoped_message(&mut host, &mut ext, msg);
+    }
+    assert_eq!(host.active_document, Some(json!("old.rs"))); // Live view vetoed closing.
+    for msg in [
+        json!({"type":"close","view":"page"}),
+        json!({"type":"close_context","context":"old"}),
+        json!({"type":"context","context":"new","session_dir":"/one","workspace":"/new"}),
+        json!({"type":"render","context":"new","session_dir":"/one","view":"page","surface":"page"}),
+    ] {
+        scoped_message(&mut host, &mut ext, msg);
+    }
+    assert_eq!(host.active_document, None);
+}
+
+#[test]
 fn retained_render_fanout_preserves_scope_and_freezes_membership_before_callbacks() {
     #[derive(Default)]
     struct Probe(Vec<(String, Option<String>, Option<String>)>);

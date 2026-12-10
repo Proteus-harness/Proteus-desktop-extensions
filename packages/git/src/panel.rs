@@ -355,16 +355,11 @@ impl Git {
         if let Some(label) = snapshot.inventory_note("Веток нет.") {
             children.push(muted(label));
         }
-        let choices: Vec<_> = snapshot
-            .names
-            .iter()
-            .map(|name| (json!(name), name.clone()))
-            .collect();
         children.push(
-            proteus_extension::ui::picker(
+            proteus_extension::ui::string_picker(
                 "branches",
-                &choices,
-                &json!(snapshot.current),
+                snapshot.names.iter().map(String::as_str),
+                snapshot.current.as_deref(),
                 "checkout",
             )
             .with("placeholder", "Поиск Branch")

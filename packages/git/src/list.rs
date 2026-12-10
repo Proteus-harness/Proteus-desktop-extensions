@@ -43,7 +43,7 @@ impl Git {
                 );
             }
             "select" | "preview" | "open" => {
-                let argument = Document::Diff(path.to_owned()).argument();
+                let argument = Document::Diff(path).argument();
                 host.browse_document(&argument, event);
             }
             _ => {}
@@ -51,19 +51,7 @@ impl Git {
     }
 
     fn check_section(&mut self, host: &Host, section: Section, entries: &[Value]) {
-        let items = model::section_items(entries, self.group, section);
-        if items.is_empty() {
-            return;
-        }
-        let unstage = model::section_staging(section, &items) == Staging::Staged;
-        let paths: Vec<&str> = items
-            .iter()
-            .filter(|entry| {
-                let field = if unstage { "staged" } else { "unstaged" };
-                entry.at(field).truthy()
-            })
-            .map(|entry| entry.str("path"))
-            .collect();
+        let (unstage, paths) = model::section_paths(entries, self.group, section);
         if !paths.is_empty() {
             let path = if unstage { "unstage" } else { "stage" };
             self.write(host, &format!("/workspace/{path}"), json!({"paths": paths}));

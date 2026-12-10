@@ -1,6 +1,6 @@
 //! A bounded background channel shared by the package's HTTP consumers.
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -126,17 +126,41 @@ struct ReadKey {
 }
 
 struct ReadEntry {
-    pending: Option<PendingHttp>,
+    pending: Option<(PendingHttp, Wake)>,
     cached: Option<(Instant, usize, Result<Value>)>,
 }
+
+// One token per in-flight GET (or retry round); rendering and delivery both
+// run on the protocol thread. Arc keeps the SDK host movable between threads.
+#[derive(Default)]
+struct Signal {
+    ready: AtomicBool,
+    without_view: AtomicBool,
+}
+type Wake = Arc<Signal>;
 
 #[derive(Default)]
 pub(super) struct Reads {
     requests: HashMap<ReadKey, ReadEntry>,
-    retry: Option<Instant>,
+    retry: Option<Wake>,
+    pub(super) unscoped_completion: bool,
+    waiting_views: BTreeMap<String, Vec<Wake>>,
 }
 
 impl Reads {
+    pub(super) fn forget_view(&mut self, view: &str) {
+        self.waiting_views.remove(view);
+    }
+
+    pub(super) fn ready_views(&mut self) -> Vec<String> {
+        self.waiting_views
+            .extract_if(.., |_, reads| {
+                reads.iter().any(|wake| wake.ready.load(Ordering::Relaxed))
+            })
+            .map(|(view, _)| view)
+            .collect()
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.retry.is_some() || self.requests.values().any(|entry| entry.pending.is_some())
     }
@@ -151,7 +175,13 @@ impl Reads {
                         .as_ref()
                         .is_some_and(|(deadline, _, _)| now < *deadline))
         });
-        let mut updated = self.retry.take().is_some();
+        self.unscoped_completion = false;
+        let mut updated = false;
+        if let Some(wake) = self.retry.take() {
+            self.unscoped_completion |= wake.without_view.load(Ordering::Relaxed);
+            wake.ready.store(true, Ordering::Relaxed);
+            updated = true;
+        }
         let mut retained_bytes = self
             .requests
             .values()
@@ -159,13 +189,14 @@ impl Reads {
             .map(|(_, bytes, _)| *bytes)
             .sum::<usize>();
         for entry in self.requests.values_mut() {
-            let Some(result) = entry
-                .pending
-                .as_ref()
-                .and_then(PendingHttp::try_sized_result)
-            else {
+            let Some((pending, wake)) = &entry.pending else {
                 continue;
             };
+            let Some(result) = pending.try_sized_result() else {
+                continue;
+            };
+            self.unscoped_completion |= wake.without_view.load(Ordering::Relaxed);
+            wake.ready.store(true, Ordering::Relaxed);
             entry.pending = None;
             let deadline = now + Duration::from_secs(1);
             let (bytes, result) = match result {
@@ -193,6 +224,18 @@ impl Reads {
                 .map(|(key, value)| ((*key).into(), (*value).into()))
                 .collect(),
         };
+        let mut subscribe = |wake: &Wake| {
+            if let Some(view) = host.content_requests.rendering.as_deref()
+                && host.surface(view) != Some(crate::Surface::Preview)
+            {
+                let waits = self.waiting_views.entry(view.to_owned()).or_default();
+                if !waits.iter().any(|w| Arc::ptr_eq(w, wake)) {
+                    waits.push(Arc::clone(wake));
+                }
+            } else if host.content_requests.rendering.is_none() {
+                wake.without_view.store(true, Ordering::Relaxed);
+            }
+        };
         if let Some(entry) = self.requests.get(&key) {
             if let Some((deadline, _, result)) = &entry.cached
                 && now < *deadline
@@ -205,7 +248,8 @@ impl Reads {
                     Err(error) => Err(anyhow!("{error:#}")),
                 };
             }
-            if entry.pending.is_some() {
+            if let Some((_, wake)) = &entry.pending {
+                subscribe(wake);
                 return Err(HttpPending.into());
             }
         }
@@ -219,15 +263,17 @@ impl Reads {
         if self.requests.len() < MAX_READS
             && let Some(pending) = PendingHttp::start(host.prepare_http(path, query, None, None)?)?
         {
+            let wake = Wake::default();
+            subscribe(&wake);
             self.requests.insert(
                 key,
                 ReadEntry {
-                    pending: Some(pending),
+                    pending: Some((pending, wake)),
                     cached: None,
                 },
             );
         } else {
-            self.retry = Some(now);
+            subscribe(self.retry.get_or_insert_with(Wake::default));
         }
         Err(HttpPending.into())
     }
@@ -295,6 +341,29 @@ mod tests {
                 return first;
             }
         }
+    }
+
+    #[test]
+    fn only_current_subscribers_wake_once_when_a_shared_read_completes() {
+        let mut reads = Reads::default();
+        let shared = Wake::default();
+        let other = Wake::default();
+        for view in ["first", "second", "closed", "rebound"] {
+            reads
+                .waiting_views
+                .insert(view.into(), vec![shared.clone()]);
+        }
+        reads.forget_view("closed");
+        reads.forget_view("rebound");
+        reads
+            .waiting_views
+            .insert("rebound".into(), vec![other.clone()]);
+        assert!(reads.ready_views().is_empty());
+        shared.ready.store(true, Ordering::Relaxed);
+        assert_eq!(reads.ready_views(), ["first", "second"]);
+        assert!(reads.ready_views().is_empty());
+        other.ready.store(true, Ordering::Relaxed);
+        assert_eq!(reads.ready_views(), ["rebound"]);
     }
 
     #[test]

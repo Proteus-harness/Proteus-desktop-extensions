@@ -129,13 +129,31 @@ pub fn fallback_effort<'a>(host: &'a Host, model: &SelectedModel<'_>) -> Option<
     if catalog.default().is_some() {
         return None;
     }
-    let options = catalog.options();
+    let advertised = catalog.0.list("reasoning_efforts");
+    let mut index = None;
     let rank = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
     effort_options(host)
         .filter_map(|option| {
             let value = option.str("value");
             let effort = value.strip_prefix("effort:")?;
-            (effort != "none" && options.contains(&effort)).then_some((value, effort))
+            if effort.is_empty() || effort == "none" {
+                return None;
+            }
+            // The usual short list needs no intermediate collection. Build a
+            // membership index only for longer provider-defined catalogs.
+            let supported = if advertised.len() <= rank.len() {
+                advertised.iter().any(|v| v.as_str() == Some(effort))
+            } else {
+                index
+                    .get_or_insert_with(|| {
+                        advertised
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .contains(effort)
+            };
+            supported.then_some((value, effort))
         })
         .min_by_key(|(_, effort)| {
             rank.iter()

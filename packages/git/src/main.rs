@@ -454,11 +454,18 @@ impl Extension for Git {
                 let path = value.as_str().unwrap_or("");
                 self.selected = Some(path.to_owned());
                 self.diffs.remove(path);
-                host.open_document(&Document::Diff(path.to_owned()).argument(), true, true);
+                host.open_document(&Document::Diff(path).argument(), true, true);
             }
             "diff_all" => {
+                // The panel opens this document; the document's own button refreshes it.
+                let argument = Document::Changes.argument();
+                if host.surface(view) == Some(Surface::Document)
+                    && host.argument(view) == Some(argument.as_str())
+                {
+                    self.invalidate_status_read(host);
+                }
                 self.diffs.clear();
-                host.open_document(&Document::Changes.argument(), true, true);
+                host.open_document(&argument, true, true);
             }
             "graph" => host.open_document(&Document::Graph.argument(), false, true),
             "open_commit" | "keep_commit" => {
@@ -473,7 +480,7 @@ impl Extension for Git {
                 self.continue_history(host);
             }
             "refresh" => {
-                self.deadline = None;
+                self.invalidate_status_read(host);
                 self.invalidate_refs();
             }
             "tree" => {
@@ -507,7 +514,7 @@ impl Extension for Git {
                 if let Some(argument) = host.argument(view)
                     && let Document::Commit(hash) = Document::parse(argument)
                 {
-                    self.commit_files.remove(&hash);
+                    self.commit_files.remove(hash);
                 }
             }
             _ => {}
@@ -669,6 +676,12 @@ impl Git {
         self.changes = Rc::new(changes);
         self.badge_summary = None;
         self.deadline = Some(Instant::now() + POLL);
+    }
+
+    fn invalidate_status_read(&mut self, host: &Host) {
+        // Drop the SDK's one-second response (including errors), not just our deadline.
+        host.invalidate_http_reads();
+        self.deadline = None;
     }
 
     fn invalidate_refs(&mut self) {

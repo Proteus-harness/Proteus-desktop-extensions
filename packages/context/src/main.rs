@@ -73,7 +73,7 @@ fn present(host: &Host, view: &str) {
         );
         return;
     };
-    let trigger = usage.f64("trigger");
+    let trigger = usage.f64("trigger").filter(|limit| *limit > 0.);
     let (percent, face) = usage_face(host, used, maximum, trigger);
     let mut lines = vec![format!(
         "Занято {} из {}",
@@ -117,12 +117,15 @@ impl Context {
         // The view follows the window usage the session reports. Unchanged
         // mounted popups share the rendered root rather than rebuilding it.
         let usage = host.state.as_ref().map(|state| state.at("context"));
-        if host.is_shown(view)
-            && let Some((known, root)) = &self.popup_root
-            && key_matches(known, session, usage)
-            && let Some(root) = root.upgrade()
-        {
-            return Ok(root);
+        if let Some((known, weak)) = &self.popup_root {
+            match weak.upgrade() {
+                Some(root) if host.is_shown(view) && key_matches(known, session, usage) => {
+                    return Ok(root);
+                }
+                // No mounted view can reuse the old key, even if the next read fails.
+                None => self.popup_root = None,
+                Some(_) => {}
+            }
         }
         // A new view still fetches, even if a previous popup used the same key.
         let snapshot = host.api("/context", &[])?;

@@ -71,8 +71,10 @@ impl Extension for Markdown {
             .content(view)
             .ok_or_else(|| anyhow!("content source is missing"))?;
         if content.language == "text/plain" {
-            let root = plain::render(view, &content.source)?;
+            // Plain text never reuses Markdown segments. Drop this view's
+            // parser cache before allocating its replacement HTML.
             self.views.remove(view);
+            let root = plain::render(view, &content.source)?;
             host.show(view, root);
             return Ok(());
         }

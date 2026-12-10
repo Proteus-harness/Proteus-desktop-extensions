@@ -304,22 +304,48 @@ impl Host {
         &mut self,
         extension: &mut instances::Instances<E>,
     ) {
+        self.render_ready(extension, Vec::new(), true);
+    }
+
+    /// HTTP waiters are naturally sorted by view ID. Include legacy polling
+    /// recipients only for a timer or a read initiated outside a render.
+    fn render_ready<E: Extension + Default>(
+        &mut self,
+        extension: &mut instances::Instances<E>,
+        waiters: Vec<String>,
+        include_poll: bool,
+    ) {
         let mut readiness = HashMap::new();
-        let mut views: Vec<_> = self
-            .poll_views()
-            .filter(|view| {
-                let session = self.view_session_key(view);
-                *readiness
-                    .entry(session)
-                    .or_insert_with(|| extension.session_poll_ready(session))
-            })
-            .cloned()
-            .collect();
+        let mut poll_ready = |view: &String| {
+            let session = self.view_session_key(view);
+            *readiness
+                .entry(session)
+                .or_insert_with(|| extension.session_poll_ready(session))
+        };
+        let mut views: Vec<_> = if include_poll {
+            self.poll_views()
+                .filter_map(|view| {
+                    let polled = poll_ready(view);
+                    (polled || waiters.binary_search(view).is_ok()).then(|| (view.clone(), polled))
+                })
+                .collect()
+        } else {
+            // A render-only completion never visits unrelated views.
+            waiters
+                .into_iter()
+                .map(|view| {
+                    let polled = poll_ready(&view);
+                    (view, polled)
+                })
+                .collect()
+        };
         if E::poll_badges_last() {
-            views.sort_by_key(|view| self.surface(view) == Some(Surface::Badge));
+            views.sort_by_key(|(view, _)| self.surface(view) == Some(Surface::Badge));
         }
-        self.poll_render = true;
-        self.render_view_ids(extension, views, None);
+        for (view, polled) in views {
+            self.poll_render = polled;
+            self.render_view(extension, &view);
+        }
         self.poll_render = false;
     }
 
@@ -402,6 +428,16 @@ impl Host {
                 )
             }
         }
+        fn serialize_face<S: serde::Serializer>(
+            face: &Option<Value>,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            match face {
+                Some(face) => face.serialize(serializer),
+                None => serializer.collect_map([("type", "icon"), ("tone", "muted")]),
+            }
+        }
+
         #[derive(Serialize)]
         struct Badge<'a> {
             #[serde(rename = "type")]
@@ -411,9 +447,9 @@ impl Host {
             hidden: bool,
             title: &'a str,
             lines: Lines<'a>,
-            face: &'a Value,
+            #[serde(serialize_with = "serialize_face")]
+            face: Option<Value>,
         }
-        let face = face.unwrap_or_else(|| json!({"type": "icon", "tone": "muted"}));
         self.send_ref(&Badge {
             kind: "badge",
             view,
@@ -427,7 +463,7 @@ impl Host {
                     self.visual_preferences_error(),
                 ],
             },
-            face: &face,
+            face,
         });
     }
 
@@ -638,15 +674,15 @@ impl Host {
     /// Render only the requested surface. A retained heavy document must
     /// never delay opening an unrelated panel or picker.
     fn render_view(&mut self, extension: &mut dyn Extension, view: &str) {
+        #[cfg(feature = "http-api")]
+        self.http_reads.get_mut().forget_view(view);
         if self.hidden_panels.contains(view) {
             return;
         }
         let Some((surface, argument)) = self.views.get(view).cloned() else {
             return;
         };
-        if let Some(context) = self.view_contexts.get(view).cloned() {
-            self.activate_context(&context);
-        }
+        self.activate_view_context(view);
         if surface == Surface::Badge && self.awaiting_snapshot {
             return;
         }
@@ -725,15 +761,13 @@ impl Host {
             "enable_content_render_ack" => self.enable_content_render_ack(&message)?,
             "context" => {
                 let visual_changed = self.update_visual_context(&mut message)?;
-                let context = message.str("context").to_owned();
                 let session = message.opt_str("session_dir").map(str::to_owned);
                 self.change_session(extension, session);
+                // The active host owns this path. activate_context parks it
+                // in the outgoing scope before switching to a sibling window.
                 self.workspace = message.opt_str("workspace").map(str::to_owned);
-                if let Some(scope) = self.contexts.get_mut(&context) {
-                    scope.workspace = self.workspace.clone();
-                }
                 if visual_changed {
-                    self.render_visual_context(extension, &context, None);
+                    self.render_visual_context(extension, message.str("context"), None);
                 }
             }
             "rehost" => {
@@ -748,9 +782,7 @@ impl Host {
                         .get(context)
                         .and_then(|scope| scope.session.as_deref());
                 if changed_session {
-                    if let Some(old) = self.view_contexts.get(view).cloned() {
-                        self.activate_context(&old);
-                    }
+                    self.activate_view_context(view);
                     self.close_callback(extension, view);
                 }
                 if let Some(old) = self.view_contexts.insert(view.into(), context.into()) {
@@ -951,6 +983,8 @@ impl Host {
     }
 
     fn close_callback(&mut self, extension: &mut dyn Extension, view: &str) {
+        #[cfg(feature = "http-api")]
+        self.http_reads.get_mut().forget_view(view);
         let previous = self.current_view.replace(view.into());
         if let Err(error) = guard(|| {
             extension.closed(self, view);
@@ -986,17 +1020,20 @@ pub fn run<E: Extension + Default>(extension: E) {
     loop {
         #[cfg(feature = "http-api")]
         if host.http_reads.get_mut().pending() {
-            let sessions = host
+            // The read table changes here, not the views or their session names.
+            let sessions: HashSet<_> = host
                 .poll_views()
-                .map(|view| host.view_session_key(view))
-                .cloned()
-                .collect::<HashSet<_>>();
+                .map(|view| host.view_session(view))
+                .collect();
             if host
                 .http_reads
-                .get_mut()
-                .tick(|session, _| sessions.iter().any(|live| live.as_deref() == session))
+                .borrow_mut()
+                .tick(|session, _| sessions.contains(&session))
             {
-                host.render_poll_ready(&mut extension);
+                let reads = host.http_reads.get_mut();
+                let unscoped = reads.unscoped_completion;
+                let waiters = reads.ready_views();
+                host.render_ready(&mut extension, waiters, unscoped);
             }
         }
         let mut poll = host.poll(&extension);

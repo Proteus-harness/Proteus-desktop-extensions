@@ -55,6 +55,9 @@ impl Extension for Mode {
             host.show(view, self.preview(host, view));
             return Ok(());
         }
+        // Rebinding a view ID does not require a close. Its demo choices
+        // belong to the preview, not the real surface that replaced it.
+        self.previews.remove(view);
         let (permission, behavior_setting) = controls(host);
         let options = permission.map_or(&[][..], |control| control.list("options"));
         let current = displayed_value(host, "mode", permission);
@@ -295,6 +298,24 @@ mod tests {
         assert_eq!(selected(&right, 1), "normal");
         assert_eq!(host.setting_value("mode"), Some(json!("normal")));
         assert_eq!(host.setting_value("behavior_mode"), Some(json!("_default")));
+    }
+
+    #[test]
+    fn rebinding_one_demo_view_releases_its_choices_without_closing_the_sibling() {
+        let mut host = host(behavior_preview());
+        for surface in [Surface::Popup, Surface::Badge] {
+            let mut mode = Mode::default();
+            for view in ["moving", "sibling"] {
+                mode.preview_choice(view, "behavior_mode", &json!("review"));
+                mode.preview_choice(view, "mode", &json!("plan"));
+            }
+            let chosen = mode.preview(&host, "sibling");
+            let initial = Mode::default().preview(&host, "moving");
+            assert_ne!(initial, chosen);
+            mode.render(&mut host, "moving", surface, None).unwrap();
+            assert_eq!(mode.preview(&host, "moving"), initial);
+            assert_eq!(mode.preview(&host, "sibling"), chosen);
+        }
     }
 
     #[test]

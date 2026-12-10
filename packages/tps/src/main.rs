@@ -100,13 +100,17 @@ struct Tps {
     measurement: Measurement,
     stale: bool,
     running: bool,
+    sampling_visible: bool,
     deadline: Option<Instant>,
     usage_retries: u8,
 }
 
 impl Extension for Tps {
     fn poll(&self) -> Option<Duration> {
-        if self.session.is_none() || (!self.running && self.usage_retries == 0) {
+        if !self.sampling_visible
+            || self.session.is_none()
+            || (!self.running && self.usage_retries == 0)
+        {
             return None;
         }
         Some(self.deadline.map_or(POLL, |deadline| {
@@ -117,6 +121,18 @@ impl Extension for Tps {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        if matches!(surface, Surface::Page | Surface::Preview) {
+            // A view can change surface without closing. Pause, rather than
+            // exhaust, pending cache retries when only static views remain.
+            if self.sampling_visible {
+                self.sampling_visible = host.has_session_view(|surface, _| {
+                    matches!(surface, Surface::Badge | Surface::Popup)
+                });
+            }
+            if host.is_poll_render() {
+                return Ok(());
+            }
+        }
         let precision = Precision::read(host);
         if surface == Surface::Preview {
             let sample = preview();
@@ -154,6 +170,7 @@ impl Extension for Tps {
                 ..Self::default()
             };
         }
+        self.sampling_visible = true;
         self.running = !state.at("execution").at("active").is_null()
             || state
                 .at("activity")
@@ -261,6 +278,25 @@ impl Tps {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+
+    #[test]
+    fn a_static_view_pauses_the_remaining_idle_cache_retries() {
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        let mut tps = Tps {
+            session: host.session.clone(),
+            usage_retries: 3,
+            ..Tps::default()
+        };
+
+        tps.render(&mut host, "slot", Surface::Badge, None).unwrap();
+        assert!(tps.poll().is_some());
+        tps.render(&mut host, "slot", Surface::Page, None).unwrap();
+        assert_eq!(tps.poll(), None);
+        tps.render(&mut host, "slot", Surface::Popup, None).unwrap();
+        assert!(tps.poll().is_some());
+        assert_eq!(tps.usage_retries, 3);
+    }
 
     #[test]
     fn empty_unfiltered_popup_does_not_promise_a_selected_model() {
