@@ -139,7 +139,7 @@ impl GraphQuery {
             .take(if query.is_empty() { 0 } else { entries.len() })
             .filter(move |e| {
                 if separate_fields {
-                    return [e.hash.as_str(), e.summary(), &e.author, &e.email]
+                    return [e.hash.as_ref(), e.summary(), &e.author, &e.email]
                         .iter()
                         .any(|field| field.contains(query));
                 }
@@ -156,7 +156,7 @@ impl GraphQuery {
                 }
                 text.contains(query)
             })
-            .map(|e| e.hash.as_str())
+            .map(|e| e.hash.as_ref())
     }
 
 }
@@ -210,8 +210,8 @@ impl Git {
         let Some(hash) = self.commit.clone() else {
             return Ok(vec![fill(left)]);
         };
-        let right = match self.commit_details(host, &hash) {
-            Ok(commit) => self.commit_inspector(&commit),
+        let right = match self.commit_inspector_data(host, &hash) {
+            Ok(commit) => self.commit_inspector(&commit.fields),
             Err(error) => fill(vec![
                 bar(vec![
                     spacer(),

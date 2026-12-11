@@ -7,6 +7,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WORKER_IDLE: Duration = Duration::from_secs(45);
 
 use anyhow::{anyhow, ensure};
 use proteus_extension::{Extension, Host, Result, Surface, Value, run};
@@ -36,12 +39,30 @@ impl Default for Mermaid {
 
 #[derive(Default)]
 struct Pool {
-    worker: Option<worker::Worker>,
+    worker: Option<(worker::Worker, Instant)>,
     views: HashSet<String>,
     cache: cache::Cache,
 }
 
 impl Extension for Mermaid {
+    fn poll(&self) -> Option<Duration> {
+        // Only active Content sessions with a server participate in SDK polling.
+        // Keep the SVG and its owners; a later cache miss starts a fresh child.
+        let mut pool = self.shared.borrow_mut();
+        let (_, last_job) = pool.worker.as_ref()?;
+        let wait = WORKER_IDLE.saturating_sub(last_job.elapsed());
+        if wait.is_zero() {
+            pool.worker.take();
+            return None;
+        }
+        Some(wait)
+    }
+
+    fn poll_ready(&self) -> bool {
+        // Retiring idle compute doesn't invalidate any mounted widget.
+        false
+    }
+
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         self.shared.borrow_mut().render(host, view, surface)
     }
@@ -100,10 +121,17 @@ impl Pool {
         }
         if self.worker.is_none() {
             // The public extension launcher sets cwd to the package directory.
-            self.worker = Some(worker::Worker::start(Path::new("worker.mjs"))?);
+            self.worker = Some((
+                worker::Worker::start(Path::new("worker.mjs"))?,
+                Instant::now(),
+            ));
         }
-        let (key, root) = match self.worker.as_mut().unwrap().render(key) {
-            Ok(rendered) => rendered,
+        let (worker, last_job) = self.worker.as_mut().unwrap();
+        let (key, root) = match worker.render(key) {
+            Ok(rendered) => {
+                *last_job = Instant::now();
+                rendered
+            }
             Err(error) => {
                 self.worker.take();
                 return Err(error);
@@ -150,6 +178,33 @@ fn render_request(source: &str, theme: Option<&Value>) -> serde_json::Result<Str
 mod preview_tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_tick_reaps_compute_but_preserves_the_mounted_svg() {
+        let extension = Mermaid::default();
+        let root = Arc::new(serde_json::json!({"type":"svg","source":"<svg/>"}));
+        {
+            let mut pool = extension.shared.borrow_mut();
+            pool.views.insert("visible".into());
+            pool.cache
+                .insert("request".into(), "visible", Arc::clone(&root));
+            pool.worker = Some((
+                worker::Worker::start(Path::new("worker.mjs")).unwrap(),
+                Instant::now(),
+            ));
+        }
+        assert!(extension.poll().is_some());
+        assert!(!extension.poll_ready());
+        extension.shared.borrow_mut().worker.as_mut().unwrap().1 = Instant::now() - WORKER_IDLE;
+        assert!(extension.poll().is_none());
+        let mut pool = extension.shared.borrow_mut();
+        assert!(pool.worker.is_none() && pool.views.contains("visible"));
+        assert!(Arc::ptr_eq(
+            &pool.cache.get("request", "visible").unwrap(),
+            &root
+        ));
+    }
 
     #[test]
     fn pele_preview_passes_host_theme_through_the_production_request_builder() {

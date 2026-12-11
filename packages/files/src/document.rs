@@ -204,7 +204,7 @@ impl Files {
         if !diff {
             self.refresh(host);
         }
-        let mode = self.modes.get(path).map_or("file", String::as_str);
+        let mode = self.modes.get(path).map_or("file", |mode| mode.as_ref());
         let toolbar = if diff {
             Toolbar::Back
         } else if self.git.row(path, false).changed() {
@@ -237,6 +237,37 @@ impl Files {
 }
 
 impl Documents {
+    // Revalidation still reads the server. Its one-second SDK cache owns the
+    // reply: compare source bytes there before copying a large unchanged file.
+    fn store_reply(&mut self, path: &str, mode: &str, reply: Arc<Value>) -> Arc<Value> {
+        let diff = mode == "diff";
+        if let Some(source) = reply
+            .get(if diff { "patch" } else { "text" })
+            .and_then(Value::as_str)
+            && let Some(saved) = self.0.get_mut(mode).and_then(|paths| paths.get_mut(path))
+        {
+            // Placeholder text is not file content. The body for a given path
+            // and mode has a fixed language and comes only from preview_body.
+            let previous = match saved.body.str("type") {
+                "code" => saved.body.opt_str("text"),
+                "content" => saved.body.opt_str("source"),
+                _ => None,
+            };
+            if let Some(previous) = previous {
+                if previous != source {
+                    saved.body = Arc::new(preview_body(Arc::unwrap_or_clone(reply), path, diff));
+                }
+                saved.checked = Instant::now();
+                return Arc::clone(&saved.body);
+            }
+        }
+        self.store(
+            path,
+            mode,
+            preview_body(Arc::unwrap_or_clone(reply), path, diff),
+        )
+    }
+
     fn body(&mut self, host: &Host, path: &str, mode: &str) -> Result<Arc<Value>> {
         // The server bounds each preview. Recheck only the active document on
         // the package's existing poll interval; hidden retained views keep their
@@ -248,7 +279,7 @@ impl Documents {
             return Ok(Arc::clone(&saved.body));
         }
         let diff = mode == "diff";
-        let document = host.deferred_api(
+        let document = host.deferred_shared_api(
             if diff {
                 "/workspace/diff"
             } else {
@@ -256,7 +287,7 @@ impl Documents {
             },
             &[("path", path)],
         )?;
-        Ok(self.store(path, mode, preview_body(document, path, diff)))
+        Ok(self.store_reply(path, mode, document))
     }
 }
 
@@ -264,6 +295,44 @@ impl Documents {
 mod tests {
     use super::*;
     use proteus_extension::{Extension, Surface};
+
+    #[test]
+    fn revalidation_reuses_only_the_same_published_source_in_its_mode() {
+        for (path, mode, field) in [
+            ("src.rs", "file", "text"),
+            ("заметка.md", "file", "text"),
+            ("src.rs", "diff", "patch"),
+        ] {
+            assert_eq!(
+                json!({field:"fixture"}).get(field).and_then(Value::as_str),
+                Some("fixture")
+            );
+            let mut docs = Documents::default();
+            let mut previous = None;
+            for data in [
+                json!({"kind":"binary"}),
+                json!({field:"Двоичный файл"}),
+                json!({field:"Двоичный файл", "irrelevant":"new"}),
+                json!({field:""}),
+                json!({field:""}),
+                json!({field:"text 🧪"}),
+                json!({field:"text 🧪"}),
+                json!({field:"text x"}),
+                json!({field:null}),
+                json!({"kind":"too_large"}),
+                json!({field:3}),
+            ] {
+                let expected = preview_body(data.clone(), path, mode == "diff");
+                let reply = Arc::new(data);
+                let got = docs.store_reply(path, mode, Arc::clone(&reply));
+                assert_eq!(*got, expected);
+                if let Some(old) = previous {
+                    assert_eq!(Arc::ptr_eq(&old, &got), *old == expected);
+                }
+                previous = Some(got);
+            }
+        }
+    }
 
     #[test]
     fn publication_reuse_requires_the_identical_body_and_toolbar() {
@@ -471,7 +540,7 @@ mod tests {
         assert!(!contains(&files, "shared.rs", "diff"));
         assert!(contains(&files, "other.rs", "file"));
         assert_eq!(
-            files.modes.get("shared.rs").map(String::as_str),
+            files.modes.get("shared.rs").map(AsRef::<str>::as_ref),
             Some("diff")
         );
     }
@@ -574,7 +643,10 @@ mod tests {
             }
             assert!(contains(&files, "shared.rs", "file"));
             assert!(contains(&files, "shared.rs", "diff"));
-            assert_eq!(files.modes.get("shared.rs").map(String::as_str), Some(mode));
+            assert_eq!(
+                files.modes.get("shared.rs").map(AsRef::<str>::as_ref),
+                Some(mode)
+            );
             assert_eq!(files.document_views.len(), 2);
         }
     }
@@ -599,7 +671,10 @@ mod tests {
         files
             .action(&mut host, "peer", "document-mode", &action)
             .unwrap();
-        assert_eq!(files.modes.get("a.rs").map(String::as_str), Some("diff"));
+        assert_eq!(
+            files.modes.get("a.rs").map(AsRef::<str>::as_ref),
+            Some("diff")
+        );
     }
 
     #[test]

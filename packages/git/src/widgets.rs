@@ -1,9 +1,25 @@
 //! Presentation shared by Git views. These primitives do not depend on a mounted surface.
-use proteus_extension::Value;
+use crate::model::Staging;
 use proteus_extension::ui::{Node, button, text};
+use proteus_extension::{Value, json};
 
 pub(super) fn danger(value: impl ToString) -> Value {
     text(value).with("tone", "danger")
+}
+
+/// Menus and diff buttons act on the whole file, not on a staging section.
+pub(super) fn stage_action(
+    node: impl FnOnce(&str, &str) -> Value,
+    path: &str,
+    staging: Staging,
+) -> Value {
+    let (label, action, icon) = match staging {
+        Staging::Staged => ("Unstage", "unstage", "minus"),
+        _ => ("Stage", "stage", "plus"),
+    };
+    node(label, action)
+        .with("value", json!([path]))
+        .with("icon", icon)
 }
 
 /// Zed's `GitStatusIcon`: icon and colour of a file status.

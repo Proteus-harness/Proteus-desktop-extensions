@@ -123,6 +123,16 @@ impl Default for Tps {
 }
 
 impl Extension for Tps {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        // Never park queued messages in the TPS worker, even without a view.
+        // Keep config intact until render narrows it to the model selection.
+        Some(|state| {
+            if let Some(state) = state.as_object_mut() {
+                state.retain(|key, _| matches!(key.as_str(), "config" | "execution" | "activity"));
+            }
+        })
+    }
+
     fn poll(&self) -> Option<Duration> {
         if !self.sampling_visible || !self.needs_periodic_sample() {
             return None;
@@ -135,6 +145,14 @@ impl Extension for Tps {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        // Only the selected model is read from config.
+        if let Some(Value::Object(config)) = host
+            .state
+            .as_mut()
+            .and_then(|state| state.get_mut("config"))
+        {
+            config.retain(|key, _| key == "model");
+        }
         if matches!(surface, Surface::Page | Surface::Preview) {
             // A view can change surface without closing. Pause, rather than
             // exhaust, pending cache retries when only static views remain.
@@ -288,6 +306,57 @@ impl Tps {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+
+    #[test]
+    fn unmounted_tps_keeps_sampling_inputs_but_not_the_queued_draft() {
+        let project = Tps::project_session_state().unwrap();
+        let mut state = json!({
+            "config":{"model":{"provider":"p","name":"m"}},
+            "execution":{"active":false}, "activity":{"running_runs":1},
+            "pending":{"queued_user_messages":[{"text":"draft"}]},
+            "connected":true, "context":{"used":5}
+        });
+        project(&mut state);
+        let expected = json!({
+            "config":{"model":{"provider":"p","name":"m"}},
+            "execution":{"active":false}, "activity":{"running_runs":1}
+        });
+        assert_eq!(state, expected);
+        project(&mut state);
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn static_rebind_keeps_precise_model_and_run_inputs_without_parking_the_catalog() {
+        let mut tps = Tps::default();
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        for (model, is_selected) in [
+            (json!({"provider":"p","name":"m","custom":42}), true),
+            (json!({"provider":"p"}), false),
+            (Value::Null, false),
+        ] {
+            for (execution, activity, expected_running) in [
+                (json!({"active":false}), json!({}), true),
+                (json!({"active":null}), json!({"running_runs":1}), true),
+                (json!({}), json!({"running_runs":-1}), false),
+            ] {
+                host.state = Some(json!({"config":{"model":model,"other":["unused"]},
+                    "execution":execution,"activity":activity}));
+                tps.render(&mut host, "slot", Surface::Preview, None)
+                    .unwrap();
+                assert_eq!(
+                    host.state.as_ref().unwrap()["config"],
+                    json!({"model":model})
+                );
+                tps.render(&mut host, "slot", Surface::Badge, None).unwrap();
+                assert_eq!(tps.model.is_some(), is_selected);
+                assert_eq!(tps.running, expected_running);
+                assert_eq!(host.state.as_ref().unwrap()["execution"], execution);
+                assert_eq!(host.state.as_ref().unwrap()["activity"], activity);
+            }
+        }
+    }
 
     #[test]
     fn a_static_view_pauses_the_remaining_idle_cache_retries() {

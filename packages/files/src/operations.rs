@@ -68,11 +68,18 @@ impl Files {
     }
 
     pub(super) fn remember_mode(&mut self, path: &str, mode: &str) {
+        // An explicit "file" must survive a rename over an old diff choice.
+        // Keep that entry, but share the two built-in labels across all paths.
+        let own = || match mode {
+            "file" => std::borrow::Cow::Borrowed("file"),
+            "diff" => std::borrow::Cow::Borrowed("diff"),
+            other => std::borrow::Cow::Owned(other.to_owned()),
+        };
         match self.modes.get_mut(path) {
-            Some(known) if known != mode => *known = mode.to_owned(),
+            Some(known) if known != mode => *known = own(),
             Some(_) => {}
             None => {
-                self.modes.insert(path.to_owned(), mode.to_owned());
+                self.modes.insert(path.to_owned(), own());
             }
         }
     }
@@ -249,6 +256,28 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_modes_survive_rebinding_without_per_path_builtin_strings() {
+        use std::borrow::Cow;
+        let mut files = Files::default();
+        for (path, mode) in [("src/a", "file"), ("src/b", "diff")] {
+            files.remember_mode(path, mode);
+            assert!(matches!(files.modes[path], Cow::Borrowed(_)));
+        }
+        let other = String::from("custom/вид");
+        files.remember_mode("src/a", &other);
+        drop(other);
+        files.remember_mode("dst/a", "diff");
+        files.moved_documents("src", "dst");
+        assert_eq!(files.modes["dst/a"], "custom/вид");
+        assert_eq!(files.modes["dst/b"], "diff");
+        files.remember_mode("dst/a", "file");
+        assert!(matches!(
+            files.modes.get("dst/a"),
+            Some(Cow::Borrowed("file"))
+        ));
+    }
+
     #[test]
     fn renaming_a_folder_retargets_owned_files_and_keeps_modes() {
         let mut files = Files::default();

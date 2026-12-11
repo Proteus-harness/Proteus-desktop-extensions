@@ -30,7 +30,13 @@ impl StepStyle {
     }
 }
 
-pub fn render(host: &Host, models_open: bool) -> Value {
+// Projection-only tests do not need to retain a view's navigation.
+#[cfg(test)]
+pub fn render(host: &Host, mut models_open: bool) -> Value {
+    render_view(host, &mut models_open)
+}
+
+pub fn render_view(host: &Host, models_open: &mut bool) -> Value {
     render_selected(
         &settings::model_selection(host),
         models_open,
@@ -41,7 +47,7 @@ pub fn render(host: &Host, models_open: bool) -> Value {
 // A preview uses this same selection for its popup and badge, within one render.
 pub(super) fn render_selected(
     selection: &settings::ModelSelection<'_>,
-    models_open: bool,
+    models_open: &mut bool,
     style: StepStyle,
 ) -> Value {
     let host = selection.host;
@@ -54,15 +60,18 @@ pub(super) fn render_selected(
     let can_choose_model = menu.is_some();
     let error = settings::catalog_error(host);
     // A pending switch owns a read-only preview, never the old model's controls.
-    let mut controls = (!pending).then(|| {
+    let controls = (!pending).then(|| {
         (
             settings::adjustable_stepper(host, selected),
-            settings::extra(host).peekable(),
+            std::cell::LazyCell::new(|| settings::extra_selects(host)),
         )
     });
     let has_summary = controls
-        .as_mut()
-        .is_none_or(|(efforts, extra)| efforts.is_some() || extra.peek().is_some());
+        .as_ref()
+        .is_none_or(|(efforts, extra)| efforts.is_some() || extra.is_some());
+    // A child picker belongs to this summary. A snapshot that removes
+    // either page also retires the request, including for Escape/back.
+    *models_open &= has_summary && can_choose_model;
     if let Some(error) = error
         && !can_choose_model
         && !has_summary
@@ -78,17 +87,18 @@ pub(super) fn render_selected(
     }
     let catalog_notice =
         error.map(|error| error_details(settings::catalog_problem_title(can_choose_model), error));
-    if !has_summary || (models_open && can_choose_model) {
+    if !has_summary || *models_open {
         let mut rows = if let Some(menu) = menu {
             let chooser = match menu {
                 ModelMenu::Grouped(routes) => grouped_models(routes),
                 ModelMenu::Legacy(menu) => {
+                    let switching = menu.switching_routes();
                     let (common, choices) = menu.choices();
                     let title = match common {
                         Some(provider) if !provider.is_empty() => format!("Model · {provider}"),
                         _ => "Model".to_owned(),
                     };
-                    match settings::switching_legacy_routes(host) {
+                    match switching {
                         Some(route) => switching_legacy_picker(choices, route),
                         None => picker_from_matching(
                             "models",
@@ -125,7 +135,7 @@ pub(super) fn render_selected(
     }];
     let mut rows = vec![row(header)];
     rows.extend(catalog_notice);
-    let Some((efforts, extra)) = controls else {
+    let Some((efforts, mut extra)) = controls else {
         if style.state
             && let Some(preview) =
                 selected.and_then(|model| settings::catalog_efforts(host, model)?.preview())
@@ -147,7 +157,7 @@ pub(super) fn render_selected(
         };
         rows.push(steps(style, labels, shown));
     }
-    for setting in settings::extra_values(extra, |id| host.pending_setting(id)) {
+    for setting in extra.take().into_iter().flatten() {
         rows.push(select_owned(
             setting.id,
             setting.title,

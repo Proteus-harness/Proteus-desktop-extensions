@@ -14,6 +14,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{badge_preview, muted, tree};
@@ -32,7 +33,7 @@ const HOOKS: Duration = Duration::from_secs(120);
 pub struct Git {
     /// The API replaces this immutable status snapshot as a whole. A panel or
     /// action may borrow its entries while mutating other extension state.
-    changes: Rc<Value>,
+    changes: Arc<Value>,
     // A summary can refresh the badge, but never satisfies a detailed view.
     badge_summary: Option<BadgeSummary>,
     deadline: Option<Instant>,
@@ -56,10 +57,9 @@ pub struct Git {
     selected_rows: HashMap<String, String>,
     // Selection shown by the graph inspector, not the branch history list.
     commit: Option<String>,
-    // Editing replaces the whole draft. Amend and an in-flight submit may
-    // both remember that exact text without owning more copies of its bytes.
+    // Only untouched automatic text belongs to Amend.
     message: Rc<str>,
-    amend_message: Option<Rc<str>>,
+    draft: AmendDraft,
     amend: bool,
     /// The commit editor is hidden, only its footer shows.
     editor_collapsed: bool,
@@ -81,12 +81,32 @@ pub struct Git {
     graph_case: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AmendDraft {
+    #[default]
+    Authored,
+    LegacyPrefill,
+    Loading,
+    Ready,
+    Unavailable,
+}
+
+impl AmendDraft {
+    fn wait(self) -> Option<&'static str> {
+        match self {
+            Self::Loading => Some("Загрузка исходного сообщения коммита…"),
+            Self::Unavailable => Some("Введите сообщение или выберите Amend заново"),
+            _ => None,
+        }
+    }
+}
+
 enum Mutation {
     Changes,
     Refresh,
     Remote,
     Checkout(String),
-    Commit { message: Rc<str>, amend: bool },
+    Commit { clear_draft: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,6 +257,7 @@ impl Extension for Git {
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.selected_rows.remove(view);
         self.history_panels.remove(view);
+        self.diffs.release_reader(view);
     }
 
     fn render(
@@ -253,6 +274,9 @@ impl Extension for Git {
         }
         if surface != Surface::Panel {
             self.selected_rows.remove(view);
+        }
+        if surface != Surface::Document {
+            self.diffs.release_reader(view);
         }
         if surface == Surface::Preview {
             host.show(view, preview(host));
@@ -301,11 +325,17 @@ impl Extension for Git {
         match surface {
             Surface::Panel => {
                 self.refresh(host)?;
+                self.continue_amend(host);
                 let root = self.panel(host, view);
                 host.show(view, root);
             }
             Surface::Document => {
                 let document = Document::parse(argument.unwrap_or(""));
+                if matches!(document, Document::Changes | Document::Diff(_)) {
+                    self.diffs.read_from(view);
+                } else {
+                    self.diffs.release_reader(view);
+                }
                 match &document {
                     Document::Commit(_) => {}
                     Document::Graph => self.refresh_graph(host)?,
@@ -352,7 +382,7 @@ impl Extension for Git {
                     _ => Group::Status,
                 }
             }
-            "message" => self.message = value.as_str().unwrap_or("").into(),
+            "message" => self.edit_message(value.as_str().unwrap_or("")),
             "amend" => self.toggle_amend(host),
             "toggle_editor" => self.editor_collapsed = !self.editor_collapsed,
             "signoff" => self.signoff = !self.signoff,
@@ -510,7 +540,7 @@ impl Extension for Git {
                 self.invalidate_refs();
             }
             "tree" => {
-                let changes = Rc::clone(&self.changes);
+                let changes = Arc::clone(&self.changes);
                 self.tree(
                     host,
                     view,
@@ -586,6 +616,20 @@ fn checkout_label(changes: &Value) -> (&str, Checkout) {
     (short, checkout)
 }
 
+// Only a full OID from this detailed status can bind a deferred Amend read.
+fn amend_oid(changes: &Value) -> Option<&str> {
+    let head = changes.at("head");
+    let short = head.str("short");
+    head.opt_str("hash").filter(|oid| {
+        !short.is_empty()
+            && matches!(oid.len(), 40 | 64)
+            && oid.bytes().all(|c| c.is_ascii_hexdigit())
+            && oid
+                .get(..short.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(short))
+    })
+}
+
 fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
     (
         changes.at("branch"),
@@ -636,7 +680,7 @@ impl Git {
                 .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
-            let changes = host.deferred_api("/workspace/changes", &[])?;
+            let changes = host.deferred_shared_api("/workspace/changes", &[])?;
             self.update(changes);
         }
         Ok(())
@@ -689,13 +733,25 @@ impl Git {
         self.graph_deadline = Some(Instant::now() + POLL);
     }
 
-    fn update(&mut self, changes: Value) {
+    fn update(&mut self, changes: impl Into<Arc<Value>>) {
+        let changes = changes.into();
         // A status/count snapshot is not a content revision: a same-size
         // edit can retain both the status and +N/−M. Keep only patches whose
         // per-path source token still matches, preserving unrelated caches.
         self.diffs.retain_revisions(changes.list("entries"));
         // The previous detailed reply already owns these fields. The badge
         // may be newer, but does not establish the catalog/history baseline.
+        if matches!(self.draft, AmendDraft::Loading | AmendDraft::Ready)
+            && !amend_oid(&self.changes)
+                .zip(amend_oid(&changes))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            // Keep Amend selected, but never substitute another commit's text.
+            if self.draft == AmendDraft::Ready {
+                self.message = Rc::default();
+            }
+            self.draft = AmendDraft::Unavailable;
+        }
         let current_refs = refs_identity(&changes);
         if !self.has_detailed_snapshot || refs_identity(&self.changes) != current_refs {
             // The first detailed view does not invalidate a fresh picker
@@ -724,7 +780,7 @@ impl Git {
         } else {
             self.graph_deadline = None;
         }
-        self.changes = Rc::new(changes);
+        self.changes = changes;
         self.badge_summary = None;
         self.deadline = Some(Instant::now() + POLL);
     }
@@ -807,27 +863,46 @@ impl Git {
                 host.close_popup_for(&view);
             }
             Mutation::Remote => self.invalidate_refs(),
-            Mutation::Commit { message, amend }
-                if self.message == message && self.amend == amend =>
-            {
+            Mutation::Commit { clear_draft: true } => {
                 self.message = Rc::default();
                 self.amend = false;
-                self.amend_message = None;
+                self.draft = AmendDraft::Authored;
             }
             _ => {}
         }
         Some(true)
     }
 
+    // A receipt may clear only the draft it submitted. Changing the text or
+    // mode and later changing it back is still a new draft; a field echo is not.
+    fn preserve_new_draft(&mut self) {
+        if let Some((_, Mutation::Commit { clear_draft })) = &mut self.mutation {
+            *clear_draft = false;
+        }
+    }
+
     fn toggle_amend(&mut self, host: &Host) {
+        self.preserve_new_draft();
         self.amend = !self.amend;
         if self.amend {
             if self.message.trim().is_empty() {
+                if amend_oid(&self.changes).is_some() {
+                    self.draft = AmendDraft::Loading;
+                    self.continue_amend(host);
+                    return;
+                }
+                // Legacy status has no exact snapshot identity; keep its old
+                // synchronous/cached path, never apply a late short-hash result.
+                if self.changes.at("head").get("hash").is_some() {
+                    self.draft = AmendDraft::Unavailable;
+                    return;
+                }
                 let short = self.changes.at("head").str("short").to_owned();
                 let message = self
                     .commit_details(host, &short)
                     .map(|commit| {
-                        let (summary, body) = (commit.str("summary"), commit.str("body"));
+                        let (summary, body) =
+                            (commit.fields.str("summary"), commit.fields.str("body"));
                         if body.is_empty() {
                             summary.to_owned()
                         } else {
@@ -836,18 +911,68 @@ impl Git {
                     })
                     .unwrap_or_else(|_| self.changes.at("head").str("summary").to_owned());
                 self.message = message.into();
-                self.amend_message = Some(Rc::clone(&self.message));
+                self.draft = AmendDraft::LegacyPrefill;
             }
-        } else if self.amend_message.take().as_ref() == Some(&self.message) {
+        } else if matches!(
+            std::mem::take(&mut self.draft),
+            AmendDraft::LegacyPrefill | AmendDraft::Ready
+        ) {
             self.message = Rc::default();
         }
     }
 
-    fn commit(&mut self, host: &Host, typed: Option<&str>) {
-        if let Some(typed) = typed
-            && typed != &*self.message
-        {
+    fn continue_amend(&mut self, host: &Host) {
+        if self.draft != AmendDraft::Loading {
+            return;
+        }
+        let status = Arc::clone(&self.changes);
+        let Some(oid) = amend_oid(&status) else {
+            self.draft = AmendDraft::Unavailable;
+            return;
+        };
+        let result = self.commit_inspector_data(host, oid).and_then(|snapshot| {
+            let commit = &snapshot.fields;
+            let Some((subject, body)) = commit.opt_str("summary").zip(commit.opt_str("body"))
+            else {
+                proteus_extension::bail!("Неполное сообщение коммита");
+            };
+            if !commit.str("hash").eq_ignore_ascii_case(oid) {
+                proteus_extension::bail!("Ответ относится к другому коммиту");
+            }
+            Ok(if body.is_empty() {
+                subject.to_owned()
+            } else {
+                format!("{subject}\n\n{body}")
+            })
+        });
+        match result {
+            Ok(message) => {
+                self.message = message.into();
+                self.draft = AmendDraft::Ready;
+            }
+            Err(error) if error.is::<proteus_extension::HttpPending>() => {}
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.draft = AmendDraft::Unavailable;
+            }
+        }
+    }
+
+    fn edit_message(&mut self, typed: &str) {
+        if typed != &*self.message {
+            self.preserve_new_draft();
             self.message = typed.into();
+            self.draft = AmendDraft::Authored;
+        }
+    }
+
+    fn commit(&mut self, host: &Host, typed: Option<&str>) {
+        if let Some(typed) = typed {
+            self.edit_message(typed);
+        }
+        if let Some(reason) = self.draft.wait() {
+            self.error = Some(reason.to_owned());
+            return;
         }
         let entries = self.changes.list("entries");
         let (counts, candidate) = model::Counts::scan(entries);
@@ -872,10 +997,7 @@ impl Git {
             "/workspace/commit",
             body,
             HOOKS,
-            Mutation::Commit {
-                message: Rc::clone(&self.message),
-                amend: self.amend,
-            },
+            Mutation::Commit { clear_draft: true },
         );
     }
 

@@ -1,36 +1,84 @@
-use proteus_extension::ui::{note, text};
+use proteus_extension::ui::{Node, note, stack, text};
 use proteus_extension::{Value, ValueExt, exact};
 
 use crate::window::Occupancy;
 
-pub(super) fn has_window_reading(snapshot: &Value) -> bool {
-    Occupancy::read(snapshot.at("latest_usage")).is_some()
+/// Only the data used by this surface survives the backend read.
+pub(super) struct Report {
+    maximum: Option<i64>,
+    reading: Reading,
 }
 
-pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
-    let usage = snapshot.at("latest_usage");
-    let occupancy = Occupancy::read(usage);
-    let maximum = usage.i64("max_input_tokens").filter(|limit| *limit > 0);
-    let trigger = usage
-        .i64("compaction_trigger_tokens")
-        .filter(|limit| *limit > 0);
-    let Some(occupancy) = occupancy else {
-        let mut body = vec![
-            text(format!("Занято — / {}", exact(maximum))),
-            note("Нет данных о расходе окна контекста."),
-        ];
-        // History is a separate estimate, not a sample of the model's input.
-        if let Some(history) = snapshot
-            .at("history")
-            .i64("estimated_tokens")
-            .filter(|count| *count >= 0)
-        {
-            body.push(note(format!(
-                "Оценка истории чата: {} токенов.",
-                exact(Some(history))
-            )));
+enum Reading {
+    Unavailable {
+        history_estimate: Option<i64>,
+    },
+    Window {
+        occupancy: Occupancy,
+        trigger: Option<i64>,
+        categories: Vec<Value>,
+    },
+}
+
+impl Report {
+    pub(super) fn read(mut snapshot: Value) -> Self {
+        let mut usage = snapshot
+            .get_mut("latest_usage")
+            .map(Value::take)
+            .unwrap_or_default();
+        let maximum = usage.i64("max_input_tokens").filter(|limit| *limit > 0);
+        let reading = match Occupancy::read(&usage) {
+            Some(occupancy) => Reading::Window {
+                occupancy,
+                trigger: usage
+                    .i64("compaction_trigger_tokens")
+                    .filter(|limit| *limit > 0),
+                categories: match usage.get_mut("categories") {
+                    Some(Value::Array(rows)) if occupancy.tokens() > 0 => std::mem::take(rows),
+                    _ => Vec::new(),
+                },
+            },
+            None => Reading::Unavailable {
+                history_estimate: snapshot
+                    .at("history")
+                    .i64("estimated_tokens")
+                    .filter(|n| *n >= 0),
+            },
+        };
+        Self { maximum, reading }
+    }
+
+    pub(super) fn has_window_reading(&self) -> bool {
+        matches!(self.reading, Reading::Window { .. })
+    }
+
+    pub(super) fn root(self, can_hide_legend: bool) -> Value {
+        stack(rows(self, can_hide_legend)).with("gap", "medium")
+    }
+}
+
+fn rows(report: Report, can_hide_legend: bool) -> Vec<Value> {
+    let Report { maximum, reading } = report;
+    let (occupancy, trigger, categories) = match reading {
+        Reading::Window {
+            occupancy,
+            trigger,
+            categories,
+        } => (occupancy, trigger, categories),
+        Reading::Unavailable { history_estimate } => {
+            let mut body = vec![
+                text(format!("Занято — / {}", exact(maximum))),
+                note("Нет данных о расходе окна контекста."),
+            ];
+            // History is a separate estimate, not a sample of the model's input.
+            if let Some(history) = history_estimate {
+                body.push(note(format!(
+                    "Оценка истории чата: {} токенов.",
+                    exact(Some(history))
+                )));
+            }
+            return body;
         }
-        return body;
     };
     let used = occupancy.tokens();
     let headline = match maximum {
@@ -43,13 +91,7 @@ pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
         None => format!("Занято {}", exact(Some(used))),
     };
     let free = maximum.map(|limit| (limit - used).max(0));
-    let grid = crate::window::grid(
-        occupancy,
-        maximum,
-        trigger,
-        usage.list("categories"),
-        can_hide_legend,
-    );
+    let grid = crate::window::grid(occupancy, maximum, trigger, &categories, can_hide_legend);
     let mut body = vec![text(headline)];
     if maximum.is_none() {
         body.push(note(if grid.is_none() {
@@ -81,6 +123,34 @@ pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
+        rows(Report::read(snapshot.clone()), can_hide_legend)
+    }
+
+    #[test]
+    fn measured_projection_moves_categories_and_preserves_history_only_zero() {
+        let mut source = json!({"latest_usage":{"actual":{"input_tokens":5},
+            "categories":[{"name":"messages","tokens":5}]},"history":{"estimated_tokens":8}});
+        let pointer = source["latest_usage"]["categories"]
+            .as_array()
+            .unwrap()
+            .as_ptr();
+        let Reading::Window { categories, .. } = Report::read(source.take()).reading else {
+            panic!("missing measured reading")
+        };
+        assert_eq!(categories.as_ptr(), pointer);
+        let zero = json!({"latest_usage":{"actual":{"input_tokens":0},
+            "categories":[{"name":"messages","tokens":5}]}});
+        assert!(matches!(Report::read(zero).reading,
+            Reading::Window { categories, .. } if categories.is_empty()));
+        assert!(matches!(
+            Report::read(json!({"history":{"estimated_tokens":0}})).reading,
+            Reading::Unavailable {
+                history_estimate: Some(0)
+            }
+        ));
+    }
 
     #[test]
     fn renders_window_usage_without_session_details() {

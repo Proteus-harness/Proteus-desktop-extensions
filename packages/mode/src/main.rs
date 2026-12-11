@@ -12,21 +12,18 @@ struct Mode {
 static DEMO_PERMISSIONS: LazyLock<Vec<Value>> = LazyLock::new(permission_preview);
 static DEMO_BEHAVIORS: LazyLock<Vec<Value>> = LazyLock::new(behavior_preview);
 
-#[derive(Default)]
+// Indices into the immutable demo catalogs. Row zero is the authored default.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct DemoChoices {
-    permission: Option<&'static Value>,
-    behavior: Option<&'static Value>,
+    permission: usize,
+    behavior: usize,
 }
 
 impl Mode {
     fn preview(&self, host: &Host, view: &str) -> Value {
-        let choices = self.previews.get(view);
-        let permission = choices
-            .and_then(|choices| choices.permission)
-            .unwrap_or_else(|| DEMO_PERMISSIONS[0].at("value"));
-        let behavior = choices
-            .and_then(|choices| choices.behavior)
-            .unwrap_or_else(|| DEMO_BEHAVIORS[0].at("value"));
+        let choices = self.previews.get(view).copied().unwrap_or_default();
+        let permission = DEMO_PERMISSIONS[choices.permission].at("value");
+        let behavior = DEMO_BEHAVIORS[choices.behavior].at("value");
         let body = popup(
             &DEMO_PERMISSIONS,
             permission,
@@ -40,22 +37,35 @@ impl Mode {
             Selector::Permission => &*DEMO_PERMISSIONS,
             Selector::Behavior => &*DEMO_BEHAVIORS,
         };
-        let Some(value) = options
-            .iter()
-            .map(|row| row.at("value"))
-            .find(|id| *id == value)
-        else {
+        let Some(index) = options.iter().position(|row| row.at("value") == value) else {
             return;
         };
-        let choices = self.previews.entry(view.to_owned()).or_default();
+
+        let mut choices = self.previews.get(view).copied().unwrap_or_default();
         match selector {
-            Selector::Permission => choices.permission = Some(value),
-            Selector::Behavior => choices.behavior = Some(value),
+            Selector::Permission => choices.permission = index,
+            Selector::Behavior => choices.behavior = index,
+        }
+        if choices == DemoChoices::default() {
+            self.previews.remove(view);
+        } else {
+            self.previews.insert(view.to_owned(), choices);
         }
     }
 }
 
 impl Extension for Mode {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        Some(|state| {
+            if let Some(state) = state.as_object_mut() {
+                state.retain(|key, _| key == "config");
+                if let Some(config) = state.get_mut("config").and_then(Value::as_object_mut) {
+                    config.retain(|key, _| key == "session_settings");
+                }
+            }
+        })
+    }
+
     fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
         // Only the configured selectors feed the live UI. Pending choices are
         // redrawn separately by the SDK on action and command acknowledgement.
@@ -287,6 +297,24 @@ mod tests {
         host
     }
     #[test]
+    fn parked_mode_state_keeps_the_full_select_list_not_the_full_registry() {
+        let project = Mode::project_session_state().unwrap();
+        let mut state = json!({"config":{"registered_tools":[{"name":"read"}],
+            "session_settings":[{"id":"mode","control":{"type":"select","future":true}},
+                {"id":"future","custom":null}]}, "pending": {}, "execution": {}});
+        let key = Mode::session_state_render_key().unwrap();
+        let original = key(&state).clone();
+        project(&mut state);
+        assert_eq!(state, json!({"config":{"session_settings":original}}));
+        assert_eq!(key(&state), &original);
+        for mut state in [Value::Null, json!({}), json!({"config":null})] {
+            let before = state.clone();
+            project(&mut state);
+            assert_eq!(state, before);
+        }
+    }
+
+    #[test]
     fn incremental_mode_input_tracks_settings_not_runtime_activity() {
         let key = Mode::session_state_render_key().unwrap();
         let mut state = json!({"config":{"session_settings":[
@@ -338,6 +366,28 @@ mod tests {
         assert_eq!(selected(&right, 1), "normal");
         assert_eq!(host.setting_value("mode"), Some(json!("normal")));
         assert_eq!(host.setting_value("behavior_mode"), Some(json!("_default")));
+    }
+
+    #[test]
+    fn preview_only_retains_choices_that_differ_from_the_catalog_defaults() {
+        let mut mode = Mode::default();
+        mode.preview_choice("untouched", Selector::Behavior, &json!("_default"));
+        assert!(mode.previews.is_empty());
+
+        for view in ["left", "right"] {
+            mode.preview_choice(view, Selector::Permission, &json!("plan"));
+            mode.preview_choice(view, Selector::Behavior, &json!("review"));
+        }
+        mode.preview_choice("left", Selector::Permission, &json!("normal"));
+        assert_eq!(
+            DEMO_BEHAVIORS[mode.previews["left"].behavior].at("value"),
+            "review"
+        );
+        mode.preview_choice("left", Selector::Behavior, &json!("_default"));
+        assert!(!mode.previews.contains_key("left"));
+        assert_eq!(mode.previews.len(), 1);
+        assert_ne!(mode.previews["right"].permission, 0);
+        assert_ne!(mode.previews["right"].behavior, 0);
     }
 
     #[test]

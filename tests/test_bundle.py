@@ -67,7 +67,7 @@ class BundleTests(unittest.TestCase):
             self.assertFalse(list(destination.iterdir()))
         self.assertEqual(len(calls), 2)
         self.assertIn("usage", calls[0])
-        self.assertEqual(calls[1], ["json-render", "mermaid-render"])
+        self.assertEqual(calls[1], ["json-render", "markdown-render", "mermaid-render", "terminal"])
         self.assertFalse(set(calls[0]) & set(calls[1]))
 
     def test_bundle_staging_failure_leaves_the_destination_ready_to_retry(self):

@@ -10,8 +10,10 @@ use settings::Visibility;
 
 #[derive(Default)]
 struct Plan {
+    current_popup: presentation::CurrentPopup,
     current: model::CurrentTool,
     always: cache::Cache,
+    compacted_snapshot: Option<u64>,
 }
 
 const UNAVAILABLE: &str = "План недоступен";
@@ -40,12 +42,27 @@ fn show_badge(host: &mut Host, view: &str, title: Option<String>) {
 
 impl Extension for Plan {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        // The tool projection and execution are Plan's only session inputs.
+        // Do not park the catalog, pending requests, and unrelated activity in
+        // this process when the SDK switches to another mounted session.
+        if let Some(Value::Object(state)) = &mut host.state {
+            state.retain(|name, _| name == "execution");
+        }
         if surface == Surface::Preview {
             self.always.release(view);
             // The host opens this only on demand. It owns no retained data and
             // never reads entries, session state, preferences, or the server.
             host.show(view, presentation::details(presentation::DEMO));
             return Ok(());
+        }
+        if matches!(surface, Surface::Badge | Surface::Popup)
+            && self.compacted_snapshot != Some(host.mounted_snapshot_epoch())
+        {
+            // A full transcript carries both authored and resolved arguments.
+            // Only the resolved plan can be displayed or used in the cache key
+            // when present. Do not scan the history again on incremental updates.
+            model::discard_shadowed_arguments(&mut host.entries);
+            self.compacted_snapshot = Some(host.mounted_snapshot_epoch());
         }
         let visibility = settings::visibility(host.preferences());
         let always = self.always.for_view(
@@ -68,11 +85,15 @@ impl Extension for Plan {
                     if surface == Surface::Badge {
                         show_badge(host, view, turn.summary());
                     } else {
-                        let root = turn.snapshot().map_or_else(
-                            || ui::stack(Vec::new()),
-                            |plan| presentation::details(plan.steps),
-                        );
-                        host.show(view, root);
+                        let root =
+                            self.current_popup
+                                .root(host.mounted_entries_epoch(), running, || {
+                                    turn.snapshot().map_or_else(
+                                        || ui::stack(Vec::new()),
+                                        |plan| presentation::details(plan.steps),
+                                    )
+                                });
+                        host.show_shared_root(view, root);
                     }
                     return Ok(());
                 };
@@ -113,7 +134,9 @@ impl Extension for Plan {
     }
 
     fn session_changed(&mut self, _: &mut Host) {
+        self.compacted_snapshot = None;
         self.current = model::CurrentTool::default();
+        self.current_popup = presentation::CurrentPopup::default();
         self.always.clear();
     }
 

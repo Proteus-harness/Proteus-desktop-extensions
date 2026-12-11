@@ -10,4 +10,4 @@ name = "terminal"
 path = "src/main.rs"
 
 [dependencies]
-proteus-extension.workspace = true
+proteus-extension = { path = "../../sdk", default-features = false }

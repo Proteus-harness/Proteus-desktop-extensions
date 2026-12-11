@@ -6,6 +6,7 @@ mod operations;
 mod paths;
 mod tree;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -73,7 +74,7 @@ struct Files {
     // Sibling panels of this session usually publish the same snapshot.
     // The hint never keeps rows alive after their views release them.
     last_panel_inputs: Weak<PanelSnapshot>,
-    modes: HashMap<String, String>,
+    modes: HashMap<String, Cow<'static, str>>,
     legacy_git_status: bool,
 }
 
@@ -138,7 +139,7 @@ impl Extension for Files {
                 // The settings demo returns before ordinary document tracking.
                 self.track_document_view(view, None);
             }
-            self.panel_inputs.remove(view);
+            self.release_panel(view);
         }
         if surface == Surface::Preview {
             host.show(
@@ -213,13 +214,19 @@ impl Extension for Files {
 
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.forget_create_target(view);
-        self.panel_inputs.remove(view);
+        self.release_panel(view);
         self.preview_selection.remove(view);
         self.track_document_view(view, None);
     }
 }
 
 impl Files {
+    fn release_panel(&mut self, view: &str) {
+        if self.panel_inputs.remove(view).is_some() && self.panel_inputs.is_empty() {
+            self.project.release_idle_listings(self.selected.as_deref());
+        }
+    }
+
     /// Workspace changed outside the panel: list everything again.
     fn changed(&mut self) {
         self.deadline = None;

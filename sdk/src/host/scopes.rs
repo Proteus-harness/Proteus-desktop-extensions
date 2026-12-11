@@ -59,24 +59,14 @@ pub(super) fn retain_live_sessions<T>(
     if sessions.is_empty() {
         return;
     }
-    if contexts.len() <= 1 {
-        // Some(None) is a live window without a session; None here is no window.
-        let live = contexts
-            .values()
-            .next()
-            .map(|scope| scope.session.as_deref());
-        sessions.retain(|session, _| live == Some(session.as_deref()));
-    } else if sessions.len() == 1 {
-        sessions.retain(|session, _| {
-            contexts
-                .values()
-                .any(|scope| scope.session.as_deref() == session.as_deref())
-        });
+    let routes = contexts.values().map(|scope| scope.session.as_deref());
+    // Skip a per-message index for a handful of session keys. Bound the
+    // repeated scans so large multi-window sets still use the hash index.
+    const DIRECT_KEYS: usize = 8;
+    if sessions.len() <= DIRECT_KEYS || contexts.len() <= 1 {
+        sessions.retain(|session, _| routes.clone().any(|route| route == session.as_deref()));
     } else {
-        let live: HashSet<_> = contexts
-            .values()
-            .map(|scope| scope.session.as_deref())
-            .collect();
+        let live: HashSet<_> = routes.collect();
         sessions.retain(|session, _| live.contains(&session.as_deref()));
     }
 }
@@ -86,11 +76,15 @@ impl Host {
         if self.session == session {
             return false;
         }
+        let target = self.sessions.remove(&session);
+        self.mount_session(session, target)
+    }
+
+    fn mount_session(&mut self, session: Option<String>, target: Option<SessionContext>) -> bool {
         let had_state = self.state.is_some();
         let old = SessionContext::take(self);
         let previous = std::mem::replace(&mut self.session, session);
         self.sessions.insert(previous, old);
-        let target = self.sessions.remove(&self.session);
         let fresh = target.is_none();
         let mut target = target.unwrap_or_default();
         if fresh {
@@ -111,16 +105,26 @@ impl Host {
         {
             previous.workspace = self.workspace.take();
             previous.active_document = self.active_document.take();
-            previous.session = self.session.clone();
+            // change_session normally updated the route already.
+            if previous.session != self.session {
+                previous.session = self.session.clone();
+            }
         }
         let Some(scope) = self.contexts.get_mut(context) else {
             return;
         };
         self.workspace = scope.workspace.take();
         self.active_document = scope.active_document.take();
-        let session = scope.session.clone();
         self.current_context = Some(context.into());
-        self.activate_session(session);
+        if self.session != scope.session {
+            // A parked chat already owns its path. Move it back with its state;
+            // only a new session needs a copy of the window's route.
+            let (session, target) = match self.sessions.remove_entry(&scope.session) {
+                Some((session, state)) => (session, Some(state)),
+                None => (scope.session.clone(), None),
+            };
+            self.mount_session(session, target);
+        }
     }
 
     /// Resolve the view's owner without copying an already active window ID.
@@ -258,6 +262,36 @@ mod tests {
     }
 
     #[test]
+    fn switching_windows_reuses_the_parked_path_and_keeps_each_window_route() {
+        let mut host = Host::default();
+        for (window, path) in [("a", "/one"), ("b", "/two"), ("peer", "/one")] {
+            host.contexts.insert(
+                window.into(),
+                Scope {
+                    session: Some(path.into()),
+                    ..Scope::default()
+                },
+            );
+        }
+        host.activate_context("a");
+        let route = host.contexts["a"].session.as_ref().unwrap().as_ptr();
+        let path = host.session.as_ref().unwrap().as_ptr();
+        host.entries.push(json!("first"));
+        let entries = host.entries.as_ptr();
+        host.activate_context("b");
+        assert_eq!(host.contexts["a"].session.as_ref().unwrap().as_ptr(), route);
+        assert!(host.entries.is_empty());
+        host.entries.push(json!("second"));
+        for window in ["peer", "a"] {
+            host.activate_context(window);
+            assert_eq!(host.session.as_ref().unwrap().as_ptr(), path);
+            assert_eq!(host.entries.as_ptr(), entries);
+        }
+        host.activate_context("b");
+        assert_eq!(host.entries, [json!("second")]);
+    }
+
+    #[test]
     fn pruning_distinguishes_no_window_no_session_and_an_empty_session_id() {
         fn kept(routes: &[Option<&str>], keys: &[Option<&str>]) -> Vec<Option<String>> {
             let contexts = routes
@@ -290,6 +324,17 @@ mod tests {
         assert!(kept(&[Some("/one")], &[]).is_empty());
         assert_eq!(kept(&[Some("/one"), None, Some("/one")], &[None]), [None]);
         assert!(kept(&[Some("/one"), None], &[Some("")]).is_empty());
+        assert_eq!(
+            kept(&[Some("/one"), Some("/one")], &[Some("/one"), Some("/two")]),
+            [Some("/one".into())]
+        );
+        assert_eq!(kept(&[Some("/one"), None], &[None, Some("")]), [None]);
+        let mut many = keys.to_vec();
+        many.extend(["a", "b", "c", "d", "e", "f"].map(Some));
+        assert_eq!(
+            kept(&[Some("a"), Some("a"), Some(""), None], &many),
+            [None, Some(String::new()), Some("a".into())]
+        );
         assert_eq!(
             kept(&[Some("/one"), None, Some("/one")], &keys),
             [None, Some("/one".into())]

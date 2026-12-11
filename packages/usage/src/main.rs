@@ -6,8 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use proteus_extension::ValueExt;
 use proteus_extension::ui::{Node, row, text};
-use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, exact, json, run};
+use proteus_extension::{Extension, Host, Result, Surface, Value, exact, run};
 
 const POLL: Duration = Duration::from_secs(5);
 const TITLE: &str = "Объём сессии";
@@ -32,9 +34,10 @@ impl Usage {
         }
         self.views.insert(view.to_owned());
         if self.summary.fetched.is_none_or(|at| at.elapsed() >= POLL)
-            && let Ok(snapshot) = host.api("/usage", &[("source", "cache")])
+            && let Ok(text) = host.api_text("/usage", &[("source", "cache")])
+            && let Ok(summary) = report::decode_snapshot(&text)
         {
-            self.summary.update(&snapshot);
+            self.summary.accept(summary);
         }
         self.summary.totals.as_ref()
     }
@@ -68,10 +71,7 @@ impl Extension for Usage {
             self.release_view(view);
         }
         match surface {
-            Surface::Preview => host.show(
-                view,
-                render_summary(Some(&summarize_snapshot(&preview_snapshot()))),
-            ),
+            Surface::Preview => host.show(view, render_summary(Some(&report::Totals::example()))),
             Surface::Page => host.show(view, badge::settings(host.preferences())),
             Surface::Popup => {
                 let summary = render_summary(self.totals(host, view));
@@ -109,16 +109,17 @@ struct SummaryCache {
 }
 
 impl SummaryCache {
+    #[cfg(test)]
     fn update(&mut self, snapshot: &Value) {
-        if !snapshot.is_null() {
-            self.totals = Some(summarize_snapshot(snapshot));
+        self.accept((!snapshot.is_null()).then(|| report::summarize(snapshot.list("requests"))));
+    }
+
+    fn accept(&mut self, summary: Option<report::Totals>) {
+        if let Some(totals) = summary {
+            self.totals = Some(totals);
         }
         self.fetched = Some(Instant::now());
     }
-}
-
-fn summarize_snapshot(snapshot: &Value) -> report::Totals {
-    report::summarize(snapshot.list("requests"))
 }
 
 fn render_summary(totals: Option<&report::Totals>) -> Value {
@@ -141,13 +142,6 @@ fn render_summary(totals: Option<&report::Totals>) -> Value {
     row(metrics).with("gap", "medium")
 }
 
-fn preview_snapshot() -> Value {
-    json!({"requests":[
-        {"model":{"model":"gpt-6-astra"},"usage":{"input_tokens":2400,"output_tokens":180,"cached_input_tokens":1200}},
-        {"model":{"model":"gpt-6-astra"},"usage":{"input_tokens":3100,"output_tokens":90,"cached_input_tokens":2400}}
-    ]})
-}
-
 fn main() {
     run(Usage::default());
 }
@@ -155,9 +149,52 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proteus_extension::json;
+
+    fn telemetry_fixture() -> Value {
+        json!({"requests":[
+            {"model":{"model":"gpt-6-astra"},"usage":{"input_tokens":2400,"output_tokens":180,"cached_input_tokens":1200}},
+            {"model":{"model":"gpt-6-astra"},"usage":{"input_tokens":3100,"output_tokens":90,"cached_input_tokens":2400}}
+        ]})
+    }
+
+    #[test]
+    fn streaming_totals_match_legacy_shapes_and_reject_incomplete_history() {
+        for text in [
+            "null",
+            "[]",
+            r#"[[{"usage":{"input_tokens":4}}]]"#,
+            "true",
+            "{}",
+            r#"{"requests": "old"}"#,
+            r#"{"requests":null}"#,
+            r#"{"requests":[null,false,{},{"usage":null}]}"#,
+            r#"{"requests":[{"usage":{"input_tokens":6}}],"requests":[]}"#,
+            r#"{"requests":[{"usage":{"output_tokens":12}},{"usage":{"input_tokens":-1}}],"extra":true}"#,
+            &telemetry_fixture().to_string(),
+        ] {
+            let saved: Value = serde_json::from_str(text).unwrap();
+            let expected = (!saved.is_null()).then(|| report::summarize(saved.list("requests")));
+            let decoded = report::decode_snapshot(text).unwrap();
+            assert_eq!(expected.is_some(), decoded.is_some());
+            assert_eq!(
+                render_summary(expected.as_ref()),
+                render_summary(decoded.as_ref())
+            );
+        }
+        for invalid in [
+            "{",
+            r#"{"requests":[{}, "#,
+            r#"{"requests":[]} false"#,
+            r#"{"other":1e999}"#,
+            r#"{"other":"\!","requests":[]}"#,
+        ] {
+            assert!(report::decode_snapshot(invalid).is_err());
+        }
+    }
 
     fn summary(snapshot: &Value) -> Value {
-        render_summary(Some(&summarize_snapshot(snapshot)))
+        render_summary(Some(&report::summarize(snapshot.list("requests"))))
     }
 
     #[test]
@@ -182,7 +219,7 @@ mod tests {
 
     #[test]
     fn preview_shows_only_chat_totals_with_cache_and_estimated_cost() {
-        let body = summary(&preview_snapshot());
+        let body = render_summary(Some(&report::Totals::example()));
         let metrics = body.list("children");
         assert_eq!(
             metrics
@@ -262,7 +299,7 @@ mod tests {
         for view in ["a", "b"] {
             usage.render(&mut host, view, Surface::Popup, None).unwrap();
         }
-        usage.summary.update(&preview_snapshot());
+        usage.summary.update(&telemetry_fixture());
         usage.render(&mut host, "a", Surface::Page, None).unwrap();
         assert_eq!(usage.poll(), Some(POLL));
         assert!(usage.summary.totals.is_some());
@@ -275,7 +312,7 @@ mod tests {
     fn a_settled_run_invalidates_freshness_without_forgetting_the_display() {
         let mut usage = Usage::default();
         let mut host = Host::default();
-        usage.summary.update(&preview_snapshot());
+        usage.summary.update(&telemetry_fixture());
         let fetched = usage.summary.fetched;
         assert!(fetched.is_some());
         usage.event(&mut host, "navigation_changed");
@@ -293,7 +330,7 @@ mod tests {
         let mut cache = SummaryCache::default();
         cache.update(&Value::Null);
         assert!(cache.totals.is_none());
-        cache.update(&preview_snapshot());
+        cache.update(&telemetry_fixture());
         cache.update(&Value::Null);
         assert_eq!(cache.totals.as_ref().unwrap().output, Some(270));
         cache.update(&json!({"requests":[{"usage":{"output_tokens":280}}]}));

@@ -935,3 +935,42 @@ fn collapsing_only_cancels_overlapping_deferred_expansions() {
         }
     }
 }
+
+#[test]
+fn parking_collapsed_file_listings_keeps_fold_shape_until_the_user_opens_the_folder() {
+    let mut project = Project::default();
+    let data = workspace(&[
+        ("", &[("src", true), ("kept", true)]),
+        ("src", &[("file.rs", false)]),
+        ("kept", &[("selected.rs", false)]),
+    ]);
+    let rows = project
+        .lines("fixture", &mut |p| Ok(data[p].clone()))
+        .unwrap();
+    let cached = Rc::downgrade(project.listings["src"].as_ref().unwrap());
+    project.expanding_subtree = Some("src".into());
+    project.release_idle_listings(None);
+    assert!(cached.upgrade().is_some());
+    project.expanding_subtree = None;
+    project.release_idle_listings(Some("kept/selected.rs"));
+    assert!(cached.upgrade().is_none());
+    assert_eq!(project.kind("kept/selected.rs"), Some(Kind::File));
+    assert_eq!(
+        project
+            .lines("fixture", &mut |_| panic!("panel reopened"))
+            .unwrap(),
+        rows
+    );
+    let mut reads = Vec::new();
+    project.expand("src", &mut |p| {
+        reads.push(p.to_owned());
+        Ok(data[p].clone())
+    });
+    assert_eq!(reads, ["src"]);
+    assert!(project.is_expanded("src"));
+    assert_eq!(project.kind("src/file.rs"), Some(Kind::File));
+    project.collapse("src");
+    project.release_idle_listings(None);
+    project.invalidate(true);
+    assert!(project.folded_stops.is_empty());
+}

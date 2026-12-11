@@ -427,7 +427,12 @@ pub fn code(id: &str, text: &str, language: &str) -> Value {
 /// binary/oversized files; `height` — fixed height instead of filling a view.
 /// Requires `widgets.diff.v1`.
 pub fn diff(id: &str, patch: &str) -> Value {
-    json!({"type": "diff", "id": id, "patch": patch})
+    diff_owned(id, patch.to_owned())
+}
+
+/// Same native diff as [`diff`], moving an already assembled patch into the widget.
+pub fn diff_owned(id: &str, patch: String) -> Value {
+    json!({"type": "diff", "id": id}).with("patch", tight_string(patch))
 }
 
 pub fn tree(id: &str, rows: Vec<Value>, action: &str) -> Value {
@@ -540,6 +545,31 @@ pub fn cells(segments: Vec<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_diff_preserves_wire_and_retains_only_the_patch_bytes() {
+        let borrowed: fn(&str, &str) -> Value = diff;
+        for source in ["", "+Ю\t\"\n", "  diff --git a/b b/b\n"] {
+            let expected = json!({"type":"diff", "id":"changes", "patch":source}).to_string();
+            assert_eq!(borrowed("changes", source).to_string(), expected);
+            let tight = source.to_owned().into_boxed_str().into_string();
+            let mut loose = String::with_capacity(source.len() + 128);
+            loose.push_str(source);
+            for input in [tight, loose] {
+                let old = (input.capacity() == input.len() && !input.is_empty())
+                    .then_some(input.as_ptr());
+                let node = diff_owned("changes", input);
+                assert_eq!(node.to_string(), expected);
+                let Value::String(text) = &node["patch"] else {
+                    unreachable!()
+                };
+                assert_eq!(text.capacity(), text.len());
+                if let Some(ptr) = old {
+                    assert_eq!(text.as_ptr(), ptr);
+                }
+            }
+        }
+    }
 
     #[test]
     fn status_widgets_move_the_already_formatted_text() {

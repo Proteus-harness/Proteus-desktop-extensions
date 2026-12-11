@@ -138,11 +138,11 @@ impl FileRow {
         format!("{prefix}:{path}")
     }
 
-    pub(super) fn staging(self, entry: &Value) -> Staging {
+    pub(super) fn staging(self, file: impl FnOnce() -> Staging) -> Staging {
         match self {
             Self::Staged => Staging::Staged,
             Self::Unstaged => Staging::Unstaged,
-            Self::File => staging(entry),
+            Self::File => file(),
         }
     }
 }

@@ -2,6 +2,42 @@ use super::*;
 use model::{Snapshot, Status};
 use proteus_extension::json;
 
+#[test]
+fn first_mount_retains_execution_and_projected_entries() {
+    let mut host = Host::default();
+    let mut extension = Plan::default();
+    for execution in [
+        json!(null),
+        json!({}),
+        json!({
+            "active":{"run_id":"r","status":"running","future":123},
+            "last":{"run_id":"prior","status":"done"}
+        }),
+    ] {
+        host.state = Some(
+            json!({"execution":execution, "config":{"model_options":["other"]},
+            "context":{"used":123}, "pending":{"requests":[1,2]}, "activity":{}}),
+        );
+        host.entries = vec![user(), plan("preserved", "pending")];
+        extension
+            .render(&mut host, "view", Surface::Page, None)
+            .unwrap();
+        assert_eq!(host.state, Some(json!({"execution": execution})));
+        assert_eq!(host.entries, [user(), plan("preserved", "pending")]);
+    }
+    for (state, expected) in [
+        (None, None),
+        (Some(Value::Null), Some(Value::Null)),
+        (Some(json!({"connected":true})), Some(json!({}))),
+    ] {
+        host.state = state;
+        extension
+            .render(&mut host, "view", Surface::Preview, None)
+            .unwrap();
+        assert_eq!(host.state, expected);
+    }
+}
+
 fn call(args: Value) -> Value {
     json!({"role":"assistant", "tool":{
         "name":"update_plan", "status":"done", "args":args
@@ -383,4 +419,38 @@ fn idle_execution_does_not_keep_an_unchanged_running_plan_row() {
     let mut cleared = entries;
     cleared[1]["tool"]["effective_args"] = json!({"plan":[]});
     assert!(current(&cleared, false).is_none());
+}
+
+#[test]
+fn discarding_shadowed_arguments_preserves_positions_user_boundaries_and_fallbacks() {
+    let mut fallback = plan("authored", "pending");
+    fallback["tool"]["effective_args"] = Value::Null;
+    let mut replaced = plan("authored before editing", "pending");
+    replaced["tool"]["effective_args"] = json!({"plan":[{"step":"effective","status":"pending"}]});
+    let mut malformed = replaced.clone();
+    malformed["tool"]["effective_args"] = json!("not JSON");
+    let mut unrelated = replaced.clone();
+    unrelated["tool"]["name"] = json!("other");
+    let mut rows = vec![
+        user(),
+        fallback.clone(),
+        Value::Null,
+        replaced,
+        malformed,
+        unrelated.clone(),
+    ];
+    let expected: Vec<_> = (1..=rows.len())
+        .map(|end| current(&rows[..end], true).map(|s| presentation::details(s.steps)))
+        .collect();
+    model::discard_shadowed_arguments(&mut rows);
+    assert_eq!(rows[1], fallback);
+    assert_eq!(rows[3]["tool"]["args"], Value::Null);
+    assert_eq!(rows[4]["tool"]["args"], Value::Null);
+    assert_eq!(rows[5], unrelated);
+    assert_eq!(
+        expected,
+        (1..=rows.len())
+            .map(|end| current(&rows[..end], true).map(|s| presentation::details(s.steps)))
+            .collect::<Vec<_>>()
+    );
 }

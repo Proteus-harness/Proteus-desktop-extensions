@@ -131,7 +131,11 @@ impl Host {
             content_render: self.content_render_metadata(view),
             keys,
         });
-        set_view(&mut self.shown, view, root);
+        let fallback = match (&root, self.surface(view)) {
+            (Shown::Owned(_), Some(crate::Surface::Content)) => None,
+            _ => Some(root),
+        };
+        set_view(&mut self.shown, view, fallback);
     }
 
     pub(super) fn send_failure(&self, view: &str, notice: &Value) {
@@ -143,7 +147,7 @@ impl Host {
             keys: serde_json::json!({}),
             root: Fill::new(ErrorChildren {
                 notice,
-                previous: self.shown.get(view),
+                previous: self.shown.get(view).and_then(Option::as_ref),
             }),
         });
     }
@@ -154,6 +158,30 @@ mod tests {
     use super::*;
     use crate::{Surface, json, ui};
     use std::sync::Arc;
+
+    #[test]
+    fn owned_content_remembers_delivery_without_retaining_its_tree() {
+        let mut host = Host::default();
+        host.views.insert("v".into(), (Surface::Content, None));
+        host.show("v", ui::text("rendered content"));
+        assert!(host.is_shown("v"));
+        assert!(host.shown["v"].is_none());
+        host.failed("v", "replacement failed");
+        assert_eq!(host.sent.borrow().last().unwrap()["type"], "content_error");
+
+        // Shared publications may be the strong owner for a package's weak cache.
+        let root = Arc::new(ui::text("shared content"));
+        let weak = Arc::downgrade(&root);
+        host.show_shared_root("v", root);
+        assert!(weak.upgrade().is_some());
+        host.show("v", ui::text("owned content again"));
+        assert!(weak.upgrade().is_none());
+
+        host.views.insert("page".into(), (Surface::Page, None));
+        host.show("page", ui::text("keep me"));
+        host.failed("page", "failed");
+        assert_eq!(host.sent.borrow().last().unwrap()["root"]["children"][1], ui::text("keep me"));
+    }
 
     #[test]
     fn shared_root_preserves_wire_and_lives_until_replaced() {

@@ -98,7 +98,8 @@ pub struct Host {
     pub workspace: Option<String>,
     /// Сессия активного чата.
     pub session: Option<String>,
-    /// Последнее состояние сессии (`session_snapshot`/`session_update`).
+    /// Последнее состояние сессии (`session_snapshot`/`session_update`),
+    /// с учётом локальной проекции, если пакет явно её включил.
     pub state: Option<Value>,
     /// Новый чат открыт, его снимок ещё не пришёл: значки ждут, а не мигают пустыми.
     pub awaiting_snapshot: bool,
@@ -107,13 +108,16 @@ pub struct Host {
     mounted_entries_epoch: u64,
     session_snapshot_epoch: u64,
     mounted_snapshot_epoch: u64,
+    project_session_state: Option<fn(&mut Value)>,
     session_state_render_key: Option<fn(&Value) -> &Value>,
     pub active_document: Option<Value>,
     pub command_error: Option<String>,
     views: BTreeMap<String, (Surface, Option<String>)>,
     hidden_panels: HashSet<String>,
     poll_render: bool,
-    shown: HashMap<String, Shown>,
+    // None marks delivered owned Content: this route reports content_error
+    // instead of replaying a previous widget. Shared roots still have an owner.
+    shown: HashMap<String, Option<Shown>>,
     content: HashMap<String, Content>,
     content_requests: content_requests::ContentRequests,
     sequences: HashMap<String, u64>,
@@ -158,6 +162,7 @@ impl Default for Host {
             mounted_entries_epoch: 0,
             session_snapshot_epoch: 0,
             mounted_snapshot_epoch: 0,
+            project_session_state: None,
             session_state_render_key: None,
             active_document: None,
             command_error: None,
@@ -804,6 +809,17 @@ impl Host {
         true
     }
 
+    fn take_projected_state(&self, payload: &mut Value) -> Value {
+        let mut state = payload
+            .get_mut("state")
+            .map(Value::take)
+            .unwrap_or_default();
+        if let Some(project) = self.project_session_state {
+            project(&mut state);
+        }
+        state
+    }
+
     fn handle(&mut self, extension: &mut dyn Extension, message: Value) -> Result {
         if self.content_requests.enabled
             && message.str("type") == "render"
@@ -889,6 +905,9 @@ impl Host {
                 if let Some(config) = message.get_mut("config").filter(|config| !config.is_null()) {
                     let state = self.state.get_or_insert_with(|| json!({}));
                     state["config"] = config.take();
+                    if let Some(project) = self.project_session_state {
+                        project(state);
+                    }
                 }
                 self.render_all(extension);
             }
@@ -898,12 +917,7 @@ impl Host {
                 self.change_session(extension, message.opt_str("session_dir").map(str::to_owned));
                 self.mounted_snapshot_epoch = self.session_snapshot_epoch;
                 self.awaiting_snapshot = false;
-                self.state = Some(
-                    message
-                        .get_mut("state")
-                        .map(Value::take)
-                        .unwrap_or_default(),
-                );
+                self.state = Some(self.take_projected_state(&mut message));
                 self.entries = take_entries(&mut message);
                 self.mounted_entries_epoch = self.session_event_epoch;
                 self.render_all(extension);
@@ -917,7 +931,7 @@ impl Host {
                 if let Some(update) = message.get_mut("update") {
                     match update.str("type") {
                         "state" => {
-                            let next = update.get_mut("state").map(Value::take).unwrap_or_default();
+                            let next = self.take_projected_state(update);
                             redraw = self.session_state_render_key.is_none_or(|key| {
                                 key(self.state.as_ref().unwrap_or(&Value::Null)) != key(&next)
                             });
@@ -930,7 +944,13 @@ impl Host {
                                 .min(self.entries.len());
                             let added = take_entries(update);
                             if start != end || !added.is_empty() {
-                                self.entries.splice(start..end, added);
+                                if start == 0 && end == self.entries.len() {
+                                    // The whole old projection is gone. Park the caller's
+                                    // new buffer, not the previous session high-water mark.
+                                    self.entries = added;
+                                } else {
+                                    self.entries.splice(start..end, added);
+                                }
                                 self.mounted_entries_epoch = self.session_event_epoch;
                             }
                         }
@@ -1029,10 +1049,12 @@ impl Host {
                 self.visual_action = false;
                 self.sequences
                     .insert(view.clone(), message.at("sequence").as_u64().unwrap_or(0));
-                let value = message.at("value");
-                if let Err(error) =
-                    guard(|| extension.action(self, &view, message.str("action"), value))
-                {
+                let result = guard(|| {
+                    extension.action(self, &view, message.str("action"), message.at("value"))
+                });
+                // All callback borrows have ended. Don't retain its input through sibling renders.
+                drop(message);
+                if let Err(error) = result {
                     if self.surface(&view) != Some(Surface::Badge) {
                         self.failed(&view, &error);
                     }
@@ -1080,6 +1102,7 @@ pub fn run<E: Extension + Default>(extension: E) {
     let mut extension = instances::Instances::new(extension);
     let inbox = inbox::start();
     let mut host = Host {
+        project_session_state: E::project_session_state(),
         session_state_render_key: E::session_state_render_key(),
         #[cfg(feature = "http-api")]
         deferred_http: true,
@@ -1127,33 +1150,32 @@ pub fn run<E: Extension + Default>(extension: E) {
                 poll = Some(deadline.saturating_duration_since(now));
             }
         }
-        let mut incoming = match poll {
-            // recv_timeout(0) still prioritizes queued input. Once a deadline
-            // is due, check visible sessions before reading another message.
-            Some(Duration::ZERO) if poll_during_input => {
-                poll_deadline = None;
-                host.render_poll_ready(&mut extension);
-                // An extension may request another immediate tick. Also let
-                // queued input (or EOF) through after servicing this one.
-                match inbox.try_recv() {
-                    Ok(message) => message,
-                    Err(mpsc::TryRecvError::Empty) => continue,
-                    Err(mpsc::TryRecvError::Disconnected) => return,
-                }
-            }
-            Some(timeout) => match inbox.recv_timeout(timeout) {
-                Ok(message) => message,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+        // Once a poll is due, service it before the next input, then allow
+        // queued input (or EOF) through even if another immediate tick is due.
+        let serviced = poll == Some(Duration::ZERO) && poll_during_input;
+        if serviced {
+            poll_deadline = None;
+            host.render_poll_ready(&mut extension);
+        }
+        #[cfg(feature = "http-api")]
+        let received = host.http_reads.get_mut().receive(&inbox, poll);
+        #[cfg(not(feature = "http-api"))]
+        let received = match poll {
+            Some(wait) => inbox.recv_timeout(wait),
+            None => inbox
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let mut incoming = match received {
+            Ok(message) => message,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !serviced {
                     poll_deadline = None;
                     host.render_poll_ready(&mut extension);
-                    continue;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            },
-            None => match inbox.recv() {
-                Ok(message) => message,
-                Err(_) => return,
-            },
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         // Keep its permit through handling and prune, including synchronous HTTP.
         let message = incoming.take();

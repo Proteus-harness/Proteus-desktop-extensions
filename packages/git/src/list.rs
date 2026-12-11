@@ -47,7 +47,7 @@ impl Git {
         self.select_row(host, view, identity);
         match event {
             "check" => {
-                let path_name = if row.staging(entry) == Staging::Staged {
+                let path_name = if row.staging(|| model::staging(entry)) == Staging::Staged {
                     "unstage"
                 } else {
                     "stage"

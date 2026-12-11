@@ -41,6 +41,19 @@ fn live_surface(surface: Surface) -> bool {
 }
 
 impl Extension for Quota {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        Some(|state| {
+            // Retain the complete model (including provider-specific fields) for
+            // invalidation, not the unrelated tools and execution of parked chats.
+            if let Some(fields) = state.as_object_mut() {
+                fields.retain(|key, _| key == "config");
+                if let Some(config) = fields.get_mut("config").and_then(Value::as_object_mut) {
+                    config.retain(|key, _| key == "model");
+                }
+            }
+        })
+    }
+
     fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
         Some(quota_model)
     }
@@ -335,5 +348,28 @@ fn showing_an_old_reply_does_not_restart_its_freshness_window() {
         quota.finish(fetch::Reply { received, result });
         assert_eq!(quota.deadline, Some(received + REFRESH));
         assert!(quota.poll_ready());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn narrowing_preserves_the_exact_model_key_even_with_unknown_fields() {
+    let project = Quota::project_session_state().unwrap();
+    for mut state in [
+        Value::Null,
+        json!("legacy"),
+        json!({}),
+        json!({"config":null}),
+        json!({"config":{"model":null}, "execution":{"active":true}}),
+        json!({"tools":[1,2,3], "config":{"session_settings":[1],
+              "model":{"provider":"a","name":"b","revision":{"opaque":[1,2]}}}}),
+    ] {
+        let key = quota_model(&state).clone();
+        project(&mut state);
+        project(&mut state);
+        assert_eq!(quota_model(&state), &key);
+        assert!(state.get("tools").is_none());
+        assert!(state.get("execution").is_none());
+        assert!(state.at("config").get("session_settings").is_none());
     }
 }

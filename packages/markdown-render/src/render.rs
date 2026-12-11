@@ -27,11 +27,27 @@ struct Prefix {
     inside_prose: bool,
     prose_sections: usize,
 }
+
+impl Prefix {
+    // Only a cached block can depend on the complete renderer registry.
+    // The tail is always parsed with the current registry. Reusable prose
+    // depends solely on which inline math renderer is selected.
+    fn language_key<'a>(&self, policy: &'a RenderLanguages<'a>) -> &'a [&'a str] {
+        if self.blocks == 0 {
+            policy.math.as_slice()
+        } else {
+            policy.enabled
+        }
+    }
+}
+
 enum Segment {
     // A reference declaration or whitespace can emit no visible prose node.
     Prose {
         id: ProseId,
-        source: String,
+        // None only when the immutable HTML node already contains the exact
+        // authored bytes as a paragraph and cannot depend on reference definitions.
+        source: Option<String>,
         node: Option<Arc<Value>>,
     },
     // A code fence or child surface already owns its ID in the widget.
@@ -41,7 +57,9 @@ enum Segment {
 impl Segment {
     fn prose_source(&self) -> Option<&str> {
         match self {
-            Self::Prose { source, .. } => Some(source),
+            Self::Prose { source, node, .. } => source
+                .as_deref()
+                .or_else(|| node.as_deref().and_then(paragraph_body)),
             Self::Widget(_) => None,
         }
     }
@@ -52,6 +70,14 @@ impl Segment {
             Self::Widget(node) => Some(node),
         }
     }
+}
+
+// This is an exact comparison against our own generated node, not an HTML decoder.
+fn paragraph_body(node: &Value) -> Option<&str> {
+    node.get("html")?
+        .as_str()?
+        .strip_prefix("<p>")?
+        .strip_suffix("</p>")
 }
 
 /// References are read in source order across the retained prefix and the
@@ -126,7 +152,9 @@ impl Document {
         }
         // The parse path needs frequent lookups; cache hits don't build this list.
         let languages: Vec<_> = languages.collect();
-        let policy_changed = self.languages != languages.as_slice();
+        let policy = RenderLanguages::new(&languages);
+        let had_blocks = self.prefix.blocks != 0;
+        let policy_changed = self.languages != self.prefix.language_key(&policy);
         use std::hash::{Hash, Hasher};
         fn fingerprint(source: &str) -> u64 {
             let mut hash = std::hash::DefaultHasher::new();
@@ -160,7 +188,6 @@ impl Document {
                         && fingerprint(bytes) == prefix.hash
                 });
         let mut boundary = if prefix_matches { prefix.bytes } else { 0 };
-        let policy = RenderLanguages::new(&languages);
         let check_prose_start = prefix_matches && prefix.inside_prose;
         let mut parsed =
             fences::parse(&source[boundary..], split_prose, &policy, check_prose_start);
@@ -181,6 +208,11 @@ impl Document {
                 .iter()
                 .map(String::as_str)
                 .eq(tail.iter().map(|item| item.source.as_str()));
+        if definitions_changed {
+            // The parser now owns the replacement tail; only the verified
+            // prefix is read while rebuilding prose. Drop stale strings first.
+            self.definitions.truncate(prefix_definitions);
+        }
         let mut definitions = Definitions {
             prefix: &self.definitions[..prefix_definitions],
             tail,
@@ -201,7 +233,11 @@ impl Document {
             // tail prose. Normal reuse still requires the same ID and exact text.
             old.retain(|piece| piece.prose_source().is_some_and(|s| !reads_definitions(s)));
             for piece in &mut pieces {
-                if let Segment::Prose { id, source, node } = piece
+                if let Segment::Prose {
+                    id,
+                    source: Some(source),
+                    node,
+                } = piece
                     && reads_definitions(source)
                 {
                     *node = prose_node(*id, source, &mut definitions, policy.math)?;
@@ -300,11 +336,14 @@ impl Document {
             };
         }
         self.segments = pieces;
-        if policy_changed {
-            self.languages = languages.iter().map(|name| (*name).to_owned()).collect();
+        if policy_changed || had_blocks != (prefix.blocks != 0) {
+            self.languages = prefix
+                .language_key(&policy)
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
         }
         if definitions_changed {
-            self.definitions.truncate(prefix_definitions);
             // A streaming edit may change a destination without adding a label.
             // Reuse the prefix in place, but keep a tight table when its size changes.
             if self.definitions.capacity() != definition_count {
@@ -388,9 +427,11 @@ fn segment(
         return Ok(previous);
     }
     let node = prose_node(id, source, definitions, math_language)?;
+    let verbatim = node.as_deref().and_then(paragraph_body) == Some(source)
+        && !reads_definitions(source);
     Ok(Segment::Prose {
         id,
-        source: source.into(),
+        source: (!verbatim).then(|| source.to_owned()),
         node,
     })
 }
@@ -454,6 +495,25 @@ mod tests {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    #[test]
+    fn exact_paragraphs_borrow_their_rendered_bytes_but_edits_keep_source_identity() {
+        let mut doc = Document::default();
+        let plain = "Простой текст без преобразований. ".repeat(1024);
+        let plain = plain.trim_end();
+        let root = doc.render(plain, &[]).unwrap();
+        assert!(matches!(doc.segments[0], Segment::Prose { source: None, .. }));
+        assert_eq!(doc.segments[0].prose_source(), Some(plain));
+        let first = Arc::clone(doc.segments[0].node().unwrap());
+        assert_eq!(doc.render(plain, &[]).unwrap(), root);
+        assert!(Arc::ptr_eq(&first, doc.segments[0].node().unwrap()));
+        for edited in ["**bold**", "a & b", "[literal]", "two\n\nparagraphs", "a\r\n"] {
+            let expected = Document::default().render(edited, &[]).unwrap();
+            assert_eq!(doc.render(edited, &[]).unwrap(), expected);
+            assert_eq!(doc.segments[0].prose_source(), Some(edited));
+            assert!(matches!(doc.segments[0], Segment::Prose { source: Some(_), .. }));
+        }
     }
 
     #[test]
@@ -793,10 +853,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_reusable_block_keeps_the_full_renderer_registry() {
+        let mut document = Document::default();
+        let names = ["svg", "tex", "latex", "mermaid"].map(str::to_owned);
+        for (text, expected) in [
+            ("Проза $x$.", &["latex"][..]),
+            ("~~~svg\nx\n~~~", &["latex"][..]), // still at EOF
+            ("~~~svg\nx\n~~~\n", &["svg", "tex", "latex", "mermaid"][..]),
+            ("Снова $x$.", &["latex"][..]),
+        ] {
+            let warm = document.render(text, &names).unwrap();
+            assert_eq!(warm, Document::default().render(text, &names).unwrap());
+            assert_eq!(document.languages, expected);
+        }
+        document.render("Без формул", &["svg".into()]).unwrap();
+        assert!(document.languages.is_empty());
+    }
+
+    #[test]
     fn changed_source_retains_equal_language_allocations() {
         let languages = ["md", "markdown", "mermaid", "json-render", "svg"].map(str::to_owned);
         let mut document = Document::default();
-        document.render("Начало", &languages).unwrap();
+        document
+            .render("~~~svg\nx\n~~~\nНачало", &languages)
+            .unwrap();
         let retained = document.languages.as_ptr();
         let names: Vec<_> = document
             .languages
@@ -804,7 +884,7 @@ mod tests {
             .map(|name| name.as_ptr())
             .collect();
 
-        let edited = "Начало и **продолжение** 🧪";
+        let edited = "~~~svg\ny\n~~~\nНачало и **продолжение** 🧪";
         let same_languages = languages.clone();
         let warm = document.render(edited, &same_languages).unwrap();
         let cold = Document::default().render(edited, &languages).unwrap();

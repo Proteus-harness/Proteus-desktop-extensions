@@ -15,11 +15,11 @@ pub struct Log {
 /// The top-level log record has a fixed set of fields used by History and Graph.
 #[derive(Debug)]
 pub struct LogEntry {
-    pub hash: String,
-    pub short: String,
-    pub author: String,
-    pub email: String,
-    summary: String,
+    pub hash: Box<str>,
+    pub short: Box<str>,
+    pub author: Box<str>,
+    pub email: Box<str>,
+    summary: Box<str>,
     pub(super) parents: Parents,
     pub(super) refs: Vec<LogRef>,
     pub(super) time: Option<f64>,
@@ -30,7 +30,8 @@ pub struct LogEntry {
 #[derive(Debug)]
 pub(super) enum Parents {
     Root,
-    NonString,
+    // Parent presence is sufficient for branch history and malformed graph rows.
+    Present,
     Single(String),
     Merge(Vec<Value>),
 }
@@ -42,7 +43,7 @@ impl Parents {
         }
         values.retain(Value::is_string);
         match values.len() {
-            0 => Self::NonString,
+            0 => Self::Present,
             1 => {
                 let Some(Value::String(name)) = values.pop() else {
                     unreachable!("retained only strings");
@@ -66,7 +67,7 @@ impl Parents {
 
     pub(super) fn ids(&self) -> impl Iterator<Item = &str> {
         let (single, merge) = match self {
-            Self::Root | Self::NonString => (None, &[][..]),
+            Self::Root | Self::Present => (None, &[][..]),
             Self::Single(name) => (Some(name.as_str()), &[][..]),
             Self::Merge(names) => (None, names.as_slice()),
         };
@@ -78,7 +79,7 @@ impl Parents {
 
 #[derive(Debug)]
 pub(super) struct LogRef {
-    pub(super) name: String,
+    pub(super) name: Box<str>,
     pub(super) kind: RefKind,
 }
 
@@ -90,16 +91,16 @@ pub(super) enum RefKind {
     Other,
 }
 
-impl From<Value> for LogEntry {
-    fn from(mut entry: Value) -> Self {
+impl LogEntry {
+    fn decode(mut entry: Value, graph: bool) -> Self {
         fn take(entry: &mut Value, key: &str) -> Value {
             entry.get_mut(key).map(Value::take).unwrap_or_default()
         }
 
-        fn text(entry: &mut Value, key: &str) -> String {
+        fn text(entry: &mut Value, key: &str) -> Box<str> {
             match take(entry, key) {
-                Value::String(text) => text,
-                _ => String::new(),
+                Value::String(text) => text.into_boxed_str(),
+                _ => Box::default(),
             }
         }
 
@@ -114,11 +115,22 @@ impl From<Value> for LogEntry {
             hash: text(&mut entry, "hash"),
             short: text(&mut entry, "short"),
             author: text(&mut entry, "author"),
-            email: text(&mut entry, "email"),
+            email: if graph {
+                text(&mut entry, "email")
+            } else {
+                Box::default()
+            },
             summary: text(&mut entry, "summary"),
-            parents: Parents::from_values(list(&mut entry, "parents")),
+            parents: if graph {
+                Parents::from_values(list(&mut entry, "parents"))
+            } else if entry.list("parents").is_empty() {
+                Parents::Root
+            } else {
+                Parents::Present
+            },
             refs: list(&mut entry, "refs")
                 .into_iter()
+                .filter(|chip| graph || chip.str("kind") == "tag")
                 .map(|mut chip| LogRef {
                     kind: match chip.str("kind") {
                         "head" => RefKind::Head,
@@ -134,6 +146,13 @@ impl From<Value> for LogEntry {
     }
 }
 
+#[cfg(test)]
+impl From<Value> for LogEntry {
+    fn from(entry: Value) -> Self {
+        Self::decode(entry, true)
+    }
+}
+
 impl LogEntry {
     pub fn summary(&self) -> &str {
         summary_or_placeholder(&self.summary)
@@ -141,7 +160,15 @@ impl LogEntry {
 }
 
 impl Log {
-    pub(super) fn from_page(mut page: Value) -> Self {
+    #[cfg(test)]
+    pub(super) fn from_page(page: Value) -> Self {
+        Self::decode_page(page, true)
+    }
+
+    // The branch panel preserves pages and offsets when closed, but never
+    // draws lanes, searches email, or shows non-tag ref chips. The graph
+    // loads its own all-refs pages, including their full identities.
+    pub(super) fn decode_page(mut page: Value, graph: bool) -> Self {
         let more = page.bool("has_more");
         let head = match page.get_mut("head").map(Value::take) {
             Some(Value::String(oid))
@@ -155,7 +182,7 @@ impl Log {
         let entries = match page.get_mut("entries").map(Value::take) {
             Some(Value::Array(items)) => {
                 let mut entries = Vec::with_capacity(items.len());
-                entries.extend(items.into_iter().map(LogEntry::from));
+                entries.extend(items.into_iter().map(|row| LogEntry::decode(row, graph)));
                 entries
             }
             _ => Vec::new(),
@@ -215,6 +242,38 @@ mod tests {
         Log::from_page(
             json!({"head":head, "entries":[{"hash":row,"summary":row}], "has_more":more}),
         )
+    }
+
+    #[test]
+    fn branch_keeps_graph_independent_tag_order_and_raw_parent_presence() {
+        for (parents, present) in [
+            (json!([]), false),
+            (json!(false), false),
+            (json!([null]), true),
+            (json!(["a", "b"]), true),
+        ] {
+            let row = json!({"hash":"abc","short":"a","author":"author","email":"find-in-graph",
+                "summary":"original","time":9,"parents":parents,
+                "refs":[{"kind":"head","name":"HEAD"},{"kind":"tag","name":"b"},{"kind":"tag","name":"a"},{"kind":"custom","name":"other"}]});
+            let full = LogEntry::decode(row.clone(), true);
+            let branch = LogEntry::decode(row, false);
+            assert_eq!(&*full.email, "find-in-graph");
+            assert_eq!(full.refs.len(), 4);
+            assert_eq!(full.parents.has_any(), present);
+            assert!(branch.email.is_empty() && branch.parents.ids().next().is_none());
+            assert_eq!(branch.parents.has_any(), present);
+            assert_eq!(
+                (branch.hash, branch.short, branch.author, branch.time),
+                (full.hash, full.short, full.author, full.time)
+            );
+            assert!(
+                branch
+                    .refs
+                    .iter()
+                    .map(|chip| chip.name.as_ref())
+                    .eq(["b", "a"])
+            );
+        }
     }
 
     #[test]

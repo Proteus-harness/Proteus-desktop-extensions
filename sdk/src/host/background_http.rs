@@ -119,6 +119,7 @@ impl std::error::Error for HttpPending {}
 
 #[derive(Hash, Eq, PartialEq)]
 struct ReadKey {
+    inspector: bool,
     session: Option<String>,
     workspace: Option<String>,
     path: String,
@@ -127,7 +128,7 @@ struct ReadKey {
 
 struct ReadEntry {
     pending: Option<(PendingHttp, Wake)>,
-    cached: Option<(Instant, usize, Result<Value>)>,
+    cached: Option<(Instant, usize, Result<Arc<Value>>)>,
 }
 
 // One token per in-flight GET (or retry round); rendering and delivery both
@@ -143,11 +144,53 @@ type Wake = Arc<Signal>;
 pub(super) struct Reads {
     requests: HashMap<ReadKey, ReadEntry>,
     retry: Option<Wake>,
+    first_expiry: Option<Instant>,
     pub(super) unscoped_completion: bool,
     waiting_views: BTreeMap<String, Vec<Wake>>,
 }
 
 impl Reads {
+    /// Drop expired bodies even if no later GET or completion drives the cache.
+    /// This wait is housekeeping, not an extension poll or a retry.
+    pub(super) fn receive<T>(
+        &mut self,
+        inbox: &Receiver<T>,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<T, mpsc::RecvTimeoutError> {
+        let started = Instant::now();
+        loop {
+            let now = Instant::now();
+            if self.first_expiry.is_some_and(|d| d <= now) {
+                let mut next = None;
+                self.requests.retain(|_, entry| {
+                    if let Some((deadline, _, _)) = &entry.cached {
+                        if *deadline <= now {
+                            return false;
+                        }
+                        next = Some(next.map_or(*deadline, |d: Instant| d.min(*deadline)));
+                    }
+                    true
+                });
+                self.first_expiry = next;
+            }
+            let remaining = timeout.map(|t| t.saturating_sub(now.duration_since(started)));
+            if let Some(until_expiry) = self.first_expiry.map(|d| d.saturating_duration_since(now))
+                && remaining.is_none_or(|t| until_expiry < t)
+            {
+                match inbox.recv_timeout(until_expiry) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    other => return other,
+                }
+            }
+            return match remaining {
+                Some(wait) => inbox.recv_timeout(wait),
+                None => inbox
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+        }
+    }
+
     pub(super) fn forget_view(&mut self, view: &str) {
         self.waiting_views.remove(view);
     }
@@ -199,9 +242,12 @@ impl Reads {
             wake.ready.store(true, Ordering::Relaxed);
             entry.pending = None;
             let deadline = now + Duration::from_secs(1);
+            // Fixed TTL and monotonically assigned deadlines: no new completion
+            // expires earlier. Invalidation may leave one harmless early wake.
+            self.first_expiry.get_or_insert(deadline);
             let (bytes, result) = match result {
                 Ok((value, bytes)) if bytes <= MAX_CACHED_BYTES.saturating_sub(retained_bytes) => {
-                    (bytes, Ok(value))
+                    (bytes, Ok(Arc::new(value)))
                 }
                 Ok(_) => (0, Err(anyhow!("HTTP-снимок превышает бюджет расширения"))),
                 Err(error) => (0, Err(error)),
@@ -213,9 +259,16 @@ impl Reads {
         updated
     }
 
-    fn read(&mut self, host: &Host, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    fn read(
+        &mut self,
+        host: &Host,
+        path: &str,
+        query: &[(&str, &str)],
+        inspector: bool,
+    ) -> Result<Arc<Value>> {
         let now = Instant::now();
         let key = ReadKey {
+            inspector,
             session: host.session.clone(),
             workspace: host.workspace.clone(),
             path: path.into(),
@@ -239,7 +292,7 @@ impl Reads {
                 && now < *deadline
             {
                 return match result {
-                    Ok(value) => Ok(value.clone()),
+                    Ok(value) => Ok(Arc::clone(value)),
                     Err(error) if error.is::<ApiError>() => {
                         Err(error.downcast_ref::<ApiError>().unwrap().clone().into())
                     }
@@ -259,7 +312,8 @@ impl Reads {
                     .is_some_and(|(deadline, _, _)| *deadline > now)
         });
         if self.requests.len() < MAX_READS
-            && let Some(pending) = PendingHttp::start(host.prepare_http(path, query, None, None)?)?
+            && let Some(pending) =
+                PendingHttp::start(host.prepare_http(path, query, None, None, inspector)?)?
         {
             let wake = Wake::default();
             subscribe(&wake);
@@ -289,7 +343,34 @@ impl Host {
         if !self.deferred_http {
             return self.api(path, query);
         }
-        self.http_reads.borrow_mut().read(self, path, query)
+        self.http_reads
+            .borrow_mut()
+            .read(self, path, query, false)
+            .map(|value| value.as_ref().clone())
+    }
+
+    /// Hold an immutable GET snapshot without copying it out of the SDK cache.
+    /// Invalidation and expiry affect subsequent reads, not existing owners.
+    pub fn deferred_shared_api(&self, path: &str, query: &[(&str, &str)]) -> Result<Arc<Value>> {
+        if !self.deferred_http {
+            return self.api(path, query).map(Arc::new);
+        }
+        self.http_reads.borrow_mut().read(self, path, query, false)
+    }
+
+    /// Ask the same scoped commit endpoint for inspector metadata. Older Core
+    /// versions reply with their usual full commit; either reply is explicit.
+    pub fn deferred_commit_inspector(&self, hash: &str) -> Result<Value> {
+        let path = "/workspace/commit";
+        let query = [("hash", hash)];
+        if self.deferred_http {
+            self.http_reads
+                .borrow_mut()
+                .read(self, path, &query, true)
+                .map(Arc::unwrap_or_clone)
+        } else {
+            self.prepare_http(path, &query, None, None, true)?()
+        }
     }
 
     pub fn invalidate_http_reads(&self) {
@@ -305,7 +386,7 @@ impl Host {
         body: Value,
         timeout: Duration,
     ) -> Result<PendingHttp> {
-        PendingHttp::start(self.prepare_http(path, &[], Some(body), Some(timeout))?)?
+        PendingHttp::start(self.prepare_http(path, &[], Some(body), Some(timeout), false)?)?
             .ok_or_else(|| anyhow!("Слишком много запросов расширения. Повторите действие."))
     }
 }
@@ -339,6 +420,85 @@ mod tests {
                 return first;
             }
         }
+    }
+
+    #[test]
+    fn inspector_and_shared_full_commit_have_separate_cache_entries() {
+        let mut host = Host::default();
+        host.deferred_http = true;
+        let hash = "abcdef0";
+        let full = Arc::new(serde_json::json!({"hash":hash, "patch":"full"}));
+        let summary = Arc::new(serde_json::json!({"commit_summary":{"hash":hash}}));
+        for (inspector, reply) in [(true, &summary), (false, &full)] {
+            let key = ReadKey {
+                inspector,
+                session: None,
+                workspace: None,
+                path: "/workspace/commit".into(),
+                query: vec![("hash".into(), hash.into())],
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            host.http_reads.get_mut().requests.insert(
+                key,
+                ReadEntry {
+                    pending: None,
+                    cached: Some((deadline, 64, Ok(Arc::clone(reply)))),
+                },
+            );
+        }
+        let mut owned = host.deferred_commit_inspector(hash).unwrap();
+        assert_eq!(&owned, summary.as_ref());
+        owned.take();
+        assert_eq!(
+            &host.deferred_commit_inspector(hash).unwrap(),
+            summary.as_ref()
+        );
+        let shared = host
+            .deferred_shared_api("/workspace/commit", &[("hash", hash)])
+            .unwrap();
+        assert!(Arc::ptr_eq(&shared, &full));
+        host.invalidate_http_reads();
+        assert!(host.http_reads.borrow().requests.is_empty());
+        assert_eq!(shared["patch"], "full");
+    }
+
+    #[test]
+    fn cache_expiry_neither_wakes_a_view_nor_renews_its_poll_timeout() {
+        let mut reads = Reads::default();
+        let key = |path: &str| ReadKey {
+            inspector: false,
+            session: None,
+            workspace: None,
+            query: vec![],
+            path: path.into(),
+        };
+        let now = Instant::now();
+        for (path, wait) in [("first", 10), ("second", 60000)] {
+            let deadline = now + Duration::from_millis(wait);
+            reads.first_expiry.get_or_insert(deadline);
+            reads.requests.insert(
+                key(path),
+                ReadEntry {
+                    pending: None,
+                    cached: Some((deadline, 3, Ok(Arc::new(Value::Null)))),
+                },
+            );
+        }
+        let (sender, inbox) = mpsc::channel();
+        sender.send(1).unwrap();
+        assert_eq!(reads.receive(&inbox, None), Ok(1));
+        assert_eq!(
+            reads.receive(&inbox, Some(Duration::from_millis(50))),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert!(!reads.requests.contains_key(&key("first")));
+        assert!(reads.requests.contains_key(&key("second")));
+        assert!(reads.ready_views().is_empty() && !reads.unscoped_completion);
+        drop(sender);
+        assert_eq!(
+            reads.receive(&inbox, None),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
@@ -413,8 +573,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(host.deferred_api("/example", &[]).unwrap(), "new");
+        let snapshot = host.deferred_shared_api("/example", &[]).unwrap();
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &host.deferred_shared_api("/example", &[]).unwrap()
+        ));
+        // A caller using the original API still owns an independent tree.
+        let mut owned = host.deferred_api("/example", &[]).unwrap();
+        owned.take();
+        assert_eq!(snapshot.as_ref(), "new");
         release.send(()).unwrap();
         server.join().unwrap();
         assert_eq!(host.deferred_api("/example", &[]).unwrap(), "new");
+        host.invalidate_http_reads();
+        assert!(host.http_reads.borrow().requests.is_empty());
+        assert_eq!(snapshot.as_ref(), "new");
     }
 }

@@ -691,8 +691,12 @@ fn panel_follows_zed() {
     fake.act("group", json!("staging"));
     let root = fake.git.panel(&fake.host, "panel");
     let rows = find(&root, "tree").unwrap().list("rows").to_vec();
-    let ids: Vec<&str> = rows.iter().map(|row| row.str("id")).collect();
-    assert!(ids.contains(&"staged:src/a.rs") && ids.contains(&"unstaged:src/a.rs"));
+    for (id, checked) in [("staged:src/a.rs", true), ("unstaged:src/a.rs", false)] {
+        let row = rows.iter().find(|row| row.str("id") == id).unwrap();
+        assert_eq!(row["checked"], checked);
+        // The checkbox is per section, but the menu acts on the whole file.
+        assert_eq!(row["menu"][0]["action"], "stage");
+    }
     fake.act("tree", json!({"id": "section:staged", "event": "collapse"}));
     let root = fake.git.panel(&fake.host, "panel");
     let rows = find(&root, "tree").unwrap().list("rows").to_vec();
@@ -722,6 +726,37 @@ fn checkboxes_stage_and_unstage() {
             json!({"session_dir": "/s", "paths": ["src/a.rs", "b.py"]})
         )
     );
+}
+
+#[test]
+fn amend_owns_only_an_untouched_prefill_not_an_equal_authored_draft() {
+    use std::rc::Rc;
+
+    let seed = "ordinary source paragraph\n".repeat(4096);
+    let mut git = Git {
+        message: Rc::from(seed.as_str()),
+        amend: true,
+        draft: super::AmendDraft::LegacyPrefill,
+        ..Git::default()
+    };
+    let initial = Rc::downgrade(&git.message);
+    // An unmodified input echo must not allocate another copy or turn the
+    // untouched prefill into a user edit.
+    git.edit_message(&seed);
+    assert!(Rc::ptr_eq(&initial.upgrade().unwrap(), &git.message));
+    assert!(git.draft == super::AmendDraft::LegacyPrefill);
+    git.edit_message("author changed the text");
+    assert!(initial.upgrade().is_none());
+    git.edit_message(&seed);
+    git.toggle_amend(&Host::default());
+    assert_eq!(&*git.message, seed);
+    assert!(!git.amend);
+
+    git.amend = true;
+    git.draft = super::AmendDraft::LegacyPrefill;
+    git.edit_message(&seed);
+    git.toggle_amend(&Host::default());
+    assert!(git.message.is_empty());
 }
 
 #[test]
@@ -773,6 +808,51 @@ fn completed_commit_leaves_a_new_amend_choice_and_its_draft_alone() {
 }
 
 #[test]
+fn accepted_commit_clears_only_its_unmodified_draft() {
+    for initial_amend in [false, true] {
+        for (events, keep) in [
+            (vec![("message", json!("same"))], false),
+            (
+                vec![("message", json!("different")), ("message", json!("same"))],
+                true,
+            ),
+            (vec![("amend", Value::Null), ("amend", Value::Null)], true),
+        ] {
+            let mut fake = Fake::new();
+            let mut status = changes();
+            status["entries"].as_array_mut().unwrap().pop();
+            fake.git.update(status);
+            fake.act("message", json!("same"));
+            if initial_amend {
+                fake.act("amend", Value::Null);
+            }
+            let submitted = std::rc::Rc::downgrade(&fake.git.message);
+            fake.git.commit(&fake.host, None);
+            assert!(fake.git.mutation.is_some());
+            for (action, value) in events {
+                fake.git
+                    .action(&mut fake.host, "panel", action, &value)
+                    .unwrap();
+                if value.as_str() == Some("different") {
+                    assert!(submitted.upgrade().is_none(), "receipt retained old text");
+                }
+            }
+            assert!(fake.finish_mutation());
+            assert_eq!(&*fake.git.message, if keep { "same" } else { "" });
+            assert_eq!(fake.git.amend, keep && initial_amend);
+            let calls = fake.calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(p, _)| p == "/workspace/commit")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
 fn write_response_updates_only_the_selected_payload() {
     let mut fake = Fake::new();
     let route = "/workspace/stage";
@@ -811,7 +891,7 @@ fn write_response_updates_only_the_selected_payload() {
     fake.fail.store(true, Ordering::SeqCst);
     assert!(fake.git.write(&fake.host, route, body).is_some());
     assert!(!fake.finish_mutation());
-    assert!(std::rc::Rc::ptr_eq(&fake.git.changes, &previous));
+    assert!(Arc::ptr_eq(&fake.git.changes, &previous));
     assert_eq!(fake.git.deadline, deadline);
     assert_eq!(
         fake.git.error.as_deref(),
@@ -919,6 +999,63 @@ fn history_and_documents_render() {
 }
 
 #[test]
+fn selected_file_needs_metadata_and_its_patch_but_not_the_aggregate() {
+    let mut fake = Fake::new();
+    let short = "abc1234";
+    let oid = "abc1234000000000000000000000000000000000";
+    let mut detail = json!({"hash":oid, "short":short, "files":[], "files_truncated":true});
+    {
+        let mut replies = fake.responses.lock().unwrap();
+        replies.insert("/workspace/commit".into(), json!({"commit_summary":detail}));
+        replies.insert(
+            "/workspace/commit/diff".into(),
+            json!({"path":"large.log", "kind":"too_large", "patch":""}),
+        );
+    }
+    fake.calls.lock().unwrap().clear();
+    fake.git
+        .commit_files
+        .insert(short.into(), "large.log".into());
+    let doc = crate::model::Document::Commit(short);
+    let file = fake.git.document(&fake.host, &doc).unwrap();
+    assert_eq!(
+        find(&file, "diff").unwrap()["files"][0]["message"],
+        "Diff превышает предел 512 КБ"
+    );
+    assert!(!file.to_string().contains("Общий diff обрезан"));
+    assert!(!file.to_string().contains("Список файлов коммита неполный"));
+    let routes = || {
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(routes(), ["/workspace/commit", "/workspace/commit/diff"]);
+
+    detail["patch"] = json!("actual aggregate");
+    detail["truncated"] = json!(true);
+    fake.responses
+        .lock()
+        .unwrap()
+        .insert("/workspace/commit".into(), detail);
+    fake.git.commit_files.remove(short);
+    let all = fake.git.document(&fake.host, &doc).unwrap();
+    assert_eq!(find(&all, "diff").unwrap()["patch"], "actual aggregate");
+    assert!(all.to_string().contains("Общий diff обрезан"));
+    assert!(all.to_string().contains("Список файлов коммита неполный"));
+    assert_eq!(
+        routes(),
+        [
+            "/workspace/commit",
+            "/workspace/commit/diff",
+            "/workspace/commit"
+        ]
+    );
+}
+
+#[test]
 fn truncated_commit_targets_its_own_graph_position() {
     let mut fake = Fake::new();
     fake.git.commit = Some("feedface".into());
@@ -1003,11 +1140,11 @@ fn source_revisions_expire_only_changed_working_patches() {
     fake.git.update(initial.clone());
     fake.git.diffs.insert(
         "src/a.rs".into(),
-        json!({"revision":"a-v1", "patch":"old a"}).into(),
+        crate::cache::WorkingDiff::shared(json!({"revision":"a-v1", "patch":"old a"})),
     );
     fake.git.diffs.insert(
         "b.py".into(),
-        json!({"revision":"b-v1", "patch":"b"}).into(),
+        crate::cache::WorkingDiff::shared(json!({"revision":"b-v1", "patch":"b"})),
     );
     fake.git.update(initial.clone());
     assert_eq!(fake.git.diffs.len(), 2);
@@ -1015,7 +1152,7 @@ fn source_revisions_expire_only_changed_working_patches() {
     initial["entries"][0]["revision"] = json!("a-v2");
     fake.git.update(initial.clone());
     assert!(!fake.git.diffs.contains_key("src/a.rs"));
-    assert_eq!(fake.git.diffs.get("b.py").unwrap()["patch"], "b");
+    assert_eq!(fake.git.diffs.get("b.py").unwrap().data()["patch"], "b");
     initial["entries"].as_array_mut().unwrap().remove(1);
     fake.git.update(initial);
     assert!(!fake.git.diffs.contains_key("b.py"));
@@ -1571,4 +1708,34 @@ fn branch_failure_keeps_the_loaded_worktree_and_editor() {
     assert!(encoded.contains("\"action\":\"refresh\""));
     assert!(!encoded.contains("\"action\":\"checkout\""));
     assert!(!encoded.contains("\"action\":\"create_branch\""));
+}
+
+#[test]
+fn modern_amend_is_bound_to_full_head_not_other_refs() {
+    use super::AmendDraft;
+    let mut fake = Fake::new();
+    let oid = "abc1234000000000000000000000000000000000";
+    let mut status = changes();
+    status["head"]["hash"] = json!(oid);
+    fake.git.update(status.clone());
+    let mut meta = reply("/workspace/commit");
+    meta["patch"] = json!("");
+    fake.responses
+        .lock()
+        .unwrap()
+        .insert("/workspace/commit".into(), meta);
+    fake.act("amend", Value::Null);
+    assert!(fake.git.draft == AmendDraft::Ready);
+    assert_eq!(&*fake.git.message, "Last\n\nBody");
+    status["refs_revision"] = json!("unrelated");
+    fake.git.update(status.clone());
+    assert!(fake.git.draft == AmendDraft::Ready);
+    status["head"]["hash"] = json!("abc1234fffffffffffffffffffffffffffffffff");
+    fake.git.update(status);
+    assert!(fake.git.draft == AmendDraft::Unavailable);
+    assert!(fake.git.amend && fake.git.message.is_empty());
+    fake.act("commit", Value::Null);
+    assert!(fake.git.mutation.is_none());
+    fake.act("message", json!("my own"));
+    assert!(fake.git.draft == AmendDraft::Authored);
 }

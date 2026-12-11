@@ -77,6 +77,19 @@ pub trait Extension {
         false
     }
 
+    /// Optionally narrow this worker's private copy of the session state before
+    /// retaining it. Called for snapshots, state updates and acknowledged config
+    /// replacements, even without a mounted view. Preserve all fields read by the
+    /// extension, its SDK helpers, and its render key. This projection must be
+    /// idempotent: a config replacement can revisit an already narrowed state.
+    /// None retains the complete state, as before; other workers are unaffected.
+    fn project_session_state() -> Option<fn(&mut Value)>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Optional borrowed key for rendering incremental session state updates.
     /// An unchanged key suppresses only the state-driven render; session
     /// snapshots, explicit renders, actions, and timer ticks are unchanged.

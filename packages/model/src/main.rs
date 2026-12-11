@@ -20,9 +20,26 @@ struct ModelView {
 }
 
 impl ModelView {
-    fn sample(&mut self, grouped: bool) -> &mut Preview {
-        self.preview
-            .get_or_insert_with(|| Box::new(Preview::new(grouped)))
+    /// A new demo starts at its own home, never at the live picker's last page.
+    fn preview(&mut self, grouped: bool) -> (&Host, &mut bool) {
+        let sample = self.preview.get_or_insert_with(|| {
+            self.models_open = false;
+            Box::new(Preview::new(grouped))
+        });
+        (sample.snapshot(), &mut self.models_open)
+    }
+
+    // A late edit never creates a preview and never becomes a session command.
+    fn edit_preview(&mut self, action: &str, value: &Value) {
+        let Some(sample) = self.preview.as_mut() else { return };
+        match action {
+            "model" => {
+                self.models_open = false;
+                sample.choose_model(value);
+            }
+            "effort" => sample.choose_effort(value),
+            _ => {}
+        }
     }
 }
 
@@ -76,24 +93,21 @@ impl Model {
         let Some(model) = settings::fallback_target(host) else {
             return Ok(());
         };
-        let Some(provider) = model.provider else {
-            return Ok(());
-        };
         if self
             .fallback_attempts
             .get(view)
             .is_some_and(|(old_provider, old_name)| {
-                old_provider == provider && old_name == model.name
+                old_provider == model.provider && old_name == model.name
             })
         {
             return Ok(());
         }
-        let Some(effort) = settings::fallback_effort(host, &model, control.list("options")) else {
+        let Some(effort) = model.effort(control.list("options")) else {
             return Ok(());
         };
-        let key = (provider.into(), model.name.into());
+        let key = (model.provider.into(), model.name.into());
         let update =
-            json!({"model": {"provider": provider, "model": model.name}, "if_unset": effort});
+            json!({"model": {"provider": model.provider, "model": model.name}, "if_unset": effort});
         host.set_session("reasoning_effort", update)?;
         self.fallback_attempts.insert(view.into(), key);
         Ok(())
@@ -102,6 +116,17 @@ impl Model {
 
 impl Extension for Model {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        // Tool and module inventories belong to other consumers of ConfigSummary.
+        // The selector (including pending edits) uses its own catalog and settings.
+        if let Some(Value::Object(config)) = host
+            .state
+            .as_mut()
+            .and_then(|state| state.get_mut("config"))
+        {
+            for name in ["registered_tools", "tools_enabled", "modules", "components"] {
+                config.remove(name);
+            }
+        }
         // A render may rebind a live view ID without a close. Demo configuration
         // and the real selector must never inherit each other's navigation.
         if surface != Surface::Preview
@@ -116,13 +141,7 @@ impl Extension for Model {
         match surface {
             Surface::Preview => {
                 let grouped = host.has_feature(GROUPED_PICKER);
-                let state = self.view(view);
-                // The first demo render cannot inherit an open live picker.
-                if state.preview.is_none() {
-                    state.models_open = false;
-                }
-                let models_open = state.models_open;
-                let sample = state.sample(grouped).snapshot();
+                let (sample, models_open) = self.view(view).preview(grouped);
                 let selection = settings::model_selection(sample);
                 let body = popup::render_selected(
                     &selection,
@@ -130,10 +149,8 @@ impl Extension for Model {
                     popup::StepStyle::from_host(host),
                 );
                 let root = badge_preview_with(host, body, || {
-                    let selected = selection.current;
-                    let effort = selected
-                        .as_ref()
-                        .and_then(|model| settings::badge_effort(sample, model));
+                    let selected = selection.current.as_ref();
+                    let effort = selection.badge_effort();
                     let text = badge_label(selected.map(|model| model.name), effort);
                     badge_face(text, false)
                 });
@@ -145,7 +162,12 @@ impl Extension for Model {
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
             Surface::Popup => {
-                let root = popup::render(host, self.models_open(view));
+                let was_open = self.models_open(view);
+                let mut child = was_open;
+                let root = popup::render_view(host, &mut child);
+                if was_open && !child {
+                    self.close_models(view);
+                }
                 host.show(view, root);
             }
             _ => {}
@@ -181,22 +203,8 @@ impl Extension for Model {
             _ => {}
         }
         if surface == Some(Surface::Preview) {
-            // Rendering owns preview creation; a late edit must never create
-            // fresh demo state or fall through to a live session command.
-            let Some(ModelView {
-                preview: Some(sample),
-                models_open,
-            }) = self.views.get_mut(view)
-            else {
-                return Ok(());
-            };
-            match action {
-                "model" => {
-                    *models_open = false;
-                    sample.choose_model(value);
-                }
-                "effort" => sample.choose_effort(value),
-                _ => {}
+            if let Some(state) = self.views.get_mut(view) {
+                state.edit_preview(action, value);
             }
             return Ok(());
         }
@@ -239,15 +247,7 @@ fn badge(host: &Host) -> (Value, Vec<String>, bool) {
         .map(|_| settings::catalog_problem_title(settings::model_menu(&selection).is_some()));
     let error = catalog_notice.is_some();
     let hidden = selected.is_none() && !error && !settings::has_badge_source(&selection);
-    // While a switch is pending, both the caption and tooltip describe
-    // the target provider's default, never the old session's explicit effort.
-    let effort = selected.and_then(|model| {
-        if pending {
-            settings::catalog_efforts(host, model).and_then(|row| row.default())
-        } else {
-            settings::badge_effort(host, model)
-        }
-    });
+    let effort = selection.badge_effort();
     let text = badge_label(selected.map(|model| model.name), effort);
     let mut lines = vec![format!("Профиль {}", settings::config(host).str("profile"))];
     if pending {

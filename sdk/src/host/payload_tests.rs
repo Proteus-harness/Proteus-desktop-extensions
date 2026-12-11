@@ -40,6 +40,52 @@ fn snapshot(session: &str, state: Value, entries: Value) -> Value {
 }
 
 #[test]
+fn projection_applies_to_unmounted_snapshots_silent_updates_and_config_replacements() {
+    let mut host = Host {
+        project_session_state: Some(|state| {
+            if let Some(map) = state.as_object_mut() {
+                map.retain(|k, _| k == "config");
+                if let Some(config) = map.get_mut("config").and_then(Value::as_object_mut) {
+                    config.retain(|k, _| k == "keep");
+                }
+            }
+        }),
+        session_state_render_key: Some(|s| s.at("config").at("keep")),
+        ..Host::default()
+    };
+    let mut extension = Observe::default();
+    host.handle(
+        &mut extension,
+        snapshot(
+            "/one",
+            json!({"config":{"keep":1,"ignored":"catalogue"},"other":"huge"}),
+            json!([{"role":"user"}]),
+        ),
+    )
+    .unwrap();
+    assert_eq!(host.state, Some(json!({"config":{"keep":1}})));
+    assert_eq!(host.entries.len(), 1);
+    host.handle(&mut extension, json!({"type":"render","context":"fixture","session_dir":"/one","view":"one","surface":"page"})).unwrap();
+    let previously = extension.observations.len();
+    host.handle(
+        &mut extension,
+        json!({"type":"session_update","context":"fixture","session_dir":"/one","update":{
+        "type":"state","state":{"config":{"keep":1,"ignored":"updated"},"extra":true}}}),
+    )
+    .unwrap();
+    assert_eq!(extension.observations.len(), previously);
+    assert_eq!(host.state, Some(json!({"config":{"keep":1}})));
+    host.handle(
+        &mut extension,
+        json!({"type":"command_result","context":"fixture","session_dir":"/one",
+        "id":"fixture","config":{"keep":2,"ignored":"updated again"}}),
+    )
+    .unwrap();
+    assert_eq!(host.state, Some(json!({"config":{"keep":2}})));
+    assert!(extension.observations.len() > previously);
+}
+
+#[test]
 fn snapshot_moves_state_and_the_original_entry_allocation() {
     let (mut host, mut extension) = (Host::default(), Observe::default());
     let message = snapshot(
@@ -132,6 +178,31 @@ fn state_updates_and_entry_splices_move_nested_payloads_and_keep_range_rules() {
         (host.session_event_epoch(), host.session_snapshot_epoch()),
         (5, 1)
     );
+}
+
+#[test]
+fn replacing_all_entries_detaches_the_large_window_but_a_partial_update_keeps_its_rows() {
+    let (mut host, mut extension) = (Host::default(), Observe::default());
+    host.handle(&mut extension, snapshot("/one", Value::Null, json!([null])))
+        .unwrap();
+    host.entries.reserve(50_000);
+    let update = json!({"type":"session_update", "context":"fixture", "session_dir":"/one",
+        "update":{"type":"entries", "start":0, "removed":50_001,
+                  "entries":[{"text":"replacement"}]}});
+    let replacement = update["update"]["entries"].as_array().unwrap();
+    let (data, capacity) = (replacement.as_ptr(), replacement.capacity());
+    host.handle(&mut extension, update).unwrap();
+    assert_eq!(host.entries.as_ptr(), data);
+    assert_eq!(host.entries.capacity(), capacity);
+    assert_eq!(host.entries[0]["text"], "replacement");
+    host.handle(
+        &mut extension,
+        json!({"type":"session_update", "context":"fixture",
+        "session_dir":"/one", "update":{"type":"entries", "removed":1}}),
+    )
+    .unwrap();
+    assert!(host.entries.is_empty());
+    assert_eq!(host.entries.capacity(), 0);
 }
 
 #[test]
@@ -298,7 +369,7 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
             host.sent.borrow().last().unwrap().to_string(),
             expected.to_string()
         );
-        let Shown::Owned(shown) = &host.shown["figure"] else {
+        let Some(Shown::Owned(shown)) = &host.shown["figure"] else {
             panic!("owned fixture");
         };
         assert_eq!(shown["text"].as_str().unwrap().as_ptr(), text);
@@ -321,7 +392,7 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
         assert_eq!(fallback["session_dir"], "/fixture/🦀");
         assert_eq!(fallback["keys"], json!({}));
         assert_eq!(fallback["root"]["children"][1], expected["root"]);
-        let Shown::Owned(shown) = &host.shown["figure"] else {
+        let Some(Shown::Owned(shown)) = &host.shown["figure"] else {
             panic!("owned fixture");
         };
         assert_eq!(shown["text"].as_str().unwrap().as_ptr(), text);

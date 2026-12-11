@@ -172,6 +172,9 @@ pub type Loader<'a> = dyn FnMut(&str) -> Result<Listing> + 'a;
 pub struct Project {
     /// Listings until refresh; `None` memoizes a failed attempt, not absence.
     listings: HashMap<String, Option<Rc<Listing>>>,
+    /// A parked, collapsed directory known not to be a single-folder chain.
+    /// Its children are only needed if the user actually expands it.
+    folded_stops: HashSet<String>,
     pub expanded: HashSet<String>,
     // A delayed recursive expansion belongs to this tree and its target subtree.
     expanding_subtree: Option<String>,
@@ -183,6 +186,7 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             listings: HashMap::new(),
+            folded_stops: HashSet::new(),
             expanded: HashSet::from([String::new()]),
             expanding_subtree: None,
             heads: HashMap::new(),
@@ -191,14 +195,39 @@ impl Default for Project {
 }
 
 impl Project {
+    pub(super) fn release_idle_listings(&mut self, selected: Option<&str>) {
+        if self.expanding_subtree.is_some() {
+            return;
+        }
+        // Preserve complete listings used to validate selection/remembered
+        // descendants. For a collapsed, file-only folder, folding needs only
+        // the negative answer; reopening the panel alone need not fetch it.
+        let selected_parent = selected.map(paths::parent);
+        let parents: HashSet<_> = self.expanded.iter().map(|p| paths::parent(p)).collect();
+        for (path, _) in self.listings.extract_if(|path, cached| {
+            !path.is_empty()
+                && !self.expanded.contains(path)
+                && !parents.contains(path.as_str())
+                && selected_parent != Some(path.as_str())
+                && cached.as_ref().is_some_and(|listing| {
+                    !listing.entries.is_empty()
+                        && listing.entries.iter().all(|e| e.kind != Kind::Directory)
+                })
+        }) {
+            self.folded_stops.insert(path);
+        }
+    }
+
     /// Forgets listings; the next render lists the visible folders again.
     /// A partial refresh keeps listings of collapsed folders, which only
     /// decide how rows fold. Failed attempts expire even for collapsed folders.
     pub fn invalidate(&mut self, full: bool) {
         if full {
             self.listings.clear();
+            self.folded_stops.clear();
         } else {
             let expanded = &self.expanded;
+            self.folded_stops.retain(|path| !expanded.contains(path));
             self.listings
                 .retain(|path, listing| listing.is_some() && !expanded.contains(path));
         }
@@ -214,6 +243,7 @@ impl Project {
     /// The caller already checked the cache. A pending read must stay absent
     /// so its completion can populate the listing on the next pass.
     fn load_missing(&mut self, path: &str, load: &mut Loader) -> Option<&Rc<Listing>> {
+        self.folded_stops.remove(path);
         let listing = match load(path) {
             Ok(listing) => Some(Rc::new(listing)),
             Err(error) if error.is::<proteus_extension::HttpPending>() => return None,
@@ -332,6 +362,9 @@ impl Project {
         let mut path = entry.path.clone();
         let mut label = entry.name().to_owned();
         for _ in 0..CHAIN {
+            if self.folded_stops.contains(&path) && !self.expanded.contains(&path) {
+                break;
+            }
             let listing = match self.listings.get(&path) {
                 Some(cached) => cached.as_deref(),
                 None => {

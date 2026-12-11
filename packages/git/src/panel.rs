@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/git_ui/src/git_panel.rs, crates/git_ui/src/git_ui.rs
 //! The panel (changes and history tabs) and the branch picker popup.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use proteus_extension::ui::{
     Node, bar, button, compact_menu, confirm, empty, fill, icon, input, item, menu, menu_header,
@@ -10,7 +10,7 @@ use proteus_extension::ui::{
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::model::{self, Counts, FileRow, Group, Remote, Staging};
-use crate::widgets::{danger, status_icon};
+use crate::widgets::{danger, stage_action, status_icon};
 use crate::{Git, branch_name, history};
 
 pub fn status_label(status: &str) -> &str {
@@ -26,21 +26,11 @@ pub fn status_label(status: &str) -> &str {
 }
 
 /// Zed's entry context menu.
-fn entry_menu(entry: &Value) -> Vec<Value> {
-    let path = entry.str("path");
+fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Vec<Value> {
     let file = model::name(path);
-    let created = model::untracked(entry);
-    let stage_item = match model::staging(entry) {
-        Staging::Staged => item("Unstage", "unstage")
-            .with("value", json!([path]))
-            .with("icon", "minus"),
-        _ => item("Stage", "stage")
-            .with("value", json!([path]))
-            .with("icon", "plus"),
-    };
     let (label, action, title) = if created {
         ("Удалить файл", "trash", format!("Удалить `{file}`?"))
-    } else if entry.str("status") == "deleted" {
+    } else if status == "deleted" {
         (
             "Восстановить файл",
             "discard",
@@ -58,7 +48,7 @@ fn entry_menu(entry: &Value) -> Vec<Value> {
         .with("ok", label)
         .with("danger", true);
     vec![
-        stage_item,
+        stage_action(item, path, staging),
         item(label, action)
             .with("value", json!([path]))
             .with("icon", "undo-2")
@@ -116,7 +106,8 @@ pub fn change_rows<'a>(
             let (icon, tone) = status_icon(status);
             let row = FileRow::in_section(section);
             let id = row.id(path);
-            let checked = match row.staging(entry) {
+            let staging = model::staging(entry);
+            let checked = match row.staging(|| staging) {
                 Staging::Staged => true.into(),
                 Staging::Partial => "mixed".into(),
                 Staging::Unstaged => false.into(),
@@ -143,7 +134,10 @@ pub fn change_rows<'a>(
                 ("selected", is_selected.into()),
                 ("checked", checked),
                 ("strike", (status == "deleted").into()),
-                ("menu", compact_menu(entry_menu(entry))),
+                (
+                    "menu",
+                    compact_menu(entry_menu(path, status, staging, model::untracked(entry))),
+                ),
                 ("hint", hint.into_boxed_str().into_string().into()),
             ];
             let counts =
@@ -350,7 +344,7 @@ impl Git {
     }
 
     pub fn panel(&mut self, host: &Host, view: &str) -> Value {
-        let changes = Rc::clone(&self.changes);
+        let changes = Arc::clone(&self.changes);
         if !changes.bool("repository") {
             return fill(vec![empty("Нет git-репозитория")]);
         }
@@ -474,8 +468,16 @@ impl Git {
 
     /// Zed's commit editor and the commit footer under it.
     fn commit_editor(&self, changes: &Value, counts: Counts, suggestion: Option<String>) -> Value {
-        let state = model::commit_button(counts, self.amend, &self.message, suggestion.as_deref());
-        let placeholder = suggestion.as_deref().unwrap_or("Введите сообщение коммита");
+        let mut state =
+            model::commit_button(counts, self.amend, &self.message, suggestion.as_deref());
+        if let Some(reason) = self.draft.wait() {
+            state.message = Err(reason);
+        }
+        let placeholder = self
+            .draft
+            .wait()
+            .or(suggestion.as_deref())
+            .unwrap_or("Введите сообщение коммита");
         let mut options = Vec::new();
         if changes
             .at("head")

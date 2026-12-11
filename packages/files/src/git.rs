@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/editor/src/items.rs (entry_git_aware_label_color)
 //! Git status of project entries and the label colour it gives them.
 
-use std::{cell::OnceCell, collections::HashMap};
+use std::{borrow::Cow, cell::OnceCell, collections::HashMap, sync::Arc};
 
 use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
@@ -83,7 +83,7 @@ pub struct Git {
 impl Git {
     pub fn poll(host: &Host, legacy: &mut bool) -> Result<Self> {
         if !*legacy {
-            match host.deferred_api("/workspace/changes/paths", &[]) {
+            match host.deferred_shared_api("/workspace/changes/paths", &[]) {
                 Ok(changes) => return Ok(Self::parse(changes)),
                 Err(error)
                     if error.downcast_ref::<ApiError>().is_some_and(|error| {
@@ -95,49 +95,59 @@ impl Git {
                 Err(error) => return Err(error),
             }
         }
-        host.deferred_api("/workspace/changes", &[])
+        host.deferred_shared_api("/workspace/changes", &[])
             .map(Self::parse)
     }
 
-    pub fn parse(mut changes: Value) -> Self {
+    pub fn parse(changes: impl Into<Arc<Value>>) -> Self {
+        let changes = changes.into();
         let mut git = Self {
             repository: changes.bool("repository"),
             ..Self::default()
         };
-        let Some(Value::Array(entries)) = changes.get_mut("entries").map(Value::take) else {
-            return git;
-        };
-        // The legacy response can include unused metadata. Do not keep it
-        // alive while constructing the retained Git decoration cache.
-        drop(changes);
-        for mut entry in entries {
-            let Some(Value::String(path)) = entry.get_mut("path").map(Value::take) else {
-                continue;
-            };
-            if path.is_empty() || path.starts_with("../") {
-                continue;
+        match Arc::try_unwrap(changes) {
+            // The SDK may keep a read snapshot. Copy the retained keys only,
+            // not the whole JSON reply (including any legacy metadata).
+            Err(shared) => {
+                for entry in shared.list("entries") {
+                    git.record(entry.str("path").into(), entry.str("status"));
+                }
             }
-            let status = Status::parse(entry.str("status"));
-            // Move exact-fit decoded keys, but keep the old compact capacity
-            // when a caller's string owns more storage than its visible path.
-            let path = if path.capacity() == path.len() {
-                path
-            } else {
-                path.as_str().to_owned()
-            };
-            // The last row owns file actions, but folder color uses every row.
-            git.files
-                .entry(path)
-                .and_modify(|file| {
-                    file.latest = status;
-                    file.strongest = file.strongest.max(status);
-                })
-                .or_insert(FileStatus {
-                    latest: status,
-                    strongest: status,
-                });
+            Ok(mut owned) => {
+                let Some(Value::Array(entries)) = owned.get_mut("entries").map(Value::take) else {
+                    return git;
+                };
+                drop(owned);
+                for mut entry in entries {
+                    if let Some(Value::String(path)) = entry.get_mut("path").map(Value::take) {
+                        git.record(path.into(), entry.str("status"));
+                    }
+                }
+            }
         }
         git
+    }
+
+    fn record(&mut self, path: Cow<'_, str>, raw: &str) {
+        if path.is_empty() || path.starts_with("../") {
+            return;
+        }
+        let status = Status::parse(raw);
+        let path = match path {
+            Cow::Owned(path) if path.capacity() == path.len() => path,
+            other => other.as_ref().to_owned(),
+        };
+        // The last row owns file actions, but folder color uses every row.
+        self.files
+            .entry(path)
+            .and_modify(|file| {
+                file.latest = status;
+                file.strongest = file.strongest.max(status);
+            })
+            .or_insert(FileStatus {
+                latest: status,
+                strongest: status,
+            });
     }
 
     fn folder_colors(&self) -> &HashMap<String, Status> {
@@ -287,6 +297,31 @@ mod tests {
         assert_eq!(owned.capacity(), owned.len());
         assert_eq!(status.latest, Some(Status::Deleted));
         assert_eq!(observed(&git, "folder", true).0, Some(Status::Deleted));
+    }
+
+    #[test]
+    fn cached_and_owned_status_have_the_same_projection_without_pinning_the_reply() {
+        let reply = Arc::new(json!({"repository": true, "entries": [
+            {"path":"src/файл.rs","status":"conflict"},
+            {"path":"src/файл.rs","status":"unknown"},
+            {"path":"src/a.rs","status":"deleted"},
+            {"path":"src/b.rs","status":false},
+            {"path":"../outside","status":"modified"},
+            {"path":7}, {}, null
+        ]}));
+        let cached = Git::parse(Arc::clone(&reply));
+        assert_eq!(Arc::strong_count(&reply), 1);
+        let owned = Git::parse(reply);
+        assert!(cached.repository);
+        assert_eq!(cached.files.len(), 3);
+        for path in ["src/файл.rs", "src/a.rs", "src/b.rs", "../outside", ""] {
+            assert_eq!(
+                observed(&cached, path, false),
+                observed(&owned, path, false)
+            );
+        }
+        assert_eq!(cached.folder_colors(), owned.folder_colors());
+        assert_eq!(observed(&cached, "src", true).0, Some(Status::Conflict));
     }
 
     #[test]

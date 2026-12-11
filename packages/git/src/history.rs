@@ -9,6 +9,7 @@ use proteus_extension::ui::{Node, item, lane_row, lane_segment, lanes, list, lis
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::Git;
+use crate::cache::CommitView;
 use crate::graph::{self, Segment};
 use crate::history_data::{Log, LogEntry, RefKind};
 use crate::model::Document;
@@ -59,17 +60,17 @@ fn segments(segments: &[Segment]) -> Vec<Value> {
 pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
     let layout = graph::layout(entries.iter().map(|entry| {
         let parents = entry.parents.ids();
-        (entry.hash.as_str(), parents)
+        (entry.hash.as_ref(), parents)
     }));
     entries
         .iter()
         .zip(layout)
         .map(|(entry, lane)| {
-            let hash = entry.hash.as_str();
+            let hash = entry.hash.as_ref();
             let refs: Vec<Value> = entry
                 .refs
                 .iter()
-                .map(|chip| json!({"label": chip.name.as_str(), "tone": tone(chip.kind)}))
+                .map(|chip| json!({"label": chip.name.as_ref(), "tone": tone(chip.kind)}))
                 .collect();
             let time = crate::history_data::commit_time(entry.time);
             let menu = commit_menu(hash);
@@ -83,8 +84,8 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
                         "".into(),
                         entry.summary().into(),
                         time.into(),
-                        entry.author.as_str().into(),
-                        entry.short.as_str().into(),
+                        entry.author.as_ref().into(),
+                        entry.short.as_ref().into(),
                     ]),
                 )
                 .with("selected", Some(hash) == selected)
@@ -126,12 +127,12 @@ fn panel_rows(entries: &[LogEntry], now: f64) -> Vec<Value> {
     entries
         .iter()
         .map(|entry| {
-            let (hash, short) = (entry.hash.as_str(), entry.short.as_str());
+            let (hash, short) = (entry.hash.as_ref(), entry.short.as_ref());
             let tags: Vec<&str> = entry
                 .refs
                 .iter()
                 .filter(|chip| chip.kind == RefKind::Tag)
-                .map(|chip| chip.name.as_str())
+                .map(|chip| chip.name.as_ref())
                 .collect();
             let time = entry.time.map(|time| ago(time, now)).unwrap_or_default();
             list_row(hash, entry.summary())
@@ -140,7 +141,7 @@ fn panel_rows(entries: &[LogEntry], now: f64) -> Vec<Value> {
                 .with(
                     "meta",
                     Value::Array(vec![
-                        entry.author.as_str().into(),
+                        entry.author.as_ref().into(),
                         time.into(),
                         short.into(),
                     ]),
@@ -167,12 +168,12 @@ pub fn panel_contents(entries: &[LogEntry], changes: &Value, now: f64) -> Vec<Va
 impl Git {
     fn fetch_log(host: &Host, all: bool, skip: usize) -> Result<Log> {
         let (limit, skip) = (PAGE.to_string(), skip.to_string());
-        let all = if all { "true" } else { "false" };
+        let scope = if all { "true" } else { "false" };
         let page = host.deferred_api(
             "/workspace/log",
-            &[("limit", &limit), ("skip", &skip), ("all", all)],
+            &[("limit", &limit), ("skip", &skip), ("all", scope)],
         )?;
-        Ok(Log::from_page(page))
+        Ok(Log::decode_page(page, all))
     }
 
     /// Load history for the current branch or, with `all`, every ref.
@@ -210,7 +211,7 @@ impl Git {
             return *parent;
         }
         let parent = match self.log.as_ref().and_then(|log| log.entries.first()) {
-            Some(entry) if entry.short == short => entry.parents.has_any(),
+            Some(entry) if entry.short.as_ref() == short => entry.parents.has_any(),
             _ => {
                 let reply = host
                     .deferred_api(
@@ -233,25 +234,77 @@ impl Git {
         parent
     }
 
-    pub fn commit_details(&mut self, host: &Host, hash: &str) -> Result<Arc<Value>> {
-        if let Some(commit) = self.history_cache.commit(hash) {
+    /// A full legacy reply also satisfies the graph; an inspector reply never
+    /// satisfies the document, even when the eventual patch really is empty.
+    pub(crate) fn commit_inspector_data(
+        &mut self,
+        host: &Host,
+        hash: &str,
+    ) -> Result<Arc<crate::cache::HistorySnapshot>> {
+        if let Some((_, commit)) = self.history_cache.projected_commit(hash) {
             return Ok(commit);
         }
-        let commit = Arc::new(host.deferred_api("/workspace/commit", &[("hash", hash)])?);
-        self.history_cache.insert_commit(hash, Arc::clone(&commit));
-        Ok(commit)
+        let mut reply = host.deferred_commit_inspector(hash)?;
+        let (view, value) = if let Some(summary) = reply.get_mut("commit_summary") {
+            let id = summary.str("hash");
+            if !matches!(id.len(), 40 | 64)
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                || !id
+                    .get(..hash.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(hash))
+                || summary.get("patch").is_some()
+                || summary.get("truncated").is_some()
+            {
+                proteus_extension::bail!("invalid Git commit inspector response");
+            }
+            (CommitView::Inspector, summary.take())
+        } else {
+            if reply.opt_str("patch").is_none() {
+                proteus_extension::bail!("missing Git commit patch");
+            }
+            // Do not seed the immutable full-OID cache with a different commit
+            // when an older server ignores the inspector header.
+            if matches!(hash.len(), 40 | 64) && !reply.str("hash").eq_ignore_ascii_case(hash) {
+                proteus_extension::bail!("invalid Git commit identity");
+            }
+            (CommitView::Full, reply)
+        };
+        Ok(self.history_cache.insert_projected(hash, value, view))
     }
 
-    pub fn commit_diff(&mut self, host: &Host, hash: &str, path: &str) -> Result<Arc<Value>> {
+    pub(crate) fn commit_details(
+        &mut self,
+        host: &Host,
+        hash: &str,
+    ) -> Result<Arc<crate::cache::HistorySnapshot>> {
+        let cached = self.history_cache.projected_commit(hash);
+        if let Some((CommitView::Full, commit)) = &cached {
+            return Ok(Arc::clone(commit));
+        }
+        // Promote a summary by the complete OID inside this session's cache,
+        // never by a possibly reused short UI label.
+        let oid = cached.as_ref().map_or(hash, |(_, c)| c.fields.str("hash"));
+        let commit = host.deferred_api("/workspace/commit", &[("hash", oid)])?;
+        if cached.is_some()
+            && (commit.opt_str("hash") != Some(oid) || commit.opt_str("patch").is_none())
+        {
+            proteus_extension::bail!("Git commit changed while opening the diff");
+        }
+        Ok(self.history_cache.insert_commit(hash, commit))
+    }
+
+    pub(crate) fn commit_diff(
+        &mut self,
+        host: &Host,
+        hash: &str,
+        path: &str,
+    ) -> Result<Arc<crate::cache::HistorySnapshot>> {
         if let Some(diff) = self.history_cache.diff(hash, path) {
             return Ok(diff);
         }
-        let diff = Arc::new(
-            host.deferred_api("/workspace/commit/diff", &[("hash", hash), ("path", path)])?,
-        );
-        self.history_cache
-            .insert_diff(hash, path, Arc::clone(&diff));
-        Ok(diff)
+        let diff =
+            host.deferred_api("/workspace/commit/diff", &[("hash", hash), ("path", path)])?;
+        Ok(self.history_cache.insert_diff(hash, path, diff))
     }
 
     pub fn commit_argument(&self, hash: &str) -> String {
@@ -263,8 +316,8 @@ impl Git {
         logs.into_iter()
             .flatten()
             .flat_map(|log| &log.entries)
-            .find(|entry| entry.hash == hash)
-            .map(|entry| entry.short.as_str())
+            .find(|entry| entry.hash.as_ref() == hash)
+            .map(|entry| entry.short.as_ref())
             .unwrap_or_else(|| {
                 let end = hash
                     .char_indices()

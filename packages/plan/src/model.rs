@@ -54,6 +54,21 @@ pub(super) fn args_key(tool: &Value) -> &'static str {
     }
 }
 
+pub(super) fn discard_shadowed_arguments(entries: &mut [Value]) {
+    for entry in entries {
+        let Value::Object(entry) = entry else { continue };
+        let Some(tool) = entry.get_mut("tool") else {
+            continue;
+        };
+        if tool.str("name") == "update_plan"
+            && args_key(tool) == "effective_args"
+            && let Some(original) = tool.get_mut("args")
+        {
+            *original = Value::Null;
+        }
+    }
+}
+
 fn parsed_args(tool: &Value) -> Cow<'_, Value> {
     let args = tool.at(args_key(tool));
     match args.as_str() {
@@ -164,8 +179,10 @@ pub(super) fn accepted_plan_update(tool: &Value) -> bool {
 /// Whole-chat mode has its own authoritative history source.
 #[derive(Default)]
 pub(super) struct CurrentTool {
-    checked: Option<(u64, bool)>,
-    index: Option<usize>,
+    epoch: u64,
+    // Both lookup policies share the entries; neither evicts the other.
+    // An initialized None is a known miss for this revision.
+    positions: [std::cell::OnceCell<Option<usize>>; 2],
 }
 
 /// Selection and visibility must use the same execution state.
@@ -177,26 +194,28 @@ pub(super) struct CurrentTurn<'a> {
 
 impl CurrentTool {
     /// Each package instance belongs to one session. Its mounted views share
-    /// this position (including a known miss), never a copied entry or plan.
+    /// positions into the entries, never a copied entry or plan.
     pub(super) fn find<'a>(
         &mut self,
         entries: &'a [Value],
         epoch: u64,
         running: bool,
     ) -> CurrentTurn<'a> {
-        if self.checked != Some((epoch, running)) {
-            self.index = entries
+        if self.epoch != epoch {
+            self.positions = Default::default();
+            self.epoch = epoch;
+        }
+        let index = *self.positions[usize::from(running)].get_or_init(|| {
+            entries
                 .iter()
                 .enumerate()
                 .rev()
                 .take_while(|(_, entry)| entry.str("role") != "user")
                 .find(|(_, entry)| plan_update(entry.at("tool"), running))
-                .map(|(index, _)| index);
-            self.checked = Some((epoch, running));
-        }
+                .map(|(index, _)| index)
+        });
         CurrentTurn {
-            tool: self
-                .index
+            tool: index
                 .and_then(|i| entries.get(i))
                 .map(|entry| entry.at("tool")),
             running,

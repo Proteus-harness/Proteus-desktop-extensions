@@ -4,7 +4,7 @@ mod window;
 use std::io;
 use std::sync::{Arc, Weak};
 
-use proteus_extension::ui::{Node, badge_preview_with, metric_badge, muted, stack};
+use proteus_extension::ui::{badge_preview_with, metric_badge, muted};
 use proteus_extension::{
     Extension, Host, Result, Surface, Value, ValueExt, bail, json, run, tokens,
 };
@@ -23,9 +23,17 @@ struct Context {
 
 impl Extension for Context {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        // This package reads only the context window counters. Park them
+        // between callbacks, not the model catalog, tool registry, or pending
+        // requests supplied in every full state snapshot. This is a local SDK
+        // copy in the Context process, not the authoritative session state.
+        if let Some(Value::Object(state)) = &mut host.state {
+            state.retain(|key, _| key == "context");
+        }
         match surface {
             Surface::Preview => {
-                let body = self.map(host, &preview_snapshot());
+                let body =
+                    view::Report::read(preview_snapshot()).root(host.has_feature(OPTIONAL_LEGEND));
                 let root = badge_preview_with(host, body, || {
                     usage_face(
                         host,
@@ -109,10 +117,6 @@ fn preview_snapshot() -> Value {
 }
 
 impl Context {
-    fn map(&self, host: &Host, snapshot: &Value) -> Value {
-        stack(view::render(snapshot, host.has_feature(OPTIONAL_LEGEND))).with("gap", "medium")
-    }
-
     fn popup(&mut self, host: &Host, view: &str) -> Result<Arc<Value>> {
         if host.session.is_none() {
             return Ok(Arc::new(muted("Сессия не открыта.")));
@@ -131,8 +135,8 @@ impl Context {
             }
         }
         // A new view still fetches, even if a previous popup used the same key.
-        let snapshot = popup_snapshot(host, usage)?;
-        let root = Arc::new(self.map(host, &snapshot));
+        let report = popup_report(host, usage)?;
+        let root = Arc::new(report.root(host.has_feature(OPTIONAL_LEGEND)));
         let key = usage.map(ToString::to_string).unwrap_or_default();
         self.popup_root = Some((key, Arc::downgrade(&root)));
         Ok(root)
@@ -141,7 +145,7 @@ impl Context {
 
 /// The session hint chooses the inexpensive request, never the displayed
 /// value. Keep the full report for its history-only fallback when needed.
-fn popup_snapshot(host: &Host, hint: Option<&Value>) -> Result<Value> {
+fn popup_report(host: &Host, hint: Option<&Value>) -> Result<view::Report> {
     if hint
         .and_then(|state| state.f64("used"))
         .is_some_and(|used| used >= 0.)
@@ -149,8 +153,10 @@ fn popup_snapshot(host: &Host, hint: Option<&Value>) -> Result<Value> {
         match host.api("/context", &[("view", "usage")]) {
             Ok(snapshot) => {
                 // A server which ignores the parameter returned its full report.
-                if view::has_window_reading(&snapshot) || snapshot.get("history").is_some() {
-                    return Ok(snapshot);
+                let complete = snapshot.get("history").is_some();
+                let report = view::Report::read(snapshot);
+                if complete || report.has_window_reading() {
+                    return Ok(report);
                 }
             }
             // Older routes may reject the query. Do not repeat authorization,
@@ -165,7 +171,7 @@ fn popup_snapshot(host: &Host, hint: Option<&Value>) -> Result<Value> {
             Err(_) => {}
         }
     }
-    host.api("/context", &[])
+    host.api("/context", &[]).map(view::Report::read)
 }
 
 fn key_matches(saved_usage: &str, usage: Option<&Value>) -> bool {
@@ -197,6 +203,34 @@ impl io::Write for KeySuffix<'_> {
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+
+    #[test]
+    fn mounted_views_keep_only_window_data_without_inventing_absent_fields() {
+        let mut extension = Context::default();
+        let mut host = Host::default();
+        for (state, expected) in [
+            (None, None),
+            (Some(Value::Null), Some(Value::Null)),
+            (Some(json!({"config":{}})), Some(json!({}))),
+            (
+                Some(json!({"context":null,"execution":{}})),
+                Some(json!({"context":null})),
+            ),
+            (
+                Some(
+                    json!({"config":{"model_options":[{"name":"other"}]}, "pending":{"items":[]},
+                "context":{"used":25, "max":100,"custom":"kept"}}),
+                ),
+                Some(json!({"context":{"used":25, "max":100,"custom":"kept"}})),
+            ),
+        ] {
+            host.state = state;
+            for surface in [Surface::Badge, Surface::Page, Surface::Preview] {
+                extension.render(&mut host, "view", surface, None).unwrap();
+                assert_eq!(host.state, expected);
+            }
+        }
+    }
 
     #[test]
     fn absent_usage_is_distinct_from_a_null_context() {

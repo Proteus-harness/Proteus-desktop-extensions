@@ -1,12 +1,46 @@
 use super::*;
 use crate::popup::STEPS_STATE;
 
+#[test]
+fn losing_a_model_menu_retires_child_navigation_until_explicitly_reopened() {
+    let mut host = fixture("effort:low");
+    let saved = host.state.clone();
+    let mut child = true;
+    assert_eq!(popup::render_view(&host, &mut child)["transition"], "models");
+    assert!(child);
+    host.state = Some(json!({"config": {}}));
+    let _ = popup::render_view(&host, &mut child);
+    assert!(!child);
+    host.state = saved;
+    assert_eq!(popup::render_view(&host, &mut child)["transition"], "summary");
+    assert!(!child);
+}
+
 fn host(config: Value) -> Host {
     let mut host = Host::default();
     host.features.insert("session.settings.v1".to_owned());
     host.session = Some("/one".to_owned());
     host.state = Some(json!({"config": config}));
     host
+}
+
+#[test]
+fn selector_keeps_model_catalog_settings_and_unknown_fields_on_mount() {
+    let mut extension = Model::default();
+    let mut h = host(json!({"model":{"provider":"p","name":"first"},
+        "model_options":[{"provider":"p","name":"first"}], "session_settings":[],
+        "registered_tools":[{"name":"other","description":"not a model"}],
+        "tools_enabled":["other"], "modules":["m"], "components":["c"],
+        "future_config":{"key":true}}));
+    h.state.as_mut().unwrap()["activity"] = json!({"status":"running"});
+    let mut expected = h.state.clone().unwrap();
+    for field in ["registered_tools", "tools_enabled", "modules", "components"] {
+        expected["config"].as_object_mut().unwrap().remove(field);
+    }
+    for surface in [Surface::Preview, Surface::Badge, Surface::Popup] {
+        extension.render(&mut h, "sample", surface, None).unwrap();
+        assert_eq!(h.state.as_ref(), Some(&expected));
+    }
 }
 
 #[test]
@@ -202,11 +236,11 @@ fn steps(root: &Value) -> &Value {
 #[test]
 fn preview_choices_are_owned_by_the_view_and_discarded_on_close() {
     fn choose(model: &mut Model, view: &str, name: &str) {
-        model.view(view).sample(true).choose_model(&json!(name));
+        model.views.get_mut(view).unwrap().edit_preview("model", &json!(name));
     }
 
     fn label(model: &mut Model, view: &str) -> String {
-        let sample = model.view(view).sample(true).snapshot();
+        let (sample, _) = model.view(view).preview(true);
         badge(sample).0.str("text").to_owned()
     }
 
@@ -440,14 +474,15 @@ fn duplicate_model_select_does_not_mix_value_and_advertised_options() {
 
 #[test]
 fn extra_select_keeps_each_controls_own_caption_and_options() {
-    let h = host(json!({"session_settings": [
+    let mut h = host(json!({"session_settings": [
         {"id":"x","name":"first","control":{"type":"select","value":1,"options":[{"name":"A","value":1}]}},
         {"id":"x","name":"second","control":{"type":"select","value":2,"options":[{"name":"B","value":2}]}}
     ]}));
-    let choices: Vec<_> =
-        settings::extra_values(settings::extra(&h).peekable(), |_| Some(&Value::Null))
-            .map(|s| (s.id, s.title, s.selected, s.choices().collect::<Vec<_>>()))
-            .collect();
+    h.set_session("x", Value::Null).unwrap();
+    let choices: Vec<_> = settings::extra_selects(&h)
+        .unwrap()
+        .map(|s| (s.id, s.title, s.selected, s.choices().collect::<Vec<_>>()))
+        .collect();
     assert_eq!(
         choices,
         [
@@ -1028,32 +1063,28 @@ fn selected_identity_and_plain_badge_label_borrow_current_or_pending_state() {
     host.state.as_mut().unwrap()["config"]["model_options"][0]["default_reasoning_effort"] =
         Value::Null;
     let confirmed = settings::config(&host).at("model");
-    let selected = settings::model_selection(&host).current.unwrap();
+    let selection = settings::model_selection(&host);
+    let selected = selection.current.as_ref().unwrap();
     let name = host.setting_value_ref("model").unwrap().as_str().unwrap();
     assert!(std::ptr::eq(selected.name, name));
     assert!(std::ptr::eq(
         selected.provider.unwrap(),
         confirmed.str("provider")
     ));
-    let text = badge_label(
-        Some(selected.name),
-        settings::badge_effort(&host, &selected),
-    );
+    let text = badge_label(Some(selected.name), selection.badge_effort());
     assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, name)));
 
     host.set_session("model", json!({"provider":"second","model":"Юникод 🧪"}))
         .unwrap();
     let pending = host.pending_setting("model").unwrap();
-    let selected = settings::model_selection(&host).current.unwrap();
+    let selection = settings::model_selection(&host);
+    let selected = selection.current.as_ref().unwrap();
     assert!(std::ptr::eq(selected.name, pending.str("model")));
     assert!(std::ptr::eq(
         selected.provider.unwrap(),
         pending.str("provider")
     ));
-    let text = badge_label(
-        Some(selected.name),
-        settings::catalog_efforts(&host, &selected).and_then(|row| row.default()),
-    );
+    let text = badge_label(Some(selected.name), selection.badge_effort());
     assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, pending.str("model"))));
 }
 
@@ -1099,9 +1130,9 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
     assert_eq!(efforts.len(), 2);
     assert!(std::ptr::eq(efforts[0].1, &options[1]));
     assert!(std::ptr::eq(efforts[1].1, &options[4]));
-    let mut extra = settings::extra(&host);
-    assert!(std::ptr::eq(extra.next().unwrap().1, &raw[1]));
-    assert!(std::ptr::eq(extra.next().unwrap().1, &raw[4]));
+    let mut extra = settings::extra_selects(&host).unwrap();
+    assert!(std::ptr::eq(extra.next().unwrap().selected, &raw[1]["control"]["value"]));
+    assert!(std::ptr::eq(extra.next().unwrap().selected, &raw[4]["control"]["value"]));
     assert!(extra.next().is_none());
 }
 

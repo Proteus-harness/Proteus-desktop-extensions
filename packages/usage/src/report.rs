@@ -18,6 +18,18 @@ pub struct Totals {
 }
 
 impl Totals {
+    /// Authored example for the read-only preview, not a provider response.
+    pub(super) fn example() -> Self {
+        let (input, output, cached) = (5_500, 270, 3_600);
+        Self {
+            input: Some(input),
+            output: Some(output),
+            cache_input: input as u128,
+            cache_hits: cached as u128,
+            cost: price("gpt-6-astra", input, output, cached, || 0),
+        }
+    }
+
     /// Numeric percentage only; each surface chooses its own unit spacing.
     pub fn cache_hit_percent(&self) -> Option<impl std::fmt::Display + use<>> {
         if self.cache_input == 0 {
@@ -43,34 +55,85 @@ fn add_count(total: &mut Option<i64>, count: Option<i64>) {
 pub fn summarize(requests: &[Value]) -> Totals {
     let mut total = Totals::default();
     for request in requests {
-        let usage = request.at("usage");
-        let count = |field| usage.i64(field).filter(|count| *count >= 0);
-        let (input, output) = (count("input_tokens"), count("output_tokens"));
-        add_count(&mut total.input, input);
-        add_count(&mut total.output, output);
-        // Totals above stand on their own; both cache share and pricing need valid input.
-        let Some(input) = input else { continue };
-        let raw_cached = count("cached_input_tokens");
-        if let Some(cached) = raw_cached {
-            if cached > input {
-                continue;
-            }
-            total.cache_input += input as u128;
-            total.cache_hits += cached as u128;
-        }
-        if let Some(output) = output {
-            if let Some(cost) = price(
-                request.at("model").str("model"),
-                input,
-                output,
-                raw_cached.unwrap_or(0),
-                || count("cache_creation_input_tokens").unwrap_or(0),
-            ) {
-                *total.cost.get_or_insert(0.) += cost;
-            }
-        }
+        accumulate(&mut total, request);
     }
     total
+}
+
+fn accumulate(total: &mut Totals, request: &Value) {
+    let usage = request.at("usage");
+    let count = |field| usage.i64(field).filter(|count| *count >= 0);
+    let (input, output) = (count("input_tokens"), count("output_tokens"));
+    add_count(&mut total.input, input);
+    add_count(&mut total.output, output);
+    // Totals above stand on their own; both cache share and pricing need valid input.
+    let Some(input) = input else { return };
+    let raw_cached = count("cached_input_tokens");
+    if let Some(cached) = raw_cached {
+        if cached > input {
+            return;
+        }
+        total.cache_input += input as u128;
+        total.cache_hits += cached as u128;
+    }
+    if let Some(output) = output {
+        if let Some(cost) = price(
+            request.at("model").str("model"),
+            input,
+            output,
+            raw_cached.unwrap_or(0),
+            || count("cache_creation_input_tokens").unwrap_or(0),
+        ) {
+            *total.cost.get_or_insert(0.) += cost;
+        }
+    }
+}
+
+// Do not build a JSON tree for the whole usage history on every visible poll.
+// A provider row retains the same Value semantics as the original reducer.
+pub fn decode_snapshot(text: &str) -> serde_json::Result<Option<Totals>> {
+    use serde::{
+        Deserialize, Deserializer,
+        de::{SeqAccess, Visitor},
+    };
+
+    #[derive(Deserialize)]
+    struct Snapshot {
+        #[serde(default, deserialize_with = "rows")]
+        requests: Totals,
+        // Read top-level metadata with the same strict JSON number/string
+        // rules as ordinary Value; the requests array is not part of this map.
+        #[serde(flatten)]
+        _metadata: std::collections::BTreeMap<String, Value>,
+    }
+
+    fn rows<'de, D: Deserializer<'de>>(d: D) -> Result<Totals, D::Error> {
+        struct Rows;
+        impl<'de> Visitor<'de> for Rows {
+            type Value = Totals;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of usage requests")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<Totals, A::Error> {
+                let mut totals = Totals::default();
+                while let Some(row) = rows.next_element::<Value>()? {
+                    accumulate(&mut totals, &row);
+                }
+                Ok(totals)
+            }
+        }
+        d.deserialize_seq(Rows)
+    }
+
+    match serde_json::from_str::<Option<Snapshot>>(text) {
+        Ok(snapshot) => Ok(snapshot.map(|s| s.requests)),
+        // Preserve the permissive existing policy for legacy non-array shapes,
+        // duplicate request fields (last wins), and the parser's JSON errors.
+        Err(_) => serde_json::from_str::<Value>(text)
+            .map(|s| (!s.is_null()).then(|| summarize(s.list("requests")))),
+    }
 }
 
 fn price(

@@ -37,6 +37,7 @@ impl Host {
         query: &[(&str, &str)],
         body: Option<Value>,
         timeout: Option<Duration>,
+        inspector: bool,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
         let server = self
             .server
@@ -58,7 +59,7 @@ impl Host {
                     .map(|(key, value)| (key.as_str(), value.as_str())),
                 session.as_deref(),
             );
-            let text = Self::send_http(&agent, &server, &url, body, timeout)?;
+            let text = Self::send_http(&agent, &server, &url, body, timeout, inspector)?;
             Ok(serde_json::from_str(&text)?)
         })
     }
@@ -177,7 +178,7 @@ impl Host {
         timeout: Option<Duration>,
     ) -> Result<String> {
         let url = request_url(&server.origin, path, query.iter().copied(), session);
-        Self::send_http(agent, server, &url, body, timeout)
+        Self::send_http(agent, server, &url, body, timeout, false)
     }
 
     fn send_http(
@@ -186,25 +187,35 @@ impl Host {
         url: &str,
         body: Option<Value>,
         timeout: Option<Duration>,
+        inspector: bool,
     ) -> Result<String> {
         let authorization = format!("Bearer {}", server.token);
         let timeout = Some(timeout.unwrap_or(Duration::from_secs(15)));
-        let mut response = match body {
-            Some(body) => agent
+        // Only the encoded request is needed while Core handles the POST.
+        // Release its owned JSON tree before waiting for the response.
+        let mut response = match body.map(|value| value.to_string()) {
+            Some(encoded) => agent
                 .post(url)
                 .config()
                 .timeout_global(timeout)
                 .build()
                 .header("Authorization", &authorization)
                 .header("Content-Type", "application/json")
-                .send(body.to_string())?,
-            None => agent
-                .get(url)
-                .config()
-                .timeout_global(timeout)
-                .build()
-                .header("Authorization", &authorization)
-                .call()?,
+                .send(encoded)?,
+            None => {
+                let req = agent
+                    .get(url)
+                    .config()
+                    .timeout_global(timeout)
+                    .build()
+                    .header("Authorization", &authorization);
+                let req = if inspector {
+                    req.header("X-Proteus-Commit-View", "inspector-v1")
+                } else {
+                    req
+                };
+                req.call()?
+            }
         };
         let status = response.status().as_u16();
         let text = response.body_mut().read_to_string()?;

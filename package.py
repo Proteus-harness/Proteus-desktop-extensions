@@ -21,12 +21,12 @@ PACKAGES = ROOT / "packages"
 SOURCE = ("src", "Cargo.toml", "bin", "__pycache__", "*.pyc", "update-vendor.py")
 
 
-# These renderers opt out of the SDK's HTTP feature. Cargo would turn it
+# These packages opt out of the SDK's HTTP feature. Cargo would turn it
 # back on if they shared the normal extension build.
-LOCAL_RENDERERS = frozenset(("json-render", "mermaid-render"))
+HTTP_FREE_PACKAGES = frozenset(("json-render", "markdown-render", "mermaid-render", "terminal"))
 
 
-def binaries(build=True, *, isolate_renderers=False):
+def binaries(build=True, *, isolate_http_free=False):
     """Build Rust packages and map their folders to verified artifacts."""
     programs = {}
     for manifest in sorted(PACKAGES.glob("*/Cargo.toml")):
@@ -40,13 +40,13 @@ def binaries(build=True, *, isolate_renderers=False):
         crates = list(programs)
         command = ["cargo", "build", "--release", "--locked", "--quiet",
                    "--message-format=json-render-diagnostics"]
-        renderers = [p for p in crates if p.name in LOCAL_RENDERERS] if isolate_renderers else []
-        if not renderers:
+        http_free = [p for p in crates if p.name in HTTP_FREE_PACKAGES] if isolate_http_free else []
+        if not http_free:
             outputs = built_binaries(crates, command)
         else:
-            ordinary = [p for p in crates if p not in renderers]
+            ordinary = [p for p in crates if p not in http_free]
             outputs = {}
-            for group in (ordinary, renderers):
+            for group in (ordinary, http_free):
                 if group:
                     selection = [arg for p in group for arg in ("-p", f"extension-{p.name}")]
                     outputs.update(built_binaries(group, command + selection))
@@ -82,7 +82,7 @@ def assemble(destination, build=True):
         if not destination.is_dir() or any(destination.iterdir()):
             raise SystemExit(f"Bundle destination must be a new or empty directory: {destination}")
         mode = stat.S_IMODE(destination.stat().st_mode)
-    built = binaries(build=build, isolate_renderers=True)
+    built = binaries(build=build, isolate_http_free=True)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         staged = Path(temporary) / "bundle"

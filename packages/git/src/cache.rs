@@ -7,7 +7,7 @@
 //! preview does not invalidate an immutable snapshot needed by a sibling view.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,14 +20,27 @@ const BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, PartialEq, Eq)]
 enum Kind {
     Commit,
+    Summary,
     Diff(String),
+}
+
+/// File and aggregate history replies retain separate metadata and LRU entries.
+pub(crate) struct HistorySnapshot {
+    pub(crate) fields: Value,
+    text: Option<Arc<String>>,
+}
+
+impl HistorySnapshot {
+    pub(crate) fn patch(&self) -> &str {
+        self.text.as_deref().map_or("", String::as_str)
+    }
 }
 
 struct Entry {
     kind: Kind,
     /// One canonical record, regardless of which full/short alias read it.
     aliases: Vec<String>,
-    value: Arc<Value>,
+    value: Arc<HistorySnapshot>,
 }
 
 struct Weighted<E> {
@@ -105,6 +118,12 @@ impl<E> Default for Retention<E> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum CommitView {
+    Full,
+    Inspector,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryCache {
     retention: Retention<Entry>,
@@ -131,7 +150,7 @@ pub(crate) fn encoded_bytes(value: &Value, limit: usize) -> Option<usize> {
     Some(limit - counter.0)
 }
 
-pub(crate) fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
+fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
     // UTF-8 bytes cannot shrink when JSON-escaped; surrounding quotes add two.
     if value.len().checked_add(2)? > limit {
         return None;
@@ -141,10 +160,38 @@ pub(crate) fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
     Some(limit - counter.0)
 }
 
+/// Share the immutable SDK response and measure its escaped patch size once.
+pub(super) struct WorkingDiff {
+    value: Arc<Value>,
+    patch_bytes: Cell<Option<usize>>,
+}
+
+impl WorkingDiff {
+    pub(super) fn shared(value: impl Into<Arc<Value>>) -> Rc<Self> {
+        Rc::new(Self {
+            value: value.into(),
+            patch_bytes: Cell::new(None),
+        })
+    }
+
+    pub(super) fn data(&self) -> &Value {
+        &self.value
+    }
+
+    pub(super) fn encoded_patch_bytes(&self, limit: usize) -> Option<usize> {
+        if let Some(bytes) = self.patch_bytes.get() {
+            return (bytes <= limit).then_some(bytes);
+        }
+        // A failed measurement may fit a different remaining budget later.
+        let bytes = encoded_text_bytes(self.value.str("patch"), limit)?;
+        self.patch_bytes.set(Some(bytes));
+        Some(bytes)
+    }
+}
+
 struct WorkingEntry {
     path: String,
-    value: Rc<Value>,
-    patch_bytes: Cell<Option<usize>>,
+    diff: Rc<WorkingDiff>,
 }
 
 /// Mutable worktree snapshots have their own shared per-session retention
@@ -152,56 +199,47 @@ struct WorkingEntry {
 #[derive(Default)]
 pub(crate) struct WorkingCache {
     retention: Retention<WorkingEntry>,
+    readers: HashSet<String>,
 }
 
 impl WorkingCache {
+    /// Every worktree document of this session can reuse the bounded cache.
+    /// A badge, panel or immutable commit viewer never reads a working diff.
+    pub(crate) fn read_from(&mut self, view: &str) {
+        if !self.readers.contains(view) {
+            self.readers.insert(view.to_owned());
+        }
+    }
+
+    pub(crate) fn release_reader(&mut self, view: &str) {
+        if self.readers.remove(view) && self.readers.is_empty() {
+            self.clear();
+        }
+    }
+
     pub(crate) fn entry_limit(&self) -> usize {
         self.retention.entry_limit
     }
 
-    pub(crate) fn get(&mut self, path: &str) -> Option<Rc<Value>> {
+    pub(crate) fn get(&mut self, path: &str) -> Option<Rc<WorkingDiff>> {
         self.retention
             .access(|entry| entry.path == path)
-            .map(|entry| Rc::clone(&entry.value))
+            .map(|entry| Rc::clone(&entry.diff))
     }
 
-    pub(crate) fn insert(&mut self, path: String, value: Rc<Value>) {
+    pub(crate) fn insert(&mut self, path: String, diff: Rc<WorkingDiff>) {
         // A refreshed worktree diff invalidates its previous value even when
         // the replacement is too large to keep.
         self.remove(&path);
         let Some(available) = self.retention.byte_limit.checked_sub(path.len()) else {
             return;
         };
-        let Some(bytes) = encoded_bytes(&value, available) else {
+        let Some(bytes) = encoded_bytes(diff.data(), available) else {
             return;
         };
         let cost = path.len() + bytes;
-        self.retention.insert(
-            WorkingEntry {
-                path,
-                value,
-                patch_bytes: Cell::new(None),
-            },
-            cost,
-            None,
-        );
-    }
-
-    pub(crate) fn encoded_patch_bytes(&self, diff: &Rc<Value>, limit: usize) -> Option<usize> {
-        // A lookup or admission just made the response the newest entry. An
-        // unretained response still uses the same bounded exact measurement.
-        let saved = self.retention.entries.back().and_then(|record| {
-            Rc::ptr_eq(&record.entry.value, diff).then_some(&record.entry.patch_bytes)
-        });
-        if let Some(bytes) = saved.and_then(Cell::get) {
-            return (bytes <= limit).then_some(bytes);
-        }
-        let bytes = encoded_text_bytes(diff.str("patch"), limit)?;
-        // A failed measurement could fit a different remaining budget later.
-        if let Some(saved) = saved {
-            saved.set(Some(bytes));
-        }
-        Some(bytes)
+        self.retention
+            .insert(WorkingEntry { path, diff }, cost, None);
     }
 
     pub(crate) fn remove(&mut self, path: &str) {
@@ -212,11 +250,11 @@ impl WorkingCache {
         if self.retention.entries.is_empty() {
             return;
         }
-        let mut keep = vec![false; self.retention.entries.len()];
+        let mut keep;
         {
             // Index only cached diffs, borrowing their keys and revision tokens.
             // No index proportional to the size of the incoming Git snapshot.
-            let mut pending: HashMap<_, _> = self
+            let mut revisions_with_cache_indices = self
                 .retention
                 .entries
                 .iter()
@@ -224,11 +262,27 @@ impl WorkingCache {
                 .filter_map(|(index, cached)| {
                     let entry = &cached.entry;
                     Some((
-                        (entry.path.as_str(), entry.value.opt_str("revision")?),
+                        (entry.path.as_str(), entry.diff.data().opt_str("revision")?),
                         index,
                     ))
-                })
-                .collect();
+                });
+            if self.retention.entries.len() == 1 {
+                // A single cached diff needs no hash table or decision buffer.
+                let matched =
+                    revisions_with_cache_indices
+                        .next()
+                        .is_some_and(|((path, revision), _)| {
+                            entries.into_iter().any(|row| {
+                                row.opt_str("revision") == Some(revision) && row.str("path") == path
+                            })
+                        });
+                if !matched {
+                    self.clear();
+                }
+                return;
+            }
+            keep = vec![false; self.retention.entries.len()];
+            let mut pending: HashMap<_, _> = revisions_with_cache_indices.collect();
             if !pending.is_empty() {
                 for entry in entries {
                     if let Some(revision) = entry.opt_str("revision")
@@ -274,7 +328,11 @@ impl HistoryCache {
         }
     }
 
-    fn get(&mut self, hash: &str, matches_kind: impl Fn(&Kind) -> bool) -> Option<Arc<Value>> {
+    fn get(
+        &mut self,
+        hash: &str,
+        matches_kind: impl Fn(&Kind) -> bool,
+    ) -> Option<Arc<HistorySnapshot>> {
         self.retention
             .access(|entry| {
                 matches_kind(&entry.kind) && entry.aliases.iter().any(|alias| alias == hash)
@@ -282,78 +340,148 @@ impl HistoryCache {
             .map(|entry| Arc::clone(&entry.value))
     }
 
-    pub(crate) fn commit(&mut self, hash: &str) -> Option<Arc<Value>> {
-        self.get(hash, |kind| matches!(kind, Kind::Commit))
+    pub(crate) fn projected_commit(
+        &mut self,
+        hash: &str,
+    ) -> Option<(CommitView, Arc<HistorySnapshot>)> {
+        let entry = self.retention.access(|e| {
+            matches!(e.kind, Kind::Commit | Kind::Summary)
+                && e.aliases.iter().any(|alias| alias == hash)
+        })?;
+        let kind = if entry.kind == Kind::Commit {
+            CommitView::Full
+        } else {
+            CommitView::Inspector
+        };
+        Some((kind, Arc::clone(&entry.value)))
     }
 
-    pub(crate) fn diff(&mut self, hash: &str, path: &str) -> Option<Arc<Value>> {
+    #[cfg(test)]
+    fn commit(&mut self, hash: &str) -> Option<Arc<HistorySnapshot>> {
+        self.projected_commit(hash).map(|(_, value)| value)
+    }
+
+    pub(crate) fn diff(&mut self, hash: &str, path: &str) -> Option<Arc<HistorySnapshot>> {
         self.get(
             hash,
             |kind| matches!(kind, Kind::Diff(stored) if stored == path),
         )
     }
 
-    fn insert(&mut self, kind: Kind, aliases: Vec<String>, value: Arc<Value>) {
-        // Oversized values are still returned/rendered, but never cached or
-        // allowed to evict useful small records.
+    fn weight(&self, kind: &Kind, aliases: &[String], raw: &Value) -> Option<usize> {
         if aliases.is_empty() {
-            return;
+            return None;
         }
-        let path_cost = match &kind {
-            Kind::Commit => 0,
+        let limit = self.retention.byte_limit;
+        let path = match kind {
+            Kind::Commit | Kind::Summary => 0,
             Kind::Diff(path) => path.len(),
         };
-        let Some(available) = self
-            .retention
-            .byte_limit
-            .checked_sub(path_cost)
-            .and_then(|left| {
-                aliases
-                    .iter()
-                    .try_fold(left, |left, alias| left.checked_sub(alias.len()))
-            })
-        else {
-            return;
+        let available = aliases
+            .iter()
+            .try_fold(limit.checked_sub(path)?, |left, alias| {
+                left.checked_sub(alias.len())
+            })?;
+        Some(limit - available + encoded_bytes(raw, available)?)
+    }
+
+    fn shared_text(&self, kind: &Kind, aliases: &[String], text: &str) -> Option<Arc<String>> {
+        // Peeking does not promote either record. Checking bytes, not just the
+        // file count, matters: path-specific diffs differ on e.g. renames.
+        self.retention.entries.iter().find_map(|saved| {
+            let entry = &saved.entry;
+            if std::mem::discriminant(kind) == std::mem::discriminant(&entry.kind)
+                || !aliases.iter().any(|a| entry.aliases.contains(a))
+            {
+                return None;
+            }
+            entry
+                .value
+                .text
+                .as_ref()
+                .filter(|t| t.as_str() == text)
+                .cloned()
+        })
+    }
+
+    fn insert(&mut self, kind: Kind, aliases: Vec<String>, mut raw: Value) -> Arc<HistorySnapshot> {
+        // Each record is still charged its full original wire size, shared or not.
+        let bytes = self.weight(&kind, &aliases, &raw);
+        let text = match raw.get_mut("patch") {
+            Some(Value::String(text)) if !text.is_empty() => {
+                let own = std::mem::take(text);
+                Some(
+                    bytes
+                        .and_then(|_| self.shared_text(&kind, &aliases, &own))
+                        .unwrap_or_else(|| Arc::new(own)),
+                )
+            }
+            _ => None,
         };
-        let Some(bytes) = encoded_bytes(value.as_ref(), available) else {
-            return;
-        };
-        let bytes = self.retention.byte_limit - available + bytes;
+        let value = Arc::new(HistorySnapshot { fields: raw, text });
+        let Some(bytes) = bytes else { return value };
         self.retention.insert(
             Entry {
                 kind,
                 aliases,
-                value,
+                value: Arc::clone(&value),
             },
             bytes,
             Some(|old, new| {
-                old.kind == new.kind && new.aliases.iter().any(|alias| old.aliases.contains(alias))
+                (old.kind == new.kind
+                    || matches!(
+                        (&old.kind, &new.kind),
+                        (Kind::Summary, Kind::Commit) | (Kind::Commit, Kind::Summary)
+                    ))
+                    && new.aliases.iter().any(|alias| old.aliases.contains(alias))
             }),
         );
+        value
     }
 
-    pub(crate) fn insert_commit(&mut self, requested: &str, value: Arc<Value>) {
+    pub(crate) fn insert_commit(&mut self, requested: &str, value: Value) -> Arc<HistorySnapshot> {
+        self.insert_projected(requested, value, CommitView::Full)
+    }
+    pub(crate) fn insert_projected(
+        &mut self,
+        requested: &str,
+        value: Value,
+        view: CommitView,
+    ) -> Arc<HistorySnapshot> {
         let mut aliases = Vec::new();
         for hash in [value.str("hash"), value.str("short"), requested] {
             if !hash.is_empty() && !aliases.iter().any(|alias| alias == hash) {
                 aliases.push(hash.to_owned());
             }
         }
-        self.insert(Kind::Commit, aliases, value);
+        self.insert(
+            match view {
+                CommitView::Full => Kind::Commit,
+                CommitView::Inspector => Kind::Summary,
+            },
+            aliases,
+            value,
+        )
     }
 
-    pub(crate) fn insert_diff(&mut self, hash: &str, path: &str, value: Arc<Value>) {
+    pub(crate) fn insert_diff(
+        &mut self,
+        hash: &str,
+        path: &str,
+        value: Value,
+    ) -> Arc<HistorySnapshot> {
         let aliases = self
             .retention
             .entries
             .iter()
             .map(|entry| &entry.entry)
             .find(|entry| {
-                entry.kind == Kind::Commit && entry.aliases.iter().any(|alias| alias == hash)
+                matches!(entry.kind, Kind::Commit | Kind::Summary)
+                    && entry.aliases.iter().any(|alias| alias == hash)
             })
             .map(|entry| entry.aliases.clone())
             .unwrap_or_else(|| vec![hash.to_owned()]);
-        self.insert(Kind::Diff(path.into()), aliases, value);
+        self.insert(Kind::Diff(path.into()), aliases, value)
     }
 }
 
@@ -361,6 +489,61 @@ impl HistoryCache {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    #[test]
+    fn validated_promotion_replaces_one_alias_record_and_respects_the_existing_lru() {
+        let mut cache = HistoryCache::with_limits(2, 256);
+        let record = |id: &str, short: &str| json!({"hash": id, "short": short});
+        let meta = record("aaaaaaa1", "aaaaaaa");
+        cache.insert_projected("aaaaaaa1", meta.clone(), CommitView::Inspector);
+        cache.insert_commit("bbbbbbb2", record("bbbbbbb2", "bbbbbbb"));
+        assert_eq!(
+            cache.projected_commit("aaaaaaa").unwrap().0,
+            CommitView::Inspector
+        );
+        let mut full = meta.clone();
+        full["patch"] = json!("x".repeat(512));
+        cache.insert_commit("aaaaaaa", full);
+        assert_eq!(
+            cache.projected_commit("aaaaaaa1").unwrap().0,
+            CommitView::Inspector
+        );
+        let mut empty = meta;
+        empty["patch"] = json!("");
+        cache.insert_commit("aaaaaaa", empty);
+        assert_eq!(cache.retention.entries.len(), 2);
+        assert_eq!(
+            cache.projected_commit("aaaaaaa1").unwrap().0,
+            CommitView::Full
+        );
+        cache.insert_commit("ccccccc3", record("ccccccc3", "ccccccc"));
+        assert!(cache.projected_commit("bbbbbbb").is_none());
+        assert_eq!(
+            cache.projected_commit("aaaaaaa").unwrap().0,
+            CommitView::Full
+        );
+    }
+
+    #[test]
+    fn final_working_reader_drops_patches_but_siblings_and_unrelated_closes_do_not() {
+        let mut cache = WorkingCache::default();
+        let path = "main.rs";
+        let payload = WorkingDiff::shared(json!({"patch":"+moved", "revision":"1"}));
+        let weak = Rc::downgrade(&payload);
+        cache.read_from("working tree");
+        cache.read_from("diff");
+        cache.read_from("diff");
+        cache.insert(path.into(), payload);
+        cache.release_reader("badge");
+        cache.release_reader("working tree");
+        assert!(weak.upgrade().is_some());
+        cache.release_reader("diff");
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cache.retention.bytes, 0);
+        cache.release_reader("diff");
+        cache.read_from("new");
+        assert!(cache.get(path).is_none());
+    }
 
     #[test]
     fn exact_json_cost_and_escaping_govern_both_admission_paths() {
@@ -374,38 +557,54 @@ mod tests {
         assert_eq!(encoded_bytes(&value, wire - 1), None);
         let mut working = WorkingCache {
             retention: Retention::with_limits(2, wire + 1),
+            ..Default::default()
         };
-        working.insert("a".into(), Rc::new(value.clone()));
+        working.insert("a".into(), WorkingDiff::shared(value.clone()));
         assert!(working.contains_key("a"));
-        working.insert("bb".into(), Rc::new(value));
+        working.insert("bb".into(), WorkingDiff::shared(value));
         assert!(!working.contains_key("bb"));
         assert!(working.contains_key("a"));
     }
 
     #[test]
     fn measured_patch_bytes_follow_the_retained_diff_not_an_earlier_budget_or_payload() {
-        let saved = |cache: &WorkingCache| cache.retention.entries.back()?.entry.patch_bytes.get();
         let mut cache = WorkingCache::default();
         let text = "+Ю\t\"\n";
         let size = serde_json::to_vec(text).unwrap().len();
-        let original = Rc::new(json!({"patch":text,"revision":"original"}));
+        let original = WorkingDiff::shared(json!({"patch":text,"revision":"original"}));
         cache.insert("one".into(), Rc::clone(&original));
 
-        assert_eq!(cache.encoded_patch_bytes(&original, size - 1), None);
-        assert_eq!(saved(&cache), None);
-        assert_eq!(cache.encoded_patch_bytes(&original, size), Some(size));
-        assert_eq!(saved(&cache), Some(size));
-        assert_eq!(cache.encoded_patch_bytes(&original, size - 1), None);
+        assert_eq!(original.encoded_patch_bytes(size - 1), None);
+        assert_eq!(original.patch_bytes.get(), None);
+        assert_eq!(original.encoded_patch_bytes(size), Some(size));
+        assert_eq!(original.patch_bytes.get(), Some(size));
+        assert_eq!(original.encoded_patch_bytes(size - 1), None);
 
         cache.insert(
             "one".into(),
-            json!({"patch":"new","revision":"replacement"}).into(),
+            WorkingDiff::shared(json!({"patch":"new","revision":"replacement"})),
         );
         let replacement = cache.get("one").unwrap();
-        assert_eq!(cache.encoded_patch_bytes(&original, size), Some(size));
-        assert_eq!(saved(&cache), None);
-        assert_eq!(cache.encoded_patch_bytes(&replacement, 5), Some(5));
-        assert_eq!(cache.encoded_patch_bytes(&replacement, 4), None);
+        assert_eq!(original.encoded_patch_bytes(size), Some(size));
+        assert_eq!(replacement.patch_bytes.get(), None);
+        assert_eq!(replacement.encoded_patch_bytes(5), Some(5));
+        assert_eq!(replacement.encoded_patch_bytes(4), None);
+    }
+
+    #[test]
+    fn measuring_a_held_diff_does_not_depend_on_which_entry_was_touched_last() {
+        let mut cache = WorkingCache::default();
+        let first = WorkingDiff::shared(json!({"patch": "A"}));
+        let second = WorkingDiff::shared(json!({"patch": "BBBB"}));
+        cache.insert("first".into(), first.clone());
+        cache.insert("second".into(), second.clone());
+
+        assert_eq!(first.encoded_patch_bytes(3), Some(3));
+        assert_eq!(first.patch_bytes.get(), Some(3));
+        assert_eq!(second.patch_bytes.get(), None);
+        cache.remove("first");
+        assert_eq!(first.encoded_patch_bytes(2), None);
+        assert_eq!(second.encoded_patch_bytes(6), Some(6));
     }
 
     #[test]
@@ -414,7 +613,7 @@ mod tests {
         for n in 0..100 {
             cache.insert(
                 n.to_string(),
-                json!({"patch":"\n\\\"Ж".repeat(30_000), "revision":"r"}).into(),
+                WorkingDiff::shared(json!({"patch":"\n\\\"Ж".repeat(30_000), "revision":"r"})),
             );
             assert!(cache.retention.bytes <= BYTES);
             assert!(cache.len() <= ENTRIES);
@@ -422,7 +621,10 @@ mod tests {
         assert!(cache.get("0").is_none());
         assert!(cache.get("99").is_some());
         // Touching an entry promotes it; byte-heavy insertion evicts older ones.
-        cache.insert("large".into(), json!({"patch":"x".repeat(BYTES)}).into());
+        cache.insert(
+            "large".into(),
+            WorkingDiff::shared(json!({"patch":"x".repeat(BYTES)})),
+        );
         assert!(!cache.contains_key("large"));
         assert!(cache.contains_key("99"));
         cache.retain_revisions(&[]);
@@ -439,7 +641,10 @@ mod tests {
             ("legacy", Value::Null),
             ("empty-token", json!("")),
         ] {
-            cache.insert(path.into(), json!({"revision": revision}).into());
+            cache.insert(
+                path.into(),
+                WorkingDiff::shared(json!({"revision": revision})),
+            );
         }
         let mut rows = vec![json!({"path":"irrelevant","revision":"r"}); 4096];
         rows.extend([
@@ -458,7 +663,7 @@ mod tests {
             .filter_map(|item| {
                 let entry = &item.entry;
                 let path = &entry.path;
-                let revision = entry.value.opt_str("revision")?;
+                let revision = entry.diff.data().opt_str("revision")?;
                 rows.iter()
                     .inspect(|_| old_visits += 1)
                     .any(|row| row.str("path") == path && row.opt_str("revision") == Some(revision))
@@ -490,56 +695,79 @@ mod tests {
         let mut visits = 0;
         cache.retain_revisions(rows.iter().chain(&rows).inspect(|_| visits += 1));
         assert_eq!(visits, rows.len());
+
+        // With only one remaining diff, a later exact match still wins.
+        cache.remove("empty-token");
+        let bytes = cache.retention.bytes;
+        let mut visits = 0;
+        cache.retain_revisions(rows.iter().inspect(|_| visits += 1));
+        assert_eq!(visits, 4099);
+        assert_eq!(cache.retention.bytes, bytes);
+        assert!(cache.contains_key("same"));
+        cache.retain_revisions([&json!({"path":"same","revision":"changed"})]);
+        assert_eq!((cache.len(), cache.retention.bytes), (0, 0));
     }
 
     #[test]
-    fn working_hits_share_the_value_and_discard_the_owner_on_invalidation() {
+    fn working_hits_share_the_sdk_value_and_discard_the_owner_on_invalidation() {
         let mut cache = WorkingCache::default();
-        let value = Rc::new(json!({"patch":"кошка", "revision":"r"}));
+        let response = Arc::new(json!({"patch":"кошка", "revision":"r"}));
+        let value = WorkingDiff::shared(Arc::clone(&response));
         let weak = Rc::downgrade(&value);
         cache.insert("a".into(), value);
         let first = cache.get("a").unwrap();
         let second = cache.get("a").unwrap();
         assert!(Rc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&response, &first.value));
         assert_eq!(Rc::strong_count(&first), 3);
         cache.remove("a");
         assert!(cache.get("a").is_none());
         assert_eq!(Rc::strong_count(&first), 2);
         drop((first, second));
         assert!(weak.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&response), 1);
     }
 
     #[test]
     fn oversized_replacement_invalidates_worktree_but_preserves_history() {
         let mut working = WorkingCache {
             retention: Retention::with_limits(2, 120),
+            ..Default::default()
         };
         let mut history = HistoryCache::with_limits(2, 120);
-        working.insert("file".into(), json!({"patch": "small"}).into());
-        working.insert("sibling".into(), json!({"patch": "small"}).into());
+        working.insert(
+            "file".into(),
+            WorkingDiff::shared(json!({"patch": "small"})),
+        );
+        working.insert(
+            "sibling".into(),
+            WorkingDiff::shared(json!({"patch": "small"})),
+        );
         history.insert_commit("short", commit("full", "short"));
 
-        working.insert("file".into(), json!({"patch": "x".repeat(200)}).into());
+        working.insert(
+            "file".into(),
+            WorkingDiff::shared(json!({"patch": "x".repeat(200)})),
+        );
         history.insert_commit(
             "short",
-            json!({"hash": "full", "short": "short", "patch": "x".repeat(200)}).into(),
+            json!({"hash": "full", "short": "short", "patch": "x".repeat(200)}),
         );
 
         assert!(working.get("file").is_none());
         assert!(working.get("sibling").is_some());
-        assert_eq!(history.commit("short").unwrap()["patch"], "synthetic");
+        assert_eq!(history.commit("short").unwrap().patch(), "synthetic");
         assert!(history.commit("full").is_some());
     }
 
-    fn commit(hash: &str, short: &str) -> Arc<Value> {
-        Arc::new(json!({"hash": hash, "short": short, "patch": "synthetic"}))
+    fn commit(hash: &str, short: &str) -> Value {
+        json!({"hash": hash, "short": short, "patch": "synthetic"})
     }
 
     #[test]
     fn aliases_share_identity_and_evict_together() {
         let mut cache = HistoryCache::with_limits(2, usize::MAX);
-        let first = commit("first-full", "first");
-        cache.insert_commit("first", first.clone());
+        let first = cache.insert_commit("first", commit("first-full", "first"));
         assert!(Arc::ptr_eq(&first, &cache.commit("first-full").unwrap()));
         assert!(Arc::ptr_eq(&first, &cache.commit("first").unwrap()));
         cache.insert_commit("second", commit("second-full", "second"));
@@ -562,7 +790,7 @@ mod tests {
             cache.insert_diff(
                 &format!("full-{n}"),
                 "file",
-                Arc::new(json!({"patch":"synthetic\\\"\n☕"})),
+                json!({"patch":"synthetic\\\"\n☕"}),
             );
             assert!(cache.retention.entries.len() <= 3);
             assert!(cache.retention.bytes <= 200);
@@ -581,8 +809,7 @@ mod tests {
     #[test]
     fn byte_pressure_evicts_lru_even_below_the_entry_limit() {
         let first = commit("first-full", "first");
-        let bytes =
-            serde_json::to_vec(first.as_ref()).unwrap().len() + "first-full".len() + "first".len();
+        let bytes = serde_json::to_vec(&first).unwrap().len() + "first-full".len() + "first".len();
         let mut cache = HistoryCache::with_limits(16, bytes + 1);
         cache.insert_commit("first", first);
         cache.insert_commit("other", commit("other-full", "other"));
@@ -594,11 +821,62 @@ mod tests {
     }
 
     #[test]
+    fn equal_history_text_has_one_owner_without_linking_metadata_or_retention() {
+        let mut cache = HistoryCache::with_limits(2, usize::MAX);
+        let same = "same patch Ω".repeat(128);
+        let a = cache.insert_commit(
+            "short",
+            json!({"hash":"full", "short":"short", "patch":same, "marker":"only commit"}),
+        );
+        let b = cache.insert_diff(
+            "full",
+            "different-path",
+            json!({"patch":same, "marker":"only diff"}),
+        );
+        let original_text = Arc::downgrade(a.text.as_ref().unwrap());
+        assert!(Arc::ptr_eq(
+            a.text.as_ref().unwrap(),
+            b.text.as_ref().unwrap()
+        ));
+        assert_eq!(a.fields["marker"], "only commit");
+        assert_eq!(b.fields["marker"], "only diff");
+        let a_meta = Arc::downgrade(&a);
+        let b_meta = Arc::downgrade(&b);
+        drop((a, b));
+        cache.insert_commit("other", commit("other-full", "other"));
+        assert!(a_meta.upgrade().is_none());
+        assert_eq!(cache.diff("short", "different-path").unwrap().patch(), same);
+        cache.insert_commit("third", commit("third-full", "third"));
+        cache.insert_commit("fourth", commit("fourth-full", "fourth"));
+        assert!(b_meta.upgrade().is_none());
+        assert!(original_text.upgrade().is_none());
+    }
+
+    #[test]
+    fn different_path_patches_stay_distinct_and_wire_accounting_is_unchanged() {
+        let mut cache = HistoryCache::with_limits(16, usize::MAX);
+        let all = json!({"hash":"full","short":"abc","patch":"rename from a\nrename to b"});
+        let file = json!({"path":"b","patch":"+b\n","kind":"text"});
+        let expected = serde_json::to_vec(&all).unwrap().len()
+            + "fullabc".len()
+            + serde_json::to_vec(&file).unwrap().len()
+            + "fullabcb".len();
+        let a = cache.insert_commit("abc", all);
+        let b = cache.insert_diff("full", "b", file);
+        assert_ne!(a.patch(), b.patch());
+        assert_eq!(cache.retention.bytes, expected);
+        let c = cache.insert_diff("not-related", "b2", json!({"patch":a.patch()}));
+        assert!(!Arc::ptr_eq(
+            a.text.as_ref().unwrap(),
+            c.text.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
     fn diff_aliases_survive_commit_eviction() {
         let mut cache = HistoryCache::with_limits(2, usize::MAX);
         cache.insert_commit("first", commit("first-full", "first"));
-        let diff = Arc::new(json!({"patch":"synthetic"}));
-        cache.insert_diff("first-full", "file", diff.clone());
+        let diff = cache.insert_diff("first-full", "file", json!({"patch":"synthetic"}));
         cache.insert_commit("second", commit("second-full", "second"));
         assert!(cache.commit("first").is_none());
         assert!(Arc::ptr_eq(&diff, &cache.diff("first", "file").unwrap()));
@@ -610,11 +888,10 @@ mod tests {
 
     #[test]
     fn counts_encoded_utf8_without_a_payload_clone_and_rejects_oversize() {
-        let value = commit("full", "short");
         let mut cache = HistoryCache::with_limits(2, 80);
-        cache.insert_commit("short", value.clone());
+        let value = cache.insert_commit("short", commit("full", "short"));
         assert_eq!(cache.retention.entries.len(), 1);
-        let large = Arc::new(json!({"hash":"large", "short":"large", "patch":"x".repeat(100)}));
+        let large = json!({"hash":"large", "short":"large", "patch":"x".repeat(100)});
         cache.insert_commit("large", large);
         assert!(cache.commit("large").is_none());
         assert!(Arc::ptr_eq(&value, &cache.commit("short").unwrap()));
