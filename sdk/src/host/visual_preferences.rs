@@ -15,8 +15,8 @@ pub(super) struct VisualState {
     initialized: bool,
     revision: u64,
     preferences: Preferences,
+    // Between host messages the front has been sent at this revision; later writes wait.
     pending: VecDeque<Write>,
-    inflight: Option<(String, u64)>,
     error: Option<String>,
 }
 
@@ -71,14 +71,13 @@ impl Host {
         {
             bail!("too many pending visual preference writes");
         }
-        let queued: Vec<_> = self
+        let queued = self
             .contexts
             .values()
             .flat_map(|scope| scope.visual.pending.iter())
             .map(|write| (write.key.as_str(), write.value.as_ref()))
-            .chain(std::iter::once((key, value.as_ref())))
-            .collect();
-        check_pending(&queued)?;
+            .chain(std::iter::once((key, value.as_ref())));
+        check_pending(queued)?;
         let state = &mut self
             .contexts
             .get_mut(&context)
@@ -97,7 +96,7 @@ impl Host {
         let id = format!("visual-{}", self.counter);
         // An idle writer sends this exact, already validated snapshot. Queued
         // edits must still be rebuilt from the authoritative acknowledgement.
-        let first = state.pending.is_empty() && state.inflight.is_none();
+        let first = state.pending.is_empty();
         state.pending.push_back(Write {
             id,
             view,
@@ -106,7 +105,9 @@ impl Host {
         });
         state.error = None;
         self.visual_action = true;
-        self.send_next_visual(&context, first.then_some(desired));
+        if first {
+            self.send_next_visual(&context, Some(desired));
+        }
         Ok(())
     }
 
@@ -161,16 +162,16 @@ impl Host {
         let Some(scope) = self.contexts.get(&context) else {
             return Ok(());
         };
-        let Some((pending_id, expected)) = &scope.visual.inflight else {
+        let Some(sent) = scope.visual.pending.front() else {
             return Ok(());
         };
-        if pending_id != id {
+        if sent.id != id {
             return Ok(());
         }
         let Some(revision) = message.get("revision").and_then(Value::as_u64) else {
             bail!("visual result revision is required");
         };
-        if revision < *expected || scope.visual.revision != *expected {
+        if revision < scope.visual.revision {
             return Ok(());
         }
         let error = message.opt_str("error").map(str::to_owned);
@@ -179,7 +180,6 @@ impl Host {
         let state = &mut self.contexts.get_mut(&context).unwrap().visual;
         state.preferences = preferences;
         state.revision = revision;
-        state.inflight = None;
         state.pending.pop_front();
         state.error = error;
         if state.error.is_some() {
@@ -195,9 +195,6 @@ impl Host {
             return;
         };
         let state = &mut scope.visual;
-        if state.inflight.is_some() {
-            return;
-        }
         while state.pending.front().is_some_and(|write| {
             self.view_contexts.get(&write.view).map(String::as_str) != Some(context)
         }) {
@@ -214,7 +211,6 @@ impl Host {
         let mut message = json!({"type":"set_visual_preferences", "context":context,
             "view":write.view, "id":write.id, "expected_revision":state.revision, "values":null});
         message["values"] = Value::Object(values);
-        state.inflight = Some((write.id.clone(), state.revision));
         self.send(message);
     }
 
@@ -227,10 +223,9 @@ impl Host {
                 .is_some_and(|write| write.view == view);
             state.pending.retain(|write| write.view != view);
             if invalidates {
-                state.inflight = None;
+                self.send_next_visual(context, None);
             }
         }
-        self.send_next_visual(context, None);
     }
 
     pub(super) fn render_visual_context(

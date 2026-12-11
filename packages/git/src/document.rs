@@ -7,9 +7,8 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Value, ValueExt, json};
 
-use crate::details::icon_button;
 use crate::model::{self, Document, Staging};
-use crate::panel::danger;
+use crate::widgets::{danger, icon_button};
 use crate::{Git, history_data};
 
 /// Files whose diffs the changes document reads at most.
@@ -288,7 +287,9 @@ impl Git {
         if truncated {
             children.push(row(vec![
                 note("Общий diff обрезан: выберите файл в графе"),
-                button("Commit Graph", "graph").with("variant", "ghost"),
+                button("Commit Graph", "graph")
+                    .with("value", full)
+                    .with("variant", "ghost"),
             ]));
         }
         children.push(patch);

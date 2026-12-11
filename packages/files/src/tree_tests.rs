@@ -30,7 +30,7 @@ fn loader(folders: &HashMap<String, Listing>) -> impl FnMut(&str) -> Result<List
 fn shown(lines: &[Line]) -> Vec<(String, usize, Option<bool>)> {
     lines
         .iter()
-        .map(|line| (line.label.clone(), line.depth, line.expanded))
+        .map(|line| (line.label.clone(), line.depth, line.kind.expanded()))
         .collect()
 }
 
@@ -317,7 +317,7 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
         let mut project = Project::default();
         let rows = project.lines("p", &mut load).unwrap();
         let path = &rows[1].path;
-        assert_eq!(rows[1].expanded, Some(false));
+        assert_eq!(rows[1].kind.expanded(), Some(false));
         assert_eq!(path.split('/').count(), length.min(CHAIN + 1));
         // Up to CHAIN listings are already cached; don't eagerly load the
         // terminal one. A failed old listing there should be retried on render.
@@ -329,12 +329,15 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
         });
         let opened = project.lines("p", &mut load).unwrap();
         assert_eq!(opened[1].path, *path);
-        assert_eq!(opened[1].expanded, Some(true));
+        assert_eq!(opened[1].kind.expanded(), Some(true));
         assert_eq!(
             opened[2].label,
             if length > CHAIN + 1 { "d" } else { "leaf" }
         );
-        assert_eq!(opened[2].expanded, (length > CHAIN + 1).then_some(false));
+        assert_eq!(
+            opened[2].kind.expanded(),
+            (length > CHAIN + 1).then_some(false)
+        );
         project.collapse(path);
         assert_eq!(project.expanded, HashSet::from([String::new()]));
         assert_eq!(project.lines("p", &mut load).unwrap(), rows);
@@ -474,7 +477,7 @@ fn collapsed_failure_expires_but_successful_lookahead_stays_cached() {
     assert!(
         lines
             .iter()
-            .any(|line| line.path == "a/b" && line.expanded == Some(false))
+            .any(|line| line.path == "a/b" && line.kind.expanded() == Some(false))
     );
     assert_eq!(project.expanded, HashSet::from([String::new()]));
 }
@@ -532,7 +535,7 @@ fn recovered_listing_does_not_reverse_explicit_collapse() {
     assert!(
         lines
             .iter()
-            .any(|line| line.path == "a" && line.expanded == Some(false))
+            .any(|line| line.path == "a" && line.kind.expanded() == Some(false))
     );
     assert!(!lines.iter().any(|line| line.path == "a/file.rs"));
 }
@@ -781,6 +784,36 @@ fn folder_rename_moves_only_the_original_matching_keys() {
 }
 
 #[test]
+fn partial_notice_belongs_to_this_traversal_and_never_skips_later_siblings() {
+    let mut dirs = workspace(&[
+        ("", &[("a", true), ("b", true)]),
+        ("a", &[("left", false)]),
+        ("b", &[("right", false)]),
+    ]);
+    dirs.get_mut("a").unwrap().truncated = true;
+    let mut project = Project::default();
+    project.expand("b", &mut loader(&dirs));
+    for open in [true, false, true] {
+        if open {
+            project.expand("a", &mut loader(&dirs));
+        } else {
+            project.collapse("a");
+        }
+        let mut paths = Vec::new();
+        let truncated = project
+            .visit_lines(
+                |_| "root".into(),
+                &mut loader(&dirs),
+                |row| paths.push(row.path),
+            )
+            .unwrap();
+        assert_eq!(truncated, open);
+        assert_eq!(paths.iter().any(|p| p == "a/left"), open);
+        assert!(paths.iter().any(|p| p == "b/right"));
+    }
+}
+
+#[test]
 fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
     use std::cell::Cell;
 
@@ -874,6 +907,31 @@ fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
                 p.is_expanded(&format!("{parent}/{index}")),
                 parent == "partial" || index % 3 == 1
             );
+        }
+    }
+}
+
+#[test]
+fn collapsing_only_cancels_overlapping_deferred_expansions() {
+    for cut in ["", "src", "src/dir", "src/dir/deep", "src2", "other"] {
+        for subtree in [false, true] {
+            let mut project = Project::default();
+            project.expand_all("src/dir", &mut |_| Err(proteus_extension::HttpPending.into()));
+            if subtree {
+                project.clear_expanded_subtree(cut);
+            } else {
+                project.collapse(cut);
+            }
+            let mut reads = Vec::new();
+            project.continue_expansion(&mut |folder| {
+                reads.push(folder.to_owned());
+                Ok(Listing::parse(json!({"entries":[]})))
+            });
+            if matches!(cut, "src2" | "other") {
+                assert_eq!(reads, ["src/dir"]);
+            } else {
+                assert!(reads.is_empty(), "{cut}");
+            }
         }
     }
 }

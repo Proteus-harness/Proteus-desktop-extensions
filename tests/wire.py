@@ -89,6 +89,7 @@ WRITES=[]
 READS=[]
 USAGE_SOURCES=[]
 USAGE_CACHE_MISSES=set()
+CONTEXT_VIEWS=[]
 ROOT_LISTS=[]
 TOOL_QUERIES=[]
 
@@ -168,7 +169,11 @@ class Api(http.server.BaseHTTPRequestHandler):
                 data = None
             else:
                 data = {"requests": []} if session == "/empty-metrics" else usage()
-        elif path=="/context": data=context()
+        elif path=="/context":
+            view=query.get("view")
+            CONTEXT_VIEWS.append(view)
+            data=context()
+            if view==["usage"]: data={"latest_usage":data["latest_usage"]}
         elif path=="/model/quota":
             session = query.get("session_dir")
             if session == ["/empty-metrics"]:
@@ -491,6 +496,16 @@ def exercise_plan(process, server):
     assert texts(recovered["popup"])==["Historical plan outside resident window"],recovered
     assert READS[reads:]==[("/history/tool-state", "/session")]*3,READS[reads:]
 
+    # The second click can arrive after the first recovered the plan. It is not
+    # a Refresh command and must not discard success for the other open surface.
+    server.tool_state_status=409
+    process.action("popup", "retry_plan", None, sequence=10)
+    kept=replies()
+    assert kept["popup"]["sequence"]==10 and kept["badge"]["title"]=="План 1/1",kept
+    assert texts(kept["popup"])==texts(recovered["popup"]),kept
+    assert READS[reads:]==[("/history/tool-state", "/session")]*3,READS[reads:]
+    server.tool_state_status=200
+
     # Releasing one consumer preserves the result; releasing the last one
     # must drop it even though the settings page and Current badge stay open.
     process.send({"type":"close", "view":"badge"})
@@ -510,6 +525,40 @@ def exercise_plan(process, server):
     assert "visibility" not in process.visual_values
     assert not (process.config_home/"dev.proteus.native/extension-preferences").exists()
     assert READS[reads:]==[("/history/tool-state", "/session")]*4,READS[reads:]
+
+
+    # Session routing belongs to the SDK: same epochs and entries, distinct
+    # stored plans. Keep both popups mounted and revisit the first one.
+    previous_tool=server.tool_state
+    def scoped_plan(scope, session):
+        before=len(READS)
+        server.tool_state=historical_tool_state()
+        server.tool_state["tool"]["args"]["plan"][0]["step"]=scope
+        process.send({"type":"render", "context":scope, "session_dir":session, "view":scope, "surface":"popup"})
+        frame=process.wait(lambda m: m["type"]=="view" and m.get("view")==scope)
+        assert frame["session_dir"]==session,frame
+        assert all(row==("/history/tool-state",session) for row in READS[before:]),READS[before:]
+        return texts(frame)
+    start=len(READS)
+    for scope,session in (("plan-a","/plan/a"),("plan-b","/plan/b")):
+        process.send({"type":"context", "context":scope, "session_dir":session,
+                      "window_visual":{"revision":1,"preferences":{"visibility":"always"}}})
+        process.send({"type":"session_snapshot","context":scope,"session_dir":session,"state":state(),"entries":[]})
+        assert scoped_plan(scope,session)==[scope]
+    assert scoped_plan("plan-a","/plan/a")==["plan-a"]
+    assert scoped_plan("plan-b","/plan/b")==["plan-b"]
+    assert READS[start:]==[("/history/tool-state","/plan/a"),("/history/tool-state","/plan/b")],READS[start:]
+    # An authoritative full snapshot of A, even with identical resident rows,
+    # still reloads A. It must neither expire nor reload the mounted B.
+    server.tool_state["tool"]["args"]["plan"][0]["step"]="A after own snapshot"
+    process.send({"type":"session_snapshot","context":"plan-a","session_dir":"/plan/a","state":state(),"entries":[]})
+    own=process.wait(lambda m: m.get("view")=="plan-a" and m["type"]=="view")
+    assert texts(own)==["A after own snapshot"],own
+    assert scoped_plan("plan-b","/plan/b")==["plan-b"]
+    assert READS[start:]==[("/history/tool-state",s) for s in ("/plan/a","/plan/b","/plan/a")],READS[start:]
+    server.tool_state=previous_tool
+    for scope in ("plan-a","plan-b"):
+        process.send({"type":"close","view":scope})
 
 
 def exercise_metric_widget(process, identity):
@@ -543,11 +592,13 @@ def exercise_metric_widget(process, identity):
         ], grid
         assert segments[0]["detail"] == "≈ 5.0%", segments[0]
         # Equal badge counters do not imply an equal detailed report after a turn.
+        before = len(CONTEXT_VIEWS)
         start = len(READS)
         for event in ("navigation_changed", "run_settled"):
             process.send({"type": "event", "event": event, "session_dir": "/session"})
             process.wait(lambda message: message.get("type") == "view" and message.get("view") == "popup")
         assert READS[start:] == [("/context", "/session")], READS[start:]
+        assert CONTEXT_VIEWS[before:] == [["usage"]], CONTEXT_VIEWS[before:]
 
     if identity == "tps":
         regular = next(message for message in process.wire if message.get("type") == "badge")
@@ -1070,6 +1121,16 @@ def exercise(packages=PACKAGES):
                                          for node in walk(message["root"]) if node["type"]=="tree"
                                          for row in node["rows"]))
                     assert WRITES[-1]==("/workspace/stage",{"session_dir":"/session","paths":["sample.py"]}),WRITES
+                    # Staging belongs to the worktree, but each mounted tree owns its highlight.
+                    process.send({"type":"context","context":"other-window","session_dir":"/session","workspace":"/workspace"})
+                    process.send({"type":"render","context":"other-window","session_dir":"/session","surface":"panel","view":"other-panel"})
+                    peer=process.wait(lambda m:m.get("view")=="other-panel" and m["type"]=="view"
+                                      and any(n.get("id")=="changes" for n in walk(m["root"])))
+                    tree=next(n for n in walk(peer["root"]) if n.get("id")=="changes")
+                    same_file=next(r for r in tree["rows"] if r.get("id")=="file:sample.py")
+                    assert same_file["checked"] is True and not same_file["selected"],same_file
+                    process.send({"type":"close","view":"other-panel"})
+                    process.send({"type":"close_context","context":"other-window"})
                     process.action("panel","commit","Fixture commit",sequence=2)
                     process.wait(lambda message:message.get("view")=="panel" and message.get("sequence")==2
                                  and any(node.get("id")=="message" and node.get("value")==""
@@ -1090,10 +1151,14 @@ def exercise(packages=PACKAGES):
                         process.action("panel","log",{"id":"b"*40,"event":event})
                         opened=process.wait(lambda message:message["type"]=="open_document")
                         assert (opened["argument"],opened["preview"],opened["focus"])==("Коммит bbbbbbb",preview,focus),opened
-                    # Show the already selected commit before its object is cached. The graph
+                    # Select inside the graph, not through a click on the separate history list. The graph
                     # and close button stay usable; a pending read is not an error.
                     process.send({"type":"render","surface":"document","view":"pending-graph",
                                   "session_dir":"/session","argument":"Граф коммитов"})
+                    empty_graph=process.wait(lambda m:m.get("view")=="pending-graph" and m["type"]=="view"
+                                             and any(n["type"]=="lanes" for n in walk(m["root"])))
+                    assert not any(n.get("action")=="close_commit_details" for n in walk(empty_graph["root"])),empty_graph
+                    process.action("pending-graph","graph_log",{"id":"b"*40,"event":"select"})
                     pending=process.wait(lambda m:m.get("view")=="pending-graph" and m["type"]=="view"
                                          and any(n.get("action")=="close_commit_details" for n in walk(m["root"])))
                     assert any(n["type"]=="loading" for n in walk(pending["root"])),pending

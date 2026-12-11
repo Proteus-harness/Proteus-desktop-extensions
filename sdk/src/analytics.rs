@@ -15,6 +15,13 @@ const SESSION_ROSTER: &str = "/sessions";
 type Query = Box<[(Box<str>, Box<str>)]>;
 type Key = (String, Option<String>, Query);
 
+#[derive(Clone, Copy)]
+enum SessionScope {
+    Global,
+    Active,
+    Selected,
+}
+
 struct Cached {
     key: Key,
     fetched: Instant,
@@ -47,17 +54,19 @@ impl Analytics {
     }
 
     pub fn selected_session(&self, host: &Host) -> Option<String> {
-        self.session_for(host, false).map(str::to_owned)
+        self.session_for(host, SessionScope::Selected)
+            .map(str::to_owned)
     }
 
-    fn session_for<'a>(&'a self, host: &'a Host, active: bool) -> Option<&'a str> {
-        if active {
-            host.session.as_deref()
-        } else {
-            self.chosen
+    fn session_for<'a>(&'a self, host: &'a Host, scope: SessionScope) -> Option<&'a str> {
+        match scope {
+            SessionScope::Global => None,
+            SessionScope::Active => host.session.as_deref(),
+            SessionScope::Selected => self
+                .chosen
                 .as_deref()
                 .filter(|chosen| !chosen.is_empty())
-                .or(host.session.as_deref())
+                .or(host.session.as_deref()),
         }
     }
 
@@ -82,14 +91,29 @@ impl Analytics {
         query: &[(&str, &str)],
         active: bool,
     ) -> Result<Arc<Value>> {
-        let index = self.cache_index(path, self.session_for(host, active), query);
+        let scope = if active {
+            SessionScope::Active
+        } else {
+            SessionScope::Selected
+        };
+        self.fetch_for(host, path, query, scope)
+    }
+
+    fn fetch_for(
+        &mut self,
+        host: &Host,
+        path: &str,
+        query: &[(&str, &str)],
+        scope: SessionScope,
+    ) -> Result<Arc<Value>> {
+        let index = self.cache_index(path, self.session_for(host, scope), query);
         if let Some(value) = index.and_then(|index| self.touch_cached(index)) {
             return Ok(value);
         }
 
         // The lookup may reorder or expire an entry, but never changes the
         // selected session. Own a key only when there is an answer to retain.
-        let session = self.session_for(host, active);
+        let session = self.session_for(host, scope);
         let value = host.api_for(path, query, session)?;
         let key = (
             path.to_owned(),
@@ -198,14 +222,7 @@ impl Analytics {
 
     /// Select of saved sessions; sends action `session`.
     pub fn session_picker(&mut self, host: &Host) -> Result<Value> {
-        let index = self.cache_index(SESSION_ROSTER, None, &[]);
-        let sessions = match index.and_then(|index| self.touch_cached(index)) {
-            Some(sessions) => sessions,
-            None => self.remember(
-                (SESSION_ROSTER.to_owned(), None, Box::default()),
-                host.api_for(SESSION_ROSTER, &[], None)?,
-            ),
-        };
+        let sessions = self.fetch_for(host, SESSION_ROSTER, &[], SessionScope::Global)?;
         let selected = self
             .selected_session(host)
             .map(Value::from)

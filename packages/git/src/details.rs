@@ -2,32 +2,22 @@
 //! Graph document and its selection inspector. Native controls own columns,
 //! disclosures, tree navigation, scrolling and document preview behavior.
 use crate::history_data::{self, LogEntry};
-use crate::{Git, history, panel};
+use crate::model::line_counts;
+use crate::widgets::{danger, icon_button, status_icon};
+use crate::{Git, history};
 use proteus_extension::ui::{
     Node, bar, button, disclosure, divider, empty, fill, note, person, search, spacer, split,
     stats, text, tree,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
-use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::Write as _;
-
-pub(crate) fn icon_button(icon: &str, action: &str, value: impl Into<Value>, hint: &str) -> Value {
-    button("", action)
-        .with("value", value.into())
-        .with("variant", "ghost")
-        .with("icon", icon)
-        .with("hint", hint)
-}
 
 // Most leaf groups contain only one file. Keep that reference inline.
 enum FileGroup<'a> {
     One(&'a Value),
     Many(Vec<&'a Value>),
-}
-
-fn line_counts(file: &Value) -> Option<(u64, u64)> {
-    Some((file.at("added").as_u64()?, file.at("deleted").as_u64()?))
 }
 
 fn files_in<'a>(
@@ -96,7 +86,7 @@ fn files_in<'a>(
         } else if let Some(file) = items.first() {
             let leaf_path = file.str("path");
             let status = file.str("status");
-            let (icon, tone) = panel::status_icon(status);
+            let (icon, tone) = status_icon(status);
             let mut entry = json!({"id":leaf_path,"label":name,"depth":depth,"icon":icon,"icon_tone":tone,"selected":picked == Some(leaf_path),"strike":status=="deleted","hint":leaf_path});
             if let Some((a, d)) = line_counts(file) {
                 entry["stats"] = stats(a, d);
@@ -104,6 +94,71 @@ fn files_in<'a>(
             rows.push(entry);
         }
     }
+}
+
+/// Keep the spelling typed into the search box. Only a case-insensitive
+/// search needs its Unicode lowercase form, shared across renders and navigation.
+#[derive(Default)]
+pub(super) struct GraphQuery {
+    text: String,
+    folded: OnceCell<Option<String>>,
+}
+
+impl From<&str> for GraphQuery {
+    fn from(text: &str) -> Self {
+        Self { text: text.to_owned(), folded: OnceCell::new() }
+    }
+}
+
+impl GraphQuery {
+    pub(super) fn set(&mut self, text: &str) {
+        if self.text != text {
+            *self = Self::from(text);
+        }
+    }
+
+    fn needle(&self, case: bool) -> &str {
+        if case {
+            return &self.text;
+        }
+        self.folded.get_or_init(|| {
+            let lower = self.text.to_lowercase();
+            (lower != self.text).then_some(lower)
+        }).as_deref().unwrap_or(&self.text)
+    }
+
+    fn matches<'a>(&'a self, entries: &'a [LogEntry], case: bool) -> impl Iterator<Item = &'a str> {
+        let query = self.needle(case);
+        // Only a literal space can cross the separator between commit fields.
+        let separate_fields = case && !query.contains(' ');
+        // Other searches keep full-text Unicode casing and cross-field matches.
+        // One scratch buffer serves all commits examined by this search.
+        let mut text = String::new();
+        entries
+            .iter()
+            .take(if query.is_empty() { 0 } else { entries.len() })
+            .filter(move |e| {
+                if separate_fields {
+                    return [e.hash.as_str(), e.summary(), &e.author, &e.email]
+                        .iter()
+                        .any(|field| field.contains(query));
+                }
+                text.clear();
+                write!(text, "{} {} {} {}", e.hash, e.summary(), e.author, e.email)
+                    .expect("writing to a String");
+                if !case {
+                    if !text.is_ascii() {
+                        // Unicode lowercasing can change length and depends on
+                        // context (e.g. final sigma). Keep the whole-string rule.
+                        return text.to_lowercase().contains(query);
+                    }
+                    text.make_ascii_lowercase();
+                }
+                text.contains(query)
+            })
+            .map(|e| e.hash.as_str())
+    }
+
 }
 
 impl Git {
@@ -114,11 +169,11 @@ impl Git {
             return Ok(vec![empty("Коммитов нет")]);
         }
         let (count, current) =
-            match_position(self.graph_matches(&log.entries), self.commit.as_deref());
+            match_position(self.graph_query.matches(&log.entries, self.graph_case), self.commit.as_deref());
         let mut left = vec![bar(vec![
             search(
                 "graph-search",
-                &self.graph_query,
+                &self.graph_query.text,
                 "Поиск по коммитам",
                 "graph_search",
             ),
@@ -165,7 +220,7 @@ impl Git {
                 if error.is::<proteus_extension::HttpPending>() {
                     proteus_extension::ui::loading("Загрузка сведений о коммите…")
                 } else {
-                    panel::danger(error)
+                    danger(error)
                 },
             ]),
         };
@@ -285,42 +340,6 @@ impl Git {
         }
     }
 
-    fn graph_matches<'a>(&'a self, entries: &'a [LogEntry]) -> impl Iterator<Item = &'a str> {
-        let query = if self.graph_case {
-            Cow::Borrowed(self.graph_query.as_str())
-        } else {
-            Cow::Owned(self.graph_query.to_lowercase())
-        };
-        // Only a literal space can cross the separator between commit fields.
-        let separate_fields = self.graph_case && !query.contains(' ');
-        // Other searches keep full-text Unicode casing and cross-field matches.
-        // One scratch buffer serves all commits examined by this search.
-        let mut text = String::new();
-        entries
-            .iter()
-            .take(if query.is_empty() { 0 } else { entries.len() })
-            .filter(move |e| {
-                if separate_fields {
-                    return [e.hash.as_str(), e.summary(), &e.author, &e.email]
-                        .iter()
-                        .any(|field| field.contains(query.as_ref()));
-                }
-                text.clear();
-                write!(text, "{} {} {} {}", e.hash, e.summary(), e.author, e.email)
-                    .expect("writing to a String");
-                if !self.graph_case {
-                    if !text.is_ascii() {
-                        // Unicode lowercasing can change length and depends on
-                        // context (e.g. final sigma). Keep the whole-string rule.
-                        return text.to_lowercase().contains(query.as_ref());
-                    }
-                    text.make_ascii_lowercase();
-                }
-                text.contains(query.as_ref())
-            })
-            .map(|e| e.hash.as_str())
-    }
-
     /// A changed query starts a new result set. Advancing belongs only to
     /// the explicit previous/next actions, as in Zed's GitGraph::search.
     pub(crate) fn graph_search(&mut self) {
@@ -329,7 +348,7 @@ impl Git {
             .as_ref()
             .map(|g| g.entries.as_slice())
             .unwrap_or(&[]);
-        let first = self.graph_matches(entries).next().map(str::to_owned);
+        let first = self.graph_query.matches(entries, self.graph_case).next().map(str::to_owned);
         if let Some(first) = first {
             self.commit = Some(first);
         }
@@ -342,7 +361,7 @@ impl Git {
             .map(|g| g.entries.as_slice())
             .unwrap_or(&[]);
         let next = adjacent_match(
-            self.graph_matches(entries),
+            self.graph_query.matches(entries, self.graph_case),
             self.commit.as_deref(),
             previous,
         )
@@ -399,18 +418,6 @@ fn adjacent_match<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn icon_button_preserves_exact_wire_shape() {
-        assert_eq!(
-            icon_button("x", "close_commit_details", Value::Null, "Закрыть сведения").to_string(),
-            r#"{"type":"button","label":"","action":"close_commit_details","value":null,"variant":"ghost","icon":"x","hint":"Закрыть сведения"}"#,
-        );
-        assert_eq!(
-            icon_button("copy", "copy", "src/λ.rs", "Копировать путь").to_string(),
-            r#"{"type":"button","label":"","action":"copy","value":"src/λ.rs","variant":"ghost","icon":"copy","hint":"Копировать путь"}"#,
-        );
-    }
 
     #[test]
     fn commit_file_groups_preserve_paths_and_selection_when_expanded() {
@@ -567,7 +574,7 @@ mod tests {
                 graph_query: graph_query.into(),
                 ..Git::default()
             };
-            assert_eq!(git.graph_matches(&entries).collect::<Vec<_>>(), expected);
+            assert_eq!(git.graph_query.matches(&entries, git.graph_case).collect::<Vec<_>>(), expected);
         }
     }
 
@@ -585,11 +592,11 @@ mod tests {
             ..Git::default()
         };
         assert_eq!(
-            git.graph_matches(&entries).collect::<Vec<_>>(),
+            git.graph_query.matches(&entries, git.graph_case).collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
         git.graph_case = true;
-        assert_eq!(git.graph_matches(&entries).collect::<Vec<_>>(), ["c"]);
+        assert_eq!(git.graph_query.matches(&entries, git.graph_case).collect::<Vec<_>>(), ["c"]);
     }
 
     #[test]
@@ -675,4 +682,19 @@ mod tests {
         assert!(empty.contains("Показано файлов: 0 (список неполный)"));
         assert!(!empty.contains("+0\n−0"));
     }
+}
+
+#[test]
+fn normalized_graph_query_is_owned_by_the_current_spelling() {
+    let mut q = GraphQuery::from("ΟDΟΣ İ");
+    assert_eq!(q.needle(true), "ΟDΟΣ İ");
+    assert!(q.folded.get().is_none());
+    assert_eq!(q.needle(false), "οdος i\u{307}");
+    let first = q.needle(false).as_ptr();
+    q.set("ΟDΟΣ İ");
+    assert_eq!(first, q.needle(false).as_ptr());
+    q.set("different");
+    assert!(q.folded.get().is_none());
+    assert_eq!(q.needle(false).as_ptr(), q.text.as_ptr());
+    assert_eq!(q.folded.get(), Some(&None));
 }

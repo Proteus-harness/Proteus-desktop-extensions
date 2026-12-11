@@ -9,7 +9,6 @@ pub(super) const FEATURE: &str = "surfaces.content.render_ack.v1";
 #[derive(Default)]
 pub(super) struct ContentRequests {
     pub(super) enabled: bool,
-    pub(super) rendering: Option<String>,
     active: Option<Request>,
 }
 
@@ -50,27 +49,25 @@ impl Host {
         Ok(())
     }
 
+    fn addressed_render(&self, view: &str) -> Option<&Request> {
+        self.content_requests
+            .active
+            .as_ref()
+            .filter(|request| self.rendering_view() == Some(view) && request.view == view)
+    }
+
     pub(super) fn content_render_metadata(&self, view: &str) -> Option<ContentRender<'_>> {
         (self.content_requests.enabled && self.surface(view) == Some(Surface::Content)).then(|| {
             ContentRender {
                 request_id: self
-                    .content_requests
-                    .active
-                    .as_ref()
-                    .filter(|request| {
-                        request.view == view
-                            && self.content_requests.rendering.as_deref() == Some(view)
-                    })
+                    .addressed_render(view)
                     .map(|request| request.id.as_str()),
             }
         })
     }
 
     pub(super) fn record_content_output(&self, view: &str, failed: bool) {
-        if self.content_requests.rendering.as_deref() == Some(view)
-            && let Some(request) = &self.content_requests.active
-            && request.view == view
-        {
+        if let Some(request) = self.addressed_render(view) {
             if failed {
                 request.failed.store(true, Ordering::Relaxed);
             } else {
@@ -109,10 +106,10 @@ impl Host {
             failed: AtomicBool::new(false),
         });
         let previous_view = self.current_view.clone();
-        let previous_rendering = self.content_requests.rendering.take();
+        let previous_rendering = std::mem::take(&mut self.inside_render);
         let result = guard(|| self.handle_message(extension, message));
         self.current_view = previous_view;
-        self.content_requests.rendering = previous_rendering;
+        self.inside_render = previous_rendering;
         let request = self
             .content_requests
             .active

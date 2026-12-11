@@ -1,61 +1,119 @@
 //! The popup: model, reasoning stepper and extra session settings.
 //! Адаптировано из Zed: crates/agent_ui/src/language_model_selector.rs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 use proteus_extension::ui::{
-    Node, button, disclosure, muted, note, picker_from, row, select_owned, stack, text,
+    Node, button, disclosure, muted, note, picker_from_matching, row, select_owned, stack, text,
 };
-use proteus_extension::{Host, Value, ValueExt, json};
+use proteus_extension::{Host, Value, json};
 
-use crate::settings::{self, STEPS_STATE, SelectedModel};
+use crate::settings::{self, ModelMenu, ModelRoute};
 
 const POPUP_LAYOUT: &str = "widgets.popup_layout.v1";
+pub(super) const STEPS_STATE: &str = "widgets.steps.state.v1";
 const STEPS_EMPTY_LABEL: &str = "widgets.steps.empty_label.v1";
 
+/// A settings example shares the client's display protocol, not its live Host.
+#[derive(Clone, Copy)]
+pub(super) struct StepStyle {
+    state: bool,
+    empty_label: bool,
+}
+
+impl StepStyle {
+    pub(super) fn from_host(host: &Host) -> Self {
+        Self {
+            state: host.has_feature(STEPS_STATE),
+            empty_label: host.has_feature(STEPS_EMPTY_LABEL),
+        }
+    }
+}
+
 pub fn render(host: &Host, models_open: bool) -> Value {
-    let selected = settings::selected_model(host);
-    let name = selected.as_ref().map_or("Model", |model| model.name);
-    let grouped = settings::grouped_routes(host, selected.as_ref());
-    let options = settings::model_choices(host.setting("model"));
-    let can_choose_model = grouped.is_some() || !options.is_empty();
+    render_selected(
+        &settings::model_selection(host),
+        models_open,
+        StepStyle::from_host(host),
+    )
+}
+
+// A preview uses this same selection for its popup and badge, within one render.
+pub(super) fn render_selected(
+    selection: &settings::ModelSelection<'_>,
+    models_open: bool,
+    style: StepStyle,
+) -> Value {
+    let host = selection.host;
+    let layout = host.has_feature(POPUP_LAYOUT);
+    let selected = selection.current.as_ref();
+    let pending = selection.pending();
+    let selected_name = selected.map(|model| model.name);
+    let name = selected_name.unwrap_or("Model");
+    let menu = settings::model_menu(selection);
+    let can_choose_model = menu.is_some();
     let error = settings::catalog_error(host);
-    let pending = host.pending_setting("model").is_some();
-    let steps_state = host.has_feature(STEPS_STATE);
-    let mut efforts = settings::unique_efforts(host).peekable();
-    let first_effort = efforts.next();
-    let stepper = first_effort.is_some() && efforts.peek().is_some();
-    let mut extra = settings::extra(host).peekable();
-    let has_summary = pending || stepper || extra.peek().is_some();
+    // A pending switch owns a read-only preview, never the old model's controls.
+    let mut controls = (!pending).then(|| {
+        (
+            settings::adjustable_stepper(host, selected),
+            settings::extra(host).peekable(),
+        )
+    });
+    let has_summary = controls
+        .as_mut()
+        .is_none_or(|(efforts, extra)| efforts.is_some() || extra.peek().is_some());
     if let Some(error) = error
         && !can_choose_model
         && !has_summary
     {
-        return page(
-            host,
-            "catalog-error",
-            false,
+        return Page::CatalogError.frame(
+            layout,
             vec![
                 text(name).with("single_line", true),
-                text("Каталог моделей недоступен").with("tone", "warning"),
+                text(settings::catalog_problem_title(false)).with("tone", "warning"),
                 error_details("Подробности", error),
             ],
         );
     }
+    let catalog_notice =
+        error.map(|error| error_details(settings::catalog_problem_title(can_choose_model), error));
     if !has_summary || (models_open && can_choose_model) {
-        let back = has_summary;
-        let mut rows = if let Some(routes) = grouped {
-            vec![grouped_models(routes, selected.as_ref(), back)]
+        let mut rows = if let Some(menu) = menu {
+            let chooser = match menu {
+                ModelMenu::Grouped(routes) => grouped_models(routes),
+                ModelMenu::Legacy(menu) => {
+                    let (common, choices) = menu.choices();
+                    let title = match common {
+                        Some(provider) if !provider.is_empty() => format!("Model · {provider}"),
+                        _ => "Model".to_owned(),
+                    };
+                    match settings::switching_legacy_routes(host) {
+                        Some(route) => switching_legacy_picker(choices, route),
+                        None => picker_from_matching(
+                            "models",
+                            choices,
+                            |value| selected_name.is_some_and(|name| value == name),
+                            "model",
+                        ),
+                    }
+                    .with("title", title)
+                }
+            };
+            vec![
+                chooser
+                    .with("back_action", has_summary.then_some("back"))
+                    .with("placeholder", "Поиск Model")
+                    .with("empty", "Подходящих Model нет"),
+            ]
         } else {
-            models(host, options, name, back)
+            vec![
+                text(name).with("single_line", true),
+                muted("Выбор модели недоступен"),
+            ]
         };
-        if let Some(error) = error {
-            rows.push(error_details(
-                settings::catalog_problem_title(can_choose_model),
-                error,
-            ));
-        }
-        return page(host, "models", back, rows);
+        rows.extend(catalog_notice);
+        return Page::Models { back: has_summary }.frame(layout, rows);
     }
     let header = vec![if can_choose_model {
         button(name, "models")
@@ -66,92 +124,65 @@ pub fn render(host: &Host, models_open: bool) -> Value {
         text(name)
     }];
     let mut rows = vec![row(header)];
-    if let Some(error) = error {
-        rows.push(error_details(
-            settings::catalog_problem_title(can_choose_model),
-            error,
-        ));
-    }
-    if pending {
-        if steps_state
-            && let Some(efforts) = selected
-                .as_ref()
-                .map(|model| settings::catalog_efforts(host, model))
+    rows.extend(catalog_notice);
+    let Some((efforts, extra)) = controls else {
+        if style.state
+            && let Some(preview) =
+                selected.and_then(|model| settings::catalog_efforts(host, model)?.preview())
         {
-            let options = efforts.options();
-            let default = efforts.default();
-            if options.len() >= 2 {
-                let shown = default
-                    .and_then(|default| options.iter().position(|option| *option == default));
-                rows.push(
-                    steps(host, options.into_iter().map(Value::from).collect(), shown)
-                        .with("disabled", true),
-                );
+            let options = preview.labels.into_iter().map(Value::from).collect();
+            rows.push(steps(style, options, preview.selected).with("disabled", true));
+        }
+        return Page::Summary.frame(layout, rows);
+    };
+    if let Some(build) = efforts {
+        let (labels, selection) = build();
+        let shown = match selection {
+            settings::EffortSelection::Selected(index) => Some(index),
+            settings::EffortSelection::ByProvider => {
+                rows.push(note("Уровень выбирает провайдер"));
+                None
             }
-        }
-        return page(host, "summary", false, rows);
-    }
-    if stepper {
-        let efforts: Vec<_> = first_effort.into_iter().chain(efforts).collect();
-        let shown = settings::effort_position(host, &efforts, selected.as_ref());
-        if shown.is_none() && settings::by_profile(host) {
-            rows.push(note("Уровень выбирает провайдер"));
-        }
-        rows.push(steps(
-            host,
-            efforts
-                .into_iter()
-                .map(|option| option.at("name").clone())
-                .collect(),
-            if steps_state {
-                shown
-            } else {
-                shown.or(Some(0))
-            },
-        ));
-    }
-    let mut first_values = None;
-    while let Some(setting) = extra.next() {
-        let id = setting.str("id");
-        let control = setting.at("control");
-        let choices = control
-            .list("options")
-            .iter()
-            .map(|option| (option.at("value").clone(), option.str("name").to_owned()));
-        let effective = || {
-            host.pending_setting(id)
-                .unwrap_or_else(|| control.at("value"))
+            settings::EffortSelection::Unselected => None,
         };
-        // The first select for an ID owns the fallback value, even when the
-        // popup shows a repeated ID. A single row needs no temporary index.
-        let selected = if first_values.is_none() && extra.peek().is_none() {
-            effective()
-        } else {
-            *first_values
-                .get_or_insert_with(HashMap::new)
-                .entry(id)
-                .or_insert_with(effective)
-        };
+        rows.push(steps(style, labels, shown));
+    }
+    for setting in settings::extra_values(extra, |id| host.pending_setting(id)) {
         rows.push(select_owned(
-            id,
-            setting.str("name"),
-            choices,
-            selected,
-            &format!("setting:{id}"),
+            setting.id,
+            setting.title,
+            setting.choices(),
+            setting.selected,
+            &format!("setting:{}", setting.id),
         ));
     }
-    page(host, "summary", false, rows)
+    Page::Summary.frame(layout, rows)
 }
 
-fn page(host: &Host, transition: &str, child: bool, rows: Vec<Value>) -> Value {
-    stack(rows).with("transition", transition).maybe(
-        "popup_layout",
-        host.has_feature(POPUP_LAYOUT)
-            .then(|| json!({"width": "fixed", "page": if child { "child" } else { "home" }})),
-    )
+/// Only the model list can open as a child of the summary.
+enum Page {
+    CatalogError,
+    Models { back: bool },
+    Summary,
 }
 
-fn steps(host: &Host, options: Vec<Value>, selected: Option<usize>) -> Value {
+impl Page {
+    fn frame(&self, layout: bool, rows: Vec<Value>) -> Value {
+        let (transition, level) = match self {
+            Self::CatalogError => ("catalog-error", "home"),
+            Self::Models { back } => ("models", if *back { "child" } else { "home" }),
+            Self::Summary => ("summary", "home"),
+        };
+        stack(rows).with("transition", transition).maybe(
+            "popup_layout",
+            layout.then(|| json!({"width": "fixed", "page": level})),
+        )
+    }
+}
+
+fn steps(style: StepStyle, options: Vec<Value>, selected: Option<usize>) -> Value {
+    // A legacy renderer requires an index; this fallback is presentation only.
+    let selected = selected.or_else(|| (!style.state).then_some(0));
     // Move final option labels into the widget rather than serializing them again.
     Value::Object(
         [
@@ -166,9 +197,37 @@ fn steps(host: &Host, options: Vec<Value>, selected: Option<usize>) -> Value {
     )
     .maybe(
         "empty_label",
-        host.has_feature(STEPS_EMPTY_LABEL)
-            .then_some("Effort не выбран"),
+        style.empty_label.then_some("Effort не выбран"),
     )
+}
+
+/// A bare choice belongs to the confirmed provider. If a request is already
+/// switching away, keep its owner when the click is eventually handled.
+fn switching_legacy_picker<'a>(
+    choices: impl Iterator<Item = (&'a Value, std::borrow::Cow<'a, str>)>,
+    route: impl Fn(&Value) -> (Value, bool),
+) -> Value {
+    model_picker(
+        choices
+            .map(|(value, label)| {
+                let (route, selected) = route(value);
+                Value::Object(
+                    [
+                        ("label".into(), label.into_owned().into()),
+                        ("selected".into(), selected.into()),
+                        ("value".into(), route),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn model_picker(options: Vec<Value>) -> Value {
+    json!({"type": "picker", "id": "models", "action": "model"})
+        .with("options", Value::Array(options))
 }
 
 fn error_details(title: &str, error: &str) -> Value {
@@ -183,149 +242,42 @@ fn provider_title(provider: &str) -> &str {
     }
 }
 
-fn grouped_models<'a>(
-    routes: impl Iterator<Item = (&'a str, &'a str, &'a Value)>,
-    selected: Option<&SelectedModel<'_>>,
-    back: bool,
-) -> Value {
+fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -> Value {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    let mut seen = BTreeSet::new();
-    for (provider, model, entry) in routes {
-        if seen.insert((provider, model)) {
-            let group = provider_title(provider);
-            let label = entry
-                .opt_str("label")
-                .filter(|label| !label.is_empty())
-                .unwrap_or(model);
-            groups
-                .entry((group, provider))
-                .or_default()
-                .push((model, label));
-        }
+    let mut count = 0;
+    for (provider, route) in routes {
+        count += 1;
+        groups
+            .entry((provider_title(provider), provider))
+            .or_default()
+            .push(route);
     }
     // Keep groups borrowed and build each final option once with exact map
     // capacity. Moving the array avoids a second serialization of the rows.
-    let count = seen.len();
-    drop(seen);
     let mut options = Vec::with_capacity(count);
     for ((group, provider), choices) in groups {
-        for (model, label) in choices {
+        for route in choices {
             let value = Value::Object(
                 [
                     ("provider".into(), provider.into()),
-                    ("model".into(), model.into()),
+                    ("model".into(), route.name.into()),
                 ]
                 .into_iter()
                 .collect(),
             );
-            let picked = selected.is_some_and(|current| current.matches(provider, model));
             options.push(Value::Object(
                 [
                     ("group".into(), group.into()),
-                    ("label".into(), label.into()),
+                    ("label".into(), route.label().into()),
                     ("value".into(), value),
-                    ("selected".into(), picked.into()),
+                    ("selected".into(), route.selected.into()),
                 ]
                 .into_iter()
                 .collect(),
             ));
         }
     }
-    picker_header(
-        json!({"type": "picker", "id": "models", "action": "model"})
-            .with("options", Value::Array(options)),
-        "Model",
-        back,
-    )
-}
-
-fn models(host: &Host, options: &[Value], name: &str, back: bool) -> Vec<Value> {
-    if options.is_empty() {
-        return vec![
-            text(name).with("single_line", true),
-            muted("Выбор модели недоступен"),
-        ];
-    }
-    let catalog = settings::config(host).list("model_options");
-    let common = catalog
-        .first()
-        .map(|item| item.str("provider"))
-        .filter(|first| catalog.iter().all(|item| item.str("provider") == *first));
-    let title = match common {
-        Some(provider) if !provider.is_empty() => format!("Model · {provider}"),
-        _ => "Model".to_owned(),
-    };
-    // In a mixed catalog only advertised choices need provider prefixes.
-    let providers = if common.is_none() {
-        first_providers(catalog, options)
-    } else {
-        HashMap::new()
-    };
-    let choices = options.iter().map(|option| {
-        let value = option.at("value");
-        let name = option.str("name");
-        let label = match providers.get(value).copied().flatten() {
-            Some(provider) => std::borrow::Cow::Owned(format!("{provider}/{name}")),
-            None => std::borrow::Cow::Borrowed(name),
-        };
-        (value, label)
-    });
-    vec![picker_header(
-        picker_from("models", choices, &json!(name), "model"),
-        &title,
-        back,
-    )]
-}
-
-/// Keep first catalog matches, but do not index an unbounded catalog for a
-/// short menu. A catalog with many duplicate names stays on the small map.
-fn first_providers<'a>(
-    catalog: &'a [Value],
-    options: &'a [Value],
-) -> HashMap<&'a Value, Option<&'a str>> {
-    let mut catalog = catalog.iter();
-    let mut providers = HashMap::new();
-    for item in catalog.by_ref() {
-        providers
-            .entry(item.at("name"))
-            .or_insert_with(|| Some(item.str("provider")));
-        if providers.len() == options.len() {
-            break;
-        }
-    }
-    if catalog.len() == 0 {
-        return providers;
-    }
-
-    // Carry resolved choices across; the remaining catalog is read only once.
-    let mut wanted = HashMap::new();
-    for option in options {
-        let value = option.at("value");
-        wanted.insert(value, providers.get(value).copied().flatten());
-    }
-    drop(providers);
-    let mut missing = wanted
-        .values()
-        .filter(|provider| provider.is_none())
-        .count();
-    for item in catalog {
-        if missing == 0 {
-            break;
-        }
-        if let Some(slot @ None) = wanted.get_mut(item.at("name")) {
-            *slot = Some(item.str("provider"));
-            missing -= 1;
-        }
-    }
-    wanted
-}
-
-fn picker_header(chooser: Value, title: &str, back: bool) -> Value {
-    chooser
-        .with("title", title)
-        .with("back_action", back.then_some("back"))
-        .with("placeholder", "Поиск Model")
-        .with("empty", "Подходящих Model нет")
+    model_picker(options).with("title", "Model")
 }
 
 #[cfg(test)]
@@ -333,26 +285,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_picker_keeps_first_matches_on_both_sides_of_its_index_limit() {
-        let catalog = json!([
-            {"name":"a", "provider":""}, {"name":"x","provider":"X"},
-            {"name":"y","provider":"Y"}, {"name":"z","provider":"Z"},
-            {"name":"a","provider":"later"}, {"name":"b","provider":"B"},
-            {"name":"b","provider":"later"}
-        ]);
-        let options = json!([{"value":"a"}, {"value":"b"}, {"value":"b"}, {"value":"missing"}]);
-        let labels = first_providers(catalog.as_array().unwrap(), options.as_array().unwrap());
-        assert_eq!(labels.len(), 3);
-        assert_eq!(labels[&options[0]["value"]], Some(""));
-        assert_eq!(labels[&options[1]["value"]], Some("B"));
-        assert_eq!(labels[&options[3]["value"]], None);
+    fn stepper_negotiates_empty_selection_and_empty_label_independently() {
+        for state in [false, true] {
+            for label in [false, true] {
+                let style = StepStyle {
+                    state,
+                    empty_label: label,
+                };
+                for index in [None, Some(1)] {
+                    let widget = steps(style, vec!["low".into(), "high".into()], index);
+                    assert_eq!(widget["selected"], json!(index.or((!state).then_some(0))));
+                    assert_eq!(widget.get("empty_label").is_some(), label);
+                }
+            }
+        }
     }
 
     #[test]
     fn reasoning_stepper_moves_already_owned_labels() {
         let options = vec![Value::from("Низкое"), Value::from("Высокое")];
         let source = options[0].as_str().unwrap().as_ptr();
-        let widget = steps(&Host::default(), options, Some(1));
+        let widget = steps(StepStyle::from_host(&Host::default()), options, Some(1));
         assert_eq!(
             widget.to_string(),
             r#"{"type":"steps","id":"reasoning","options":["Низкое","Высокое"],"selected":1,"action":"effort"}"#,
@@ -361,31 +314,36 @@ mod tests {
     }
 
     #[test]
-    fn popup_layout_and_empty_label_are_sent_only_to_supporting_hosts() {
+    fn only_the_nested_model_list_has_a_child_layout() {
+        for (page, transition, level) in [
+            (Page::CatalogError, "catalog-error", "home"),
+            (Page::Models { back: false }, "models", "home"),
+            (Page::Models { back: true }, "models", "child"),
+            (Page::Summary, "summary", "home"),
+        ] {
+            for layout in [false, true] {
+                let root = page.frame(layout, vec![text("row")]);
+                assert_eq!(root["transition"], transition);
+                assert_eq!(root["children"][0]["text"], "row");
+                assert_eq!(
+                    root.get("popup_layout").cloned(),
+                    layout.then(|| json!({"width":"fixed","page":level}))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stepper_sends_empty_label_only_to_supporting_hosts() {
         let mut host = Host::default();
         assert!(
-            page(&host, "models", true, Vec::new())
-                .get("popup_layout")
-                .is_none()
-        );
-        assert!(
-            steps(&host, vec!["high".into()], None)
+            steps(StepStyle::from_host(&host), vec!["high".into()], None)
                 .get("empty_label")
                 .is_none()
         );
-
-        host.features.insert(POPUP_LAYOUT.into());
         host.features.insert(STEPS_EMPTY_LABEL.into());
         assert_eq!(
-            page(&host, "models", true, Vec::new())["popup_layout"],
-            json!({"width": "fixed", "page": "child"})
-        );
-        assert_eq!(
-            page(&host, "summary", false, Vec::new())["popup_layout"],
-            json!({"width": "fixed", "page": "home"})
-        );
-        assert_eq!(
-            steps(&host, vec!["high".into()], None)["empty_label"],
+            steps(StepStyle::from_host(&host), vec!["high".into()], None)["empty_label"],
             "Effort не выбран"
         );
     }

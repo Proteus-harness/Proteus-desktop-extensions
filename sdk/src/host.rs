@@ -104,7 +104,9 @@ pub struct Host {
     pub awaiting_snapshot: bool,
     pub entries: Vec<Value>,
     session_event_epoch: u64,
+    mounted_entries_epoch: u64,
     session_snapshot_epoch: u64,
+    mounted_snapshot_epoch: u64,
     session_state_render_key: Option<fn(&Value) -> &Value>,
     pub active_document: Option<Value>,
     pub command_error: Option<String>,
@@ -125,6 +127,7 @@ pub struct Host {
     http_reads: std::cell::RefCell<background_http::Reads>,
     current_context: Option<String>,
     current_view: Option<String>,
+    inside_render: bool,
     empty_preferences: crate::Preferences,
     visual_action: bool,
     contexts: HashMap<String, Scope>,
@@ -152,7 +155,9 @@ impl Default for Host {
             awaiting_snapshot: false,
             entries: Vec::new(),
             session_event_epoch: 0,
+            mounted_entries_epoch: 0,
             session_snapshot_epoch: 0,
+            mounted_snapshot_epoch: 0,
             session_state_render_key: None,
             active_document: None,
             command_error: None,
@@ -173,6 +178,7 @@ impl Default for Host {
             http_reads: Default::default(),
             current_context: None,
             current_view: None,
+            inside_render: false,
             empty_preferences: crate::Preferences::default(),
             visual_action: false,
             contexts: HashMap::new(),
@@ -389,8 +395,21 @@ impl Host {
         self.session_event_epoch
     }
 
+    /// Last SDK-installed snapshot or nonempty splice of this session’s entries.
+    /// Metadata updates, view switches and writes in other sessions do not
+    /// invalidate projections that only depend on these entries.
+    pub fn mounted_entries_epoch(&self) -> u64 {
+        self.mounted_entries_epoch
+    }
+
     pub fn session_snapshot_epoch(&self) -> u64 {
         self.session_snapshot_epoch
+    }
+
+    /// Last full snapshot actually installed in the mounted session. Unlike
+    /// the process input counter, another session's snapshot cannot change it.
+    pub fn mounted_snapshot_epoch(&self) -> u64 {
+        self.mounted_snapshot_epoch
     }
 
     pub fn badge(&self, view: &str, title: &str, lines: Vec<String>, face: Option<Value>) {
@@ -562,7 +581,41 @@ impl Host {
     }
 
     pub fn open_document(&self, argument: &str, preview: bool, focus: bool) {
-        self.send(json!({"type": "open_document", "context": self.current_context, "view": self.current_view, "argument": argument, "preview": preview, "focus": focus}));
+        self.send_document_open(
+            self.current_context.as_deref(),
+            self.current_view.as_deref(),
+            argument,
+            preview,
+            focus,
+        );
+    }
+
+    /// Open a document from a completed operation in its still-mounted source
+    /// view, not the callback currently delivering the result. A moved view
+    /// follows its own window only within the operation's session.
+    pub fn open_document_for(&self, view: &str, argument: &str, preview: bool, focus: bool) {
+        if let Some(context) = self.view_contexts.get(view)
+            && self
+                .contexts
+                .get(context)
+                .is_some_and(|scope| scope.session == self.session)
+        {
+            self.send_document_open(Some(context), Some(view), argument, preview, focus);
+        }
+    }
+
+    fn send_document_open(
+        &self,
+        context: Option<&str>,
+        view: Option<&str>,
+        argument: &str,
+        preview: bool,
+        focus: bool,
+    ) {
+        self.send(
+            json!({"type": "open_document", "context": context, "view": view,
+            "argument": argument, "preview": preview, "focus": focus}),
+        );
     }
 
     /// A single selection replaces the shared preview tab; double click or
@@ -671,6 +724,12 @@ impl Host {
         self.send_failure(view, &notice);
     }
 
+    /// The routed view also exists during actions and close. Only a render
+    /// may claim a content request or subscribe that view to an HTTP read.
+    fn rendering_view(&self) -> Option<&str> {
+        self.current_view.as_deref().filter(|_| self.inside_render)
+    }
+
     /// Render only the requested surface. A retained heavy document must
     /// never delay opening an unrelated panel or picker.
     fn render_view(&mut self, extension: &mut dyn Extension, view: &str) {
@@ -687,7 +746,7 @@ impl Host {
             return;
         }
         let previous_view = self.current_view.replace(view.into());
-        let previous_rendering = self.content_requests.rendering.replace(view.into());
+        let previous_rendering = std::mem::replace(&mut self.inside_render, true);
         if let Err(error) = guard(|| extension.render(self, view, surface, argument.as_deref())) {
             if surface == Surface::Badge {
                 self.badge(view, "Ошибка расширения", vec![error], None);
@@ -701,7 +760,7 @@ impl Host {
             self.failed(view, error);
         }
         self.current_view = previous_view;
-        self.content_requests.rendering = previous_rendering;
+        self.inside_render = previous_rendering;
     }
 
     fn render_all(&mut self, extension: &mut dyn Extension) {
@@ -837,6 +896,7 @@ impl Host {
                 self.session_event_epoch = self.session_event_epoch.wrapping_add(1);
                 self.session_snapshot_epoch = self.session_snapshot_epoch.wrapping_add(1);
                 self.change_session(extension, message.opt_str("session_dir").map(str::to_owned));
+                self.mounted_snapshot_epoch = self.session_snapshot_epoch;
                 self.awaiting_snapshot = false;
                 self.state = Some(
                     message
@@ -845,6 +905,7 @@ impl Host {
                         .unwrap_or_default(),
                 );
                 self.entries = take_entries(&mut message);
+                self.mounted_entries_epoch = self.session_event_epoch;
                 self.render_all(extension);
             }
             "session_update" => {
@@ -867,7 +928,11 @@ impl Host {
                                 .min(self.entries.len());
                             let end = (start + update.at("removed").as_u64().unwrap_or(0) as usize)
                                 .min(self.entries.len());
-                            self.entries.splice(start..end, take_entries(update));
+                            let added = take_entries(update);
+                            if start != end || !added.is_empty() {
+                                self.entries.splice(start..end, added);
+                                self.mounted_entries_epoch = self.session_event_epoch;
+                            }
                         }
                         _ => {}
                     }
@@ -896,8 +961,13 @@ impl Host {
                 }
                 let argument = message.opt_str("argument");
                 if let Some(route) = self.views.get_mut(view) {
+                    let changed_argument = route.1.as_deref() != argument;
+                    if route.0 != surface || changed_argument {
+                        // A reused view ID is not evidence that its new route has shown a root.
+                        self.shown.remove(view);
+                    }
                     route.0 = surface;
-                    if route.1.as_deref() != argument {
+                    if changed_argument {
                         route.1 = argument.map(str::to_owned);
                     }
                 } else {

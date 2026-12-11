@@ -274,3 +274,31 @@ fn unsupported_mermaid_is_an_addressed_content_error() {
     assert_eq!(starts.len(), 1);
     wait_until(|| !exists(starts[0]));
 }
+
+#[test]
+fn raw_fallback_does_not_hold_the_worker_open_for_a_sibling_view() {
+    let mut harness = Harness::new();
+    harness.context("left", "/synthetic/session");
+    let draw = |h: &mut Harness, view, source| h.render("left", "/synthetic/session", view, source);
+    assert_eq!(
+        draw(&mut harness, "bad", "unsupported")["type"],
+        "content_error"
+    );
+    for view in ["changing", "good"] {
+        assert_eq!(
+            draw(&mut harness, view, "flowchart LR\n A-->B")["type"],
+            "view"
+        );
+    }
+    let starts = harness.trace.started();
+    assert_eq!(starts.len(), 2);
+    let worker = starts[1];
+    // A valid result can also become a raw fallback before the view closes.
+    let rejected = draw(&mut harness, "changing", &"x".repeat(50_001));
+    assert_eq!(rejected["type"], "content_error");
+    assert_eq!(rejected["view"], "changing");
+    assert!(exists(worker), "good still has an open diagram");
+    harness.send(json!({"type":"close", "view":"good"}));
+    wait_until(|| !exists(worker));
+    assert_eq!(harness.trace.started(), starts);
+}

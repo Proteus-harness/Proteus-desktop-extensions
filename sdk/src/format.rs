@@ -34,17 +34,8 @@ pub fn exact(value: Option<i64>) -> String {
 /// Lucide icon for a file by its name and extension.
 pub fn file_icon(path: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap_or(path);
-    if matches!(
-        name,
-        "Cargo.lock" | "package-lock.json" | "yarn.lock" | "poetry.lock" | "uv.lock"
-    ) {
-        return "file-lock";
-    }
-    if matches!(name, "Makefile" | "Dockerfile" | "justfile") {
-        return "file-terminal";
-    }
-    if name.starts_with(".git") || name.starts_with(".env") {
-        return "file-cog";
+    if let Some(icon) = file_name_icon(name) {
+        return icon;
     }
     let suffix = match name.rfind('.') {
         Some(dot) if dot > 0 => &name[dot + 1..],
@@ -56,7 +47,30 @@ pub fn file_icon(path: &str) -> &'static str {
         .bytes()
         .any(|b| !b.is_ascii() || b.is_ascii_uppercase())
         .then(|| suffix.to_lowercase());
-    match lower.as_deref().unwrap_or(suffix) {
+    file_suffix_icon(lower.as_deref().unwrap_or(suffix)).unwrap_or("file")
+}
+
+/// A built-in basename override, independent of the suffix catalog.
+pub fn file_name_icon(name: &str) -> Option<&'static str> {
+    if matches!(
+        name,
+        "Cargo.lock" | "package-lock.json" | "yarn.lock" | "poetry.lock" | "uv.lock"
+    ) {
+        return Some("file-lock");
+    }
+    if matches!(name, "Makefile" | "Dockerfile" | "justfile") {
+        return Some("file-terminal");
+    }
+    if name.starts_with(".git") || name.starts_with(".env") {
+        return Some("file-cog");
+    }
+    None
+}
+
+/// A standard icon for a lowercase suffix, without its leading dot.
+/// Extensions can layer their own exact names and suffixes without re-parsing a path.
+pub fn file_suffix_icon(suffix: &str) -> Option<&'static str> {
+    Some(match suffix {
         "rs" | "py" | "pyi" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "c"
         | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "go" | "java" | "kt" | "swift"
         | "rb" | "php" | "lua" | "zig" | "css" | "scss" | "html" | "htm" | "vue" | "svelte" => {
@@ -71,8 +85,8 @@ pub fn file_icon(path: &str) -> &'static str {
         "csv" | "tsv" | "xlsx" | "ods" => "file-spreadsheet",
         "diff" | "patch" => "file-diff",
         "lock" => "file-lock",
-        _ => "file",
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

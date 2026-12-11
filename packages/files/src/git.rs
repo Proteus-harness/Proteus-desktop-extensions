@@ -36,6 +36,36 @@ impl Status {
     }
 }
 
+/// One projected Git state per row. A changed file can lack a known color,
+/// and a folder with a color advertises no file operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowStatus {
+    Clean,
+    Folder(Status),
+    Changed(Option<Status>),
+}
+
+impl RowStatus {
+    pub fn color(self) -> Option<Status> {
+        match self {
+            Self::Clean => None,
+            Self::Folder(color) => Some(color),
+            Self::Changed(color) => color,
+        }
+    }
+
+    pub fn changed(self) -> bool {
+        matches!(self, Self::Changed(_))
+    }
+
+    pub fn restorable(self) -> bool {
+        matches!(
+            self,
+            Self::Changed(Some(Status::Modified | Status::Deleted))
+        )
+    }
+}
+
 struct FileStatus {
     latest: Option<Status>,
     strongest: Option<Status>,
@@ -132,15 +162,17 @@ impl Git {
         })
     }
 
-    /// Returns the row color, presence of a diff, and restore availability.
-    pub fn row(&self, path: &str, directory: bool) -> (Option<Status>, bool, bool) {
+    pub fn row(&self, path: &str, directory: bool) -> RowStatus {
         if directory {
-            return (self.folder_colors().get(path).copied(), false, false);
+            return self
+                .folder_colors()
+                .get(path)
+                .copied()
+                .map_or(RowStatus::Clean, RowStatus::Folder);
         }
-        let entry = self.files.get(path);
-        let status = entry.and_then(|entry| entry.latest);
-        let restorable = matches!(status, Some(Status::Modified | Status::Deleted));
-        (status, entry.is_some(), restorable)
+        self.files
+            .get(path)
+            .map_or(RowStatus::Clean, |entry| RowStatus::Changed(entry.latest))
     }
 }
 
@@ -148,6 +180,11 @@ impl Git {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    fn observed(git: &Git, path: &str, directory: bool) -> (Option<Status>, bool, bool) {
+        let row = git.row(path, directory);
+        (row.color(), row.changed(), row.restorable())
+    }
 
     #[test]
     fn folders_take_the_strongest_status_below() {
@@ -159,14 +196,14 @@ mod tests {
             {"path": "../outside.rs", "status": "modified"},
         ]}));
         assert!(git.repository);
-        assert_eq!(git.row("src/a", true).0, Some(Status::Added));
-        assert_eq!(git.row("src", true).0, Some(Status::Modified));
-        assert_eq!(git.row("lib", true).0, Some(Status::Conflict));
-        assert_eq!(git.row("", true).0, Some(Status::Conflict));
-        assert_eq!(git.row("docs", true).0, None);
-        assert_eq!(git.row("lib/gone.c", false).0, Some(Status::Deleted));
-        assert_eq!(git.row("../outside.rs", false), (None, false, false));
-        assert!(git.row("src/b.rs", false).2 && !git.row("src/a/x.py", false).2);
+        assert_eq!(observed(&git, "src/a", true).0, Some(Status::Added));
+        assert_eq!(observed(&git, "src", true).0, Some(Status::Modified));
+        assert_eq!(observed(&git, "lib", true).0, Some(Status::Conflict));
+        assert_eq!(observed(&git, "", true).0, Some(Status::Conflict));
+        assert_eq!(observed(&git, "docs", true).0, None);
+        assert_eq!(observed(&git, "lib/gone.c", false).0, Some(Status::Deleted));
+        assert_eq!(observed(&git, "../outside.rs", false), (None, false, false));
+        assert!(observed(&git, "src/b.rs", false).2 && !observed(&git, "src/a/x.py", false).2);
     }
 
     #[test]
@@ -215,7 +252,7 @@ mod tests {
             assert_eq!(git.files.len(), expected_files.len(), "offset {offset}");
             for (path, raw) in expected_files {
                 assert_eq!(
-                    git.row(&path, false),
+                    observed(&git, &path, false),
                     (
                         Status::parse(&raw),
                         true,
@@ -249,7 +286,7 @@ mod tests {
         let (owned, status) = git.files.get_key_value("folder/other.rs").unwrap();
         assert_eq!(owned.capacity(), owned.len());
         assert_eq!(status.latest, Some(Status::Deleted));
-        assert_eq!(git.row("folder", true).0, Some(Status::Deleted));
+        assert_eq!(observed(&git, "folder", true).0, Some(Status::Deleted));
     }
 
     #[test]
@@ -282,40 +319,43 @@ mod tests {
             {"path":"","status":"deleted"}
         ]}));
         for path in ["edir/a", "edir/c", "edir/e", "edir/f"] {
-            assert_eq!(git.row(path, false), (None, true, false));
+            assert_eq!(observed(&git, path, false), (None, true, false));
         }
         for path in ["edir/z", "../out", ""] {
-            assert_eq!(git.row(path, false), (None, false, false));
+            assert_eq!(observed(&git, path, false), (None, false, false));
         }
         assert_eq!(
-            git.row("edir/b", false),
+            observed(&git, "edir/b", false),
             (Some(Status::Deleted), true, true)
         );
         assert_eq!(
-            git.row("edir/d", false),
+            observed(&git, "edir/d", false),
             (Some(Status::Modified), true, true)
         );
         assert_eq!(
-            git.row("other/g", false),
+            observed(&git, "other/g", false),
             (Some(Status::Added), true, false)
         );
         assert_eq!(
-            git.row("other/h", false),
+            observed(&git, "other/h", false),
             (Some(Status::Added), true, false)
         );
         assert_eq!(
-            git.row("other/i", false),
+            observed(&git, "other/i", false),
             (Some(Status::Modified), true, true)
         );
         assert_eq!(
-            git.row("other/j", false),
+            observed(&git, "other/j", false),
             (Some(Status::Conflict), true, false)
         );
         assert!(git.folders.get().is_none());
         assert_eq!(
-            git.row("edir", true),
+            observed(&git, "edir", true),
             (Some(Status::Conflict), false, false)
         );
-        assert_eq!(git.row("", true), (Some(Status::Conflict), false, false));
+        assert_eq!(
+            observed(&git, "", true),
+            (Some(Status::Conflict), false, false)
+        );
     }
 }

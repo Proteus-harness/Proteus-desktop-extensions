@@ -46,6 +46,64 @@ fn session_input_epochs_exclude_redraws_but_track_snapshot_and_metadata_updates(
 }
 
 #[test]
+fn mounted_entries_revision_tracks_splices_but_not_other_sessions_or_state() {
+    let (mut host, mut extension) = (Host::default(), Flaky::default());
+    let mut send = |message| {
+        host.handle(&mut extension, message).unwrap();
+        host.mounted_entries_epoch()
+    };
+    let a = send(
+        json!({"type":"session_snapshot","context":"A","session_dir":"/a",
+        "state":{},"entries":[{"role":"user"}]}),
+    );
+    let b = send(
+        json!({"type":"session_snapshot","context":"B","session_dir":"/b",
+        "state":{},"entries":[]}),
+    );
+    assert_ne!(a, b);
+    assert_eq!(
+        send(
+            json!({"type":"session_update","context":"A","session_dir":"/a",
+        "update":{"type":"state","state":{"connected":true}}})
+        ),
+        a
+    );
+    assert_eq!(
+        send(
+            json!({"type":"session_update","context":"A","session_dir":"/b",
+        "update":{"type":"entries","start":0,"removed":1,"entries":[]}})
+        ),
+        a
+    );
+    assert_eq!(
+        send(
+            json!({"type":"session_update","context":"A","session_dir":"/a",
+        "update":{"type":"entries","start":1,"removed":0,"entries":[]}})
+        ),
+        a
+    );
+    let changed = send(
+        json!({"type":"session_update","context":"A","session_dir":"/a",
+        "update":{"type":"entries","start":0,"removed":1,"entries":[{"role":"assistant"}]}}),
+    );
+    assert_ne!(a, changed);
+    assert_eq!(
+        send(
+            json!({"type":"session_update","context":"B","session_dir":"/b",
+        "update":{"type":"state","state":{}}})
+        ),
+        b
+    );
+    assert_ne!(
+        send(
+            json!({"type":"session_snapshot","context":"A","session_dir":"/a",
+        "state":{},"entries":[{"role":"assistant"}]})
+        ),
+        changed
+    );
+}
+
+#[test]
 fn opt_in_state_render_key_skips_only_unchanged_incremental_state() {
     fn model(state: &Value) -> &Value {
         state.at("config").at("model")
@@ -112,6 +170,40 @@ impl Extension for Flaky {
 
 fn last(host: &Host) -> Value {
     host.sent.borrow().last().cloned().unwrap_or_default()
+}
+
+#[test]
+fn failure_fallback_belongs_to_the_same_surface_and_argument() {
+    let (mut host, mut extension) = (Host::default(), Flaky::default());
+    let render = |surface, argument| {
+        json!({
+            "type":"render", "context":"fixture", "view":"one", "session_dir":"/one",
+            "surface":surface, "argument":argument
+        })
+    };
+    for (surface, argument, keep_previous) in [
+        ("document", "one", true),
+        ("document", "two", false),
+        ("page", "two", false),
+    ] {
+        extension.broken = false;
+        host.handle(
+            &mut extension,
+            render("document", if surface == "page" { "two" } else { "one" }),
+        )
+        .unwrap();
+        extension.broken = true;
+        host.handle(&mut extension, render(surface, argument))
+            .unwrap();
+        let frame = last(&host);
+        let children = frame["root"].list("children");
+        assert!(children[0].to_string().contains("fixture outage"));
+        assert_eq!(
+            children.get(1),
+            keep_previous.then(|| ui::text("ok")).as_ref()
+        );
+        assert_eq!(host.is_shown("one"), keep_previous);
+    }
 }
 
 #[test]

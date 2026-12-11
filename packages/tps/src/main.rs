@@ -3,7 +3,7 @@ mod sample;
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{
-    Node, badge_preview, metric_badge, note, select_owned, setting_row, stack, text,
+    Node, badge_preview_with, metric_badge, note, select_owned, setting_row, stack, text,
 };
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
 use sample::{Model, Sample, decimal};
@@ -12,11 +12,6 @@ const POLL: Duration = Duration::from_secs(2);
 const CACHED_USAGE_RETRIES: u8 = 8;
 const HIDE_BY_DEFAULT: bool = true;
 const PRECISION: &str = "precision";
-const PRECISIONS: [(&str, &str); 2] = [
-    ("whole", "Целое число"),
-    ("decimal", "Один знак после запятой"),
-];
-
 #[derive(Clone, Copy, Default)]
 enum Precision {
     #[default]
@@ -25,25 +20,39 @@ enum Precision {
 }
 
 impl Precision {
-    fn read(host: &Host) -> Self {
-        match host.preferences().get(PRECISION).and_then(Value::as_str) {
-            Some("decimal") => Self::Decimal,
-            _ => Self::Whole,
+    const ALL: [Self; 2] = [Self::Whole, Self::Decimal];
+
+    fn choice(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Whole => ("whole", "Целое число"),
+            Self::Decimal => ("decimal", "Один знак после запятой"),
         }
     }
 
+    fn parse(value: &Value) -> Option<Self> {
+        let id = value.as_str()?;
+        Self::ALL.into_iter().find(|mode| mode.choice().0 == id)
+    }
+
+    fn read(host: &Host) -> Self {
+        host.preferences()
+            .get(PRECISION)
+            .and_then(Self::parse)
+            .unwrap_or_default()
+    }
+
     fn setting(self) -> Value {
-        let (id, label) = match self {
-            Self::Whole => PRECISIONS[0],
-            Self::Decimal => PRECISIONS[1],
-        };
+        let (id, label) = self.choice();
         setting_row(
             "tps-precision",
             "Точность",
             select_owned(
                 PRECISION,
                 label,
-                PRECISIONS.map(|(value, label)| (json!(value), label.into())),
+                Self::ALL.map(|mode| {
+                    let (id, label) = mode.choice();
+                    (json!(id), label.into())
+                }),
                 &json!(id),
                 PRECISION,
             ),
@@ -65,52 +74,57 @@ impl Precision {
     }
 }
 
-#[derive(Default)]
 enum Measurement {
-    #[default]
     Loading,
     Loaded(Option<Sample>),
     Unmeasured(&'static str),
     FetchFailed(String),
 }
 
+// A readable sample or the reason no sample can be shown, never both.
+type Reading<'a> = std::result::Result<&'a Sample, &'a str>;
+
 impl Measurement {
-    fn display(&self, model_selected: bool) -> (Option<&Sample>, Option<&str>) {
+    fn reading(&self, model_selected: bool) -> Reading<'_> {
         match self {
-            Self::Loading => (None, Some("Загрузка…")),
-            Self::Loaded(None) => (
-                None,
-                Some(if model_selected {
-                    "Появится после завершённого запроса выбранной модели."
-                } else {
-                    "Появится после завершённого запроса."
-                }),
-            ),
-            Self::Loaded(Some(sample)) => (Some(sample), None),
-            Self::Unmeasured(message) => (None, Some(message)),
-            Self::FetchFailed(message) => (None, Some(message)),
+            Self::Loading => Err("Загрузка…"),
+            Self::Loaded(None) if model_selected => {
+                Err("Появится после завершённого запроса выбранной модели.")
+            }
+            Self::Loaded(None) => Err("Появится после завершённого запроса."),
+            Self::Loaded(Some(sample)) => Ok(sample),
+            Self::Unmeasured(message) => Err(message),
+            Self::FetchFailed(message) => Err(message),
         }
     }
 }
 
-#[derive(Default)]
+// The SDK already keeps one instance per addressed session.
 struct Tps {
-    session: Option<String>,
     model: Option<Model>,
     measurement: Measurement,
-    stale: bool,
     running: bool,
     sampling_visible: bool,
     deadline: Option<Instant>,
     usage_retries: u8,
 }
 
+impl Default for Tps {
+    fn default() -> Self {
+        Self {
+            model: None,
+            measurement: Measurement::Loading,
+            running: false,
+            sampling_visible: false,
+            deadline: None,
+            usage_retries: CACHED_USAGE_RETRIES,
+        }
+    }
+}
+
 impl Extension for Tps {
     fn poll(&self) -> Option<Duration> {
-        if !self.sampling_visible
-            || self.session.is_none()
-            || (!self.running && self.usage_retries == 0)
-        {
+        if !self.sampling_visible || !self.needs_periodic_sample() {
             return None;
         }
         Some(self.deadline.map_or(POLL, |deadline| {
@@ -136,11 +150,8 @@ impl Extension for Tps {
         let precision = Precision::read(host);
         if surface == Surface::Preview {
             let sample = preview();
-            let root = badge_preview(
-                host,
-                badge_face(Some(&sample), precision),
-                popup(Some(&sample), None, precision),
-            );
+            let body = popup(Ok(&sample), precision);
+            let root = badge_preview_with(host, body, || badge_face(Some(&sample), precision));
             host.show(view, root);
             return Ok(());
         }
@@ -159,31 +170,26 @@ impl Extension for Tps {
         }
         let state = host.state.as_ref().unwrap_or(&Value::Null);
         let model = Model::selected(state);
-        if self.session != host.session || self.model.as_ref().map(Model::key) != model {
+        if self.model.as_ref().map(Model::key) != model {
             *self = Self {
-                session: host.session.clone(),
                 model: model.map(|(provider, name)| Model {
                     provider: provider.to_owned(),
                     name: name.to_owned(),
                 }),
-                usage_retries: CACHED_USAGE_RETRIES,
                 ..Self::default()
             };
         }
-        self.sampling_visible = true;
+        let addressed = host.session.is_some();
+        self.sampling_visible = addressed;
         self.running = !state.at("execution").at("active").is_null()
             || state
                 .at("activity")
                 .i64("running_runs")
                 .is_some_and(|count| count > 0);
-        let due = self.deadline.is_none()
-            || self.stale
-            || (self.running || self.usage_retries > 0)
-                && self
-                    .deadline
-                    .is_none_or(|deadline| Instant::now() >= deadline);
-        if due && self.session.is_some() && host.server.is_some() {
-            self.stale = false;
+        let due = self
+            .deadline
+            .is_none_or(|deadline| self.needs_periodic_sample() && Instant::now() >= deadline);
+        if due && addressed && host.server.is_some() {
             match self.usage(host) {
                 Ok(Value::Null) => {
                     self.usage_retries = self.usage_retries.saturating_sub(1);
@@ -204,19 +210,19 @@ impl Extension for Tps {
             }
             self.deadline = Some(Instant::now() + POLL);
         }
-        let model_selected = self.model.is_some();
-        let (sample, status) = if self.session.is_none() {
-            (None, Some("Нет активной сессии."))
+        let reading = if addressed {
+            self.measurement.reading(self.model.is_some())
         } else {
-            self.measurement.display(model_selected)
+            Err("Нет активной сессии.")
         };
         if surface == Surface::Popup {
-            host.show(view, popup(sample, status, precision));
+            host.show(view, popup(reading, precision));
         } else {
+            let sample = reading.ok();
             let tooltip = match &self.measurement {
                 Measurement::Loaded(Some(_)) => "TPS последнего запроса",
                 Measurement::FetchFailed(_) => "Не удалось получить TPS",
-                Measurement::Loading if self.session.is_some() => "Загрузка TPS…",
+                Measurement::Loading if addressed => "Загрузка TPS…",
                 _ => "Нет данных TPS",
             };
             let hidden = sample.is_none()
@@ -235,7 +241,9 @@ impl Extension for Tps {
 
     fn event(&mut self, _: &mut Host, event: &str) {
         if matches!(event, "session_opened" | "run_settled") {
-            self.stale = true;
+            // Discard the old freshness deadline: live surfaces sample immediately,
+            // while settings and previews do not trigger a read.
+            self.deadline = None;
             self.usage_retries = CACHED_USAGE_RETRIES;
         }
     }
@@ -243,13 +251,11 @@ impl Extension for Tps {
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Page) {
             if action == PRECISION {
-                return match value.as_str() {
-                    Some("whole") => host.set_visual_preference(PRECISION, None),
-                    Some("decimal") => {
-                        host.set_visual_preference(PRECISION, Some(json!("decimal")))
-                    }
-                    _ => Ok(()),
-                };
+                if let Some(mode) = Precision::parse(value) {
+                    let saved = (!matches!(mode, Precision::Whole)).then(|| json!(mode.choice().0));
+                    host.set_visual_preference(PRECISION, saved)?;
+                }
+                return Ok(());
             }
             return metric_badge::action(host, action, value, HIDE_BY_DEFAULT, false);
         }
@@ -258,6 +264,10 @@ impl Extension for Tps {
 }
 
 impl Tps {
+    fn needs_periodic_sample(&self) -> bool {
+        self.running || self.usage_retries > 0
+    }
+
     fn usage(&self, host: &Host) -> Result<Value> {
         let cached = ("source", "cache");
         if let Some(model) = &self.model {
@@ -284,7 +294,6 @@ mod scope_tests {
         let mut host = Host::default();
         host.session = Some("/fixture".into());
         let mut tps = Tps {
-            session: host.session.clone(),
             usage_retries: 3,
             ..Tps::default()
         };
@@ -301,18 +310,16 @@ mod scope_tests {
     #[test]
     fn empty_unfiltered_popup_does_not_promise_a_selected_model() {
         let empty = Measurement::Loaded(None);
-        let (sample, status) = empty.display(false);
-        let root = popup(sample, status, Precision::Whole);
+        let root = popup(empty.reading(false), Precision::Whole);
         assert_eq!(
             root["children"][1]["text"],
             "Появится после завершённого запроса."
         );
-        let (sample, status) = empty.display(true);
         assert_eq!(
-            popup(sample, status, Precision::Whole)["children"][1]["text"],
+            popup(empty.reading(true), Precision::Whole)["children"][1]["text"],
             "Появится после завершённого запроса выбранной модели.",
         );
-        assert_eq!(Measurement::Loading.display(false).1, Some("Загрузка…"));
+        assert_eq!(Measurement::Loading.reading(false).err(), Some("Загрузка…"));
     }
 }
 
@@ -320,17 +327,18 @@ fn badge_face(sample: Option<&Sample>, precision: Precision) -> Value {
     json!({"type":"text", "text":precision.rate(sample), "tone":"muted"})
 }
 
-fn popup(sample: Option<&Sample>, status: Option<&str>, precision: Precision) -> Value {
-    let mut children = vec![text(precision.rate(sample)).with("size", "small")];
-    if let Some(sample) = sample {
-        children.push(note(sample.model.label()));
-        children.push(note(format!(
-            "{} выходных токенов · {} с",
-            sample.output,
-            decimal(sample.elapsed_ms as f64 / 1000.)
-        )));
-    } else if let Some(status) = status {
-        children.push(note(status));
+fn popup(reading: Reading<'_>, precision: Precision) -> Value {
+    let mut children = vec![text(precision.rate(reading.ok())).with("size", "small")];
+    match reading {
+        Ok(sample) => {
+            children.push(note(sample.model.label()));
+            children.push(note(format!(
+                "{} выходных токенов · {} с",
+                sample.output,
+                decimal(sample.elapsed_ms as f64 / 1000.)
+            )));
+        }
+        Err(reason) => children.push(note(reason)),
     }
     stack(children).with("gap", "small")
 }
@@ -370,7 +378,7 @@ mod presentation_tests {
                 output: 24,
                 elapsed_ms: 1000,
             };
-            let root = popup(Some(&sample), None, Precision::Whole);
+            let root = popup(Ok(&sample), Precision::Whole);
             assert_eq!(root["children"][1]["text"], expected);
             assert_eq!(
                 root["children"][0]["text"],

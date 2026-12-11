@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use describe::{BadgeSummary, describe, remaining_number};
 use proteus_extension::ui::{
-    Node as _, badge_preview, button, checkbox, metric_badge, note, row, setting_reset,
+    Node as _, badge_preview_with, button, checkbox, metric_badge, note, row, setting_reset,
     setting_row, stack, text,
 };
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
@@ -23,20 +23,21 @@ const PREVIEW_TIME: f64 = 1803978000.;
 struct Quota {
     // Only badges and popups can publish a completed quota request.
     live_views: HashSet<String>,
-    session: Option<String>,
-    model: Value,
-    loaded: bool,
-    snapshot: Value,
-    error: Option<String>,
+    // The SDK owns the session. An active session can have a null model.
+    active_model: Option<Value>,
+    response: Option<std::result::Result<Value, String>>,
     deadline: Option<Instant>,
     stale: bool,
     request: Option<fetch::Pending>,
-    completion_at_tick_start: Cell<bool>,
     expedite_next_poll: Cell<bool>,
 }
 
 fn quota_model(state: &Value) -> &Value {
     state.at("config").at("model")
+}
+
+fn live_surface(surface: Surface) -> bool {
+    matches!(surface, Surface::Badge | Surface::Popup)
 }
 
 impl Extension for Quota {
@@ -49,7 +50,7 @@ impl Extension for Quota {
     }
 
     fn poll(&self) -> Option<Duration> {
-        self.session.as_ref()?;
+        self.active_model.as_ref()?;
         if self.live_views.is_empty() {
             return None;
         }
@@ -67,9 +68,7 @@ impl Extension for Quota {
 
     fn poll_ready(&self) -> bool {
         if let Some(request) = &self.request {
-            let completed = request.is_ready();
-            self.completion_at_tick_start.set(completed);
-            return completed;
+            return request.begin_poll();
         }
         self.stale
             || self
@@ -79,7 +78,7 @@ impl Extension for Quota {
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // A view ID can change surface without a close callback.
-        if !matches!(surface, Surface::Badge | Surface::Popup) {
+        if !live_surface(surface) {
             self.live_views.remove(view);
         }
         let hide_zero = hide_zero_credits(host);
@@ -89,7 +88,7 @@ impl Extension for Quota {
                 view::render(&sample, Some("gpt-6.2-sol"), PREVIEW_TIME, hide_zero);
             let body = stack(children).with("gap", "medium");
             let root = match left {
-                Some(left) => badge_preview(host, badge_face(host, left), body),
+                Some(left) => badge_preview_with(host, body, || badge_face(host, left)),
                 None => body,
             };
             host.show(view, root);
@@ -114,17 +113,16 @@ impl Extension for Quota {
             );
             return Ok(());
         }
-        if !matches!(surface, Surface::Badge | Surface::Popup) {
+        if !live_surface(surface) {
             bail!("Unsupported quota surface");
         }
         let model = quota_model(host.state.as_ref().unwrap_or(&Value::Null));
-        // Keep the whole value as the invalidation key, but only copy it when
-        // this snapshot will replace the retained model.
-        if host.session != self.session || model != &self.model {
+        // Keep the complete provider snapshot as the invalidation key, not the session path.
+        let active_model = host.session.as_ref().map(|_| model);
+        if self.active_model.as_ref() != active_model {
             *self = Quota {
                 live_views: std::mem::take(&mut self.live_views),
-                session: host.session.clone(),
-                model: model.clone(),
+                active_model: active_model.cloned(),
                 ..Quota::default()
             };
         }
@@ -137,12 +135,13 @@ impl Extension for Quota {
                 text("Лимиты модели").with("size", "large"),
                 button("Обновить", "refresh").with("icon", "refresh-cw"),
             ])];
-            let model = self.model.opt_str("name");
-            if let Some(message) = self.status() {
-                children.push(note(message));
-                children.extend(view::metadata(&Value::Null, model));
-            } else {
-                children.extend(view::render(&self.snapshot, model, now(), hide_zero).0);
+            let model = model.opt_str("name");
+            match self.snapshot() {
+                Ok(snapshot) => children.extend(view::render(snapshot, model, now(), hide_zero).0),
+                Err(message) => {
+                    children.push(note(message));
+                    children.extend(view::metadata(&Value::Null, model));
+                }
             }
             host.show(view, stack(children).with("gap", "medium"));
         } else {
@@ -177,7 +176,7 @@ impl Extension for Quota {
                 _ => metric_badge::action(host, action, value, HIDE_BY_DEFAULT, true),
             };
         }
-        if action == "refresh" {
+        if action == "refresh" && host.surface(view).is_some_and(live_surface) {
             self.stale = true;
         }
         Ok(())
@@ -195,12 +194,7 @@ impl Quota {
                 }
                 return;
             }
-            // The idle pass checks readiness before drawing this session's views.
-            // A popup rendered later must not consume a response the badge missed.
-            if !self.completion_at_tick_start.take() {
-                return;
-            }
-            let Some(result) = request.take_result() else {
+            let Some(result) = request.take_for_poll() else {
                 return;
             };
             self.request = None;
@@ -224,54 +218,49 @@ impl Quota {
                 }
                 Err(error) => {
                     self.stale = false;
-                    self.finish(Err(error));
+                    self.finish(fetch::Reply::new(Err(error)));
                 }
             }
         }
     }
 
-    fn finish(&mut self, result: Result<Value>) {
-        match result {
-            Ok(snapshot) => (self.snapshot, self.loaded, self.error) = (snapshot, true, None),
-            Err(error) => {
-                self.snapshot = Value::Null;
-                self.error = Some(error.to_string());
-            }
-        }
-        self.deadline = Some(Instant::now() + REFRESH);
+    fn finish(&mut self, reply: fetch::Reply) {
+        let fetch::Reply { received, result } = reply;
+        self.response = Some(result.map_err(|error| error.to_string()));
+        self.deadline = Some(received + REFRESH);
     }
 
-    fn status(&self) -> Option<String> {
-        if let Some(error) = &self.error {
-            Some(format!("Не удалось получить: {error}"))
-        } else if self.session.is_none() {
-            Some("Нет активной сессии.".to_owned())
-        } else if !self.loaded {
-            Some("Загрузка…".to_owned())
-        } else if self.snapshot.is_null() {
-            Some("Провайдер не сообщает лимиты.".to_owned())
-        } else {
-            None
+    fn snapshot(&self) -> std::result::Result<&Value, String> {
+        match &self.response {
+            Some(Err(error)) => Err(format!("Не удалось получить: {error}")),
+            _ if self.active_model.is_none() => Err("Нет активной сессии.".into()),
+            None => Err("Загрузка…".into()),
+            Some(Ok(Value::Null)) => Err("Провайдер не сообщает лимиты.".into()),
+            Some(Ok(snapshot)) => Ok(snapshot),
         }
     }
 
     fn present(&self, host: &Host, view: &str, hide_zero: bool) {
-        if let Some(message) = self.status() {
-            host.send_badge(
-                view,
-                "Лимиты модели",
-                vec![message],
-                None,
-                self.error.is_none() && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
-            );
-            return;
-        }
+        let snapshot = match self.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(message) => {
+                host.send_badge(
+                    view,
+                    "Лимиты модели",
+                    vec![message],
+                    None,
+                    !matches!(self.response, Some(Err(_)))
+                        && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
+                );
+                return;
+            }
+        };
         let BadgeSummary {
             remaining,
             status,
             has_visible_quota,
             lines,
-        } = describe(&self.snapshot, now(), hide_zero);
+        } = describe(snapshot, now(), hide_zero);
         if let Some((title, tone)) = status.notice() {
             host.badge(
                 view,
@@ -335,4 +324,16 @@ fn preview() -> Value {
 
 fn main() {
     run(Quota::default());
+}
+
+#[cfg(test)]
+#[test]
+fn showing_an_old_reply_does_not_restart_its_freshness_window() {
+    let received = Instant::now() - REFRESH;
+    let mut quota = Quota::default();
+    for result in [Ok(Value::Null), Err(proteus_extension::anyhow!("fixture"))] {
+        quota.finish(fetch::Reply { received, result });
+        assert_eq!(quota.deadline, Some(received + REFRESH));
+        assert!(quota.poll_ready());
+    }
 }

@@ -2,6 +2,10 @@ use super::*;
 use proteus_extension::json;
 use std::cell::Cell;
 
+fn key(host: &Host) -> (Key, u64) {
+    input_key(host, None)
+}
+
 fn host() -> Host {
     let mut host = Host::default();
     host.session = Some("/synthetic/chat".into());
@@ -23,7 +27,13 @@ fn one_compact_read_survives_duplicate_surfaces_and_unrelated_metadata() {
         Ok(Some(tool("outside the resident window")))
     };
     assert_eq!(
-        cache.lookup(key(&host), 1, load).unwrap().unwrap().steps[0].text,
+        cache
+            .lookup(key(&host), 1, load)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .steps[0]
+            .text,
         "outside the resident window"
     );
     // Both summary and details, a theme redraw, then unrelated tool metadata.
@@ -40,7 +50,7 @@ fn one_compact_read_survives_duplicate_surfaces_and_unrelated_metadata() {
 }
 
 #[test]
-fn relevant_plan_update_snapshot_execution_and_session_invalidate_once() {
+fn relevant_plan_update_snapshot_and_execution_invalidate_once() {
     let mut host = host();
     let mut cache = Cache::default();
     let calls = Cell::new(0);
@@ -59,14 +69,12 @@ fn relevant_plan_update_snapshot_execution_and_session_invalidate_once() {
     host.state = Some(json!({"execution":{"active":{"run_id":"new","status":"running"}}}));
     cache.lookup(key(&host), 5, load).unwrap();
     let mut snapshot = key(&host);
-    snapshot.snapshot_epoch += 1;
+    snapshot.0.snapshot_epoch += 1;
     cache.lookup(snapshot, 6, load).unwrap();
-    host.session = Some("/different/chat".into());
-    cache.lookup(key(&host), 7, load).unwrap();
     cache.clear();
     assert!(cache.attempt.is_none());
     cache.lookup(key(&host), 7, load).unwrap();
-    assert_eq!(calls.get(), 8);
+    assert_eq!(calls.get(), 7);
 }
 
 #[test]
@@ -85,7 +93,7 @@ fn only_the_selected_argument_invalidates_the_accepted_plan() {
                 Ok(Some(current.clone()))
             })
             .unwrap()
-            .map(|plan| plan.steps[0].text.to_string())
+            .map(|plan| plan.snapshot.steps[0].text.to_string())
     };
     assert_eq!(read(&host, 1).as_deref(), Some("accepted"));
     host.entries[0]["tool"]["args"] = tool("edited original")["args"].take();
@@ -142,7 +150,7 @@ fn rejected_newer_update_does_not_mask_changes_to_the_accepted_plan() {
             .lookup(key(&host), 1, || Ok(Some(tool("before"))))
             .unwrap()
             .unwrap();
-        assert_eq!(plan.steps[0].text, "before");
+        assert_eq!(plan.snapshot.steps[0].text, "before");
 
         // The saved projection ignores the rejected row. Updating the
         // earlier accepted row must invalidate both badge and popup.
@@ -153,14 +161,14 @@ fn rejected_newer_update_does_not_mask_changes_to_the_accepted_plan() {
             .lookup(key(&host), 2, || Ok(Some(updated)))
             .unwrap()
             .unwrap();
-        assert_eq!(plan.steps[0].text, "after");
+        assert_eq!(plan.snapshot.steps[0].text, "after");
 
         host.entries[1]["tool"]["args"] = json!({"plan":[]});
         let plan = cache
             .lookup(key(&host), 3, || panic!("rejected input changed the key"))
             .unwrap()
             .unwrap();
-        assert_eq!(plan.steps[0].text, "after");
+        assert_eq!(plan.snapshot.steps[0].text, "after");
     }
 }
 
@@ -202,7 +210,7 @@ fn stale_viewport_plan_cannot_replace_authoritative_newest_plan() {
         .lookup(key(&host), 2, || Ok(Some(tool("latest of whole chat"))))
         .unwrap()
         .unwrap();
-    assert_eq!(plan.steps[0].text, "latest of whole chat");
+    assert_eq!(plan.snapshot.steps[0].text, "latest of whole chat");
 }
 
 #[test]
@@ -230,6 +238,7 @@ fn authoritative_absence_is_cached_but_not_ready_retries_only_on_an_input_event(
     assert_eq!(calls.get(), 2);
     assert!(cache.lookup(key(&host), 3, || Ok(None)).unwrap().is_none());
     // A 200/null is a successful result; unrelated metadata does not retry it.
+    cache.retry();
     cache
         .lookup(key(&host), 4, || panic!("authoritative absence was lost"))
         .unwrap();
@@ -265,7 +274,7 @@ fn idle_chat_manual_retry_reads_once_then_reuses_success_without_an_input_event(
         })
         .unwrap()
         .unwrap();
-    assert_eq!(recovered.steps[0].text, "Recovered on idle chat");
+    assert_eq!(recovered.snapshot.steps[0].text, "Recovered on idle chat");
     cache
         .lookup(key(&host), 1, || panic!("second surface repeated retry"))
         .unwrap();
@@ -312,36 +321,39 @@ fn mounted_popups_share_one_root_and_only_the_current_attempt() {
         json!({"step": plan.steps[0].text.as_ref()})
     };
     let load = |label| move || Ok(Some(tool(label)));
-    cache.lookup(key(&host), 1, load("first")).unwrap();
-    let older_view = cache.popup_root(render).unwrap();
-    let newer_view = cache.popup_root(render).unwrap();
+    let plan = cache.lookup(key(&host), 1, load("first")).unwrap().unwrap();
+    let older_view = plan.popup_root(render);
+    let newer_view = plan.popup_root(render);
     assert!(Arc::ptr_eq(&older_view, &newer_view));
     drop(newer_view);
-    let reopened = cache.popup_root(render).unwrap();
+    let reopened = plan.popup_root(render);
     assert!(Arc::ptr_eq(&older_view, &reopened));
     assert_eq!(builds.get(), 1);
 
     drop((older_view, reopened));
-    let weak_root = &cache.attempt.as_ref().unwrap().popup_root;
+    let weak_root = &plan.popup_root;
     assert!(weak_root.upgrade().is_none());
-    let old_attempt = cache.popup_root(render).unwrap();
+    let old_attempt = plan.popup_root(render);
     assert_eq!(builds.get(), 2);
     assert_eq!(old_attempt["step"], "first");
 
     host.entries.push(json!({"tool":tool("different")}));
-    cache.lookup(key(&host), 2, load("second")).unwrap();
-    let new_attempt = cache.popup_root(render).unwrap();
+    let plan = cache
+        .lookup(key(&host), 2, load("second"))
+        .unwrap()
+        .unwrap();
+    let new_attempt = plan.popup_root(render);
     assert!(!Arc::ptr_eq(&old_attempt, &new_attempt));
     assert_eq!(old_attempt["step"], "first");
     assert_eq!(new_attempt["step"], "second");
     assert_eq!(builds.get(), 3);
 
-    cache.retry();
-    assert!(cache.popup_root(render).is_none());
-    cache.lookup(key(&host), 3, || Ok(None)).unwrap();
-    assert!(cache.popup_root(render).is_none());
-    host.session = Some("/other/chat".into());
-    cache.lookup(key(&host), 4, load("other")).unwrap();
-    assert_eq!(cache.popup_root(render).unwrap()["step"], "other");
+    cache.clear();
+    assert!(cache.attempt.is_none());
+    assert!(cache.lookup(key(&host), 3, || Ok(None)).unwrap().is_none());
+    // A second session is dispatched to a separate Plan instance by the SDK.
+    let mut cache = Cache::default();
+    let plan = cache.lookup(key(&host), 4, load("other")).unwrap().unwrap();
+    assert_eq!(plan.popup_root(render)["step"], "other");
     assert_eq!(builds.get(), 4);
 }

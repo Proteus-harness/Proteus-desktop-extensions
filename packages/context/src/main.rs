@@ -4,7 +4,7 @@ mod window;
 use std::io;
 use std::sync::{Arc, Weak};
 
-use proteus_extension::ui::{Node, badge_preview, metric_badge, muted, stack};
+use proteus_extension::ui::{Node, badge_preview_with, metric_badge, muted, stack};
 use proteus_extension::{
     Extension, Host, Result, Surface, Value, ValueExt, bail, json, run, tokens,
 };
@@ -17,7 +17,7 @@ const PREVIEW_TRIGGER: u32 = 56_000;
 
 #[derive(Default)]
 struct Context {
-    /// Share the rendered view without retaining it after its last mount.
+    /// The SDK owns one Context per session; only usage belongs in the key.
     popup_root: Option<(String, Weak<Value>)>,
 }
 
@@ -25,14 +25,17 @@ impl Extension for Context {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         match surface {
             Surface::Preview => {
-                let (_, face) = usage_face(
-                    host,
-                    PREVIEW_USED.into(),
-                    PREVIEW_MAXIMUM.into(),
-                    Some(PREVIEW_TRIGGER.into()),
-                );
                 let body = self.map(host, &preview_snapshot());
-                host.show(view, badge_preview(host, face, body));
+                let root = badge_preview_with(host, body, || {
+                    usage_face(
+                        host,
+                        PREVIEW_USED.into(),
+                        PREVIEW_MAXIMUM.into(),
+                        Some(PREVIEW_TRIGGER.into()),
+                    )
+                    .1
+                });
+                host.show(view, root);
             }
             Surface::Page => host.show(view, metric_badge::page(host, HIDE_BY_DEFAULT, true)),
             Surface::Popup => {
@@ -111,15 +114,15 @@ impl Context {
     }
 
     fn popup(&mut self, host: &Host, view: &str) -> Result<Arc<Value>> {
-        let Some(session) = host.session.as_deref() else {
+        if host.session.is_none() {
             return Ok(Arc::new(muted("Сессия не открыта.")));
-        };
+        }
         // The view follows the window usage the session reports. Unchanged
         // mounted popups share the rendered root rather than rebuilding it.
         let usage = host.state.as_ref().map(|state| state.at("context"));
         if let Some((known, weak)) = &self.popup_root {
             match weak.upgrade() {
-                Some(root) if host.is_shown(view) && key_matches(known, session, usage) => {
+                Some(root) if host.is_shown(view) && key_matches(known, usage) => {
                     return Ok(root);
                 }
                 // No mounted view can reuse the old key, even if the next read fails.
@@ -128,24 +131,44 @@ impl Context {
             }
         }
         // A new view still fetches, even if a previous popup used the same key.
-        let snapshot = host.api("/context", &[])?;
+        let snapshot = popup_snapshot(host, usage)?;
         let root = Arc::new(self.map(host, &snapshot));
-        let key = match usage {
-            Some(usage) => format!("{session}\n{usage}"),
-            None => format!("{session}\n"),
-        };
+        let key = usage.map(ToString::to_string).unwrap_or_default();
         self.popup_root = Some((key, Arc::downgrade(&root)));
         Ok(root)
     }
 }
 
-fn key_matches(known: &str, session: &str, usage: Option<&Value>) -> bool {
-    let Some(saved_usage) = known
-        .strip_prefix(session)
-        .and_then(|suffix| suffix.strip_prefix('\n'))
-    else {
-        return false;
-    };
+/// The session hint chooses the inexpensive request, never the displayed
+/// value. Keep the full report for its history-only fallback when needed.
+fn popup_snapshot(host: &Host, hint: Option<&Value>) -> Result<Value> {
+    if hint
+        .and_then(|state| state.f64("used"))
+        .is_some_and(|used| used >= 0.)
+    {
+        match host.api("/context", &[("view", "usage")]) {
+            Ok(snapshot) => {
+                // A server which ignores the parameter returned its full report.
+                if view::has_window_reading(&snapshot) || snapshot.get("history").is_some() {
+                    return Ok(snapshot);
+                }
+            }
+            // Older routes may reject the query. Do not repeat authorization,
+            // transport or server failures against the same endpoint.
+            Err(err)
+                if !err
+                    .downcast_ref::<proteus_extension::ApiError>()
+                    .is_some_and(|error| matches!(error.status, 400 | 404)) =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    }
+    host.api("/context", &[])
+}
+
+fn key_matches(saved_usage: &str, usage: Option<&Value>) -> bool {
     let Some(usage) = usage else {
         return saved_usage.is_empty();
     };
@@ -176,17 +199,15 @@ mod popup_tests {
     use super::*;
 
     #[test]
-    fn borrowed_key_requires_exact_delimiter_and_usage() {
-        let stored = "/путь\nchild\nnull";
-        assert!(key_matches(stored, "/путь\nchild", Some(&Value::Null)));
-        assert!(!key_matches(stored, "/путь", Some(&Value::Null)));
-        assert!(!key_matches(stored, "/путь\nchild", None));
-        assert!(key_matches("/путь\nchild\n", "/путь\nchild", None));
+    fn absent_usage_is_distinct_from_a_null_context() {
+        assert!(key_matches("null", Some(&Value::Null)));
+        assert!(!key_matches("", Some(&Value::Null)));
+        assert!(!key_matches("null", None));
+        assert!(key_matches("", None));
     }
 
     #[test]
     fn borrowed_key_keeps_compact_json_identity() {
-        let session = "/saved/session";
         let candidates = [
             Value::Null,
             json!({"used":0.0,"max":100,"unknown":["☕\n",null,{"nested":1}]}),
@@ -196,14 +217,14 @@ mod popup_tests {
             json!(""),
         ];
         for stored in &candidates {
-            let key = format!("{session}\n{stored}");
+            let key = stored.to_string();
             for usage in &candidates {
                 assert_eq!(
-                    key_matches(&key, session, Some(usage)),
+                    key_matches(&key, Some(usage)),
                     stored.to_string() == usage.to_string(),
                 );
             }
-            assert!(!key_matches(&format!("{key} "), session, Some(stored)));
+            assert!(!key_matches(&format!("{key} "), Some(stored)));
         }
     }
 }

@@ -41,12 +41,14 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
     };
     // For CRLF paragraphs the first newline's trailing LF precedes a full
     // second CRLF. Keep that second line ending intact at the slice start.
+    let mut ranges = Vec::new();
     let blank = if source.contains("\n\n") {
         "\n\n"
     } else if source.contains("\n\r\n") {
         "\n\r\n"
     } else {
-        return parse_links(source);
+        parse_links(source, 0, &mut ranges)?;
+        return Ok(ranges);
     };
     let last = source
         .rmatch_indices("://")
@@ -60,32 +62,22 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
     let end = source[last..]
         .find(blank)
         .map_or(source.len(), |i| last + i + blank.len());
-    let mut ranges = parse_links(&source[start..end])?;
-    if start != 0 {
-        for range in &mut ranges {
-            *range = range.start + start..range.end + start;
-        }
-    }
+    parse_links(&source[start..end], start, &mut ranges)?;
     Ok(ranges)
 }
 
+// Store positions in full-message coordinates in one list, even across slices.
 // Do not feed large, unrelated plain paragraphs to the Markdown parser just
 // because there are links on both sides. Keep short/dense spans in one parse.
-fn parse_links(source: &str) -> Result<Vec<Range<usize>>> {
+fn parse_links(source: &str, offset: usize, ranges: &mut Vec<Range<usize>>) -> Result<()> {
     const MIN_GAP: usize = 8 * 1024;
     if source.len() < MIN_GAP {
-        return full_links(source);
+        return full_links(source, offset, ranges);
     }
     let mut start = 0;
-    let mut ranges = Vec::new();
     let mut separators = source.match_indices("://").map(|(i, _)| i);
     let Some(mut previous) = separators.next() else {
-        return Ok(ranges);
-    };
-    let mut append = |start: usize, end: usize| -> Result<()> {
-        let local = full_links(&source[start..end])?;
-        ranges.extend(local.into_iter().map(|r| r.start + start..r.end + start));
-        Ok(())
+        return Ok(());
     };
     for next in separators {
         let gap_start = previous + 3;
@@ -105,18 +97,17 @@ fn parse_links(source: &str) -> Result<Vec<Range<usize>>> {
             && right.saturating_sub(left + 1) >= MIN_GAP
         {
             let end = gap_start + left + blank.len();
-            append(start, end)?;
+            full_links(&source[start..end], offset + start, ranges)?;
             start = gap_start + right + 1;
         }
     }
     if start == 0 {
-        return full_links(source);
+        return full_links(source, offset, ranges);
     }
-    append(start, source.len())?;
-    Ok(ranges)
+    full_links(&source[start..], offset + start, ranges)
 }
 
-fn full_links(source: &str) -> Result<Vec<Range<usize>>> {
+fn full_links(source: &str, offset: usize, ranges: &mut Vec<Range<usize>>) -> Result<()> {
     // No emphasis, escapes, code, HTML, images or authored Markdown links are
     // interpreted. Autolink literal is the only enabled construct.
     let constructs = Constructs {
@@ -163,12 +154,11 @@ fn full_links(source: &str) -> Result<Vec<Range<usize>>> {
         },
     )
     .map_err(|error| anyhow!("{error}"))?;
-    let mut links = Vec::new();
-    collect(&root, source, &mut links);
-    Ok(links)
+    collect(&root, source, offset, ranges);
+    Ok(())
 }
 
-fn collect(node: &Node, source: &str, links: &mut Vec<Range<usize>>) {
+fn collect(node: &Node, source: &str, offset: usize, links: &mut Vec<Range<usize>>) {
     if let Node::Link(link) = node
         && let Some(position) = &link.position
     {
@@ -177,13 +167,13 @@ fn collect(node: &Node, source: &str, links: &mut Vec<Range<usize>>) {
             .get(range.clone())
             .is_some_and(|text| text.starts_with("https://") || text.starts_with("http://"))
         {
-            links.push(range);
+            links.push(offset + range.start..offset + range.end);
         }
         return;
     }
     if let Some(children) = node.children() {
         for child in children {
-            collect(child, source, links);
+            collect(child, source, offset, links);
         }
     }
 }
@@ -220,6 +210,12 @@ fn escape(source: &str, output: &mut String, ending: &str) {
 mod tests {
     use super::*;
 
+    fn reference(source: &str) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        full_links(source, 0, &mut ranges).unwrap();
+        ranges
+    }
+
     #[test]
     fn plain_message_only_marks_urls_and_keeps_markdown_html_and_whitespace_literal() {
         let source = "  **жирный** `код` <b>&amp;</b>\n\n[текст](https://example.com/a?q=1&b=2)\nhttps://example.org/path).  ";
@@ -248,9 +244,21 @@ mod tests {
                 let source = format!(
                     "{prefix}https://example.org/a{tail}\n\n{gap}\n\n\u{feff}http://example.ru/б{tail}\n\n{gap}\n\nhttps://example.com/z"
                 );
-                assert_eq!(links(&source).unwrap(), full_links(&source).unwrap());
+                assert_eq!(links(&source).unwrap(), reference(&source));
             }
         }
+    }
+
+    #[test]
+    fn cropped_sparse_blocks_publish_absolute_utf8_offsets() {
+        let gap = "雪& строка\r\n".repeat(900);
+        let source = format!(
+            "префикс\r\n\r\n🌊 https://example.org/α?q=1&b=2\r\n\r\n{gap}\r\n\r\nhttp://example.net/b).\r\n\r\n{gap}\r\n\r\nhttps://example.com/c!\r\n\r\nхвост"
+        );
+        let ranges = links(&source).unwrap();
+        assert_eq!(ranges, reference(&source));
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges.iter().all(|r| source[r.clone()].starts_with("http")));
     }
 
     #[test]
@@ -267,7 +275,7 @@ mod tests {
     fn plain_url_crop_preserves_bom_blank_lines_and_unicode_positions() {
         let source = "ignored www.example.org 🦀\r\n\n\u{feff}[https://example.com/a](&amp;\nhttps://example.org/b(é).\n\nwww.example.org https://\n\nпосле";
         let ranges = links(source).unwrap();
-        assert_eq!(ranges, full_links(source).unwrap());
+        assert_eq!(ranges, reference(source));
         assert_eq!(
             ranges
                 .iter()
@@ -284,7 +292,9 @@ mod tests {
                 let source = format!(
                     "начало{before}\u{feff}(https://example.org/α).\r\nhttp://example.com/x?q=1&b=2!{after}конец"
                 );
-                assert_eq!(links(&source).unwrap(), parse_links(&source).unwrap());
+                let mut uncropped = Vec::new();
+                parse_links(&source, 0, &mut uncropped).unwrap();
+                assert_eq!(links(&source).unwrap(), uncropped);
             }
         }
     }

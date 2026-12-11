@@ -224,17 +224,15 @@ impl Reads {
                 .map(|(key, value)| ((*key).into(), (*value).into()))
                 .collect(),
         };
-        let mut subscribe = |wake: &Wake| {
-            if let Some(view) = host.content_requests.rendering.as_deref()
-                && host.surface(view) != Some(crate::Surface::Preview)
-            {
+        let mut subscribe = |wake: &Wake| match host.rendering_view() {
+            Some(view) if host.surface(view) != Some(crate::Surface::Preview) => {
                 let waits = self.waiting_views.entry(view.to_owned()).or_default();
                 if !waits.iter().any(|w| Arc::ptr_eq(w, wake)) {
                     waits.push(Arc::clone(wake));
                 }
-            } else if host.content_requests.rendering.is_none() {
-                wake.without_view.store(true, Ordering::Relaxed);
             }
+            None => wake.without_view.store(true, Ordering::Relaxed),
+            Some(_) => {}
         };
         if let Some(entry) = self.requests.get(&key) {
             if let Some((deadline, _, result)) = &entry.cached

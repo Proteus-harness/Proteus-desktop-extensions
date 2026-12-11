@@ -207,7 +207,7 @@ impl Files {
         let mode = self.modes.get(path).map_or("file", String::as_str);
         let toolbar = if diff {
             Toolbar::Back
-        } else if self.git.row(path, false).1 {
+        } else if self.git.row(path, false).changed() {
             Toolbar::Changes
         } else {
             Toolbar::Plain
@@ -387,6 +387,7 @@ mod tests {
         seed(&mut files, "dirty.md", "file");
         seed(&mut files, "dirty.md", "diff");
         let mut host = host();
+        files.track_document_view("fixture-view", Some("dirty.md"));
 
         let clean = files
             .document(&host, "fixture-view", "clean.md")
@@ -401,7 +402,9 @@ mod tests {
         assert_eq!(changed[0]["children"].as_array().unwrap().len(), 2);
         assert_eq!(changed[0]["children"][1]["label"], "Изменения");
         let action = &changed[0]["children"][1]["value"];
-        files.operation(&mut host, "document-mode", action);
+        files
+            .action(&mut host, "fixture-view", "document-mode", action)
+            .unwrap();
         let changes = files
             .document(&host, "fixture-view", "dirty.md")
             .unwrap()
@@ -556,7 +559,14 @@ mod tests {
                 .unwrap();
         }
         for mode in ["diff", "file", "diff"] {
-            files.operation(&mut host, "document-mode", &json!(["shared.rs", mode]));
+            files
+                .action(
+                    &mut host,
+                    "one",
+                    "document-mode",
+                    &json!(["shared.rs", mode]),
+                )
+                .unwrap();
             for view in ["one", "two"] {
                 files
                     .render(&mut host, view, Surface::Document, Some("shared.rs"))
@@ -567,6 +577,29 @@ mod tests {
             assert_eq!(files.modes.get("shared.rs").map(String::as_str), Some(mode));
             assert_eq!(files.document_views.len(), 2);
         }
+    }
+
+    #[test]
+    fn delayed_toolbar_action_cannot_change_a_document_its_view_no_longer_shows() {
+        let (mut files, mut host) = (Files::default(), host());
+        files.track_document_view("tab", Some("a.rs"));
+        files.track_document_view("peer", Some("a.rs"));
+        let action = json!(["a.rs", "diff"]);
+
+        files.track_document_view("tab", Some("b.rs"));
+        files
+            .action(&mut host, "tab", "document-mode", &action)
+            .unwrap();
+        assert!(files.modes.is_empty());
+        files.track_document_view("tab", None);
+        files
+            .action(&mut host, "tab", "document-mode", &action)
+            .unwrap();
+        assert!(files.modes.is_empty());
+        files
+            .action(&mut host, "peer", "document-mode", &action)
+            .unwrap();
+        assert_eq!(files.modes.get("a.rs").map(String::as_str), Some("diff"));
     }
 
     #[test]

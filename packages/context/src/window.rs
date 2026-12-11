@@ -1,14 +1,42 @@
 use std::borrow::Cow;
 
+use proteus_extension::ui::{Node, cells};
 use proteus_extension::{Map, Value, ValueExt, tokens};
 
-pub const COLUMNS: usize = 16;
+const COLUMNS: usize = 16;
 const CELLS: usize = COLUMNS * 6;
 const PALETTE: [&str; 6] = [
     "#6b9eff", "#5cc784", "#d8a21e", "#c08cf0", "#5cc0d8", "#ef8fb7",
 ];
 const FREE: &str = "#2e2e2e";
 const RESERVE: &str = "#54383d";
+
+/// Token count and its origin travel together from the session report to the UI.
+#[derive(Clone, Copy)]
+pub(super) enum Occupancy {
+    Measured(i64),
+    Estimated(i64),
+}
+
+impl Occupancy {
+    pub(super) fn read(usage: &Value) -> Option<Self> {
+        usage
+            .at("actual")
+            .i64("input_tokens")
+            .map(Self::Measured)
+            .or_else(|| usage.i64("estimated_input_tokens").map(Self::Estimated))
+    }
+
+    pub(super) fn tokens(self) -> i64 {
+        match self {
+            Self::Measured(n) | Self::Estimated(n) => n.max(0),
+        }
+    }
+
+    pub(super) fn estimated(self) -> bool {
+        matches!(self, Self::Estimated(_))
+    }
+}
 
 // Fill can exceed the window limit; only a bounded visual primitive clamps it.
 pub fn percent_of(tokens: f64, limit: f64) -> f64 {
@@ -29,13 +57,11 @@ fn category(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-fn allocate(
-    values: impl ExactSizeIterator<Item = f64> + Clone,
-    whole: f64,
-    total: usize,
-) -> Vec<usize> {
+fn allocate(values: impl ExactSizeIterator<Item = f64> + Clone, total: usize) -> (Vec<usize>, f64) {
+    // When capacity is unknown, labels fall back to this measured total.
+    let whole: f64 = values.clone().sum();
     if whole <= 0. {
-        return vec![0; values.len()];
+        return (vec![0; values.len()], whole);
     }
     let mut counts = Vec::with_capacity(values.len());
     let mut remainders = Vec::with_capacity(values.len());
@@ -80,21 +106,23 @@ fn allocate(
             counts[index] = 1;
         }
     }
-    counts
+    (counts, whole)
 }
 
-pub fn segments(
-    used: i64,
+/// Build the complete optional grid; allocation and display share its dimensions.
+pub(super) fn grid(
+    occupancy: Occupancy,
     maximum: Option<i64>,
     trigger: Option<i64>,
-    usage: &Value,
-) -> Vec<Value> {
-    let used = used.max(0) as f64;
+    categories: &[Value],
+    can_hide_legend: bool,
+) -> Option<Value> {
+    let used = occupancy.tokens() as f64;
     let maximum = maximum.map(|limit| limit as f64);
     let mut parts: Vec<(Cow<'static, str>, &str, f64, bool)> = Vec::new();
     if used > 0. {
         let categories =
-            usage.list("categories").iter().filter_map(|item| {
+            categories.iter().filter_map(|item| {
                 let tokens = item.f64("tokens")?;
                 let name = item.str("name");
                 (tokens > 0. && !name.is_empty() && !name.starts_with("provider_cache"))
@@ -114,7 +142,7 @@ pub fn segments(
             parts.push((label, color, tokens, estimated));
         }
         if parts.is_empty() {
-            parts.push(("занято".into(), PALETTE[0], used, false));
+            parts.push(("занято".into(), PALETTE[0], used, occupancy.estimated()));
         } else {
             let rescaled = used != total;
             for (_, _, value, estimated) in &mut parts {
@@ -146,11 +174,12 @@ pub fn segments(
             }
         }
     }
-    let values = parts.iter().map(|part| part.2);
-    let whole: f64 = values.clone().sum();
+    if parts.is_empty() {
+        return None;
+    }
+    let (counts, whole) = allocate(parts.iter().map(|part| part.2), CELLS);
     let basis = maximum.unwrap_or(whole).max(1.);
-    let counts = allocate(values, whole, CELLS);
-    parts
+    let segments = parts
         .into_iter()
         .zip(counts)
         .map(|((label, color, value, estimated), count)| {
@@ -172,7 +201,13 @@ pub fn segments(
                 ),
             ]))
         })
-        .collect()
+        .collect();
+    let grid = cells(segments).with("columns", COLUMNS);
+    Some(if can_hide_legend {
+        grid.with("legend", false)
+    } else {
+        grid
+    })
 }
 
 #[cfg(test)]
@@ -189,7 +224,15 @@ mod tests {
             {"name":"provider_cache_read","tokens":500,"source":"provider"}
         ]});
 
-        let matching = segments(100, Some(200), None, &usage);
+        let matching = grid(
+            Occupancy::Measured(100),
+            Some(200),
+            None,
+            usage.list("categories"),
+            false,
+        )
+        .unwrap();
+        let matching = matching.list("segments");
         assert_eq!(matching[0]["value"], "≈ 40");
         assert_eq!(matching[0]["detail"], "≈ 20.0%");
         assert_eq!(matching[1]["value"], "50");
@@ -198,7 +241,15 @@ mod tests {
         assert_eq!(matching[3]["label"], "свободно");
         assert_eq!(matching[3]["value"], "100");
 
-        let rescaled = segments(80, Some(100), None, &usage);
+        let rescaled = grid(
+            Occupancy::Measured(80),
+            Some(100),
+            None,
+            usage.list("categories"),
+            false,
+        )
+        .unwrap();
+        let rescaled = rescaled.list("segments");
         assert_eq!(rescaled[1]["value"], "≈ 40");
         assert_eq!(rescaled[1]["detail"], "≈ 40.0%");
         assert_eq!(rescaled[3]["value"], "20");
@@ -209,7 +260,8 @@ mod tests {
                 .sum::<i64>(),
             CELLS as i64
         );
-        let generic = segments(80, None, None, &Value::Null);
+        let generic = grid(Occupancy::Measured(80), None, None, &[], false).unwrap();
+        let generic = generic.list("segments");
         assert_eq!(generic[0]["value"], "80");
     }
 
@@ -218,8 +270,13 @@ mod tests {
         // The two large categories start at 3 cells each. Give the first
         // tiny categories one cell each, preferring the lower tied donor.
         let values = [100., 1., 100., 1., 1., 1., 1.];
-        assert_eq!(allocate(values.into_iter(), 205., 6), [1, 1, 1, 1, 1, 1, 0]);
-        assert_eq!(allocate([100., 100., 1.].into_iter(), 201., 6), [2, 3, 1]);
+        let (cells, sum) = allocate(values.into_iter(), 6);
+        assert_eq!(cells, [1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(sum, 205.);
+        assert_eq!(
+            allocate([100., 100., 1.].into_iter(), 6),
+            (vec![2, 3, 1], 201.)
+        );
     }
 
     #[test]
@@ -228,7 +285,15 @@ mod tests {
             {"name":"messages","tokens":99999}, {"name":"tiny","tokens":1},
             {"name":"provider_cache_read","tokens":50000}
         ]});
-        let map = segments(100_000, Some(200_000), Some(180_000), &usage);
+        let map = grid(
+            Occupancy::Measured(100_000),
+            Some(200_000),
+            Some(180_000),
+            usage.list("categories"),
+            false,
+        )
+        .unwrap();
+        let map = map.list("segments");
         assert_eq!(
             map.iter().map(|part| part.str("label")).collect::<Vec<_>>(),
             [

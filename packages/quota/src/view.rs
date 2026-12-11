@@ -4,8 +4,7 @@ use proteus_extension::ui::{Node, card, kv, note, progress, text};
 use proteus_extension::{Value, ValueExt, local_time};
 
 use crate::describe::{
-    BucketStatus, bucket_name, credit_value, credits, decimal_comma, duration, include_window,
-    overage, remaining, remaining_number, reset_label,
+    BucketStatus, bucket_name, credit_value, credits, decimal_comma, include_window, window_line,
 };
 
 /// Detail nodes and the enforced remainder for a preview's badge.
@@ -25,21 +24,12 @@ pub fn render(
             windows.push(note(message).with("tone", tone));
         }
         for window in bucket.list("windows") {
-            let Some(used) = window.f64("used_percent") else {
+            let Some((left, line)) = window_line(window, now, None) else {
                 windows.push(note("Провайдер не сообщил расход для этого окна"));
                 continue;
             };
-            let left = remaining(used);
             include_window(&mut limiting, left, informational);
-            let label = duration(window.i64("duration_seconds"), window.str("id"));
-            // A labeled Progress adds its own rounded integer; show the exact
-            // remainder once, together with the window and reset time.
-            windows.push(note(format!(
-                "{label} · осталось {}%{} · {}",
-                remaining_number(left),
-                overage(used),
-                reset_label(window.f64("resets_at"), now)
-            )));
+            windows.push(note(line));
             windows.push(progress(left, 100.));
             if let Some(amount) = amount(window.at("amount")) {
                 windows.push(kv(amount));

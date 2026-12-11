@@ -5,16 +5,13 @@ use std::rc::Rc;
 
 use proteus_extension::ui::{
     Node, bar, button, compact_menu, confirm, empty, fill, icon, input, item, menu, menu_header,
-    muted, note, panel_editor, prompt, spacer, split_button, stats, text, tree,
+    muted, note, panel_editor, prompt, spacer, split_button, stats, tree,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
-use crate::model::{self, Counts, Group, Remote, Section, Staging};
+use crate::model::{self, Counts, FileRow, Group, Remote, Staging};
+use crate::widgets::{danger, status_icon};
 use crate::{Git, branch_name, history};
-
-pub fn danger(value: impl ToString) -> Value {
-    text(value).with("tone", "danger")
-}
 
 pub fn status_label(status: &str) -> &str {
     match status {
@@ -25,32 +22,6 @@ pub fn status_label(status: &str) -> &str {
         "renamed" => "переименован",
         "modified" => "изменён",
         other => other,
-    }
-}
-
-/// Zed's `GitStatusIcon`: icon and colour of a file status.
-pub fn status_icon(status: &str) -> (&'static str, &'static str) {
-    match status {
-        "conflict" => ("triangle-alert", "warning"),
-        "deleted" => ("square-minus", "danger"),
-        "added" | "untracked" => ("square-plus", "success"),
-        _ => ("square-dot", "warning"),
-    }
-}
-
-/// Path of a file row; rows of the staging sections are prefixed by section
-/// because a partially staged file is listed twice.
-pub fn row_path(identity: &str) -> &str {
-    match identity.split_once(':') {
-        Some(("staged" | "unstaged" | "file", path)) => path,
-        _ => identity,
-    }
-}
-
-fn row_id(section: Section, path: &str) -> String {
-    match section {
-        Section::Staged | Section::Unstaged => format!("{}:{path}", section.key()),
-        _ => format!("file:{path}"),
     }
 }
 
@@ -143,15 +114,12 @@ pub fn change_rows<'a>(
             let path = entry.str("path");
             let status = entry.str("status");
             let (icon, tone) = status_icon(status);
-            let id = row_id(section, path);
-            let checked = match section {
-                Section::Staged => true.into(),
-                Section::Unstaged => false.into(),
-                _ => match model::staging(entry) {
-                    Staging::Staged => true.into(),
-                    Staging::Partial => "mixed".into(),
-                    Staging::Unstaged => false.into(),
-                },
+            let row = FileRow::in_section(section);
+            let id = row.id(path);
+            let checked = match row.staging(entry) {
+                Staging::Staged => true.into(),
+                Staging::Partial => "mixed".into(),
+                Staging::Unstaged => false.into(),
             };
             let parent = model::parent(path);
             let detail = match entry.opt_str("original").filter(|o| !o.is_empty()) {
@@ -178,11 +146,8 @@ pub fn change_rows<'a>(
                 ("menu", compact_menu(entry_menu(entry))),
                 ("hint", hint.into_boxed_str().into_string().into()),
             ];
-            let counts = entry
-                .at("added")
-                .as_u64()
-                .zip(entry.at("deleted").as_u64())
-                .map(|(added, deleted)| ("stats", stats(added, deleted)));
+            let counts =
+                model::line_counts(entry).map(|(added, deleted)| ("stats", stats(added, deleted)));
             rows.push(Value::Object(
                 fields
                     .into_iter()
@@ -384,27 +349,31 @@ impl Git {
         Ok(proteus_extension::ui::stack(children))
     }
 
-    pub fn panel(&mut self, host: &Host, view: &str) -> Result<Value> {
+    pub fn panel(&mut self, host: &Host, view: &str) -> Value {
         let changes = Rc::clone(&self.changes);
         if !changes.bool("repository") {
-            return Ok(fill(vec![empty("Нет git-репозитория")]));
+            return fill(vec![empty("Нет git-репозитория")]);
         }
         let entries = changes.list("entries");
         let (rows, counts, candidate) = change_rows(
             entries,
             self.group,
             &self.collapsed,
-            self.selected.as_deref(),
+            self.selected_rows.get(view).map(String::as_str),
         );
         let mut changes_tab = self.changes_tab(&changes, entries.is_empty(), counts, rows);
         changes_tab.extend(self.error.as_ref().map(danger));
-        changes_tab.push(self.footer(host, &changes)?);
+        changes_tab.push(self.footer(host, &changes));
         changes_tab.push(self.commit_editor(&changes, counts, model::suggestion(candidate)));
         // If History is selected, its first page can also answer whether HEAD
         // has a parent. The hidden tab stays lazy and keeps the one-row lookup.
-        let history_tab = self.history_tab(host, view, &changes);
+        let history_tab = if self.history_panels.contains(view) {
+            self.history_tab(host, &changes)
+        } else {
+            vec![proteus_extension::ui::loading("Загрузка истории…")]
+        };
         changes_tab.extend(self.last_commit(host, &changes));
-        Ok(panel_tabs(entries.len(), changes_tab, history_tab))
+        panel_tabs(entries.len(), changes_tab, history_tab)
     }
 
     fn changes_tab(
@@ -456,10 +425,7 @@ impl Git {
     }
 
     /// Zed's history tab: placeholders while there is nothing to list.
-    fn history_tab(&mut self, host: &Host, view: &str, changes: &Value) -> Vec<Value> {
-        if self.tabs.get(view).copied().unwrap_or(0) != 1 {
-            return vec![proteus_extension::ui::loading("Загрузка истории…")];
-        }
+    fn history_tab(&mut self, host: &Host, changes: &Value) -> Vec<Value> {
         if let Err(error) = self.ensure_history(host, false) {
             if error.is::<proteus_extension::HttpPending>() {
                 return vec![proteus_extension::ui::loading("Загрузка истории…")];
@@ -484,22 +450,32 @@ impl Git {
     }
 
     /// Zed's `PanelRepoFooter`: the branch picker and the remote button.
-    fn footer(&mut self, host: &Host, changes: &Value) -> Result<Value> {
-        let branches = self.branch_menu(host, changes)?;
-        Ok(bar(vec![
+    fn footer(&mut self, host: &Host, changes: &Value) -> Value {
+        // Only checkout choices need the branch catalogue. Leave the rest of
+        // the panel live, without presenting stale or guessed branch actions.
+        let branches = match self.branch_menu(host, changes) {
+            Ok(menu) => menu,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => {
+                proteus_extension::ui::loading("Загрузка веток…")
+            }
+            Err(error) => proteus_extension::ui::row(vec![
+                danger(error),
+                button("Повторить", "refresh").with("icon", "refresh-cw"),
+            ]),
+        };
+        bar(vec![
             icon("git-branch"),
             branches,
             spacer(),
             remote_button(changes),
         ])
-        .with("border", false))
+        .with("border", false)
     }
 
     /// Zed's commit editor and the commit footer under it.
     fn commit_editor(&self, changes: &Value, counts: Counts, suggestion: Option<String>) -> Value {
-        let message = model::message(&self.message, suggestion.as_deref());
-        let state = model::commit_button(counts, self.amend, message.is_some());
-        let placeholder = suggestion.unwrap_or_else(|| "Введите сообщение коммита".to_owned());
+        let state = model::commit_button(counts, self.amend, &self.message, suggestion.as_deref());
+        let placeholder = suggestion.as_deref().unwrap_or("Введите сообщение коммита");
         let mut options = Vec::new();
         if changes
             .at("head")
@@ -520,13 +496,13 @@ impl Git {
         .into_iter()
         .filter_map(|(on, flag)| on.then_some(flag))
         .collect();
-        let hint = match state.blocked {
-            Some(reason) => reason.to_owned(),
-            None => format!("{} · git commit{flags}", state.label),
+        let hint = match state.message {
+            Err(reason) => reason.to_owned(),
+            Ok(_) => format!("{} · git commit{flags}", state.label),
         };
         let commit = split_button(state.label, "commit", options)
             .with("variant", "default")
-            .with("disabled", state.blocked.is_some())
+            .with("disabled", state.message.is_err())
             .with("hint", hint);
         let (toggle, label) = if self.editor_collapsed {
             ("chevron-up", "Показать редактор коммита")
@@ -540,7 +516,7 @@ impl Git {
         let mut children = Vec::new();
         if !self.editor_collapsed {
             children.push(
-                input("message", &self.message, &placeholder, "message")
+                input("message", &self.message, placeholder, "message")
                     .with("lines", model::EDITOR_LINES)
                     .with("submit", "commit")
                     .with("flush", true)
@@ -587,14 +563,6 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn danger_preserves_exact_wire_shape() {
-        assert_eq!(
-            danger("Ошибка").to_string(),
-            r#"{"type":"text","text":"Ошибка","tone":"danger"}"#,
-        );
-    }
 
     #[test]
     fn panel_tabs_moves_both_prebuilt_trees_in_exact_wire_order() {

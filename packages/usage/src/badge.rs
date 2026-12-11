@@ -1,5 +1,5 @@
 use proteus_extension::ui::{select_owned, setting_row, stack};
-use proteus_extension::{Host, Result, Value, exact, json};
+use proteus_extension::{Host, Preferences, Result, Value, exact, json};
 
 use crate::report::Totals;
 
@@ -13,7 +13,7 @@ const LENGTHS: [(&str, &str); 2] = [
 const LABEL_STYLES: [(&str, &str); 2] = [("named", "С подписями"), ("bare", "Только числа")];
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
-enum Mode {
+pub(super) enum Mode {
     #[default]
     Title,
     Icon,
@@ -33,8 +33,8 @@ const MODES: [(Mode, &str, &str); 6] = [
 ];
 
 impl Mode {
-    fn read(host: &Host) -> Self {
-        if let Some(id) = host.preferences().get(DISPLAY).and_then(Value::as_str)
+    pub(super) fn read(preferences: &Preferences) -> Self {
+        if let Some(id) = preferences.get(DISPLAY).and_then(Value::as_str)
             && let Some(&(mode, _, _)) = MODES.iter().find(|(_, option, _)| *option == id)
         {
             return mode;
@@ -60,28 +60,39 @@ impl Mode {
         )
     }
 
-    fn face(self, totals: Option<&Totals>, exact_numbers: bool, bare: bool) -> Value {
-        let tokens = if exact_numbers { exact } else { compact_tokens };
+    pub(super) fn needs_usage(self) -> bool {
+        !matches!(self, Self::Title | Self::Icon)
+    }
+
+    pub(super) fn face(self, preferences: &Preferences, totals: Option<&Totals>) -> Value {
+        let token_format = || -> fn(Option<i64>) -> String {
+            if enabled(preferences, LENGTH, LENGTHS) {
+                exact
+            } else {
+                compact_tokens
+            }
+        };
+        let count = |n| token_format()(Some(n));
         let cache = || {
-            totals.and_then(Totals::cache_hit_rate).map(|mut rate| {
-                rate.retain(|c| c != ' ');
-                rate
-            })
+            totals
+                .and_then(Totals::cache_hit_percent)
+                .map(|n| format!("{n}%"))
         };
         // None selects the ordinary title face; a missing count is not zero.
         let text = match self {
             Self::Title => None,
             Self::Icon => return json!({"type":"icon", "tone":"muted"}),
             Self::Cache => cache(),
-            Self::Input => totals.and_then(|t| t.input).map(|n| tokens(Some(n))),
-            Self::Output => totals.and_then(|t| t.output).map(|n| tokens(Some(n))),
+            Self::Input => totals.and_then(|t| t.input).map(count),
+            Self::Output => totals.and_then(|t| t.output).map(count),
             Self::All => totals
                 .filter(|t| t.input.is_some() || t.output.is_some())
                 .map(|t| {
                     let cache = cache().unwrap_or_else(|| "—".into());
+                    let tokens = token_format();
                     let input = tokens(t.input);
                     let output = tokens(t.output);
-                    if bare {
+                    if enabled(preferences, LABELS, LABEL_STYLES) {
                         format!("{cache} · {input} · {output}")
                     } else {
                         format!("Cache hit {cache} · Вх {input} · Вых {output}")
@@ -92,24 +103,12 @@ impl Mode {
     }
 }
 
-pub fn needs_usage(host: &Host) -> bool {
-    !matches!(Mode::read(host), Mode::Title | Mode::Icon)
+fn enabled(preferences: &Preferences, key: &str, choices: [(&str, &str); 2]) -> bool {
+    preferences.get(key).and_then(Value::as_str) == Some(choices[1].0)
 }
 
-pub fn face(host: &Host, totals: Option<&Totals>) -> Value {
-    Mode::read(host).face(
-        totals,
-        enabled(host, LENGTH, LENGTHS),
-        enabled(host, LABELS, LABEL_STYLES),
-    )
-}
-
-fn enabled(host: &Host, key: &str, choices: [(&str, &str); 2]) -> bool {
-    host.preferences().get(key).and_then(Value::as_str) == Some(choices[1].0)
-}
-
-fn choice(host: &Host, key: &str, label: &str, choices: [(&str, &str); 2]) -> Value {
-    let (id, selected) = choices[usize::from(enabled(host, key, choices))];
+fn choice(preferences: &Preferences, key: &str, label: &str, choices: [(&str, &str); 2]) -> Value {
+    let (id, selected) = choices[usize::from(enabled(preferences, key, choices))];
     setting_row(
         key,
         label,
@@ -123,11 +122,11 @@ fn choice(host: &Host, key: &str, label: &str, choices: [(&str, &str); 2]) -> Va
     )
 }
 
-pub fn settings(host: &Host) -> Value {
+pub fn settings(preferences: &Preferences) -> Value {
     stack(vec![
-        Mode::read(host).select(),
-        choice(host, LENGTH, "Длина чисел", LENGTHS),
-        choice(host, LABELS, "Все показатели", LABEL_STYLES),
+        Mode::read(preferences).select(),
+        choice(preferences, LENGTH, "Длина чисел", LENGTHS),
+        choice(preferences, LABELS, "Все показатели", LABEL_STYLES),
     ])
 }
 
@@ -192,11 +191,20 @@ mod tests {
         let totals = crate::report::summarize(&[json!({"usage":{
             "input_tokens":23_000_000, "cached_input_tokens":1,
         }})]);
-        let face = Mode::All.face(Some(&totals), false, false);
+        let face = Mode::All.face(&Preferences::default(), Some(&totals));
         assert_eq!(face["text"], "Cache hit <0,1% · Вх 23m · Вых —");
         assert_eq!(face["icon"], false);
+        let preferences = Preferences::from_values(
+            [
+                (LENGTH.into(), json!("exact")),
+                (LABELS.into(), json!("bare")),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
         assert_eq!(
-            Mode::All.face(Some(&totals), true, true)["text"],
+            Mode::All.face(&preferences, Some(&totals))["text"],
             "<0,1% · 23\u{202f}000\u{202f}000 · —"
         );
     }

@@ -17,12 +17,9 @@ fn user() -> Value {
 }
 
 fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
-    let tool = model::CurrentTool::default().find(entries, 0, running);
-    let popup = model::current_turn(tool, running);
-    assert_eq!(
-        model::current_summary(tool, running),
-        popup.as_ref().map(Snapshot::summary)
-    );
+    let turn = model::CurrentTool::default().find(entries, 0, running);
+    let popup = turn.snapshot();
+    assert_eq!(turn.summary(), popup.as_ref().map(Snapshot::summary));
     popup
 }
 
@@ -32,12 +29,18 @@ fn shared_current_tool_rechecks_the_turn_boundary_and_running_eligibility() {
     let mut draft = plan("draft", "pending");
     draft["tool"]["status"] = json!("running");
     let mut entries = vec![user(), plan("saved", "pending"), draft];
-    assert_eq!(selection.find(&entries, 1, true), entries[2].get("tool"));
-    assert_eq!(selection.find(&entries, 1, false), entries[1].get("tool"));
+    let mut selected = |entries: &[Value], epoch, running| {
+        selection
+            .find(entries, epoch, running)
+            .snapshot()
+            .map(|plan| plan.steps.into_iter().next().unwrap().text.into_owned())
+    };
+    assert_eq!(selected(&entries, 1, true).as_deref(), Some("draft"));
+    assert_eq!(selected(&entries, 1, false).as_deref(), Some("saved"));
     entries[1] = user();
-    assert_eq!(selection.find(&entries, 2, false), None);
+    assert_eq!(selected(&entries, 2, false), None);
     entries[1] = plan("replacement", "in_progress");
-    assert_eq!(selection.find(&entries, 3, false), entries[1].get("tool"));
+    assert_eq!(selected(&entries, 3, false).as_deref(), Some("replacement"));
 }
 
 #[test]

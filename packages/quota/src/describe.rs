@@ -40,8 +40,34 @@ pub fn remaining_number(left: f64) -> Cow<'static, str> {
     }
 }
 
-pub fn remaining(used: f64) -> f64 {
+fn remaining(used: f64) -> f64 {
     (100. - used).clamp(0., 100.)
+}
+
+/// A missing measurement is not a full window. Cards already name the bucket;
+/// standalone badge lines prefix it. Both report the same measured remainder.
+pub(crate) fn window_line(window: &Value, now: f64, bucket: Option<&str>) -> Option<(f64, String)> {
+    let used = window.f64("used_percent")?;
+    let left = remaining(used);
+    let period = duration(window.i64("duration_seconds"), window.str("id"));
+    let reset = reset_label(window.f64("resets_at"), now);
+    let (name, after_name, after_period) = match bucket {
+        Some(name) => (name, " · ", ": осталось "),
+        None => ("", "", " · осталось "),
+    };
+    let line = [
+        name,
+        after_name,
+        &period,
+        after_period,
+        &remaining_number(left),
+        "%",
+        &overage(used),
+        " · ",
+        &reset,
+    ]
+    .concat();
+    Some((left, line))
 }
 
 /// Informational windows never determine the enforced ring.
@@ -52,7 +78,7 @@ pub fn include_window(limiting: &mut Option<f64>, remaining: f64, informational:
 }
 
 /// Extra text only when the reported percentage actually exceeds the limit.
-pub fn overage(used: f64) -> Cow<'static, str> {
+fn overage(used: f64) -> Cow<'static, str> {
     if used <= 100. {
         return "".into();
     }
@@ -62,7 +88,7 @@ pub fn overage(used: f64) -> Cow<'static, str> {
     format!(" · сверх лимита {}%", number(used - 100.)).into()
 }
 
-pub fn duration(seconds: Option<i64>, fallback: &str) -> Cow<'_, str> {
+fn duration(seconds: Option<i64>, fallback: &str) -> Cow<'_, str> {
     let Some(seconds) = seconds else {
         return Cow::Borrowed(match fallback {
             "monthly" => "Месяц",
@@ -80,7 +106,7 @@ pub fn duration(seconds: Option<i64>, fallback: &str) -> Cow<'_, str> {
     format!("{seconds} с").into()
 }
 
-pub fn reset_label(timestamp: Option<f64>, now: f64) -> Cow<'static, str> {
+fn reset_label(timestamp: Option<f64>, now: f64) -> Cow<'static, str> {
     match timestamp {
         None => "Время сброса не указано".into(),
         Some(timestamp) if timestamp <= now => "Время сброса прошло · ожидаем новые данные".into(),
@@ -139,6 +165,7 @@ pub fn credit_value(credits: &Value) -> Cow<'_, str> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BucketStatus {
     #[default]
+    Unreported,
     NoNotice,
     Unavailable,
     Exhausted,
@@ -146,18 +173,20 @@ pub(crate) enum BucketStatus {
 
 impl BucketStatus {
     pub(crate) fn reported(bucket: &Value) -> Self {
-        if bucket.at("limit_reached").as_bool() == Some(true) {
-            Self::Exhausted
-        } else if bucket.at("allowed").as_bool() == Some(false) {
-            Self::Unavailable
-        } else {
-            Self::NoNotice
+        let reached = bucket.at("limit_reached").as_bool();
+        if reached == Some(true) {
+            return Self::Exhausted;
+        }
+        match (reached, bucket.at("allowed").as_bool()) {
+            (_, Some(false)) => Self::Unavailable,
+            (None, None) => Self::Unreported,
+            _ => Self::NoNotice,
         }
     }
 
     pub(crate) fn notice(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::NoNotice => None,
+            Self::Unreported | Self::NoNotice => None,
             Self::Unavailable => Some(("Использование недоступно", "warning")),
             Self::Exhausted => Some(("Лимит исчерпан", "danger")),
         }
@@ -186,9 +215,7 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
         let name = bucket_name(bucket);
         let reported = BucketStatus::reported(bucket);
         let informational = bucket.bool("informational");
-        has_visible_quota |= informational
-            || bucket.at("allowed").as_bool().is_some()
-            || bucket.at("limit_reached").as_bool().is_some();
+        has_visible_quota |= informational || reported != BucketStatus::Unreported;
         if informational {
             lines.push(format!("{name}: {INFORMATIONAL_SCOPE}"));
         } else {
@@ -197,23 +224,14 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
         match reported {
             BucketStatus::Exhausted => lines.push(format!("{name}: лимит исчерпан")),
             BucketStatus::Unavailable => lines.push(format!("{name}: использование недоступно")),
-            BucketStatus::NoNotice => {}
+            BucketStatus::Unreported | BucketStatus::NoNotice => {}
         }
         for window in bucket.list("windows") {
-            let Some(used) = window.f64("used_percent") else {
-                continue;
-            };
-            has_visible_quota = true;
-            let left = remaining(used);
-            let seconds = window.i64("duration_seconds");
-            include_window(&mut limiting, left, informational);
-            let label = duration(seconds, window.str("id"));
-            let reset = reset_label(window.f64("resets_at"), now);
-            lines.push(format!(
-                "{name} · {label}: осталось {}%{} · {reset}",
-                remaining_number(left),
-                overage(used)
-            ));
+            if let Some((left, line)) = window_line(window, now, Some(name)) {
+                has_visible_quota = true;
+                include_window(&mut limiting, left, informational);
+                lines.push(line);
+            }
         }
     }
     for notice in snapshot.list("notices").iter().filter_map(Value::as_str) {
@@ -288,7 +306,7 @@ mod tests {
         let summary = describe(&missing, 1_700_000_000., true);
         assert!(!summary.has_visible_quota);
         assert_eq!(summary.remaining, None);
-        assert_eq!(summary.status, BucketStatus::NoNotice);
+        assert_eq!(summary.status, BucketStatus::Unreported);
 
         let mut changed = missing.clone();
         changed["buckets"][0]["windows"] = json!([{"id":"daily","used_percent":100}]);
@@ -298,7 +316,9 @@ mod tests {
 
         changed = missing.clone();
         changed["buckets"][0]["allowed"] = json!(true);
-        assert!(describe(&changed, 1_700_000_000., true).has_visible_quota);
+        let explicit = describe(&changed, 1_700_000_000., true);
+        assert!(explicit.has_visible_quota);
+        assert_eq!(explicit.status, BucketStatus::NoNotice);
         changed["buckets"][0]["allowed"] = json!(false);
         assert_eq!(
             describe(&changed, 1_700_000_000., true).status,

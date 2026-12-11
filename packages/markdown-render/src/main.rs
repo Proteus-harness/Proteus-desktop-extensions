@@ -9,6 +9,7 @@ mod render;
 use anyhow::anyhow;
 use proteus_extension::{Extension, Host, Result, Surface, run};
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 /// Renderer policy is fixed for one document update and shared by both parsers.
 struct RenderLanguages<'a> {
@@ -18,10 +19,21 @@ struct RenderLanguages<'a> {
 
 impl<'a> RenderLanguages<'a> {
     fn new(enabled: &'a [&'a str]) -> Self {
-        let math = ["latex", "tex"]
-            .into_iter()
-            .find(|name| enabled.contains(name));
+        let math = Self::math_renderer(enabled.iter().copied());
         Self { enabled, math }
+    }
+
+    // Inline slots only depend on this choice, not on other registered languages.
+    fn math_renderer(names: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+        let mut fallback = None;
+        for name in names {
+            match name {
+                "latex" => return Some("latex"),
+                "tex" => fallback = Some("tex"),
+                _ => {}
+            }
+        }
+        fallback
     }
 
     fn can_embed(&self, language: &str) -> bool {
@@ -33,9 +45,22 @@ impl<'a> RenderLanguages<'a> {
 #[derive(Default)]
 struct Markdown {
     views: HashMap<String, render::Document>,
+    preview: Weak<serde_json::Value>,
 }
 
 impl Markdown {
+    fn preview_root(&mut self) -> Result<Arc<serde_json::Value>> {
+        if let Some(root) = self.preview.upgrade() {
+            return Ok(root);
+        }
+        // A fixed sample has no edit history or renderer policy of its own.
+        // The SDK owns the result only while a preview is mounted.
+        let column = render::Document::default().render_shared(SAMPLE, std::iter::empty())?;
+        let root = Arc::new(serde_json::to_value(column)?);
+        self.preview = Arc::downgrade(&root);
+        Ok(root)
+    }
+
     fn document_root<'a>(
         &mut self,
         view: &str,
@@ -60,8 +85,8 @@ impl Extension for Markdown {
         if surface == Surface::Preview {
             // Render this package's own sample directly: competing language
             // registrations must never choose another renderer for the demo.
-            let root = self.document_root(view, SAMPLE, std::iter::empty())?;
-            host.show_shared_column(view, root);
+            self.views.remove(view);
+            host.show_shared_root(view, self.preview_root()?);
             return Ok(());
         }
         if surface != Surface::Content {
@@ -100,6 +125,18 @@ const SAMPLE: &str = "### Форматированный ответ\n\n**Жир�
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn preview_is_shared_only_while_mounted() {
+        let mut markdown = Markdown::default();
+        let first = markdown.preview_root().unwrap();
+        let sibling = markdown.preview_root().unwrap();
+        assert!(Arc::ptr_eq(&first, &sibling));
+        assert!(markdown.views.is_empty());
+        drop((first, sibling));
+        assert!(markdown.preview.upgrade().is_none());
+        assert!(markdown.preview_root().is_ok());
+    }
 
     #[test]
     fn demo_uses_own_renderer_without_language_dispatch() {

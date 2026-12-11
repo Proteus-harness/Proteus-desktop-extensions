@@ -14,8 +14,10 @@ pub(super) struct Scope {
 
 #[derive(Default)]
 pub(super) struct SessionContext {
+    snapshot_epoch: u64,
     state: Option<Value>,
     entries: Vec<Value>,
+    entries_epoch: u64,
     awaiting_snapshot: bool,
     command_error: Option<String>,
     pending: PendingSettings,
@@ -28,16 +30,20 @@ impl SessionContext {
 
     fn take(host: &mut Host) -> Self {
         Self {
+            snapshot_epoch: std::mem::take(&mut host.mounted_snapshot_epoch),
             state: host.state.take(),
             entries: std::mem::take(&mut host.entries),
+            entries_epoch: std::mem::take(&mut host.mounted_entries_epoch),
             awaiting_snapshot: std::mem::take(&mut host.awaiting_snapshot),
             command_error: host.command_error.take(),
             pending: std::mem::take(&mut host.pending),
         }
     }
     fn mount(self, host: &mut Host) {
+        host.mounted_snapshot_epoch = self.snapshot_epoch;
         host.state = self.state;
         host.entries = self.entries;
+        host.mounted_entries_epoch = self.entries_epoch;
         host.awaiting_snapshot = self.awaiting_snapshot;
         host.command_error = self.command_error;
         host.pending = self.pending;

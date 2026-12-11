@@ -6,6 +6,7 @@ mod operations;
 mod paths;
 mod tree;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Weak as WeakRoot};
@@ -15,11 +16,37 @@ use proteus_extension::ui::{Node, compact_menu, fill, muted, text};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
 use git::Git;
-use tree::{Kind, Line, Project};
+use tree::{Kind, Line, LineKind, Project};
 
 const POLL: Duration = Duration::from_secs(5);
 /// Tree id of the session folder row; entry paths never equal it.
 const ROOT: &str = ".";
+
+const PREVIEW_ROWS: [(&str, &str, usize, LineKind); 5] = [
+    ("", "Пример проекта", 0, LineKind::Folder(true)),
+    ("src", "src", 1, LineKind::Folder(true)),
+    ("src/main.rs", "main.rs", 2, LineKind::File),
+    ("src/ui.rs", "ui.rs", 2, LineKind::File),
+    ("README.md", "README.md", 1, LineKind::File),
+];
+
+/// A root belongs to the exact inputs it renders. Only the SDK keeps it
+/// alive; a mounted sibling can still reuse it after another snapshot is shown.
+struct PanelSnapshot {
+    inputs: PanelInputs,
+    root: RefCell<WeakRoot<Value>>,
+}
+
+impl PanelSnapshot {
+    fn root(&self) -> Arc<Value> {
+        if let Some(root) = self.root.borrow().upgrade() {
+            return root;
+        }
+        let root = Arc::new(Files::panel(&self.inputs));
+        self.root.replace(Arc::downgrade(&root));
+        root
+    }
+}
 
 #[derive(Default)]
 struct Files {
@@ -30,7 +57,7 @@ struct Files {
     /// Highlighted document; expanding folders does not change it.
     selected: Option<String>,
     /// Demo selection is local to the settings preview, never the live tree.
-    preview_selection: HashMap<String, String>,
+    preview_selection: HashMap<String, &'static str>,
     deadline: Option<Instant>,
     git_pending: bool,
     /// The next refresh lists every folder again, not only the open ones.
@@ -42,14 +69,12 @@ struct Files {
     documents: document::Documents,
     /// Live document views in this session, shared across its windows.
     document_views: HashMap<String, document::DocumentView>,
-    panel_inputs: HashMap<String, Rc<PanelInputs>>,
+    panel_inputs: HashMap<String, Rc<PanelSnapshot>>,
     // Sibling panels of this session usually publish the same snapshot.
     // The hint never keeps rows alive after their views release them.
-    last_panel_inputs: Weak<PanelInputs>,
-    last_panel_root: WeakRoot<Value>,
+    last_panel_inputs: Weak<PanelSnapshot>,
     modes: HashMap<String, String>,
     legacy_git_status: bool,
-    expanding_subtree: Option<String>,
 }
 
 /// Inputs to a panel's rows and menus. Comparing these on a timer avoids
@@ -62,7 +87,7 @@ struct PanelInputs {
     repository: bool,
     truncated: bool,
     // Compare inexpensive panel state before walking the entire row list.
-    rows: Vec<(Line, (Option<git::Status>, bool, bool))>,
+    rows: Vec<(Line, git::RowStatus)>,
 }
 
 impl Extension for Files {
@@ -108,6 +133,7 @@ impl Extension for Files {
         argument: Option<&str>,
     ) -> Result {
         if surface != Surface::Panel {
+            self.forget_create_target(view);
             if surface == Surface::Preview {
                 // The settings demo returns before ordinary document tracking.
                 self.track_document_view(view, None);
@@ -117,13 +143,14 @@ impl Extension for Files {
         if surface == Surface::Preview {
             host.show(
                 view,
-                Self::preview(self.preview_selection.get(view).map(String::as_str)),
+                Self::preview(self.preview_selection.get(view).copied()),
             );
             return Ok(());
         }
         self.preview_selection.remove(view);
         self.finish_mutation(host);
-        self.continue_expansion(host);
+        self.project
+            .continue_expansion(&mut workspace_listing(host));
         let has_session = host
             .session
             .as_deref()
@@ -162,24 +189,30 @@ impl Extension for Files {
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Preview) {
             if action == "files" {
-                if let Some(id) = value.opt_str("id") {
-                    self.preview_selection
-                        .insert(view.to_owned(), id.to_owned());
-                } else {
-                    self.preview_selection.remove(view);
-                }
+                self.select_preview(view, value.str("id"));
             }
             return Ok(());
         }
         match action {
+            "document-mode" => {
+                if let (Some(owner), Some(path), Some(mode)) = (
+                    self.document_views.get(view),
+                    value[0].as_str(),
+                    value[1].as_str(),
+                ) && owner.path == path
+                {
+                    self.remember_mode(path, mode);
+                }
+            }
             "escape" => host.focus(view, None),
             "files" => self.file(host, value.str("id"), value.str("event")),
-            _ => self.operation(host, action, value),
+            _ => self.operation(host, view, action, value),
         }
         Ok(())
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
+        self.forget_create_target(view);
         self.panel_inputs.remove(view);
         self.preview_selection.remove(view);
         self.track_document_view(view, None);
@@ -248,7 +281,7 @@ impl Files {
         let cwd = &mut self.cwd;
         let git = &self.git;
         let mut rows = Vec::new();
-        self.project.visit_lines(
+        let truncated = self.project.visit_lines(
             |workspace_path| {
                 if cwd.is_none() {
                     *cwd = workspace_path
@@ -276,7 +309,7 @@ impl Files {
             selected: self.selected.clone(),
             error: self.error.clone(),
             repository: self.git.repository,
-            truncated: self.project.truncated,
+            truncated,
         })
     }
 
@@ -285,10 +318,10 @@ impl Files {
         view: &str,
         inputs: PanelInputs,
         poll: bool,
-    ) -> Option<Rc<PanelInputs>> {
+    ) -> Option<Rc<PanelSnapshot>> {
         let previous = self.panel_inputs.get(view);
         if let Some(previous) = previous
-            && previous.as_ref() == &inputs
+            && previous.inputs == inputs
         {
             return (!poll).then(|| Rc::clone(previous));
         }
@@ -297,24 +330,19 @@ impl Files {
                 .upgrade()
                 // A pointer-identical snapshot just failed the comparison above.
                 .filter(|last| previous.is_none_or(|seen| !Rc::ptr_eq(seen, last)))
-                .filter(|last| last.as_ref() == &inputs)
-                .unwrap_or_else(|| Rc::new(inputs)),
+                .filter(|last| last.inputs == inputs)
+                .unwrap_or_else(|| {
+                    Rc::new(PanelSnapshot {
+                        inputs,
+                        root: RefCell::default(),
+                    })
+                }),
         )
     }
 
-    fn share_panel(&mut self, view: &str, inputs: Rc<PanelInputs>) -> Arc<Value> {
-        let hint = Rc::downgrade(&inputs);
-        // Share only the root emitted from these exact inputs. The SDK owns
-        // it while shown; close or rebind must not keep a hidden tree alive.
-        let root = if hint.ptr_eq(&self.last_panel_inputs)
-            && let Some(root) = self.last_panel_root.upgrade()
-        {
-            root
-        } else {
-            Arc::new(Self::panel(&inputs))
-        };
-        self.last_panel_inputs = hint;
-        self.last_panel_root = Arc::downgrade(&root);
+    fn share_panel(&mut self, view: &str, inputs: Rc<PanelSnapshot>) -> Arc<Value> {
+        let root = inputs.root();
+        self.last_panel_inputs = Rc::downgrade(&inputs);
         // Refreshing a mounted panel replaces its inputs, not its view ID.
         if let Some(previous) = self.panel_inputs.get_mut(view) {
             *previous = inputs;
@@ -334,7 +362,10 @@ impl Files {
                 "Часть папок показана не полностью: слишком много файлов.",
             ));
         }
-        if !inputs.truncated && inputs.rows.len() == 1 && inputs.rows[0].0.expanded == Some(true) {
+        if !inputs.truncated
+            && inputs.rows.len() == 1
+            && inputs.rows[0].0.kind == LineKind::Folder(true)
+        {
             children.push(muted("Нет видимых файлов и папок."));
         }
         let rows = inputs
@@ -354,29 +385,39 @@ impl Files {
         fill(children)
     }
 
+    fn select_preview(&mut self, view: &str, id: &str) {
+        // Only an authored file row can be highlighted. Clicking the root or
+        // a folder leaves no selection in this view.
+        match PREVIEW_ROWS
+            .iter()
+            .find(|(path, _, _, kind)| *path == id && *kind == LineKind::File)
+        {
+            Some(&(path, _, _, _)) => match self.preview_selection.get_mut(view) {
+                Some(selected) => *selected = path,
+                None => {
+                    self.preview_selection.insert(view.to_owned(), path);
+                }
+            },
+            None => {
+                self.preview_selection.remove(view);
+            }
+        }
+    }
+
     fn preview(selected: Option<&str>) -> Value {
         // The settings sample has a fixed layout. Reading the session Project
         // here would reuse its cached workspace listings and expansion state.
-        let rows = [
-            ("", "Пример проекта", 0, Kind::Directory),
-            ("src", "src", 1, Kind::Directory),
-            ("src/main.rs", "main.rs", 2, Kind::File),
-            ("src/ui.rs", "ui.rs", 2, Kind::File),
-            ("README.md", "README.md", 1, Kind::File),
-        ]
-        .map(|(path, label, depth, kind)| {
-            Self::project_row(
+        let rows = PREVIEW_ROWS.map(|(path, label, depth, kind)| {
+            Self::row_face(
                 Line {
                     path: path.into(),
                     label: label.into(),
                     depth,
                     kind,
-                    expanded: (kind == Kind::Directory).then_some(true),
                 },
-                (None, false, false),
-                false,
                 None,
                 selected,
+                Self::absolute(None, path),
             )
         });
         Self::tree("files-preview", rows.into())
@@ -401,12 +442,12 @@ impl Files {
         )
     }
 
-    fn row_status(git: &Git, line: &Line) -> (Option<git::Status>, bool, bool) {
-        let directory = line.kind == Kind::Directory;
+    fn row_status(git: &Git, line: &Line) -> git::RowStatus {
+        let directory = matches!(line.kind, LineKind::Folder(_));
         // Open folders and the root use fixed tones, and folder menus do not
         // expose file diff/restore actions. Only a collapsed folder needs tint.
-        if directory && (line.expanded == Some(true) || line.path.is_empty()) {
-            (None, false, false)
+        if directory && (line.kind == LineKind::Folder(true) || line.path.is_empty()) {
+            git::RowStatus::Clean
         } else {
             git.row(&line.path, directory)
         }
@@ -414,36 +455,53 @@ impl Files {
 
     fn project_row(
         line: Line,
-        (status, changed, restorable): (Option<git::Status>, bool, bool),
+        status: git::RowStatus,
         repository: bool,
         cwd: Option<&str>,
         selected: Option<&str>,
     ) -> Value {
         let path = line.path.as_str();
-        let directory = line.kind == Kind::Directory;
-        let selected = !directory && selected == Some(path);
+        let expanded = line.kind.expanded();
+        let directory = expanded.is_some();
         let absolute = Self::absolute(cwd, path);
         let items = menu::build(&menu::Target {
             path,
             directory,
             absolute: &absolute,
             repository,
-            changed,
-            restorable,
+            status,
         });
-        let icon = match line.expanded {
+        let mut row = Self::row_face(
+            line,
+            status.color().map(git::Status::tone),
+            selected,
+            absolute,
+        );
+        row["menu"] = compact_menu(items);
+        row
+    }
+
+    // Workspace actions belong to the live tree, not the selectable settings sample.
+    fn row_face(
+        line: Line,
+        change_tone: Option<&str>,
+        selected: Option<&str>,
+        hint: String,
+    ) -> Value {
+        let path = line.path.as_str();
+        let expanded = line.kind.expanded();
+        let selected = expanded.is_none() && selected == Some(path);
+        let icon = match expanded {
             Some(open) => icons::folder(open),
-            None => icons::file(path, line.kind == Kind::Symlink),
+            None => icons::file(path, line.kind == LineKind::Symlink),
         };
-        let (tone, icon_tone) = match line.expanded {
+        let (tone, icon_tone) = match expanded {
             Some(true) => ("default", "default"),
             Some(false) if path.is_empty() => ("muted", "muted"),
-            Some(false) => ("muted", status.map_or("muted", git::Status::tone)),
-            None => ("default", status.map_or("default", git::Status::tone)),
+            Some(false) => ("muted", change_tone.unwrap_or("muted")),
+            None => ("default", change_tone.unwrap_or("default")),
         };
-        // These strings already belong to the row. The menu needs the same
-        // compact nested containers as the former JSON conversion, but its
-        // keys and payloads do not need to be copied to achieve that.
+        // The row owns its compact display strings.
         let id = if line.path.is_empty() {
             Value::from(ROOT)
         } else {
@@ -453,16 +511,12 @@ impl Files {
             ("id".into(), id),
             ("label".into(), tight_text(line.label)),
             ("depth".into(), line.depth.into()),
-            (
-                "expanded".into(),
-                line.expanded.map_or(Value::Null, Value::Bool),
-            ),
+            ("expanded".into(), expanded.map_or(Value::Null, Value::Bool)),
             ("tone".into(), tone.into()),
             ("selected".into(), selected.into()),
             ("icon".into(), icon.into()),
             ("icon_tone".into(), icon_tone.into()),
-            ("hint".into(), tight_text(absolute)),
-            ("menu".into(), compact_menu(items)),
+            ("hint".into(), tight_text(hint)),
         ]))
     }
 
@@ -508,13 +562,27 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn line(path: &str, label: &str, kind: Kind, expanded: Option<bool>) -> Line {
+    fn line(path: &str, label: &str, kind: LineKind) -> Line {
         Line {
             path: path.to_owned(),
             label: label.to_owned(),
             depth: 1,
             kind,
-            expanded,
+        }
+    }
+
+    #[test]
+    fn preview_remembers_only_highlightable_sample_rows_per_view() {
+        let mut files = Files::default();
+        files.select_preview("a", "src/main.rs");
+        files.select_preview("b", "README.md");
+        files.select_preview("a", "src/ui.rs");
+        assert_eq!(files.preview_selection.get("a"), Some(&"src/ui.rs"));
+        for id in [ROOT, "src", ""] {
+            files.select_preview("a", "src/main.rs");
+            files.select_preview("a", id);
+            assert!(!files.preview_selection.contains_key("a"));
+            assert_eq!(files.preview_selection.get("b"), Some(&"README.md"));
         }
     }
 
@@ -544,14 +612,14 @@ mod tests {
                 project.collapse("");
             }
             let mut rows = Vec::new();
-            project
+            let truncated = project
                 .visit_lines(
                     |_| "Проект".into(),
                     &mut |path| {
                         assert!(path.is_empty(), "the fixture lists the root only");
                         Ok(tree::Listing::parse(snapshot.clone()))
                     },
-                    |line| rows.push((line, (None, false, false))),
+                    |line| rows.push((line, git::RowStatus::Clean)),
                 )
                 .unwrap();
             let row_count = rows.len();
@@ -561,7 +629,7 @@ mod tests {
                 selected: None,
                 error: None,
                 repository: false,
-                truncated: project.truncated,
+                truncated,
             });
             let children = root.list("children");
             let (tree, notices) = children.split_last().unwrap();
@@ -621,7 +689,7 @@ mod tests {
                 rows: (0..2048)
                     .map(|i| {
                         let label = format!("file-{i}");
-                        (line(&label, &label, Kind::File, None), (None, false, false))
+                        (line(&label, &label, LineKind::File), git::RowStatus::Clean)
                     })
                     .collect(),
                 cwd: Some("/workspace".into()),
@@ -637,7 +705,7 @@ mod tests {
             view: &str,
             selected: Option<&str>,
             poll: bool,
-        ) -> Option<(Rc<PanelInputs>, Arc<Value>)> {
+        ) -> Option<(Rc<PanelSnapshot>, Arc<Value>)> {
             let snapshot = files.panel_snapshot(view, inputs(selected), poll)?;
             let root = files.share_panel(view, Rc::clone(&snapshot));
             Some((snapshot, root))
@@ -663,6 +731,10 @@ mod tests {
         assert!(!Rc::ptr_eq(&changed, &old));
         assert!(!Arc::ptr_eq(&changed_root, &rebuilt_root));
         assert!(Rc::ptr_eq(&files.panel_inputs["b"], &old));
+        let (_, old_again) = show(&mut files, "b", None, false).unwrap();
+        assert!(Arc::ptr_eq(&old_again, &rebuilt_root));
+        let (_, changed_again) = show(&mut files, "a", Some("file-1"), false).unwrap();
+        assert!(Arc::ptr_eq(&changed_again, &changed_root));
         assert!(show(&mut files, "b", None, true).is_none());
         let (sibling, sibling_root) = show(&mut files, "b", Some("file-1"), true).unwrap();
         assert!(Arc::ptr_eq(&changed_root, &sibling_root));
@@ -705,8 +777,8 @@ mod tests {
         files.file(&host, "src", "expand");
         assert!(files.project.is_expanded("src"));
         let row = Files::project_row(
-            line("README.md", "README.md", Kind::File, None),
-            (None, false, false),
+            line("README.md", "README.md", LineKind::File),
+            git::RowStatus::Clean,
             false,
             None,
             files.selected.as_deref(),
@@ -724,7 +796,7 @@ mod tests {
         let modified = git("modified");
         let deleted = git("deleted");
         let status = |git, path, open| {
-            let line = line(path, path, Kind::Directory, Some(open));
+            let line = line(path, path, LineKind::Folder(open));
             Files::row_status(git, &line)
         };
         for (path, open) in [("", true), ("", false), ("folder", true)] {
@@ -746,7 +818,7 @@ mod tests {
             ]})),
             ..Files::default()
         };
-        let mut edited = line("src/main.rs", "main.rs", Kind::File, None);
+        let mut edited = line("src/main.rs", "main.rs", LineKind::File);
         edited.path.reserve(256);
         edited.label.reserve(256);
         let row = files.row(edited);
@@ -771,16 +843,16 @@ mod tests {
             .collect();
         assert!(actions.contains(&"restore") && actions.contains(&"diff"));
 
-        let folder = files.row(line("docs", "docs", Kind::Directory, Some(false)));
+        let folder = files.row(line("docs", "docs", LineKind::Folder(false)));
         assert_eq!(
             (folder.str("tone"), folder.str("icon")),
             ("muted", "folder")
         );
         for (expanded, tone) in [(false, "muted"), (true, "default")] {
-            let clean = files.row(line("assets", "assets", Kind::Directory, Some(expanded)));
+            let clean = files.row(line("assets", "assets", LineKind::Folder(expanded)));
             assert_eq!((clean.str("tone"), clean.str("icon_tone")), (tone, tone));
             files.selected = Some("docs".to_owned());
-            let changed = files.row(line("docs", "docs", Kind::Directory, Some(expanded)));
+            let changed = files.row(line("docs", "docs", LineKind::Folder(expanded)));
             assert!(!changed.bool("selected"));
             assert_eq!(
                 (changed.str("tone"), changed.str("icon_tone")),
@@ -793,7 +865,7 @@ mod tests {
             ("src/main.rs", "main.rs", "warning"),
         ] {
             files.selected = None;
-            let mut expected = files.row(line(path, name, Kind::File, None));
+            let mut expected = files.row(line(path, name, LineKind::File));
             assert_eq!(
                 (expected.str("tone"), expected.str("icon_tone")),
                 ("default", tone)
@@ -801,12 +873,12 @@ mod tests {
             assert!(!expected.bool("selected"));
             expected["selected"] = json!(true);
             files.selected = Some(path.to_owned());
-            assert_eq!(files.row(line(path, name, Kind::File, None)), expected);
+            assert_eq!(files.row(line(path, name, LineKind::File)), expected);
         }
 
         let root = files.row(Line {
             depth: 0,
-            ..line("", "proj", Kind::Directory, Some(true))
+            ..line("", "proj", LineKind::Folder(true))
         });
         assert_eq!((root.str("id"), root.str("icon")), (ROOT, "folder-open"));
         assert_eq!(
@@ -815,7 +887,7 @@ mod tests {
         );
         assert_eq!(root.str("hint"), "/w/proj");
         assert_eq!(root.list("menu").len(), 4);
-        let closed_root = files.row(line("", "proj", Kind::Directory, Some(false)));
+        let closed_root = files.row(line("", "proj", LineKind::Folder(false)));
         assert_eq!(
             (closed_root.str("tone"), closed_root.str("icon_tone")),
             ("muted", "muted")

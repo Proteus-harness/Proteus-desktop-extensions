@@ -1,12 +1,29 @@
 //! Clicks and checkboxes of the changes tree.
 
-use proteus_extension::{Host, Value, ValueExt, json};
+use proteus_extension::{Host, Surface, Value, ValueExt, json};
 
-use crate::model::{self, Document, Section, Staging};
-use crate::{Git, panel};
+use crate::Git;
+use crate::model::{self, Document, FileRow, Section, Staging};
 
 impl Git {
-    pub fn tree(&mut self, host: &Host, identity: &str, event: &str, entries: &[Value]) {
+    pub(super) fn select_row(&mut self, host: &Host, view: &str, row: &str) {
+        if host.surface(view) == Some(Surface::Panel) {
+            if let Some(previous) = self.selected_rows.get_mut(view) {
+                row.clone_into(previous);
+            } else {
+                self.selected_rows.insert(view.to_owned(), row.to_owned());
+            }
+        }
+    }
+
+    pub fn tree(
+        &mut self,
+        host: &Host,
+        view: &str,
+        identity: &str,
+        event: &str,
+        entries: &[Value],
+    ) {
         if let Some(section) = identity.strip_prefix("section:").and_then(Section::parse) {
             let key = section.key();
             let open = match event {
@@ -23,19 +40,18 @@ impl Git {
             }
             return;
         }
-        let path = panel::row_path(identity);
+        let (row, path) = FileRow::parse(identity);
         let Some(entry) = entries.iter().find(|entry| entry.str("path") == path) else {
             return;
         };
-        self.selected = Some(identity.to_owned());
+        self.select_row(host, view, identity);
         match event {
             "check" => {
-                let unstage = match identity.split_once(':') {
-                    Some(("staged", _)) => true,
-                    Some(("unstaged", _)) => false,
-                    _ => model::staging(entry) == Staging::Staged,
+                let path_name = if row.staging(entry) == Staging::Staged {
+                    "unstage"
+                } else {
+                    "stage"
                 };
-                let path_name = if unstage { "unstage" } else { "stage" };
                 self.write(
                     host,
                     &format!("/workspace/{path_name}"),

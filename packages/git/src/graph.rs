@@ -26,139 +26,63 @@ pub struct Row {
     pub down: Vec<Segment>,
 }
 
-const OPEN: usize = usize::MAX;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Curve {
-    /// Leaves a merge commit sideways towards another parent.
-    Merge,
-    /// Bends into the lane of the parent it reaches.
-    Checkout,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Piece {
-    Straight {
-        to_row: usize,
-    },
-    Curve {
-        to_column: usize,
-        on_row: usize,
-        kind: Curve,
-    },
-}
-
-#[derive(Debug)]
+// An open line follows its first parent straight down, or leaves a merge
+// commit sideways. No intermediate segment exists until the parent is known.
+#[derive(Debug, Default)]
 enum Lane {
+    #[default]
     Empty,
-    Active {
-        color: Option<usize>,
-        starting_row: usize,
-        starting_col: usize,
-        pieces: Vec<Piece>,
+    First {
+        start: usize,
+        color: usize,
     },
-}
-
-struct Line {
-    child_column: usize,
-    start: usize,
-    color: usize,
-    pieces: Vec<Piece>,
+    Merge {
+        start: usize,
+        child: usize,
+    },
 }
 
 impl Lane {
-    /// Ends the line of this lane at `ending_row`, in `parent_column`.
-    fn close(
+    fn finish_at(
         &mut self,
-        ending_row: usize,
-        lane_column: usize,
-        parent_column: usize,
+        rows: &mut [Row],
+        end: usize,
+        column: usize,
+        parent: usize,
         parent_color: usize,
-    ) -> Option<Line> {
-        let Lane::Active {
-            color,
-            starting_row,
-            starting_col,
-            mut pieces,
-        } = std::mem::replace(self, Lane::Empty)
-        else {
-            return None;
-        };
-        let destination = parent_column;
-        let checkout = Piece::Curve {
-            to_column: destination,
-            on_row: ending_row,
-            kind: Curve::Checkout,
-        };
-        let last = pieces.len().saturating_sub(1);
-        match pieces.last_mut() {
-            Some(Piece::Straight { to_row }) if *to_row == OPEN => {
-                if destination != lane_column {
-                    *to_row = ending_row - 1;
-                    if *to_row == starting_row {
-                        pieces[last] = checkout;
-                    } else {
-                        pieces.push(checkout);
-                    }
+        last_commit_end: usize,
+    ) {
+        let (start, merge_from, middle, color) = match std::mem::take(self) {
+            Self::Empty => return,
+            Self::First { start, color } => (start, None, column, color),
+            Self::Merge { start, child } => {
+                // Stay in our own lane if moving straight to the parent
+                // would cross a commit already placed there.
+                let middle = if start + 1 < last_commit_end {
+                    column
                 } else {
-                    *to_row = ending_row;
-                }
+                    parent
+                };
+                (start, Some(child), middle, parent_color)
             }
-            Some(Piece::Curve {
-                on_row,
-                to_column,
-                kind,
-            }) if *on_row == OPEN => {
-                if *to_column == OPEN {
-                    *to_column = destination;
-                }
-                let to_column = *to_column;
-                if *kind == Curve::Merge {
-                    *on_row = starting_row + 1;
-                    if *on_row < ending_row {
-                        if to_column != destination {
-                            pieces.push(Piece::Straight {
-                                to_row: ending_row - 1,
-                            });
-                            pieces.push(checkout);
-                        } else {
-                            pieces.push(Piece::Straight { to_row: ending_row });
-                        }
-                    } else if to_column != destination {
-                        pieces.push(checkout);
-                    }
-                } else {
-                    *on_row = ending_row;
-                    if to_column != destination {
-                        pieces.push(Piece::Straight { to_row: ending_row });
-                        pieces.push(checkout);
-                    }
-                }
-            }
-            Some(Piece::Curve {
-                on_row, to_column, ..
-            }) => {
-                if *on_row < ending_row {
-                    if *to_column != destination {
-                        pieces.push(Piece::Straight {
-                            to_row: ending_row - 1,
-                        });
-                        pieces.push(checkout);
-                    } else {
-                        pieces.push(Piece::Straight { to_row: ending_row });
-                    }
-                } else if *to_column != destination {
-                    pieces.push(checkout);
-                }
-            }
-            _ => {}
+        };
+        for row in start..end {
+            let from = if row == start {
+                merge_from.unwrap_or(middle)
+            } else {
+                middle
+            };
+            let to = if row + 1 == end { parent } else { middle };
+            // Merge bends just below its child (including a one-row edge);
+            // checkout bends just above its parent. Interior segments are straight.
+            let joint = if row == start && merge_from.is_some() {
+                to
+            } else {
+                from
+            };
+            put(rows, row, false, from, joint, color);
+            put(rows, row + 1, true, joint, to, color);
         }
-        Some(Line {
-            child_column: starting_col,
-            start: starting_row,
-            color: color.unwrap_or(parent_color),
-            pieces,
-        })
     }
 }
 
@@ -245,7 +169,7 @@ impl<'a> Graph<'a> {
         self.first_candidate = self.first_candidate.min(lane);
         let color = self.lane_color(lane);
         // Every incoming line ends at this commit. Materialize this row first,
-        // then draw closed lines in their original order and release their pieces.
+        // then draw closed lines in their original order.
         self.rows.push(Row {
             lane: lane.min(LANES - 1),
             color,
@@ -253,46 +177,29 @@ impl<'a> Graph<'a> {
         });
         let last_commit_end = self.lanes[lane].last_commit_end;
         for &column in columns {
-            let state = &mut self.lanes[column].active;
-            if let Lane::Active {
-                starting_row,
-                pieces,
-                ..
-            } = state
-                && let Some(Piece::Curve {
-                    to_column,
-                    kind: Curve::Merge,
-                    ..
-                }) = pieces.first_mut()
-            {
-                // The merge curve would cross commits drawn on the parent's lane.
-                let curve_row = *starting_row + 1;
-                if column != lane && curve_row < last_commit_end {
-                    *to_column = column;
-                }
-            }
-            if let Some(line) = state.close(row, column, lane, color) {
-                draw(&mut self.rows, &line);
-            }
+            self.lanes[column].active.finish_at(
+                &mut self.rows,
+                row,
+                column,
+                lane,
+                color,
+                last_commit_end,
+            );
         }
         drop(incoming);
         for (index, parent) in parents.into_iter().enumerate() {
-            let (column, color, piece) = if index == 0 {
-                (lane, Some(color), Piece::Straight { to_row: OPEN })
+            let (column, line) = if index == 0 {
+                (lane, Lane::First { start: row, color })
             } else {
-                let merge = Piece::Curve {
-                    to_column: OPEN,
-                    on_row: OPEN,
-                    kind: Curve::Merge,
-                };
-                (self.first_empty_lane(), None, merge)
+                (
+                    self.first_empty_lane(),
+                    Lane::Merge {
+                        start: row,
+                        child: lane,
+                    },
+                )
             };
-            self.lanes[column].active = Lane::Active {
-                color,
-                starting_row: row,
-                starting_col: lane,
-                pieces: vec![piece],
-            };
+            self.lanes[column].active = line;
             self.parent_to_lanes
                 .entry(parent)
                 .and_modify(|lanes| lanes.push(column))
@@ -310,9 +217,15 @@ impl<'a> Graph<'a> {
                 continue;
             }
             let color = self.lane_color(column);
-            if let Some(line) = self.lanes[column].active.close(end, column, column, color) {
-                draw(&mut self.rows, &line);
-            }
+            let slot = &mut self.lanes[column];
+            slot.active.finish_at(
+                &mut self.rows,
+                end,
+                column,
+                column,
+                color,
+                slot.last_commit_end,
+            );
         }
     }
 }
@@ -330,99 +243,6 @@ fn put(halves: &mut [Row], index: usize, up: bool, from: usize, to: usize, color
     if !list.contains(&segment) {
         list.push(segment);
     }
-}
-
-/// A pass of a line from the middle of row `row` to the middle of the next
-/// one, moving from lane `from` to lane `to`.
-struct Step {
-    row: usize,
-    from: usize,
-    to: usize,
-    kind: Curve,
-}
-
-struct StepSink<F> {
-    pending: Option<Step>,
-    emit: F,
-}
-
-impl<F: FnMut(Step)> StepSink<F> {
-    fn push(&mut self, step: Step) {
-        // Only the latest pass can still bend farther on the same row.
-        if let Some(previous) = self.pending.replace(step) {
-            (self.emit)(previous);
-        }
-    }
-}
-
-fn steps(line: &Line, end: usize, emit: impl FnMut(Step)) {
-    let (mut row, mut column) = (line.start, line.child_column);
-    let mut steps = StepSink {
-        pending: None,
-        emit,
-    };
-    let straight = |steps: &mut StepSink<_>, row: &mut usize, column: usize, to_row: usize| {
-        while *row < to_row.min(end) {
-            steps.push(Step {
-                row: *row,
-                from: column,
-                to: column,
-                kind: Curve::Checkout,
-            });
-            *row += 1;
-        }
-    };
-    for piece in &line.pieces {
-        match *piece {
-            Piece::Straight { to_row } => straight(&mut steps, &mut row, column, to_row),
-            Piece::Curve {
-                to_column, on_row, ..
-            } if row >= on_row => {
-                // Moves sideways on the row it already reached: the last pass bends further.
-                if let Some(step) = steps.pending.as_mut() {
-                    step.to = to_column;
-                }
-                column = to_column;
-            }
-            Piece::Curve {
-                to_column,
-                on_row,
-                kind,
-            } => {
-                if kind == Curve::Checkout {
-                    straight(&mut steps, &mut row, column, on_row - 1);
-                }
-                if row < end {
-                    steps.push(Step {
-                        row,
-                        from: column,
-                        to: to_column,
-                        kind,
-                    });
-                    row += 1;
-                }
-                column = to_column;
-                straight(&mut steps, &mut row, column, on_row);
-            }
-        }
-    }
-    if let Some(step) = steps.pending {
-        (steps.emit)(step);
-    }
-}
-
-fn draw(rows: &mut [Row], line: &Line) {
-    let color = line.color;
-    let end = rows.len();
-    steps(line, end, |step| {
-        // A merge bends right below its commit, a checkout right above the parent.
-        let (down, up) = match step.kind {
-            Curve::Merge => ((step.from, step.to), (step.to, step.to)),
-            Curve::Checkout => ((step.from, step.from), (step.from, step.to)),
-        };
-        put(rows, step.row, false, down.0, down.1, color);
-        put(rows, step.row + 1, true, up.0, up.1, color);
-    });
 }
 
 /// Rows of commits listed newest first, each with the hashes of its parents.

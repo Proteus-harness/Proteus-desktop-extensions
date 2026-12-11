@@ -2,31 +2,33 @@
 mod cache;
 mod worker;
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use anyhow::{anyhow, ensure};
 use proteus_extension::{Extension, Host, Result, Surface, Value, run};
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 struct Mermaid {
-    shared: Arc<Mutex<Pool>>,
+    shared: Rc<RefCell<Pool>>,
 }
 
 impl Default for Mermaid {
     fn default() -> Self {
-        // SDK instances belong to individual sessions; the renderer belongs to
-        // the package process. A Weak registry lets the last instance drop it.
-        static SHARED: OnceLock<Mutex<Weak<Mutex<Pool>>>> = OnceLock::new();
-        let mut registry = SHARED
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let shared = registry.upgrade().unwrap_or_else(|| {
-            let shared = Arc::new(Mutex::new(Pool::default()));
-            *registry = Arc::downgrade(&shared);
-            shared
+        // All session instances run on the same SDK dispatch thread. The
+        // worker's I/O thread handles only its pipes, never this view cache.
+        thread_local! {
+            static POOL: RefCell<Weak<RefCell<Pool>>> = const { RefCell::new(Weak::new()) };
+        }
+        let shared = POOL.with_borrow_mut(|weak| {
+            weak.upgrade().unwrap_or_else(|| {
+                let shared = Rc::new(RefCell::new(Pool::default()));
+                *weak = Rc::downgrade(&shared);
+                shared
+            })
         });
         Self { shared }
     }
@@ -41,22 +43,32 @@ struct Pool {
 
 impl Extension for Mermaid {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        self.shared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .render(host, view, surface)
+        self.shared.borrow_mut().render(host, view, surface)
     }
 
     fn closed(&mut self, _host: &mut Host, view: &str) {
-        self.shared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .closed(view);
+        self.shared.borrow_mut().closed(view);
     }
 }
 
 impl Pool {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface) -> Result {
+        let root = match self.root(host, view, surface) {
+            Ok(root) => root,
+            Err(error) => {
+                // The host falls back to the source; this view has no diagram to retain.
+                self.closed(view);
+                return Err(error);
+            }
+        };
+        if !self.views.contains(view) {
+            self.views.insert(view.to_owned());
+        }
+        host.show_shared_root(view, root);
+        Ok(())
+    }
+
+    fn root(&mut self, host: &Host, view: &str, surface: Surface) -> Result<Arc<Value>> {
         ensure!(
             matches!(surface, Surface::Content | Surface::Preview),
             "Mermaid requires a content surface"
@@ -83,12 +95,8 @@ impl Pool {
         );
         let key = render_request(source, theme)?;
         ensure!(key.len() <= 512 * 1024, "Mermaid request is too large");
-        if !self.views.contains(view) {
-            self.views.insert(view.to_owned());
-        }
         if let Some(root) = self.cache.get(&key, view) {
-            host.show_shared_root(view, root);
-            return Ok(());
+            return Ok(root);
         }
         if self.worker.is_none() {
             // The public extension launcher sets cwd to the package directory.
@@ -103,8 +111,7 @@ impl Pool {
         };
         let root = Arc::new(root);
         self.cache.insert(key, view, Arc::clone(&root));
-        host.show_shared_root(view, root);
-        Ok(())
+        Ok(root)
     }
 
     fn closed(&mut self, view: &str) {

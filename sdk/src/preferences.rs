@@ -1,6 +1,7 @@
 //! Read-only presentation values supplied by the owning Desktop window.
 
 use crate::{Map, Result, Value, value::EncodedByteBudget};
+use serde::Serializer as _;
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
 
@@ -24,19 +25,19 @@ impl Preferences {
     }
 }
 
+fn budget() -> EncodedByteBudget {
+    EncodedByteBudget::new(0, MAX_BYTES, "visual preferences exceed 64 KiB")
+}
+
 pub(crate) fn check_bytes(values: &Map<String, Value>) -> Result {
-    serde_json::to_writer(
-        EncodedByteBudget::new(0, MAX_BYTES, "visual preferences exceed 64 KiB"),
-        values,
-    )?;
+    serde_json::to_writer(budget(), values)?;
     Ok(())
 }
 
-pub(crate) fn check_pending(values: &[(&str, Option<&Value>)]) -> Result {
-    serde_json::to_writer(
-        EncodedByteBudget::new(0, MAX_BYTES, "visual preferences exceed 64 KiB"),
-        values,
-    )?;
+pub(crate) fn check_pending<'a>(
+    values: impl Iterator<Item = (&'a str, Option<&'a Value>)>,
+) -> Result {
+    serde_json::Serializer::new(budget()).collect_seq(values)?;
     Ok(())
 }
 

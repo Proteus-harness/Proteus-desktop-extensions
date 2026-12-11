@@ -27,22 +27,30 @@ struct Prefix {
     inside_prose: bool,
     prose_sections: usize,
 }
-struct Segment {
-    // Only prose is looked up by retained ID/source. Code and embedded
-    // content already own their stable ID in the widget itself.
-    prose: Option<Prose>,
-    // Empty prose must keep its source and ordinal, but emits no child or gap.
-    node: Option<Arc<Value>>,
-}
-
-struct Prose {
-    id: String,
-    source: String,
+enum Segment {
+    // A reference declaration or whitespace can emit no visible prose node.
+    Prose {
+        id: ProseId,
+        source: String,
+        node: Option<Arc<Value>>,
+    },
+    // A code fence or child surface already owns its ID in the widget.
+    Widget(Arc<Value>),
 }
 
 impl Segment {
     fn prose_source(&self) -> Option<&str> {
-        self.prose.as_ref().map(|prose| prose.source.as_str())
+        match self {
+            Self::Prose { source, .. } => Some(source),
+            Self::Widget(_) => None,
+        }
+    }
+
+    fn node(&self) -> Option<&Arc<Value>> {
+        match self {
+            Self::Prose { node, .. } => node.as_ref(),
+            Self::Widget(node) => Some(node),
+        }
     }
 }
 
@@ -51,9 +59,15 @@ impl Segment {
 struct Definitions<'a> {
     prefix: &'a [String],
     tail: &'a [super::references::Definition],
+    changed: bool,
     // Reused only while rendering this update; never retained in Document.
     resolved: String,
     header_len: usize,
+}
+
+// Only this prose may read the document's reference table during rendering.
+fn reads_definitions(source: &str) -> bool {
+    source.contains('[')
 }
 
 impl Definitions<'_> {
@@ -71,7 +85,7 @@ impl Definitions<'_> {
     fn for_prose<'a>(&'a mut self, source: &'a str) -> &'a str {
         // The table emits no HTML and preserves first-definition-wins across
         // separate segments. Build it only if a segment might use references.
-        if self.len() == 0 || !source.contains('[') {
+        if self.len() == 0 || !reads_definitions(source) {
             return source;
         }
         if self.header_len == 0 {
@@ -97,16 +111,12 @@ impl Document {
         source: &str,
         languages: impl Iterator<Item = &'a str> + Clone,
     ) -> Result<ui::SharedColumn> {
-        // A single prose segment already retains the complete input. Reuse
-        // that exact source and the full language list, not a hash or another
-        // copy of the document. Fixed parser/HTML options add no dynamic inputs.
+        // The entire source was already classified as prose, with no routed
+        // block. Only its inline math slots depend on a registered renderer.
         if let [segment] = self.segments.as_slice()
             && segment.prose_source() == Some(source)
-            && self
-                .languages
-                .iter()
-                .map(String::as_str)
-                .eq(languages.clone())
+            && RenderLanguages::math_renderer(self.languages.iter().map(String::as_str))
+                == RenderLanguages::math_renderer(languages.clone())
         {
             #[cfg(test)]
             {
@@ -163,19 +173,21 @@ impl Document {
         let reuse = boundary > 0;
         let ordinal = if reuse { prefix.blocks } else { 0 };
         let prefix_definitions = if reuse { prefix.definitions } else { 0 };
-        let mut definitions = Definitions {
-            prefix: &self.definitions[..prefix_definitions],
-            tail: &parsed.definitions,
-            resolved: String::new(),
-            header_len: 0,
-        };
-        let definition_count = definitions.len();
+        let tail = &parsed.definitions;
+        let definition_count = prefix_definitions + tail.len();
         // Retained prefix strings match by construction; only compare the tail.
         let definitions_changed = self.definitions.len() != definition_count
             || !self.definitions[prefix_definitions..]
                 .iter()
                 .map(String::as_str)
-                .eq(definitions.tail.iter().map(|item| item.source.as_str()));
+                .eq(tail.iter().map(|item| item.source.as_str()));
+        let mut definitions = Definitions {
+            prefix: &self.definitions[..prefix_definitions],
+            tail,
+            changed: definitions_changed,
+            resolved: String::new(),
+            header_len: 0,
+        };
         let mut pieces = if reuse {
             // Preserve the allocation holding completed segments. Only the
             // unverified tail moves into the list of reuse candidates.
@@ -185,15 +197,14 @@ impl Document {
             Vec::new()
         };
         if definitions_changed {
-            // Keep the verified prefix that moved into pieces; the old
-            // suffix cannot supply any nodes to a new reference scope.
-            old = Vec::new();
+            // A changed definition invalidates possible readers, not unrelated
+            // tail prose. Normal reuse still requires the same ID and exact text.
+            old.retain(|piece| piece.prose_source().is_some_and(|s| !reads_definitions(s)));
             for piece in &mut pieces {
-                if let Some(prose) = &piece.prose
-                    && prose.source.contains('[')
+                if let Segment::Prose { id, source, node } = piece
+                    && reads_definitions(source)
                 {
-                    piece.node =
-                        prose_node(&prose.id, &prose.source, &mut definitions, policy.math)?;
+                    *node = prose_node(*id, source, &mut definitions, policy.math)?;
                 }
             }
         }
@@ -232,7 +243,7 @@ impl Document {
                 }
                 pieces.push(segment(
                     &mut old,
-                    prose_id(blocks, start, inside_prose),
+                    ProseId::new(blocks, start, inside_prose),
                     &source[start..cut],
                     &mut definitions,
                     policy.math,
@@ -245,7 +256,7 @@ impl Document {
             if start < begin || (block.is_none() && pieces.is_empty()) {
                 pieces.push(segment(
                     &mut old,
-                    prose_id(blocks, start, inside_prose),
+                    ProseId::new(blocks, start, inside_prose),
                     &source[start..begin],
                     &mut definitions,
                     policy.math,
@@ -255,25 +266,18 @@ impl Document {
             let end = boundary + block.range.end;
             let index = ordinal + block.ordinal;
             let id = format!("code-{index}");
-            let node = if block.claimed {
-                ui::content(&id, &block.language, block.code)
-            } else {
-                // Keep the previous tight payload size for parser-owned text too.
-                let code = String::from(block.code.into_owned().into_boxed_str());
-                json!({"type":"code"})
-                    .with("id", id)
-                    .with("text", code)
-                    .with("language", block.language)
-                    .with("embedded", true)
+            let (node, closed) = match block.body {
+                fences::Body::ParserCode(source) => (code_node(id, block.language, source), false),
+                fences::Body::ClosedCode(source) => {
+                    (code_node(id, block.language, source.to_owned()), true)
+                }
+                fences::Body::Child(source) => (ui::content(&id, &block.language, source), true),
             };
-            pieces.push(Segment {
-                prose: None,
-                node: Some(Arc::new(node)),
-            });
+            pieces.push(Segment::Widget(Arc::new(node)));
             start = end;
             blocks = index + 1;
             inside_prose = false;
-            if block.closed && matches!(source.as_bytes().get(end), Some(b'\r' | b'\n')) {
+            if closed && matches!(source.as_bytes().get(end), Some(b'\r' | b'\n')) {
                 anchor = Some((end, pieces.len(), blocks, inside_prose));
             }
         }
@@ -319,24 +323,50 @@ impl Document {
         let children = self
             .segments
             .iter()
-            .filter_map(|segment| segment.node.as_ref())
+            .filter_map(Segment::node)
             .cloned()
             .collect();
         ui::SharedColumn::new("medium", children)
     }
 }
 
-fn prose_id(block: usize, start: usize, inside_prose: bool) -> String {
-    if inside_prose {
-        format!("prose-{block}-{start}")
-    } else {
-        format!("prose-{block}")
+fn code_node(id: String, language: String, source: String) -> Value {
+    // Preserve compact payload storage for owned parser output as well.
+    json!({"type":"code"})
+        .with("id", id)
+        .with("text", String::from(source.into_boxed_str()))
+        .with("language", language)
+        .with("embedded", true)
+}
+
+// Cache identity is the source position; only a freshly rendered widget needs
+// to own its public string ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProseId {
+    block: usize,
+    continuation_at: Option<usize>,
+}
+
+impl ProseId {
+    fn new(block: usize, start: usize, inside_prose: bool) -> Self {
+        Self {
+            block,
+            continuation_at: inside_prose.then_some(start),
+        }
+    }
+
+    fn widget_id(self) -> String {
+        let block = self.block;
+        match self.continuation_at {
+            Some(start) => format!("prose-{block}-{start}"),
+            None => format!("prose-{block}"),
+        }
     }
 }
 
 fn segment(
     old: &mut VecDeque<Segment>,
-    id: String,
+    id: ProseId,
     source: &str,
     definitions: &mut Definitions<'_>,
     math_language: Option<&str>,
@@ -344,34 +374,38 @@ fn segment(
     // A prose id occurs at most once (before its fence ordinal or at the
     // final tail). If its source changed, free the old source and widget
     // before building the replacement.
-    while old.front().is_some_and(|segment| segment.prose.is_none()) {
+    while matches!(old.front(), Some(Segment::Widget(_))) {
         old.pop_front();
     }
-    if let Some(index) = old
-        .iter()
-        .position(|segment| segment.prose.as_ref().is_some_and(|prose| prose.id == id))
+    // Old candidates that read this table have already been discarded.
+    if !(definitions.changed && reads_definitions(source))
+        && let Some(index) = old
+            .iter()
+            .position(|segment| matches!(segment, Segment::Prose {id: old_id, ..} if old_id == &id))
         && let Some(previous) = old.remove(index)
         && previous.prose_source() == Some(source)
     {
         return Ok(previous);
     }
-    let node = prose_node(&id, source, definitions, math_language)?;
-    Ok(Segment {
-        prose: Some(Prose {
-            id,
-            source: source.into(),
-        }),
+    let node = prose_node(id, source, definitions, math_language)?;
+    Ok(Segment::Prose {
+        id,
+        source: source.into(),
         node,
     })
 }
 
 fn prose_node(
-    id: &str,
+    id: ProseId,
     source: &str,
     definitions: &mut Definitions<'_>,
     math_language: Option<&str>,
 ) -> Result<Option<Arc<Value>>> {
-    let node = super::inlines::render(id, definitions.for_prose(source), math_language)?;
+    let node = super::inlines::render(
+        &id.widget_id(),
+        definitions.for_prose(source),
+        math_language,
+    )?;
     let invisible = node["type"] == "rich_text"
         && node["html"]
             .as_str()
@@ -423,6 +457,33 @@ mod tests {
     }
 
     #[test]
+    fn changing_reference_target_keeps_independent_tail_prose() {
+        let mut doc = Document::default();
+        let source = "[doc]: /old\n\n```rs\n1\n```\n\nIndependent\n\n```rs\n2\n```\n\nRead [doc]";
+        let capture = |doc: &Document, needle: &str| {
+            let piece = doc
+                .segments
+                .iter()
+                .find(|s| {
+                    s.prose_source()
+                        .is_some_and(|source| source.contains(needle))
+                })
+                .unwrap();
+            Arc::clone(piece.node().unwrap())
+        };
+        doc.render(source, &[]).unwrap();
+        let unaffected = capture(&doc, "Independent");
+        let link = capture(&doc, "Read [doc]");
+        let edited = source.replace("/old", "/new");
+        let warm = doc.render(&edited, &[]).unwrap();
+        assert_eq!(warm, Document::default().render(&edited, &[]).unwrap());
+        assert!(Arc::ptr_eq(&unaffected, &capture(&doc, "Independent")));
+        assert!(!Arc::ptr_eq(&link, &capture(&doc, "Read [doc]")));
+        let changed = capture(&doc, "Read [doc]");
+        assert!(changed["html"].as_str().unwrap().contains("href=\"/new\""));
+    }
+
+    #[test]
     fn editing_before_fences_reuses_later_prose_in_source_order() {
         let source = "First\n\n```rs\na\n```\n\nMiddle\n\n```rs\nb\n```\n\nLast";
         let mut doc = Document::default();
@@ -430,8 +491,10 @@ mod tests {
         let prose = |doc: &Document| {
             doc.segments
                 .iter()
-                .filter(|s| s.prose.is_some())
-                .map(|s| Arc::clone(s.node.as_ref().unwrap()))
+                .filter_map(|s| match s {
+                    Segment::Prose { node, .. } => Some(Arc::clone(node.as_ref().unwrap())),
+                    Segment::Widget(_) => None,
+                })
                 .collect::<Vec<_>>()
         };
         let before = prose(&doc);
@@ -459,7 +522,7 @@ mod tests {
             document
                 .segments
                 .iter()
-                .filter_map(|item| item.node.as_ref())
+                .filter_map(Segment::node)
                 .filter(|widget| matches!(widget["type"].as_str(), Some("code" | "content")))
                 .cloned()
                 .collect()
@@ -493,13 +556,10 @@ mod tests {
             let source = format!("{first}### Второй раздел{eol}{eol}Хвост");
             let mut document = Document::default();
             document.render(&source, &[]).unwrap();
-            let finished = Arc::clone(document.segments[0].node.as_ref().unwrap());
+            let finished = Arc::clone(document.segments[0].node().unwrap());
             let extended = format!("{source} ещё немного");
             let result = document.render(&extended, &[]).unwrap();
-            assert!(Arc::ptr_eq(
-                &finished,
-                document.segments[0].node.as_ref().unwrap()
-            ));
+            assert!(Arc::ptr_eq(&finished, document.segments[0].node().unwrap()));
             assert_eq!(document.parsed_bytes, extended.len() - first.len());
             assert_eq!(result, Document::default().render(&extended, &[]).unwrap());
 
@@ -561,7 +621,7 @@ mod tests {
         let source = "```mermaid\nA-->B\n```\n\nПривет **мир**";
         let languages = vec!["mermaid".into()];
         let mut root = document.render(source, &languages).unwrap();
-        let retained = document.segments[0].node.as_deref().unwrap()["source"]
+        let retained = document.segments[0].node().unwrap()["source"]
             .as_str()
             .unwrap()
             .as_ptr();
@@ -573,7 +633,7 @@ mod tests {
         let intact = document.render(source, &languages).unwrap();
         assert_eq!(intact["children"][0]["source"], "A-->B\n");
         assert_eq!(
-            document.segments[0].node.as_deref().unwrap()["source"]
+            document.segments[0].node().unwrap()["source"]
                 .as_str()
                 .unwrap()
                 .as_ptr(),
@@ -586,7 +646,7 @@ mod tests {
         assert!(all_html(&appended).contains("и дальше"));
         assert_eq!(intact.to_string(), snapshot);
         assert_eq!(
-            document.segments[0].node.as_deref().unwrap()["source"]
+            document.segments[0].node().unwrap()["source"]
                 .as_str()
                 .unwrap()
                 .as_ptr(),
@@ -664,17 +724,20 @@ mod tests {
     }
 
     #[test]
-    fn prose_edits_and_ordered_language_changes_still_parse() {
+    fn unchanged_prose_ignores_unrelated_registry_changes_but_still_parses_edits() {
         let source = "Ссылка [docs][api].\n\n[api]: https://example.com/first";
         let mut document = Document::default();
-        for languages in [
+        for (i, languages) in [
             vec!["mermaid".into(), "json".into()],
             vec!["json".into(), "mermaid".into()],
             vec!["json".into()],
             vec![],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let result = document.render(source, &languages).unwrap();
-            assert_eq!(document.parsed_bytes, source.len());
+            assert_eq!(document.parsed_bytes, if i == 0 { source.len() } else { 0 });
             assert_eq!(
                 result,
                 Document::default().render(source, &languages).unwrap()
@@ -688,6 +751,45 @@ mod tests {
         assert_eq!(result, Document::default().render(&edited, &[]).unwrap());
         assert!(all_html(&result).contains("example.com/second"));
         assert!(!all_html(&result).contains("example.com/first"));
+    }
+
+    #[test]
+    fn single_prose_cache_follows_math_preference_and_edited_fence_routing() {
+        let source = "Формула $x$ и `svg`.";
+        let mut document = Document::default();
+        let mut last = None;
+        for (names, should_reparse) in [
+            (vec!["tex", "svg"], true),
+            (vec!["json", "tex"], false),
+            (vec!["tex", "latex"], true),
+            (vec!["latex", "tex", "latex", "svg"], false),
+            (vec!["tex"], true),
+            (vec!["md"], true),
+            (vec!["svg"], false),
+        ] {
+            let names = names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let warm = document.render(source, &names).unwrap();
+            assert_eq!(warm, Document::default().render(source, &names).unwrap());
+            assert_eq!(
+                document.parsed_bytes,
+                if should_reparse { source.len() } else { 0 }
+            );
+            if !should_reparse {
+                assert_eq!(Some(&warm), last.as_ref());
+            }
+            last = Some(warm);
+        }
+        // This edit introduces a block. The full current policy applies even
+        // though the preceding equivalent prose hit did not update the cache.
+        let edited = format!("{source}\n\n```svg\nexample\n```");
+        for names in [vec!["svg".to_owned()], vec![]] {
+            let warm = document.render(&edited, &names).unwrap();
+            assert_eq!(warm, Document::default().render(&edited, &names).unwrap());
+            assert_eq!(
+                warm["children"][1]["type"],
+                if names.is_empty() { "code" } else { "content" }
+            );
+        }
     }
 
     #[test]
@@ -929,7 +1031,7 @@ mod tests {
             assert_eq!(first["children"], json!([]));
             assert_eq!(document.segments.len(), 1);
             assert_eq!(document.segments[0].prose_source(), Some(source));
-            assert!(document.segments[0].node.is_none());
+            assert!(document.segments[0].node().is_none());
             assert_eq!(document.render(source, &[]).unwrap(), first);
             assert_eq!(document.parsed_bytes, 0);
         }

@@ -1,45 +1,79 @@
 mod popup;
+mod preview;
 mod settings;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use proteus_extension::ui::badge_preview;
+use proteus_extension::ui::{Node, badge_preview_with};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
+use preview::Preview;
 use settings::GROUPED_PICKER;
+
+/// Live summaries have no entry. An open model list or a demo owns one view ID.
+#[derive(Default)]
+struct ModelView {
+    models_open: bool,
+    // A live picker never allocates a synthetic Host.
+    preview: Option<Box<Preview>>,
+}
+
+impl ModelView {
+    fn sample(&mut self, grouped: bool) -> &mut Preview {
+        self.preview
+            .get_or_insert_with(|| Box::new(Preview::new(grouped)))
+    }
+}
 
 #[derive(Default)]
 struct Model {
-    /// Only views that entered the model list hold navigation state.
-    models_open: HashSet<String>,
-    /// Keep one rejected fallback from being resent on every snapshot.
-    fallback_attempts: HashMap<String, (String, String, String)>,
-    /// Each preview owns its own synthetic selection until it is closed.
-    previews: HashMap<String, Host>,
+    views: HashMap<String, ModelView>,
+    /// The SDK scopes this instance to one session. Each view only owns the
+    /// provider and model for which it already tried the default.
+    fallback_attempts: HashMap<String, (String, String)>,
 }
 
 impl Model {
-    fn preview_for(&mut self, view: &str, grouped: bool) -> &mut Host {
-        self.previews
-            .entry(view.to_owned())
-            .or_insert_with(|| preview_host(grouped))
+    fn view(&mut self, id: &str) -> &mut ModelView {
+        self.views.entry(id.to_owned()).or_default()
+    }
+
+    fn models_open(&self, id: &str) -> bool {
+        self.views.get(id).is_some_and(|view| view.models_open)
+    }
+
+    fn close_models(&mut self, id: &str) -> bool {
+        let Some(view) = self.views.get_mut(id) else {
+            return false;
+        };
+        let was_open = std::mem::take(&mut view.models_open);
+        if view.preview.is_none() {
+            self.views.remove(id);
+        }
+        was_open
     }
 
     fn apply_fallback_effort(&mut self, host: &mut Host, view: &str) -> Result {
-        if host
-            .setting("reasoning_effort")
-            .and_then(|setting| setting.opt_str("value"))
-            .is_some_and(|value| value != settings::DEFAULT)
-        {
+        let writable = host.session.is_some() && host.has_feature("session.settings.v1");
+        // A read-only render can only retire an earlier attempt for this view.
+        if !writable && !self.fallback_attempts.contains_key(view) {
+            return Ok(());
+        }
+        let Some(control) = host.setting("reasoning_effort") else {
+            return Ok(());
+        };
+        let Some(confirmed) = control.opt_str("value") else {
+            return Ok(());
+        };
+        if confirmed != settings::DEFAULT {
             self.fallback_attempts.remove(view);
             return Ok(());
         }
-        if !host.has_feature("session.settings.v1") {
+        if !writable {
             return Ok(());
         }
-        let Some((session, model)) = host.session.as_ref().zip(settings::selected_model(host))
-        else {
+        let Some(model) = settings::fallback_target(host) else {
             return Ok(());
         };
         let Some(provider) = model.provider else {
@@ -48,14 +82,16 @@ impl Model {
         if self
             .fallback_attempts
             .get(view)
-            .is_some_and(|key| key.0 == *session && key.1 == provider && key.2 == model.name)
+            .is_some_and(|(old_provider, old_name)| {
+                old_provider == provider && old_name == model.name
+            })
         {
             return Ok(());
         }
-        let Some(effort) = settings::fallback_effort(host, &model) else {
+        let Some(effort) = settings::fallback_effort(host, &model, control.list("options")) else {
             return Ok(());
         };
-        let key = (session.clone(), provider.into(), model.name.into());
+        let key = (provider.into(), model.name.into());
         let update =
             json!({"model": {"provider": provider, "model": model.name}, "if_unset": effort});
         host.set_session("reasoning_effort", update)?;
@@ -68,23 +104,40 @@ impl Extension for Model {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // A render may rebind a live view ID without a close. Demo configuration
         // and the real selector must never inherit each other's navigation.
-        let switched = if surface == Surface::Preview {
-            !self.previews.contains_key(view)
-        } else {
-            self.previews.remove(view).is_some()
-        };
-        if switched || !matches!(surface, Surface::Preview | Surface::Popup) {
-            self.models_open.remove(view);
+        if surface != Surface::Preview
+            && (surface != Surface::Popup
+                || self
+                    .views
+                    .get(view)
+                    .is_some_and(|state| state.preview.is_some()))
+        {
+            self.views.remove(view);
         }
         match surface {
             Surface::Preview => {
                 let grouped = host.has_feature(GROUPED_PICKER);
-                let models_open = self.models_open.contains(view);
-                let sample = self.preview_for(view, grouped);
-                let body = popup::render(sample, models_open);
-                let selected = settings::selected_model(sample);
-                let (text, _) = badge_label(sample, selected, false);
-                host.show(view, badge_preview(host, badge_face(&text, false), body));
+                let state = self.view(view);
+                // The first demo render cannot inherit an open live picker.
+                if state.preview.is_none() {
+                    state.models_open = false;
+                }
+                let models_open = state.models_open;
+                let sample = state.sample(grouped).snapshot();
+                let selection = settings::model_selection(sample);
+                let body = popup::render_selected(
+                    &selection,
+                    models_open,
+                    popup::StepStyle::from_host(host),
+                );
+                let root = badge_preview_with(host, body, || {
+                    let selected = selection.current;
+                    let effort = selected
+                        .as_ref()
+                        .and_then(|model| settings::badge_effort(sample, model));
+                    let text = badge_label(selected.map(|model| model.name), effort);
+                    badge_face(text, false)
+                });
+                host.show(view, root);
             }
             Surface::Badge => {
                 self.apply_fallback_effort(host, view)?;
@@ -92,7 +145,7 @@ impl Extension for Model {
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
             Surface::Popup => {
-                let root = popup::render(host, self.models_open.contains(view));
+                let root = popup::render(host, self.models_open(view));
                 host.show(view, root);
             }
             _ => {}
@@ -100,65 +153,49 @@ impl Extension for Model {
         Ok(())
     }
 
-    fn event(&mut self, _: &mut Host, event: &str) {
-        if event == "session_opened" {
-            self.models_open.clear();
-        }
-    }
-
+    // The SDK closes the affected views on a real session change. Another
+    // window opening this session does not end the lifetime of our picker.
     fn closed(&mut self, _: &mut Host, view: &str) {
-        self.models_open.remove(view);
+        self.views.remove(view);
         self.fallback_attempts.remove(view);
-        self.previews.remove(view);
     }
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
+        // The badge is only an anchor. A queued popup edit may outlive a
+        // rebind of its view ID; it no longer owns a session control.
+        let surface = host.surface(view);
+        if surface == Some(Surface::Badge) {
+            return Ok(());
+        }
         // Every popup (and every preview) has its own view ID.
         if action == "models" {
-            self.models_open.insert(view.to_owned());
+            self.view(view).models_open = true;
             return Ok(());
         }
-        if action == "back" || action == "escape" && self.models_open.contains(view) {
-            self.models_open.remove(view);
-            return Ok(());
+        match action {
+            "back" => {
+                self.close_models(view);
+                return Ok(());
+            }
+            "escape" if self.close_models(view) => return Ok(()),
+            _ => {}
         }
-        if host.surface(view) == Some(Surface::Preview) {
+        if surface == Some(Surface::Preview) {
+            // Rendering owns preview creation; a late edit must never create
+            // fresh demo state or fall through to a live session command.
+            let Some(ModelView {
+                preview: Some(sample),
+                models_open,
+            }) = self.views.get_mut(view)
+            else {
+                return Ok(());
+            };
             match action {
-                "model" | "effort" => {
-                    let grouped = host.has_feature(GROUPED_PICKER);
-                    if action == "model" {
-                        self.models_open.remove(view);
-                    }
-                    let sample = self.preview_for(view, grouped);
-                    let (id, chosen) = match action {
-                        "model" => {
-                            let Some(name) = preview_model(sample, value) else {
-                                return Ok(());
-                            };
-                            ("model", name)
-                        }
-                        _ => (
-                            "reasoning_effort",
-                            value
-                                .as_u64()
-                                .and_then(|index| {
-                                    settings::unique_efforts(sample)
-                                        .nth(index as usize)
-                                        .map(|option| option.at("value").clone())
-                                })
-                                .unwrap_or(Value::Null),
-                        ),
-                    };
-                    if let Some(rows) = sample
-                        .state
-                        .as_mut()
-                        .and_then(|state| state["config"]["session_settings"].as_array_mut())
-                    {
-                        for row in rows.iter_mut().filter(|row| row.str("id") == id) {
-                            row["control"]["value"] = chosen.clone();
-                        }
-                    }
+                "model" => {
+                    *models_open = false;
+                    sample.choose_model(value);
                 }
+                "effort" => sample.choose_effort(value),
                 _ => {}
             }
             return Ok(());
@@ -167,29 +204,18 @@ impl Extension for Model {
             "escape" => host.close_popup(),
             "model" => {
                 if let Some(value) = settings::changed_model_value(host, value) {
-                    host.set_session("model", value)?;
+                    host.set_session("model", value.clone())?;
                 }
-                self.models_open.remove(view);
+                self.close_models(view);
             }
             "effort" => {
-                // The stepper repeats its edge value; only real changes reach the server.
-                let chosen = value
-                    .as_u64()
-                    .and_then(|index| settings::unique_efforts(host).nth(index as usize))
-                    .map(|option| option.at("value"));
-                if let Some(chosen) = chosen.filter(|chosen| {
-                    *chosen
-                        != host
-                            .setting_value_ref("reasoning_effort")
-                            .unwrap_or(&Value::Null)
-                }) {
+                if let Some(chosen) = settings::changed_effort_value(host, value) {
                     host.set_session("reasoning_effort", chosen.clone())?;
                 }
             }
             _ => {
-                if host.pending_setting("model").is_none()
-                    && let Some(id) = action.strip_prefix("setting:")
-                    && settings::extra(host).any(|setting| setting.str("id") == id)
+                if let Some(id) = action.strip_prefix("setting:")
+                    && settings::can_change_extra(host, id)
                 {
                     host.set_session(id, value.clone())?;
                 }
@@ -199,93 +225,49 @@ impl Extension for Model {
     }
 }
 
-fn badge_face(text: &str, error: bool) -> Value {
-    json!({"type":"text", "caret":true, "text":text, "tone":if error { "warning" } else { "muted" }})
-}
-
-fn preview_host(grouped: bool) -> Host {
-    let mut host = Host::default();
-    if grouped {
-        host.features.insert(GROUPED_PICKER.into());
-    }
-    host.state = Some(json!({"config": {
-        "profile":"Пример", "model":{"provider":"openai_codex","name":"Модель A"},
-        "model_options":[
-            {"provider":"openai_codex","name":"Модель A","default_reasoning_effort":"high"},
-            {"provider":"openai_codex","name":"Модель B","default_reasoning_effort":"low"},
-            {"provider":"opencode","name":"Модель C","default_reasoning_effort":"low"},
-            {"provider":"opencode","name":"Модель D","default_reasoning_effort":"high"}
-        ],
-        "session_settings":[
-            {"id":"model","control":{"type":"select","value":"Модель A","options":[{"value":"Модель A","name":"Модель A"},{"value":"Модель B","name":"Модель B"}]}},
-            {"id":"reasoning_effort","control":{"type":"select","value":"_default","options":[{"value":"_default","name":"По профилю"},{"value":"effort:low","name":"Низкое"},{"value":"effort:high","name":"Высокое"}]}}
-        ]
-    }}));
-    host
-}
-
-fn preview_model(host: &mut Host, value: &Value) -> Option<Value> {
-    let name = value.opt_str("model").or_else(|| value.as_str())?;
-    let model = host.state.as_mut()?.get_mut("config")?.get_mut("model")?;
-    model["name"] = json!(name);
-    if let Some(provider) = value.opt_str("provider") {
-        model["provider"] = json!(provider);
-    }
-    Some(json!(name))
+fn badge_face(text: Cow<'_, str>, error: bool) -> Value {
+    json!({"type":"text", "caret":true})
+        .with("text", text)
+        .with("tone", if error { "warning" } else { "muted" })
 }
 
 fn badge(host: &Host) -> (Value, Vec<String>, bool) {
-    let selected = settings::selected_model(host);
-    let pending = host.pending_setting("model").is_some();
-    let catalog_notice = settings::catalog_error(host).map(|_| {
-        settings::catalog_problem_title(
-            settings::grouped_routes(host, selected.as_ref()).is_some()
-                || !settings::model_choices(host.setting("model")).is_empty(),
-        )
-    });
+    let selection = settings::model_selection(host);
+    let pending = selection.pending();
+    let selected = selection.current.as_ref();
+    let catalog_notice = settings::catalog_error(host)
+        .map(|_| settings::catalog_problem_title(settings::model_menu(&selection).is_some()));
     let error = catalog_notice.is_some();
-    let hidden = selected.is_none()
-        && !error
-        && host.setting("model").is_none()
-        && settings::effort_options(host).next().is_none()
-        && settings::extra(host).next().is_none()
-        && settings::grouped_routes(host, None).is_none();
-    let (text, pending_default) = badge_label(host, selected, pending);
+    let hidden = selected.is_none() && !error && !settings::has_badge_source(&selection);
+    // While a switch is pending, both the caption and tooltip describe
+    // the target provider's default, never the old session's explicit effort.
+    let effort = selected.and_then(|model| {
+        if pending {
+            settings::catalog_efforts(host, model).and_then(|row| row.default())
+        } else {
+            settings::badge_effort(host, model)
+        }
+    });
+    let text = badge_label(selected.map(|model| model.name), effort);
     let mut lines = vec![format!("Профиль {}", settings::config(host).str("profile"))];
     if pending {
         lines.push("Переключаем модель".into());
-        if let Some(default) = pending_default {
+        if let Some(default) = effort {
             lines.push(format!("По умолчанию: {default}"));
         }
     }
     if let Some(notice) = catalog_notice {
         lines.push(notice.into());
     }
-    (badge_face(&text, error), lines, hidden)
+    (badge_face(text, error), lines, hidden)
 }
 
-/// Use the target's advertised default both on the badge and in its tooltip.
-fn badge_label<'a>(
-    host: &'a Host,
-    selected: Option<settings::SelectedModel<'a>>,
-    pending: bool,
-) -> (Cow<'a, str>, Option<&'a str>) {
-    let Some(model) = selected else {
-        return ("Model".into(), None);
-    };
-    if pending {
-        let default = settings::catalog_efforts(host, &model).default();
-        let name = model.name;
-        let text = match default {
-            Some(default) => format!("{name} · {default}").into(),
-            None => name.into(),
-        };
-        return (text, default);
+fn badge_label<'a>(name: Option<&'a str>, effort: Option<&str>) -> Cow<'a, str> {
+    match (name, effort) {
+        (None, _) => "Model".into(),
+        (Some(name), None) => name.into(),
+        (Some(name), Some(effort)) => [name, " · ", effort].concat().into(),
     }
-    if let Some(effort) = settings::badge_effort(host, &model) {
-        return (format!("{} · {effort}", model.name).into(), None);
-    }
-    (model.name.into(), None)
 }
 
 fn main() {

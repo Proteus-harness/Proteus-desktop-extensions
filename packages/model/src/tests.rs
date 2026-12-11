@@ -1,5 +1,5 @@
 use super::*;
-use crate::settings::STEPS_STATE;
+use crate::popup::STEPS_STATE;
 
 fn host(config: Value) -> Host {
     let mut host = Host::default();
@@ -9,12 +9,148 @@ fn host(config: Value) -> Host {
     host
 }
 
+#[test]
+fn catalog_yields_one_visible_offer_per_provider_and_model() {
+    let mut host = host(json!({"model_options": [
+        {"provider":"p", "name":"a", "label":"hidden first", "hidden":true},
+        {"provider":"p", "name":"a", "label":"first visible"},
+        {"provider":"p", "name":"b", "label":"B"},
+        {"provider":"p", "name":"a", "label":"later"},
+        {"provider":"q", "name":"a", "label":"same name, other provider"}
+    ]}));
+    host.features.insert(GROUPED_PICKER.into());
+    for (selected, first_label) in [
+        (None, "first visible"),
+        (
+            Some(settings::SelectedModel {
+                provider: Some("p"),
+                name: "a",
+            }),
+            "hidden first",
+        ),
+    ] {
+        let rows: Vec<_> = settings::grouped_routes(&host, selected.as_ref())
+            .unwrap()
+            .map(|(provider, route)| (provider, route.name, route.label()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("p", "a", first_label),
+                ("p", "b", "B"),
+                ("q", "a", "same name, other provider")
+            ]
+        );
+    }
+}
+
+#[test]
+fn badge_presence_respects_the_first_effort_select_and_pending_switch() {
+    let effort = |values: &[&str]| select("reasoning_effort", "_default", values);
+    let other = select("custom", "", &[]);
+    let model = select("model", "", &[]);
+    for (rows, visible, pending_visible) in [
+        (
+            vec![effort(&["_default"]), effort(&["effort:high"])],
+            false,
+            false,
+        ),
+        (vec![effort(&[""]), effort(&["_default"])], true, false),
+        (vec![effort(&["_default"]), other], true, true),
+        (vec![model], true, true),
+    ] {
+        let mut host = host(json!({"session_settings": rows}));
+        assert_eq!(settings::has_badge_source(&settings::model_selection(&host)), visible);
+        host.set_session("model", Value::Null).unwrap();
+        assert_eq!(
+            settings::has_badge_source(&settings::model_selection(&host)),
+            pending_visible
+        );
+    }
+}
+
 fn select(id: &str, value: &str, options: &[&str]) -> Value {
     let options: Vec<Value> = options
         .iter()
         .map(|option| json!({"value": option, "name": option.replace("effort:", "")}))
         .collect();
     json!({"id": id, "name": id, "control": {"type": "select", "value": value, "options": options}})
+}
+
+#[test]
+fn legacy_picker_does_not_treat_the_display_placeholder_as_a_model_id() {
+    let mut config = json!({"session_settings": [{
+        "id": "model", "control": {"type": "select", "options": [
+            {"value": "Model", "name": "Literal Model"},
+            {"value": null, "name": "Null option"},
+            {"value": "", "name": "Empty option"},
+            {"value": "other", "name": "Other"}
+        ]}
+    }]});
+    for (name, expected) in [
+        (None, None),
+        (Some(""), None),
+        (Some("Model"), Some(0)),
+        (Some("other"), Some(3)),
+    ] {
+        config["model"] = json!({"name": name});
+        let root = popup::render(&host(config.clone()), false);
+        let picker = &root["children"][0];
+        assert_eq!(picker["type"], "picker");
+        let options = picker.list("options");
+        assert_eq!(options.len(), 4);
+        for (index, option) in options.iter().enumerate() {
+            assert_eq!(
+                option["selected"],
+                Some(index) == expected,
+                "{name:?} at row {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_absent_route_is_not_a_present_catalog_entry_with_no_declared_efforts() {
+    let host = host(json!({"model_options":[
+        {"provider":"p","name":"shared"},
+        {"provider":"q","name":"shared","default_reasoning_effort":"high"},
+        {"provider":"p","name":"shared","default_reasoning_effort":"low"}
+    ]}));
+    let row = |provider| {
+        settings::catalog_efforts(
+            &host,
+            &settings::SelectedModel {
+                provider,
+                name: "shared",
+            },
+        )
+    };
+    assert!(row(None).is_none());
+    assert!(row(Some("other")).is_none());
+    assert_eq!(row(Some("p")).unwrap().default(), None);
+    assert_eq!(row(Some("q")).unwrap().default(), Some("high"));
+}
+
+#[test]
+fn a_visible_stepper_needs_two_ids_and_preserves_the_action_order() {
+    for (offers, expected) in [
+        (vec!["_default"], None),
+        (vec!["a", "a"], None),
+        (
+            vec!["a", "_default", "a", "b", "a", "c", "b"],
+            Some(vec!["a", "b", "c"]),
+        ),
+        (vec!["", "b", ""], Some(vec!["", "b"])),
+    ] {
+        let host =
+            host(json!({"session_settings":[select("reasoning_effort","_default",&offers)]}));
+        let visible = settings::adjustable_stepper(&host, None).map(|build| {
+            (0..build().0.len())
+                .map(|i| settings::effort_choice(&host, &json!(i)).unwrap().as_str().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(visible, expected);
+    }
 }
 
 fn fixture(effort: &str) -> Host {
@@ -27,6 +163,35 @@ fn fixture(effort: &str) -> Host {
     )
 }
 
+#[test]
+fn old_provider_fallback_does_not_shadow_same_named_model() {
+    let mut h = fixture("_default");
+    h.set_session(
+        "reasoning_effort",
+        json!({"model":{"provider":"fixture","model":"astra"},"if_unset":"effort:low"}),
+    )
+    .unwrap();
+    assert_eq!(steps(&popup::render(&h, false))["selected"], 0);
+    let config = &mut h.state.as_mut().unwrap()["config"];
+    config["model"]["provider"] = json!("other");
+    config["session_settings"][1]["control"]["value"] = json!("effort:high");
+    assert_eq!(steps(&popup::render(&h, false))["selected"], 1);
+    assert_eq!(badge(&h).0.str("text"), "astra · high");
+    assert!(h.pending_setting("reasoning_effort").is_some());
+}
+
+#[test]
+fn pending_foreign_model_does_not_own_bare_legacy_choices() {
+    let mut h = fixture("effort:high");
+    h.set_session("model", json!({"provider":"other","model":"astra"})).unwrap();
+    let root = popup::render(&h, true);
+    let row = &root["children"][0]["options"][0];
+    assert_eq!(row["selected"], false);
+    assert_eq!(row["value"], json!({"provider":"fixture","model":"astra"}));
+    Model::default().action(&mut h, "v", "model", &row["value"]).unwrap();
+    assert_eq!(h.pending_setting("model"), Some(&row["value"]));
+}
+
 fn steps(root: &Value) -> &Value {
     root.list("children")
         .iter()
@@ -37,17 +202,12 @@ fn steps(root: &Value) -> &Value {
 #[test]
 fn preview_choices_are_owned_by_the_view_and_discarded_on_close() {
     fn choose(model: &mut Model, view: &str, name: &str) {
-        let sample = model.preview_for(view, true);
-        let choice = preview_model(sample, &json!(name)).unwrap();
-        sample.state.as_mut().unwrap()["config"]["session_settings"][0]["control"]["value"] =
-            choice;
+        model.view(view).sample(true).choose_model(&json!(name));
     }
 
     fn label(model: &mut Model, view: &str) -> String {
-        let sample = model.preview_for(view, true);
-        badge_label(sample, settings::selected_model(sample), false)
-            .0
-            .into_owned()
+        let sample = model.view(view).sample(true).snapshot();
+        badge(sample).0.str("text").to_owned()
     }
 
     let mut model = Model::default();
@@ -99,8 +259,8 @@ fn badge_applies_minimum_when_the_provider_has_no_default() {
     );
     assert_eq!(steps(&popup::render(&host, false))["selected"], 0);
 
-    let high = settings::unique_efforts(&host)
-        .position(|option| option.str("value") == "effort:high")
+    let high = settings::efforts(&host).unique()
+        .position(|(id, _)| id == "effort:high")
         .unwrap();
     extension
         .action(&mut host, "popup", "effort", &json!(high))
@@ -256,6 +416,53 @@ fn selected_model_stays_visible_without_a_model_selector() {
 }
 
 #[test]
+fn duplicate_model_select_does_not_mix_value_and_advertised_options() {
+    let mut host = Host::default();
+    host.state = Some(json!({"config":{
+        "model":{"provider":"p","name":"old"},
+        "session_settings":[
+            {"id":"model","control":{"type":"text","value":"z"}},
+            {"id":"model","control":{"type":"select","value":"a","options":[{"value":"b"}]}},
+            {"id":"model","control":{"type":"select","value":"b","options":[{"value":"z"}]}}
+        ]
+    }}));
+    let click = |s: &str| json!({"provider":"p","model":s,"metadata":1});
+    assert!(settings::changed_model_value(&host, &click("a")).is_none());
+    assert_eq!(
+        settings::changed_model_value(&host, &click("b")),
+        Some(&json!("b"))
+    );
+    assert_eq!(
+        settings::changed_model_value(&host, &click("z")),
+        Some(&click("z"))
+    );
+}
+
+#[test]
+fn extra_select_keeps_each_controls_own_caption_and_options() {
+    let h = host(json!({"session_settings": [
+        {"id":"x","name":"first","control":{"type":"select","value":1,"options":[{"name":"A","value":1}]}},
+        {"id":"x","name":"second","control":{"type":"select","value":2,"options":[{"name":"B","value":2}]}}
+    ]}));
+    let choices: Vec<_> =
+        settings::extra_values(settings::extra(&h).peekable(), |_| Some(&Value::Null))
+            .map(|s| (s.id, s.title, s.selected, s.choices().collect::<Vec<_>>()))
+            .collect();
+    assert_eq!(
+        choices,
+        [
+            ("x", "first", &Value::Null, vec![(json!(1), "A".to_owned())]),
+            (
+                "x",
+                "second",
+                &Value::Null,
+                vec![(json!(2), "B".to_owned())]
+            ),
+        ]
+    );
+}
+
+#[test]
 fn truly_absent_model_is_hidden_but_catalog_failure_is_visible() {
     let mut host =
         host(json!({"model": null, "session_settings": [select("mode", "normal", &["normal"])]}));
@@ -398,12 +605,11 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
             {"value": "effort:high", "name": "Custom"}
         ]}
     }]}));
-    let efforts: Vec<_> = settings::unique_efforts(&host).collect();
+    let efforts: Vec<_> = settings::efforts(&host).unique().collect();
     assert_eq!(efforts.len(), 2);
-    assert_eq!(
-        settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
-        Some(1)
-    );
+    let model = settings::model_selection(&host);
+    let build = settings::adjustable_stepper(&host, model.current.as_ref()).unwrap();
+    assert_eq!(build().1, settings::EffortSelection::Selected(1));
 }
 
 #[test]
@@ -413,7 +619,7 @@ fn model_list_opens_and_closes() {
     model
         .action(&mut host, "popup", "models", &Value::Null)
         .unwrap();
-    let root = popup::render(&host, model.models_open.contains("popup"));
+    let root = popup::render(&host, model.models_open("popup"));
     let chooser = &root.at("children")[0];
     assert_eq!(chooser["back_action"], "back");
     assert_eq!(chooser["title"], "Model · fixture");
@@ -426,18 +632,34 @@ fn model_list_opens_and_closes() {
     model
         .action(&mut host, "popup", "escape", &Value::Null)
         .unwrap();
-    assert!(!model.models_open.contains("popup"));
+    assert!(!model.models_open("popup"));
     model
         .action(&mut host, "popup", "models", &Value::Null)
         .unwrap();
     model
         .action(&mut host, "popup", "model", &json!("nova"))
         .unwrap();
-    assert!(!model.models_open.contains("popup"));
+    assert!(!model.models_open("popup"));
     assert_eq!(
-        settings::selected_model(&host).map(|model| model.name),
+        settings::model_selection(&host)
+            .current
+            .map(|model| model.name),
         Some("nova")
     );
+}
+
+#[test]
+fn session_notification_does_not_close_another_views_picker() {
+    let mut host = fixture("effort:low");
+    let mut model = Model::default();
+    for view in ["staying", "moving"] {
+        model.action(&mut host, view, "models", &Value::Null).unwrap();
+    }
+    // SDK closes only the moving view at a real rebind, before forwarding the event.
+    model.closed(&mut host, "moving");
+    model.event(&mut host, "session_opened");
+    assert!(model.models_open("staying"));
+    assert!(!model.models_open("moving"));
 }
 
 #[test]
@@ -448,13 +670,67 @@ fn reopened_picker_starts_at_the_summary_without_resetting_other_views() {
         model
             .action(&mut host, view, "models", &Value::Null)
             .unwrap();
-        assert!(model.models_open.contains(view));
+        assert!(model.models_open(view));
     }
     model.closed(&mut host, "popup@1");
-    assert!(!model.models_open.contains("popup@1"));
-    let root = popup::render(&host, model.models_open.contains("popup@3"));
+    assert!(!model.models_open("popup@1"));
+    let root = popup::render(&host, model.models_open("popup@3"));
     assert_eq!(root["transition"], "summary");
-    assert!(model.models_open.contains("preview@2"));
+    assert!(model.models_open("preview@2"));
+}
+
+#[test]
+fn an_unaddressed_select_is_not_the_explicit_empty_setting() {
+    let mut h = host(json!({"session_settings":[
+        {"name":"Missing","control":{"type":"select","value":"phantom"}},
+        {"id":17,"name":"Numeric","control":{"type":"select","value":"number"}}
+    ]}));
+    let mut model = Model::default();
+    assert!(badge(&h).2);
+    assert_eq!(popup::render(&h, false)["transition"], "models");
+    model
+        .action(&mut h, "v", "setting:", &json!("ignored"))
+        .unwrap();
+    assert!(h.pending_setting("").is_none());
+
+    h.state.as_mut().unwrap()["config"]["session_settings"]
+        .as_array_mut()
+        .unwrap()
+        .push(select("", "real", &["real", "next"]));
+    assert!(!badge(&h).2);
+    let tree = popup::render(&h, false);
+    let mut controls = tree
+        .list("children")
+        .iter()
+        .filter(|r| r.str("action") == "setting:");
+    let control = controls.next().unwrap();
+    assert_eq!(control["options"][0]["selected"], true);
+    assert!(controls.next().is_none());
+    model
+        .action(&mut h, "v", "setting:", &json!("next"))
+        .unwrap();
+    assert_eq!(h.pending_setting(""), Some(&json!("next")));
+}
+
+#[test]
+fn legacy_model_choices_belong_to_the_confirmed_provider_not_first_catalog_hit() {
+    let mut h = host(json!({
+        "model":{"provider":"second","name":"current"},
+        "model_options":[
+            {"provider":"first","name":"shared"},
+            {"provider":"second","name":"shared"},
+            {"provider":"third","name":"unrelated"}
+        ],
+        "session_settings":[select("model","current",&["current","shared"])]
+    }));
+    let tree = popup::render(&h, true);
+    let menu = &tree.at("children")[0];
+    assert_eq!(menu["title"], "Model · second");
+    assert_eq!(menu["options"][1]["label"], "shared");
+    let mut ext = Model::default();
+    ext.action(&mut h, "v", "model", &menu["options"][1]["value"])
+        .unwrap();
+    assert_eq!(h.pending_setting("model"), Some(&json!("shared")));
 }
 
 #[test]
@@ -613,11 +889,9 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
                              select("reasoning_effort", "_default", &["_default", "effort:low", "effort:high"])]
     }));
     host.features.insert(STEPS_STATE.into());
-    let efforts: Vec<_> = settings::unique_efforts(&host).collect();
-    assert_eq!(
-        settings::effort_position(&host, &efforts, settings::selected_model(&host).as_ref()),
-        Some(1)
-    );
+    let model = settings::model_selection(&host);
+    let build = settings::adjustable_stepper(&host, model.current.as_ref()).unwrap();
+    assert_eq!(build().1, settings::EffortSelection::Selected(1));
     host.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
         json!("effort:high");
     let mut model = Model::default();
@@ -629,7 +903,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
             &json!({"provider": "openai_codex", "model": "shared"}),
         )
         .unwrap();
-    assert!(settings::unique_efforts(&host).next().is_none());
+    assert!(settings::efforts(&host).unique().next().is_none());
     let (face, lines, hidden) = badge(&host);
     assert_eq!(face["text"], "shared · medium");
     assert!(lines.iter().any(|line| line == "По умолчанию: medium"));
@@ -722,27 +996,54 @@ fn selected_identity_and_plain_badge_label_borrow_current_or_pending_state() {
     host.state.as_mut().unwrap()["config"]["model_options"][0]["default_reasoning_effort"] =
         Value::Null;
     let confirmed = settings::config(&host).at("model");
-    let selected = settings::selected_model(&host).unwrap();
+    let selected = settings::model_selection(&host).current.unwrap();
     let name = host.setting_value_ref("model").unwrap().as_str().unwrap();
     assert!(std::ptr::eq(selected.name, name));
     assert!(std::ptr::eq(
         selected.provider.unwrap(),
         confirmed.str("provider")
     ));
-    let (text, _) = badge_label(&host, Some(selected), false);
+    let text = badge_label(
+        Some(selected.name),
+        settings::badge_effort(&host, &selected),
+    );
     assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, name)));
 
     host.set_session("model", json!({"provider":"second","model":"Юникод 🧪"}))
         .unwrap();
     let pending = host.pending_setting("model").unwrap();
-    let selected = settings::selected_model(&host).unwrap();
+    let selected = settings::model_selection(&host).current.unwrap();
     assert!(std::ptr::eq(selected.name, pending.str("model")));
     assert!(std::ptr::eq(
         selected.provider.unwrap(),
         pending.str("provider")
     ));
-    let (text, _) = badge_label(&host, Some(selected), true);
+    let text = badge_label(
+        Some(selected.name),
+        settings::catalog_efforts(&host, &selected).and_then(|row| row.default()),
+    );
     assert!(matches!(text, Cow::Borrowed(label) if std::ptr::eq(label, pending.str("model"))));
+}
+
+#[test]
+fn pending_without_a_name_shadows_the_saved_select_but_not_the_confirmed_route() {
+    let mut host = host(json!({
+        "model": {"name":"confirmed","provider":"p"},
+        "session_settings": [select("model","saved",&["saved"])]
+    }));
+    let selection = settings::model_selection(&host);
+    assert!(!selection.pending());
+    assert_eq!(selection.current.unwrap().name, "saved");
+    for pending in [Value::Null, json!({}), json!(42)] {
+        host.set_session("model", pending).unwrap();
+        let selection = settings::model_selection(&host);
+        assert!(selection.pending());
+        assert_eq!(selection.current.unwrap().name, "confirmed");
+    }
+    host.state.as_mut().unwrap()["config"]["model"] = Value::Null;
+    let selection = settings::model_selection(&host);
+    assert!(selection.pending());
+    assert!(selection.current.is_none());
 }
 
 #[test]
@@ -761,14 +1062,14 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
         {"id":"tone","control":{"type":"select","value":"dry","options":[]}}
     ]}));
     let raw = settings::config(&host).list("session_settings");
-    let efforts: Vec<_> = settings::unique_efforts(&host).collect();
+    let efforts: Vec<_> = settings::efforts(&host).unique().collect();
     let options = raw[0].at("control").list("options");
     assert_eq!(efforts.len(), 2);
-    assert!(std::ptr::eq(efforts[0], &options[1]));
-    assert!(std::ptr::eq(efforts[1], &options[4]));
+    assert!(std::ptr::eq(efforts[0].1, &options[1]));
+    assert!(std::ptr::eq(efforts[1].1, &options[4]));
     let mut extra = settings::extra(&host);
-    assert!(std::ptr::eq(extra.next().unwrap(), &raw[1]));
-    assert!(std::ptr::eq(extra.next().unwrap(), &raw[4]));
+    assert!(std::ptr::eq(extra.next().unwrap().1, &raw[1]));
+    assert!(std::ptr::eq(extra.next().unwrap().1, &raw[4]));
     assert!(extra.next().is_none());
 }
 
@@ -788,12 +1089,11 @@ fn reusing_a_view_for_another_surface_releases_only_its_old_picker_state() {
     model
         .render(&mut host, "moving", Surface::Preview, None)
         .unwrap();
-    assert!(model.models_open.contains("moving"));
+    assert!(model.models_open("moving"));
     model
         .render(&mut host, "moving", Surface::Popup, None)
         .unwrap();
-    assert!(!model.previews.contains_key("moving"));
-    assert!(!model.models_open.contains("moving"));
+    assert!(!model.views.contains_key("moving"));
 
     model
         .action(&mut host, "moving", "models", &Value::Null)
@@ -801,8 +1101,9 @@ fn reusing_a_view_for_another_surface_releases_only_its_old_picker_state() {
     model
         .render(&mut host, "moving", Surface::Preview, None)
         .unwrap();
-    assert!(model.previews.contains_key("moving"));
-    assert!(!model.models_open.contains("moving"));
-    assert!(model.previews.contains_key("sibling") && model.models_open.contains("sibling"));
+    let moving = &model.views["moving"];
+    assert!(moving.preview.is_some() && !moving.models_open);
+    let sibling = &model.views["sibling"];
+    assert!(sibling.preview.is_some() && sibling.models_open);
     assert_eq!(host.state, live_config);
 }

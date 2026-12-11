@@ -22,7 +22,7 @@ pub use analytics::Analytics;
 pub use anyhow::{Context as _, Error, anyhow, bail};
 pub use clock::{LocalTime, local, local_time, local_timestamp_millis, utc};
 pub use conversation::ConversationView;
-pub use format::{exact, file_icon, tokens};
+pub use format::{exact, file_icon, file_name_icon, file_suffix_icon, tokens};
 #[cfg(feature = "http-api")]
 pub use host::background_http::{HTTP_POLL, HttpPending, PendingHttp};
 pub use host::{ApiError, Content, Host, Server, run};

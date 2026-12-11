@@ -1,15 +1,20 @@
-use proteus_extension::ui::{Node, cells, note, text};
+use proteus_extension::ui::{note, text};
 use proteus_extension::{Value, ValueExt, exact};
+
+use crate::window::Occupancy;
+
+pub(super) fn has_window_reading(snapshot: &Value) -> bool {
+    Occupancy::read(snapshot.at("latest_usage")).is_some()
+}
 
 pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
     let usage = snapshot.at("latest_usage");
-    let actual = usage.at("actual").i64("input_tokens");
-    let used = actual.or_else(|| usage.i64("estimated_input_tokens"));
+    let occupancy = Occupancy::read(usage);
     let maximum = usage.i64("max_input_tokens").filter(|limit| *limit > 0);
     let trigger = usage
         .i64("compaction_trigger_tokens")
         .filter(|limit| *limit > 0);
-    let Some(used) = used else {
+    let Some(occupancy) = occupancy else {
         let mut body = vec![
             text(format!("Занято — / {}", exact(maximum))),
             note("Нет данных о расходе окна контекста."),
@@ -27,7 +32,7 @@ pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
         }
         return body;
     };
-    let used = used.max(0);
+    let used = occupancy.tokens();
     let headline = match maximum {
         Some(maximum) => format!(
             "Занято {} / {} · {:.1}%",
@@ -38,10 +43,16 @@ pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
         None => format!("Занято {}", exact(Some(used))),
     };
     let free = maximum.map(|limit| (limit - used).max(0));
-    let segments = crate::window::segments(used, maximum, trigger, usage);
+    let grid = crate::window::grid(
+        occupancy,
+        maximum,
+        trigger,
+        usage.list("categories"),
+        can_hide_legend,
+    );
     let mut body = vec![text(headline)];
     if maximum.is_none() {
-        body.push(note(if segments.is_empty() {
+        body.push(note(if grid.is_none() {
             "Размер окна контекста неизвестен."
         } else {
             "Размер окна контекста неизвестен. Карта показывает только занятые токены."
@@ -59,17 +70,10 @@ pub fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
             Ok(())
         })));
     }
-    if actual.is_none() {
+    if occupancy.estimated() {
         body.push(note("Локальная оценка"));
     }
-    if !segments.is_empty() {
-        let grid = cells(segments).with("columns", crate::window::COLUMNS);
-        body.push(if can_hide_legend {
-            grid.with("legend", false)
-        } else {
-            grid
-        });
-    }
+    body.extend(grid);
     body
 }
 
@@ -178,6 +182,31 @@ mod tests {
         assert_eq!(body[0]["text"], "Занято — / —");
         assert_eq!(body[2]["text"], "Оценка истории чата: 0 токенов.");
         assert!(!body.iter().any(|node| node["type"] == "cells"));
+    }
+
+    #[test]
+    fn generic_occupied_segment_keeps_the_same_source_as_the_caption() {
+        let mut snapshot = json!({"latest_usage": {
+            "estimated_input_tokens": 30, "max_input_tokens": 100,
+            "categories": [{"name":"provider_cache_read","tokens":900}]
+        }});
+        for (actual, value, detail, cells, estimated) in [
+            (Value::Null, "≈ 30", "≈ 30.0%", 29, true),
+            (json!({"input_tokens":30}), "30", "30.0%", 29, false),
+        ] {
+            snapshot["latest_usage"]["actual"] = actual;
+            let body = render(&snapshot, true);
+            let grid = body.iter().find(|node| node["type"] == "cells").unwrap();
+            let occupied = &grid["segments"][0];
+            assert_eq!(occupied["label"], "занято");
+            assert_eq!(occupied["value"], value);
+            assert_eq!(occupied["detail"], detail);
+            assert_eq!(occupied["cells"], cells);
+            assert_eq!(
+                body.iter().any(|node| node["text"] == "Локальная оценка"),
+                estimated
+            );
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod history_data;
 mod list;
 mod model;
 mod panel;
+mod widgets;
 
 #[cfg(test)]
 mod tests;
@@ -49,13 +50,16 @@ pub struct Git {
     has_detailed_snapshot: bool,
     collapsed: HashSet<&'static str>,
     group: Group,
-    /// Native tab selection belongs to each panel; history data stays shared.
-    tabs: HashMap<String, usize>,
-    selected: Option<String>,
+    /// Only panels displaying History need the shared log. The host owns tab selection.
+    history_panels: HashSet<String>,
+    // Selection is a property of the mounted changes tree, not of the worktree.
+    selected_rows: HashMap<String, String>,
+    // Selection shown by the graph inspector, not the branch history list.
     commit: Option<String>,
-    message: String,
-    /// Message put into the editor when amend was turned on.
-    amend_message: Option<String>,
+    // Editing replaces the whole draft. Amend and an in-flight submit may
+    // both remember that exact text without owning more copies of its bytes.
+    message: Rc<str>,
+    amend_message: Option<Rc<str>>,
     amend: bool,
     /// The commit editor is hidden, only its footer shows.
     editor_collapsed: bool,
@@ -63,7 +67,9 @@ pub struct Git {
     no_verify: bool,
     error: Option<String>,
     mutation: Option<(PendingHttp, Mutation)>,
-    pending_history: Option<bool>,
+    // Branch history and the graph have independent next pages.
+    pending_log_page: bool,
+    pending_graph_page: bool,
     /// Revision-invalidated working diffs with a separate 16-entry/8 MiB LRU.
     diffs: cache::WorkingCache,
     /// Immutable commits and file patches share an entry/byte-bounded LRU.
@@ -71,7 +77,7 @@ pub struct Git {
     /// File picked in a commit document, by commit hash.
     commit_files: HashMap<String, String>,
     detail_folders: HashSet<String>,
-    graph_query: String,
+    graph_query: details::GraphQuery,
     graph_case: bool,
 }
 
@@ -80,7 +86,7 @@ enum Mutation {
     Refresh,
     Remote,
     Checkout(String),
-    Commit(String),
+    Commit { message: Rc<str>, amend: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,6 +189,17 @@ fn branch_names(mut reply: Value) -> Vec<String> {
     names
 }
 
+/// The settings example owns its sample rows. Grouping, collapsed sections,
+/// and the selection of a real worktree do not describe that example.
+fn preview(host: &Host) -> Value {
+    let entries = [
+        json!({"path":"src/main.rs","status":"modified","staged":false}),
+        json!({"path":"README.md","status":"added","staged":true}),
+    ];
+    let (rows, _, _) = panel::change_rows(&entries, Group::default(), &HashSet::new(), None);
+    badge_preview(host, badge_face("main"), tree("git-preview", rows, "tree"))
+}
+
 impl Extension for Git {
     fn poll(&self) -> Option<Duration> {
         Some(if self.mutation.is_some() {
@@ -218,7 +235,8 @@ impl Extension for Git {
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
-        self.tabs.remove(view);
+        self.selected_rows.remove(view);
+        self.history_panels.remove(view);
     }
 
     fn render(
@@ -228,19 +246,16 @@ impl Extension for Git {
         surface: Surface,
         argument: Option<&str>,
     ) -> Result {
+        // A view ID can change from a panel to a document/preview without a
+        // close. Only the currently mounted panel can own its tab selection.
+        if surface != Surface::Panel || !host.is_shown(view) {
+            self.history_panels.remove(view);
+        }
+        if surface != Surface::Panel {
+            self.selected_rows.remove(view);
+        }
         if surface == Surface::Preview {
-            let entries = vec![
-                json!({"path":"src/main.rs","status":"modified","staged":false}),
-                json!({"path":"README.md","status":"added","staged":true}),
-            ];
-            let (rows, _, _) = panel::change_rows(
-                &entries,
-                self.group,
-                &self.collapsed,
-                self.selected.as_deref(),
-            );
-            let body = tree("git-preview", rows, "tree");
-            host.show(view, badge_preview(host, badge_face("main"), body));
+            host.show(view, preview(host));
             return Ok(());
         }
         if host.session.as_deref().is_none_or(str::is_empty) {
@@ -286,11 +301,7 @@ impl Extension for Git {
         match surface {
             Surface::Panel => {
                 self.refresh(host)?;
-                if !host.is_shown(view) {
-                    // A new panel opens on its first tab.
-                    self.tabs.remove(view);
-                }
-                let root = self.panel(host, view)?;
+                let root = self.panel(host, view);
                 host.show(view, root);
             }
             Surface::Document => {
@@ -319,7 +330,8 @@ impl Extension for Git {
     }
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
-        if host.surface(view) == Some(Surface::Preview) {
+        let surface = host.surface(view);
+        if surface == Some(Surface::Preview) || action == "tab" && surface != Some(Surface::Panel) {
             return Ok(());
         }
         if action != "message" {
@@ -333,17 +345,14 @@ impl Extension for Git {
             }
         };
         match action {
-            "tab" => {
-                self.tabs
-                    .insert(view.to_owned(), value.as_u64().unwrap_or(0) as usize);
-            }
+            "tab" => self.select_panel_tab(view, value),
             "group" => {
                 self.group = match value.as_str() {
                     Some("staging") => Group::Staging,
                     _ => Group::Status,
                 }
             }
-            "message" => self.message = value.as_str().unwrap_or("").to_owned(),
+            "message" => self.message = value.as_str().unwrap_or("").into(),
             "amend" => self.toggle_amend(host),
             "toggle_editor" => self.editor_collapsed = !self.editor_collapsed,
             "signoff" => self.signoff = !self.signoff,
@@ -452,7 +461,7 @@ impl Extension for Git {
             }
             "diff" => {
                 let path = value.as_str().unwrap_or("");
-                self.selected = Some(path.to_owned());
+                self.select_row(host, view, path);
                 self.diffs.remove(path);
                 host.open_document(&Document::Diff(path).argument(), true, true);
             }
@@ -467,17 +476,34 @@ impl Extension for Git {
                 self.diffs.clear();
                 host.open_document(&argument, true, true);
             }
-            "graph" => host.open_document(&Document::Graph.argument(), false, true),
+            "graph" => {
+                // Only an explicit jump from a commit document targets that commit.
+                if let Some(hash) = value.as_str() {
+                    // A delayed button from a previous document must not retarget the graph.
+                    let current = host.argument(view).map(Document::parse);
+                    if host.surface(view) != Some(Surface::Document)
+                        || !matches!(current, Some(Document::Commit(id)) if hash
+                            .get(..id.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(id)))
+                    {
+                        return Ok(());
+                    }
+                    self.commit = Some(hash.to_owned());
+                }
+                host.open_document(&Document::Graph.argument(), false, true);
+            }
             "open_commit" | "keep_commit" => {
                 let hash = value.as_str().unwrap_or("");
                 if !hash.is_empty() {
-                    self.commit = Some(hash.to_owned());
+                    if host.surface(view) == Some(Surface::Document)
+                        && host.argument(view).map(Document::parse) == Some(Document::Graph)
+                    {
+                        self.commit = Some(hash.to_owned());
+                    }
                     host.open_document(&self.commit_argument(hash), action != "keep_commit", true);
                 }
             }
             "more" | "graph_more" => {
-                self.pending_history = Some(action == "graph_more");
-                self.continue_history(host);
+                self.request_history_page(host, action == "graph_more");
             }
             "refresh" => {
                 self.invalidate_status_read(host);
@@ -487,21 +513,24 @@ impl Extension for Git {
                 let changes = Rc::clone(&self.changes);
                 self.tree(
                     host,
+                    view,
                     value.str("id"),
                     value.str("event"),
                     changes.list("entries"),
                 );
             }
             "log" | "graph_log" => {
-                let hash = value.str("id").to_owned();
-                self.commit = Some(hash.clone());
+                let hash = value.str("id");
+                if action == "graph_log" {
+                    self.commit = Some(hash.to_owned());
+                }
                 if action == "log" || value.str("event") == "open" {
-                    host.browse_document(&self.commit_argument(&hash), value.str("event"));
+                    host.browse_document(&self.commit_argument(hash), value.str("event"));
                 }
             }
             "close_commit_details" => self.commit = None,
             "graph_search" => {
-                self.graph_query = value.as_str().unwrap_or("").to_owned();
+                self.graph_query.set(value.as_str().unwrap_or(""));
                 self.graph_search();
             }
             "graph_case" => {
@@ -566,16 +595,38 @@ fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
 }
 
 impl Git {
-    fn continue_history(&mut self, host: &Host) {
-        let Some(all) = self.pending_history.take() else {
-            return;
-        };
-        if let Err(error) = self.more(host, all) {
-            if error.is::<proteus_extension::HttpPending>() {
-                self.pending_history = Some(all);
-            } else {
-                self.error = Some(error.to_string());
+    fn select_panel_tab(&mut self, view: &str, value: &Value) {
+        if value.as_u64().unwrap_or(0) as usize == 1 {
+            if !self.history_panels.contains(view) {
+                self.history_panels.insert(view.to_owned());
             }
+        } else {
+            self.history_panels.remove(view);
+        }
+    }
+
+    fn continue_history(&mut self, host: &Host) {
+        if self.pending_log_page {
+            self.request_history_page(host, false);
+        }
+        if self.pending_graph_page {
+            self.request_history_page(host, true);
+        }
+    }
+
+    fn request_history_page(&mut self, host: &Host, all: bool) {
+        let pending = match self.more(host, all) {
+            Ok(()) => false,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => true,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
+        };
+        if all {
+            self.pending_graph_page = pending;
+        } else {
+            self.pending_log_page = pending;
         }
     }
 
@@ -689,7 +740,8 @@ impl Git {
         self.log = None;
         self.graph = None;
         self.graph_deadline = None;
-        self.pending_history = None;
+        self.pending_log_page = false;
+        self.pending_graph_page = false;
     }
 
     fn submit(
@@ -755,8 +807,10 @@ impl Git {
                 host.close_popup_for(&view);
             }
             Mutation::Remote => self.invalidate_refs(),
-            Mutation::Commit(previous_message) if self.message == previous_message => {
-                self.message.clear();
+            Mutation::Commit { message, amend }
+                if self.message == message && self.amend == amend =>
+            {
+                self.message = Rc::default();
                 self.amend = false;
                 self.amend_message = None;
             }
@@ -781,17 +835,19 @@ impl Git {
                         }
                     })
                     .unwrap_or_else(|_| self.changes.at("head").str("summary").to_owned());
-                self.message = message.clone();
-                self.amend_message = Some(message);
+                self.message = message.into();
+                self.amend_message = Some(Rc::clone(&self.message));
             }
         } else if self.amend_message.take().as_ref() == Some(&self.message) {
-            self.message.clear();
+            self.message = Rc::default();
         }
     }
 
     fn commit(&mut self, host: &Host, typed: Option<&str>) {
-        if let Some(typed) = typed {
-            self.message = typed.to_owned();
+        if let Some(typed) = typed
+            && typed != &*self.message
+        {
+            self.message = typed.into();
         }
         let entries = self.changes.list("entries");
         let (counts, candidate) = model::Counts::scan(entries);
@@ -800,13 +856,15 @@ impl Git {
         } else {
             None
         };
-        let message = model::message(&self.message, suggestion.as_deref());
-        let button = model::commit_button(counts, self.amend, message.is_some());
-        if let Some(reason) = button.blocked {
-            self.error = Some(reason.to_owned());
-            return;
-        }
-        let body = json!({"message": message.unwrap_or_default(), "amend": self.amend,
+        let button = model::commit_button(counts, self.amend, &self.message, suggestion.as_deref());
+        let message = match button.message {
+            Ok(message) => message,
+            Err(reason) => {
+                self.error = Some(reason.to_owned());
+                return;
+            }
+        };
+        let body = json!({"message": message, "amend": self.amend,
                           "signoff": self.signoff, "no_verify": self.no_verify,
                           "all_tracked": button.all_tracked});
         self.submit(
@@ -814,7 +872,10 @@ impl Git {
             "/workspace/commit",
             body,
             HOOKS,
-            Mutation::Commit(self.message.clone()),
+            Mutation::Commit {
+                message: Rc::clone(&self.message),
+                amend: self.amend,
+            },
         );
     }
 

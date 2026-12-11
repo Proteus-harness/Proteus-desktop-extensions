@@ -61,11 +61,9 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
     if props.contains_key("type") || props.contains_key("children") {
         bail!("type and children belong on the element, outside props");
     }
-    let children = entry.swap_remove("children");
-    let written_children = children.is_some();
-    let children = match children {
-        Some(Value::Array(children)) => children,
-        None => Vec::new(),
+    let children = match entry.swap_remove("children") {
+        Some(Value::Array(children)) => Some(children),
+        None => None,
         _ => bail!("children must be an array"),
     };
     let mut resolve_child = |child: Value| {
@@ -74,16 +72,17 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
             .context("child reference must be an element ID")?;
         widget(child, elements, depth + 1)
     };
-    match kind {
-        // The native widget defaults omitted children to an empty list.
-        "stack" | "card" if written_children => {
+    match (kind, children) {
+        // Preserve omission on containers, rather than emitting children: [].
+        ("stack" | "card", Some(children)) => {
             let children = children
                 .into_iter()
                 .map(resolve_child)
                 .collect::<Result<_>>()?;
             props.insert("children".into(), Value::Array(children));
         }
-        "tabs" => {
+        ("tabs", children) => {
+            let children = children.unwrap_or_default();
             let Value::Array(labels) = props.remove("labels").context("tabs need labels")? else {
                 bail!("labels must be an array");
             };
@@ -108,7 +107,9 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
                 .collect::<Result<_>>()?;
             props.insert("tabs".into(), Value::Array(tabs));
         }
-        _ if !children.is_empty() => bail!("widget {kind:?} cannot have children"),
+        (_, Some(children)) if !children.is_empty() => {
+            bail!("widget {kind:?} cannot have children")
+        }
         _ => {}
     }
     if type_name != kind {

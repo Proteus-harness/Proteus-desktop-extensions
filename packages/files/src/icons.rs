@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/theme/src/icon_theme.rs
 //! Lucide icons of project entries, grouped like Zed's default icon theme.
 
-use proteus_extension::file_icon;
+use proteus_extension::{file_name_icon, file_suffix_icon};
 
 /// Whole file names override the suffix, with exact casing.
 fn stem_icon(name: &str) -> Option<&'static str> {
@@ -28,7 +28,7 @@ pub fn file(path: &str, symlink: bool) -> &'static str {
         return icon;
     }
     let Some((stem, ext)) = name.rsplit_once('.').filter(|(_, ext)| !ext.is_empty()) else {
-        return file_icon(path);
+        return file_name_icon(name).unwrap_or("file");
     };
     // Most extensions already have their final ASCII spelling. Non-ASCII
     // still goes through the same Unicode lowercase mapping as before.
@@ -49,39 +49,32 @@ pub fn file(path: &str, symlink: bool) -> &'static str {
         return "container";
     }
     match suffix {
-        "rs" | "py" | "pyi" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "c"
-        | "h" | "cc" | "cpp" | "cxx" | "c++" | "h++" | "hpp" | "hh" | "hxx" | "inl" | "ixx"
-        | "cppm" | "go" | "java" | "kt" | "kts" | "swift" | "rb" | "php" | "lua" | "luau"
-        | "zig" | "css" | "pcss" | "scss" | "sass" | "less" | "html" | "htm" | "vue" | "svelte"
+        "c++" | "h++" | "inl" | "ixx" | "cppm" | "kts" | "luau" | "pcss" | "sass" | "less"
         | "astro" | "cs" | "fs" | "dart" | "ex" | "exs" | "eex" | "heex" | "elm" | "erl"
         | "hrl" | "hs" | "jl" | "ml" | "mli" | "nim" | "nix" | "odin" | "r" | "scala" | "sc"
         | "sol" | "tcl" | "v" | "wgsl" | "metal" | "gleam" | "cr" | "coffee" | "graphql"
         | "gql" | "prisma" | "rkt" | "scm" | "clj" | "cljs" | "groovy" | "pl" | "pm" | "vy"
         | "ipynb" => "file-code",
-        "json" | "jsonc" | "json5" | "jsonl" => "file-braces",
-        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "properties" | "env"
-        | "editorconfig" | "tf" | "tfvars" | "hcl" => "file-cog",
-        "md" | "markdown" | "mdx" | "txt" | "rst" | "adoc" | "doc" | "docx" | "odt" | "rtf"
-        | "pdf" => "file-text",
-        "sh" | "bash" | "zsh" | "fish" | "nu" | "ps1" | "bat" | "cmd" => "file-terminal",
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "bmp" | "avif" | "heic"
-        | "heif" | "tiff" | "psd" | "jxl" | "qoi" => "file-image",
+        "json5" => "file-braces",
+        "properties" | "editorconfig" | "tf" | "tfvars" | "hcl" => "file-cog",
+        "mdx" | "doc" | "docx" | "odt" | "rtf" | "pdf" => "file-text",
+        "nu" | "bat" | "cmd" => "file-terminal",
+        "avif" | "heic" | "heif" | "tiff" | "psd" | "jxl" | "qoi" => "file-image",
         "aac" | "flac" | "m4a" | "mka" | "mp3" | "ogg" | "opus" | "wav" | "wma" | "wv" => {
             "file-music"
         }
         "avi" | "m4v" | "mkv" | "mov" | "mp4" | "webm" | "wmv" => "file-video-camera",
         "otf" | "ttf" | "woff" | "woff2" => "file-type",
-        "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "zst" | "rar" | "jar" => {
-            "file-archive"
-        }
-        "csv" | "tsv" | "xls" | "xlsx" | "ods" | "psv" | "ssv" => "file-spreadsheet",
+        "tgz" | "rar" | "jar" => "file-archive",
+        "xls" | "psv" | "ssv" => "file-spreadsheet",
         "sql" | "sqlite" | "sqlite3" | "db" | "mdb" | "accdb" => "database",
-        "diff" | "patch" => "file-diff",
-        "lock" | "lockb" => "file-lock",
+        "lockb" => "file-lock",
         "pem" | "key" | "crt" | "cer" | "p12" | "pfx" | "gpg" | "asc" => "file-key",
         "log" | "bak" => "file-clock",
         "xml" | "plist" | "hbs" => "file-code-corner",
-        _ => file_icon(path),
+        _ => file_suffix_icon(suffix)
+            .or_else(|| file_name_icon(name))
+            .unwrap_or("file"),
     }
 }
 
@@ -117,6 +110,25 @@ mod tests {
         }
         assert_eq!(file("link", true), "file-symlink");
         assert_eq!((folder(true), folder(false)), ("folder-open", "folder"));
+    }
+
+    #[test]
+    fn project_icons_compose_the_sdk_catalog_with_project_name_rules() {
+        for (path, sdk, project) in [
+            ("src/hello.RS", "file-code", "file-code"),
+            (".git.rs", "file-cog", "file-code"),
+            (".env.json", "file-cog", "file-braces"),
+            (".rs", "file", "file-code"),
+            (".git.unknown", "file-cog", "file-cog"),
+            ("Dockerfile", "file-terminal", "container"),
+            ("Dockerfile.rs", "file-code", "file-code"),
+            ("compose.override.YML", "file-cog", "container"),
+            ("src/db.sqlite3", "file", "database"),
+        ] {
+            assert_eq!(proteus_extension::file_icon(path), sdk, "{path}");
+            assert_eq!(file(path, false), project, "{path}");
+            assert_eq!(file(path, true), "file-symlink", "{path}");
+        }
     }
 
     #[test]

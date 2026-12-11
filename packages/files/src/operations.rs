@@ -7,13 +7,19 @@ use crate::{Files, paths, workspace_listing};
 
 pub(super) enum Mutation {
     Refresh,
-    Create { path: String, file: bool },
-    Rename { from: String, to: String },
+    Create {
+        path: String,
+        open_in: Option<String>,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
     Delete(String),
 }
 
 impl Files {
-    pub fn operation(&mut self, host: &mut Host, action: &str, value: &Value) {
+    pub fn operation(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) {
         let path = value
             .as_str()
             .or_else(|| value.opt_str("value"))
@@ -24,17 +30,11 @@ impl Files {
                 host.clipboard(path);
                 Ok(())
             }
-            "document-mode" => {
-                if let (Some(path), Some(mode)) = (value[0].as_str(), value[1].as_str()) {
-                    self.remember_mode(path, mode);
-                }
-                Ok(())
-            }
             "diff" => {
-                self.show(host, path, "diff", true);
+                self.open_pinned(host, path.to_owned(), "diff");
                 Ok(())
             }
-            "new-file" | "new-folder" => self.create(host, path, typed, action == "new-file"),
+            "new-file" | "new-folder" => self.create(host, path, typed, action == "new-file", view),
             "rename" => self.rename(host, path, typed),
             "delete" => self.delete(host, path),
             "restore" => self.write(
@@ -53,12 +53,10 @@ impl Files {
                 )
             }
             "expand-all" => {
-                self.expanding_subtree = Some(path.to_owned());
-                self.continue_expansion(host);
+                self.project.expand_all(path, &mut workspace_listing(host));
                 Ok(())
             }
             "collapse-all" => {
-                self.expanding_subtree = None;
                 self.project.clear_expanded_subtree(path);
                 Ok(())
             }
@@ -66,24 +64,6 @@ impl Files {
         };
         if let Err(error) = result {
             self.error = Some(error.to_string());
-        }
-    }
-
-    pub(super) fn continue_expansion(&mut self, host: &Host) {
-        let Some(path) = self.expanding_subtree.take() else {
-            return;
-        };
-        let mut pending = false;
-        let mut load = workspace_listing(host);
-        self.project.expand_all(&path, &mut |folder| {
-            let result = load(folder);
-            pending |= result
-                .as_ref()
-                .is_err_and(|error| error.is::<proteus_extension::HttpPending>());
-            result
-        });
-        if pending {
-            self.expanding_subtree = Some(path);
         }
     }
 
@@ -97,12 +77,12 @@ impl Files {
         }
     }
 
-    /// Opens a document of `path` in `mode`, permanently when `focus`.
-    pub fn show(&mut self, host: &Host, path: &str, mode: &str, focus: bool) {
-        self.selected = Some(path.to_owned());
-        self.remember_mode(path, mode);
-        self.documents.remove(path, mode);
-        host.open_document(path, !focus, focus);
+    /// Explicit document actions open a pinned tab; tree browsing owns preview selection.
+    fn open_pinned(&mut self, host: &Host, path: String, mode: &str) {
+        self.remember_mode(&path, mode);
+        self.documents.remove(&path, mode);
+        host.open_document(&path, false, true);
+        self.selected = Some(path);
     }
 
     /// A POST that changes the workspace; the tree and documents reload after it.
@@ -118,6 +98,15 @@ impl Files {
             host.background_post(endpoint, payload, std::time::Duration::from_secs(15))?;
         self.mutation = Some((request, mutation));
         Ok(())
+    }
+
+    /// The write is session-wide; only its optional navigation belongs to a panel.
+    pub(super) fn forget_create_target(&mut self, view: &str) {
+        if let Some((_, Mutation::Create { open_in, .. })) = &mut self.mutation
+            && open_in.as_deref() == Some(view)
+        {
+            *open_in = None;
+        }
     }
 
     pub(super) fn finish_mutation(&mut self, host: &mut Host) {
@@ -139,12 +128,13 @@ impl Files {
         self.error = None;
         match mutation {
             Mutation::Refresh => {}
-            Mutation::Create { path, file } => {
+            Mutation::Create { path, open_in } => {
                 self.project.reveal(&path);
-                self.selected = Some(path.clone());
-                if file {
-                    self.show(host, &path, "file", true);
+                if let Some(view) = open_in {
+                    self.remember_mode(&path, "file");
+                    host.open_document_for(&view, &path, false, true);
                 }
+                self.selected = Some(path.into_boxed_str().into_string());
             }
             Mutation::Rename { from, to } => {
                 self.project.moved(&from, &to);
@@ -172,7 +162,7 @@ impl Files {
         }
     }
 
-    fn create(&mut self, host: &Host, folder: &str, typed: &str, file: bool) -> Result {
+    fn create(&mut self, host: &Host, folder: &str, typed: &str, file: bool, view: &str) -> Result {
         let Some(path) = paths::join(folder, typed) else {
             self.error = Some("Введите имя внутри папки.".to_owned());
             return Ok(());
@@ -182,7 +172,10 @@ impl Files {
             host,
             "/workspace/create",
             json!({"path": path, "kind": kind}),
-            Mutation::Create { path, file },
+            Mutation::Create {
+                path,
+                open_in: file.then(|| view.to_owned()),
+            },
         )
     }
 

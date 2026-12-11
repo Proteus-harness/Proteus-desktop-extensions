@@ -1,7 +1,7 @@
 //! One authoritative compact lookup, owned only by the current session.
 //! No polling, raw tool retention, transcript copy, or history traversal.
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Weak};
@@ -11,13 +11,14 @@ use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 use crate::model::{Snapshot, accepted_plan_update, args_key};
 
 pub(super) const NOT_READY: &str = "История чата ещё не готова. Повторите запрос.";
-type Lookup<'a> = std::result::Result<Option<&'a Snapshot<'static>>, &'a str>;
+type Lookup<'a> = std::result::Result<Option<&'a mut CachedPlan>, &'a str>;
 
+// The SDK already selects the owning Plan instance by session.
 #[derive(Debug, PartialEq, Eq)]
 struct Key {
-    session: Option<String>,
     snapshot_epoch: u64,
-    fingerprint: u64,
+    entries: u64,
+    execution: u64,
 }
 
 struct HashWriter<'a>(&'a mut DefaultHasher);
@@ -33,7 +34,7 @@ impl Write for HashWriter<'_> {
     }
 }
 
-fn key(host: &Host) -> Key {
+fn entries_fingerprint(host: &Host) -> u64 {
     let mut fingerprint = DefaultHasher::new();
     let mut latest = None;
     // Visit the resident entries once. Once the newest accepted plan is known, older
@@ -62,6 +63,17 @@ fn key(host: &Host) -> Key {
                 .expect("writing JSON to a hasher cannot fail");
         }
     }
+    fingerprint.finish()
+}
+
+fn input_key(host: &Host, previous: Option<&Attempt>) -> (Key, u64) {
+    let entries_epoch = host.mounted_entries_epoch();
+    // A state-only event can change execution, but not the accepted plan arguments
+    // or user-turn boundaries in the mounted entries.
+    let entries = previous
+        .filter(|attempt| attempt.entries_epoch == entries_epoch)
+        .map_or_else(|| entries_fingerprint(host), |attempt| attempt.key.entries);
+    let mut fingerprint = DefaultHasher::new();
     let execution = host.state.as_ref().map(|state| state.at("execution"));
     for run in ["active", "last"] {
         for field in ["run_id", "status"] {
@@ -72,40 +84,71 @@ fn key(host: &Host) -> Key {
                 .expect("writing JSON to a hasher cannot fail");
         }
     }
-    Key {
-        session: host.session.clone(),
-        snapshot_epoch: host.session_snapshot_epoch(),
-        fingerprint: fingerprint.finish(),
-    }
+    let key = Key {
+        snapshot_epoch: host.mounted_snapshot_epoch(),
+        entries,
+        execution: fingerprint.finish(),
+    };
+    (key, entries_epoch)
 }
 
 enum Outcome {
-    Ready(Option<Snapshot<'static>>),
+    Ready(Option<CachedPlan>),
     NotReady,
     Failed(String),
 }
 
 struct Attempt {
     key: Key,
+    entries_epoch: u64,
     event_epoch: u64,
     outcome: Outcome,
-    // Mounted popup views own this attempt's root; a badge alone does not.
+}
+
+#[derive(Debug)]
+pub(super) struct CachedPlan {
+    snapshot: Snapshot<'static>,
+    // Only a successful nonempty plan can supply a popup root.
+    // Mounted views keep it alive; a badge alone does not.
     popup_root: Weak<Value>,
 }
 
 #[derive(Default)]
 pub struct Cache {
+    views: HashSet<String>,
     attempt: Option<Attempt>,
 }
 
 impl Cache {
+    /// Only visible whole-session surfaces keep the shared attempt resident.
+    pub fn for_view(&mut self, view: &str, needs_cache: bool) -> Option<&mut Self> {
+        if !needs_cache {
+            self.release(view);
+            return None;
+        }
+        if !self.views.contains(view) {
+            self.views.insert(view.to_owned());
+        }
+        Some(self)
+    }
+
+    pub fn release(&mut self, view: &str) {
+        if self.views.remove(view) && self.views.is_empty() {
+            self.clear();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.attempt = None;
     }
 
-    /// Explicit user retry permits one new compact read even on an idle chat.
+    /// A delayed second click must not discard a plan the first retry recovered.
     pub fn retry(&mut self) {
-        self.clear();
+        if self.attempt.as_ref().is_some_and(|attempt| {
+            matches!(attempt.outcome, Outcome::NotReady | Outcome::Failed(_))
+        }) {
+            self.clear();
+        }
     }
 
     pub fn always(&mut self, host: &Host) -> Lookup<'_> {
@@ -115,19 +158,18 @@ impl Cache {
         // for the same session only remount its existing state.
         if self.attempt.as_ref().is_some_and(|attempt| {
             attempt.event_epoch == event_epoch
-                && attempt.key.snapshot_epoch == host.session_snapshot_epoch()
-                && attempt.key.session.as_deref() == host.session.as_deref()
+                && attempt.key.snapshot_epoch == host.mounted_snapshot_epoch()
         }) {
             return self.cached_result();
         }
-        self.lookup(key(host), event_epoch, || {
+        self.lookup(input_key(host, self.attempt.as_ref()), event_epoch, || {
             host.latest_tool_state("update_plan")
         })
     }
 
     fn lookup(
         &mut self,
-        key: Key,
+        (key, entries_epoch): (Key, u64),
         event_epoch: u64,
         load: impl FnOnce() -> Result<Option<Value>>,
     ) -> Lookup<'_> {
@@ -137,7 +179,7 @@ impl Cache {
                     || attempt.event_epoch == event_epoch)
         });
         if !reuse {
-            // Discard the previous session/projection before making a new read.
+            // Discard the previous projection before making a new read.
             self.clear();
             let outcome = match load() {
                 Ok(Some(tool)) if !accepted_plan_update(&tool) => {
@@ -147,7 +189,10 @@ impl Cache {
                 }
                 Ok(tool) => Outcome::Ready(tool.and_then(|tool| {
                     let plan = Snapshot::from_tool_owned(tool);
-                    (!plan.steps.is_empty()).then_some(plan)
+                    (!plan.steps.is_empty()).then(|| CachedPlan {
+                        snapshot: plan,
+                        popup_root: Weak::new(),
+                    })
                 })),
                 Err(error)
                     if error
@@ -162,45 +207,48 @@ impl Cache {
             };
             self.attempt = Some(Attempt {
                 key,
+                entries_epoch,
                 event_epoch,
                 outcome,
-                popup_root: Weak::new(),
             });
         } else if let Some(attempt) = self.attempt.as_mut() {
             // For Ready, reuse may cross an irrelevant input. Mark the
             // projection checked for the other views of this event.
             attempt.event_epoch = event_epoch;
+            attempt.entries_epoch = entries_epoch;
         }
         self.cached_result()
     }
 
-    pub fn popup_root(
-        &mut self,
-        render: impl FnOnce(&Snapshot<'static>) -> Value,
-    ) -> Option<Arc<Value>> {
-        let attempt = self.attempt.as_mut()?;
-        let Outcome::Ready(Some(plan)) = &attempt.outcome else {
-            return None;
-        };
-        if let Some(root) = attempt.popup_root.upgrade() {
-            return Some(root);
-        }
-        let root = Arc::new(render(plan));
-        attempt.popup_root = Arc::downgrade(&root);
-        Some(root)
-    }
-
-    fn cached_result(&self) -> Lookup<'_> {
-        match &self
+    fn cached_result(&mut self) -> Lookup<'_> {
+        match &mut self
             .attempt
-            .as_ref()
+            .as_mut()
             .expect("lookup stored an attempt")
             .outcome
         {
-            Outcome::Ready(plan) => Ok(plan.as_ref()),
+            Outcome::Ready(plan) => Ok(plan.as_mut()),
             Outcome::NotReady => Err(NOT_READY),
             Outcome::Failed(message) => Err(message),
         }
+    }
+}
+
+impl CachedPlan {
+    pub(super) fn summary(&self) -> String {
+        self.snapshot.summary()
+    }
+
+    pub(super) fn popup_root(
+        &mut self,
+        render: impl FnOnce(&Snapshot<'static>) -> Value,
+    ) -> Arc<Value> {
+        if let Some(root) = self.popup_root.upgrade() {
+            return root;
+        }
+        let root = Arc::new(render(&self.snapshot));
+        self.popup_root = Arc::downgrade(&root);
+        root
     }
 }
 

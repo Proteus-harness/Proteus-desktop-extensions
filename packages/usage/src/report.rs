@@ -13,29 +13,24 @@ pub struct Totals {
     pub output: Option<i64>,
     cache_input: u128,
     cache_hits: u128,
-    pub cost: f64,
-    pub priced: usize,
+    /// None until a request can be priced; a known zero is still shown.
+    pub cost: Option<f64>,
 }
 
 impl Totals {
-    pub fn cache_hit_rate(&self) -> Option<String> {
+    /// Numeric percentage only; each surface chooses its own unit spacing.
+    pub fn cache_hit_percent(&self) -> Option<impl std::fmt::Display + use<>> {
         if self.cache_input == 0 {
             return None;
         }
         let tenths = (self.cache_hits * 1000 + self.cache_input / 2) / self.cache_input;
-        // Keep exact endpoints distinct when a partial share rounds to them.
-        if tenths == 0 && self.cache_hits > 0 {
-            return Some("<0,1 %".into());
-        }
-        if tenths == 1000 && self.cache_hits < self.cache_input {
-            return Some(">99,9 %".into());
-        }
-        let (whole, fraction) = (tenths / 10, tenths % 10);
-        Some(if fraction == 0 {
-            format!("{whole} %")
-        } else {
-            format!("{whole},{fraction} %")
-        })
+        let partial = self.cache_hits > 0 && self.cache_hits < self.cache_input;
+        Some(std::fmt::from_fn(move |f| match (tenths, partial) {
+            (0, true) => f.write_str("<0,1"),
+            (1000, true) => f.write_str(">99,9"),
+            (n, _) if n % 10 == 0 => write!(f, "{}", n / 10),
+            (n, _) => write!(f, "{},{}", n / 10, n % 10),
+        }))
     }
 }
 
@@ -51,18 +46,19 @@ pub fn summarize(requests: &[Value]) -> Totals {
         let usage = request.at("usage");
         let count = |field| usage.i64(field).filter(|count| *count >= 0);
         let (input, output) = (count("input_tokens"), count("output_tokens"));
-        if input.is_none() && output.is_none() {
-            continue;
-        }
+        add_count(&mut total.input, input);
+        add_count(&mut total.output, output);
+        // Totals above stand on their own; both cache share and pricing need valid input.
+        let Some(input) = input else { continue };
         let raw_cached = count("cached_input_tokens");
-        let cached = raw_cached.filter(|cached| input.is_none_or(|input| *cached <= input));
-        if let (Some(input), Some(cached)) = (input, cached) {
+        if let Some(cached) = raw_cached {
+            if cached > input {
+                continue;
+            }
             total.cache_input += input as u128;
             total.cache_hits += cached as u128;
         }
-        add_count(&mut total.input, input);
-        add_count(&mut total.output, output);
-        if let (Some(input), Some(output)) = (input, output) {
+        if let Some(output) = output {
             if let Some(cost) = price(
                 request.at("model").str("model"),
                 input,
@@ -70,8 +66,7 @@ pub fn summarize(requests: &[Value]) -> Totals {
                 raw_cached.unwrap_or(0),
                 || count("cache_creation_input_tokens").unwrap_or(0),
             ) {
-                total.cost += cost;
-                total.priced += 1;
+                *total.cost.get_or_insert(0.) += cost;
             }
         }
     }
@@ -115,6 +110,10 @@ mod tests {
     use super::*;
     use proteus_extension::json;
 
+    fn percent(total: &Totals) -> Option<String> {
+        total.cache_hit_percent().map(|n| n.to_string())
+    }
+
     #[test]
     fn summary_skips_missing_usage_and_unknown_cost_without_double_counting_cache() {
         let requests = json!([
@@ -125,10 +124,9 @@ mod tests {
             {"model":{"model":"gpt-6-astra"}, "usage":{}}
         ]);
         let total = summarize(requests.as_array().unwrap());
-        assert_eq!(total.priced, 1);
         assert_eq!((total.input, total.output), (Some(1040), Some(10)));
-        assert_eq!(money(total.cost), "$0.0056");
-        assert_eq!(total.cache_hit_rate().as_deref(), Some("60 %"));
+        assert_eq!(total.cost.map(money).as_deref(), Some("$0.0056"));
+        assert_eq!(percent(&total).as_deref(), Some("60"));
     }
 
     #[test]
@@ -142,32 +140,29 @@ mod tests {
         ]);
         let requests = requests.as_array().unwrap();
         let total = summarize(requests);
-        assert_eq!(total.cache_hit_rate().as_deref(), Some("12,5 %"));
-        assert_eq!(
-            summarize(&requests[1..2]).cache_hit_rate().as_deref(),
-            Some("0 %")
-        );
-        assert_eq!(summarize(&requests[2..]).cache_hit_rate(), None);
+        assert_eq!(percent(&total).as_deref(), Some("12,5"));
+        assert_eq!(percent(&summarize(&requests[1..2])).as_deref(), Some("0"));
+        assert_eq!(percent(&summarize(&requests[2..])), None);
     }
 
     #[test]
     fn rounding_does_not_turn_a_partial_cache_hit_into_an_exact_endpoint() {
         for (rows, expected) in [
-            ([(200_000, 0), (200_000, 0)], "0 %"),
-            ([(200_000, 128), (200_000, 0)], "<0,1 %"),
-            ([(200_000, 200), (200_000, 0)], "0,1 %"),
-            ([(200_000, 100_000), (200_000, 100_000)], "50 %"),
-            ([(200_000, 199_872), (200_000, 200_000)], ">99,9 %"),
-            ([(200_000, 200_000), (200_000, 200_000)], "100 %"),
+            ([(200_000, 0), (200_000, 0)], "0"),
+            ([(200_000, 128), (200_000, 0)], "<0,1"),
+            ([(200_000, 200), (200_000, 0)], "0,1"),
+            ([(200_000, 100_000), (200_000, 100_000)], "50"),
+            ([(200_000, 199_872), (200_000, 200_000)], ">99,9"),
+            ([(200_000, 200_000), (200_000, 200_000)], "100"),
         ] {
             let requests = rows.map(|(input, cached)| {
                 json!({"usage":{"input_tokens":input,"output_tokens":1,"cached_input_tokens":cached}})
             });
             let total = summarize(&requests);
-            assert_eq!(total.cache_hit_rate().as_deref(), Some(expected));
+            assert_eq!(percent(&total).as_deref(), Some(expected));
         }
         let no_input = json!({"usage":{"input_tokens":0,"cached_input_tokens":0}});
-        assert_eq!(summarize(&[no_input]).cache_hit_rate(), None);
+        assert_eq!(percent(&summarize(&[no_input])), None);
     }
 
     #[test]

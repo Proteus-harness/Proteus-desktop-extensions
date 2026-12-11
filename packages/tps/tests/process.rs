@@ -199,6 +199,28 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
 }
 
 #[test]
+fn session_reopen_during_settings_marks_the_next_live_view_due_without_reading() {
+    let api = serve();
+    let mut process = Process::start(&api.origin);
+    process.render("slot", "popup", Some("/a"));
+    process.read(|m| m["root"]["children"][0]["text"] == "60 TPS");
+    process.render("slot", "page", Some("/a"));
+    process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["type"] != "text");
+    api.fail.store(true, Ordering::SeqCst);
+    process.send(json!({"type":"event","context":"fixture","event":"session_opened","session_dir":"/a"}));
+    process.render("settings", "page", Some("/a"));
+    process.read(|m| m["view"] == "settings");
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+    process.render("slot", "popup", Some("/a"));
+    process.read(|m| m["view"] == "slot" && m.to_string().contains("fixture failure"));
+    assert_eq!(api.requests.load(Ordering::SeqCst), 2);
+    api.fail.store(false, Ordering::SeqCst);
+    process.send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
+    process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["text"] == "60 TPS");
+    assert_eq!(api.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn state_updates_and_extra_surfaces_do_not_refetch_usage_but_settlement_does() {
     let api = serve();
     let mut process = Process::start(&api.origin);
@@ -223,4 +245,25 @@ fn state_updates_and_extra_surfaces_do_not_refetch_usage_but_settlement_does() {
     assert_eq!(badge["title"], "Нет данных TPS");
     assert_eq!(badge["hidden"], true);
     assert_eq!(api.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn interleaved_windows_and_unaddressed_popup_keep_their_own_samples() {
+    let api = serve();
+    let mut process = Process::start(&api.origin);
+    for (window, session, view, label, reads) in [
+        ("left", Some("/a"), "left-first", "60 TPS", 1),
+        ("right", Some("/b"), "right-first", "30 TPS", 2),
+        ("empty", None, "no-session", "— TPS", 2),
+        ("left", Some("/a"), "left-again", "60 TPS", 2),
+        ("shared", Some("/b"), "shared-right", "30 TPS", 2),
+    ] {
+        process.send(
+            json!({"type":"render", "context":window, "session_dir":session,
+            "view":view, "surface":"popup"}),
+        );
+        let reply = process.read(|m| m["view"] == view);
+        assert_eq!(reply["root"]["children"][0]["text"], label);
+        assert_eq!(api.requests.load(Ordering::SeqCst), reads);
+    }
 }

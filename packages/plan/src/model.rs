@@ -2,30 +2,6 @@ use std::borrow::Cow;
 
 use proteus_extension::{Value, ValueExt};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Visibility {
-    #[default]
-    Current,
-    Always,
-}
-
-impl Visibility {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "current" => Some(Self::Current),
-            "always" => Some(Self::Always),
-            _ => None,
-        }
-    }
-
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Current => "current",
-            Self::Always => "always",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Pending,
@@ -192,6 +168,13 @@ pub(super) struct CurrentTool {
     index: Option<usize>,
 }
 
+/// Selection and visibility must use the same execution state.
+#[derive(Clone, Copy)]
+pub(super) struct CurrentTurn<'a> {
+    tool: Option<&'a Value>,
+    running: bool,
+}
+
 impl CurrentTool {
     /// Each package instance belongs to one session. Its mounted views share
     /// this position (including a known miss), never a copied entry or plan.
@@ -200,7 +183,7 @@ impl CurrentTool {
         entries: &'a [Value],
         epoch: u64,
         running: bool,
-    ) -> Option<&'a Value> {
+    ) -> CurrentTurn<'a> {
         if self.checked != Some((epoch, running)) {
             self.index = entries
                 .iter()
@@ -211,39 +194,49 @@ impl CurrentTool {
                 .map(|(index, _)| index);
             self.checked = Some((epoch, running));
         }
-        entries.get(self.index?).map(|entry| entry.at("tool"))
+        CurrentTurn {
+            tool: self
+                .index
+                .and_then(|i| entries.get(i))
+                .map(|entry| entry.at("tool")),
+            running,
+        }
     }
 }
 
-pub fn current_turn(tool: Option<&Value>, running: bool) -> Option<Snapshot<'_>> {
-    let tool = tool?;
-    if !running && let Some(rows) = tool.at(args_key(tool)).at("plan").as_array() {
-        // An all-completed plan is hidden once the turn settles.
-        let last = rows
-            .iter()
-            .rposition(|row| row.opt_str("status") != Some("completed"))?;
-        let (mixed, finished) = rows.split_at(last + 1);
-        let suffix = finished.iter().filter_map(|row| {
-            Some(Step {
-                text: Cow::Borrowed(row.opt_str("step")?),
-                status: Status::Completed,
-            })
+impl<'a> CurrentTurn<'a> {
+    pub(super) fn snapshot(self) -> Option<Snapshot<'a>> {
+        let tool = self.tool?;
+        if !self.running
+            && let Some(rows) = tool.at(args_key(tool)).at("plan").as_array()
+        {
+            // An all-completed plan is hidden once the turn settles.
+            let last = rows
+                .iter()
+                .rposition(|row| row.opt_str("status") != Some("completed"))?;
+            let (mixed, finished) = rows.split_at(last + 1);
+            let suffix = finished.iter().filter_map(|row| {
+                Some(Step {
+                    text: Cow::Borrowed(row.opt_str("step")?),
+                    status: Status::Completed,
+                })
+            });
+            let plan = Snapshot::from_steps(borrowed_rows(mixed).chain(suffix));
+            return visible(plan.done, plan.steps.len(), false).then_some(plan);
+        }
+        let plan = Snapshot::from_tool(tool);
+        visible(plan.done, plan.steps.len(), self.running).then_some(plan)
+    }
+
+    pub(super) fn summary(self) -> Option<String> {
+        let args = parsed_args(self.tool?);
+        // The badge needs the same validated counts, but no owned rows.
+        let (done, total) = borrowed_steps(&args).fold((0, 0), |(done, total), step| {
+            (
+                done + usize::from(step.status == Status::Completed),
+                total + 1,
+            )
         });
-        let plan = Snapshot::from_steps(borrowed_rows(mixed).chain(suffix));
-        return visible(plan.done, plan.steps.len(), false).then_some(plan);
+        visible(done, total, self.running).then(|| summary(done, total))
     }
-    let plan = Snapshot::from_tool(tool);
-    visible(plan.done, plan.steps.len(), running).then_some(plan)
-}
-
-pub fn current_summary(tool: Option<&Value>, running: bool) -> Option<String> {
-    let args = parsed_args(tool?);
-    // The badge needs the same validated counts, but no owned rows.
-    let (done, total) = borrowed_steps(&args).fold((0, 0), |(done, total), step| {
-        (
-            done + usize::from(step.status == Status::Completed),
-            total + 1,
-        )
-    });
-    visible(done, total, running).then(|| summary(done, total))
 }

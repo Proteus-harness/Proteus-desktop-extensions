@@ -57,11 +57,16 @@ pub fn stack(children: Vec<Value>) -> Value {
 /// `face` uses the same presentation as [`crate::Host::badge`]. Older clients
 /// keep the existing preview body.
 pub fn badge_preview(host: &crate::Host, face: Value, body: Value) -> Value {
+    badge_preview_with(host, body, || face)
+}
+
+/// Build the face only when the client can display it.
+pub fn badge_preview_with(host: &crate::Host, body: Value, face: impl FnOnce() -> Value) -> Value {
     if !host.has_feature("widgets.badge_preview.v1") {
         return body;
     }
     stack(vec![
-        row(vec![json!({"type":"badge_preview", "face":face})]),
+        row(vec![json!({"type":"badge_preview"}).with("face", face())]),
         body,
     ])
     .with("gap", "medium")
@@ -364,9 +369,19 @@ pub fn picker_from<'a, L: Into<String>>(
     selected: &Value,
     action: &str,
 ) -> Value {
+    picker_from_matching(id, options, |value| value == selected, action)
+}
+
+/// Build a picker when the selected value is optional or has a domain-specific identity.
+pub fn picker_from_matching<'a, L: Into<String>>(
+    id: &str,
+    options: impl IntoIterator<Item = (&'a Value, L)>,
+    is_selected: impl Fn(&Value) -> bool,
+    action: &str,
+) -> Value {
     let options: Vec<_> = options
         .into_iter()
-        .map(|(value, label)| picker_option(value, label, value == selected))
+        .map(|(value, label)| picker_option(value, label, is_selected(value)))
         .collect();
     picker_options(id, options, action)
 }
@@ -564,6 +579,10 @@ mod tests {
         let face = json!({"type":"ring", "percent":42, "tone":"muted"});
         let body = text("Preview body");
         assert_eq!(badge_preview(&host, face.clone(), body.clone()), body);
+        assert_eq!(
+            badge_preview_with(&host, body.clone(), || panic!("unsupported badge rendered")),
+            body
+        );
 
         host.features.insert("widgets.badge_preview.v1".into());
         let preview = badge_preview(&host, face.clone(), body.clone());
@@ -573,6 +592,12 @@ mod tests {
         );
         assert_eq!(preview["children"][0]["children"][0]["face"], face);
         assert_eq!(preview["children"][1], body);
+
+        let label = String::from("demo");
+        let original = label.as_ptr();
+        let preview = badge_preview_with(&host, body, || Value::String(label));
+        let retained = &preview["children"][0]["children"][0]["face"];
+        assert_eq!(retained.as_str().unwrap().as_ptr(), original);
     }
 
     #[test]

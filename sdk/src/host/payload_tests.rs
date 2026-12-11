@@ -10,7 +10,8 @@ impl Observe {
         self.observations.push(json!({
             "callback":callback, "session":host.session, "state":host.state,
             "entries":host.entries, "awaiting":host.awaiting_snapshot,
-            "epochs":[host.session_event_epoch(), host.session_snapshot_epoch()]
+            "epochs":[host.session_event_epoch(), host.session_snapshot_epoch()],
+            "mounted_snapshot":host.mounted_snapshot_epoch()
         }));
     }
 }
@@ -258,11 +259,11 @@ fn snapshot_switch_callbacks_see_old_then_empty_then_new_projection() {
         extension.observations,
         [
             json!({"callback":"closed", "session":"/one", "state":"old state",
-            "entries":["old entry"], "awaiting":false, "epochs":[2,2]}),
+            "entries":["old entry"], "awaiting":false, "epochs":[2,2], "mounted_snapshot":1}),
             json!({"callback":"session_changed", "session":"/two", "state":null,
-            "entries":[], "awaiting":true, "epochs":[2,2]}),
+            "entries":[], "awaiting":true, "epochs":[2,2], "mounted_snapshot":0}),
             json!({"callback":"render", "session":"/two", "state":"new state",
-            "entries":["new entry"], "awaiting":false, "epochs":[2,2]}),
+            "entries":["new entry"], "awaiting":false, "epochs":[2,2], "mounted_snapshot":2}),
         ]
     );
 }

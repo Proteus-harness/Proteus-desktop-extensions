@@ -509,3 +509,77 @@ fn quota_completion_does_not_poll_a_settings_only_view() {
     process.badge(|frame| frame["view"] == "slot" && frame.to_string().contains("осталось 80%"));
     assert!(requests.try_recv().is_err());
 }
+
+#[test]
+fn refresh_from_a_rebound_preview_does_not_invalidate_live_quota() {
+    let (origin, requests) = controlled_server();
+    let mut process = Process::start(&origin);
+    let render = |view: &str, surface: &str| json!({"type":"render","context":"fixture","session_dir":"/a","view":view,"surface":surface});
+    let refresh = |view: &str| {
+        json!({"type":"action","context":"fixture","view":view,
+        "action":"refresh","value":null,"sequence":1})
+    };
+
+    process.send(render("badge", "badge"));
+    reply(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 20);
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(80.));
+    process.send(render("slot", "popup"));
+    process.send(render("slot", "preview"));
+    process.send(refresh("slot"));
+    // The new popup is a FIFO fence and a live consumer of any stale flag.
+    process.send(render("fence", "popup"));
+    process.badge(|v| v["view"] == "fence");
+    assert!(
+        matches!(
+            requests.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "a preview action triggered a live quota request"
+    );
+
+    process.send(refresh("fence"));
+    reply(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 30);
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(70.));
+}
+
+#[test]
+fn active_quota_model_belongs_to_its_sdk_instance_not_the_last_window() {
+    let (origin, served) = serve();
+    let mut process = Process::start(&origin);
+    let model = json!({"provider":"fixture","name":"same model","opaque":{"tier":"shared"}});
+    for (context, session) in [("a", Some("/a")), ("b", Some("/empty")), ("home", None)] {
+        process.send(
+            json!({"type":"session_snapshot", "context":context, "session_dir":session,
+            "state":{"config":{"model":model}}, "entries":[]}),
+        );
+    }
+    for (idx, context, session) in [
+        (1, "a", "/a"),
+        (2, "b", "/empty"),
+        (3, "a", "/a"),
+        (4, "b", "/empty"),
+    ] {
+        let view = format!("quota-{idx}");
+        process.send(json!({"type":"render","context":context,"view":view,
+            "surface":"badge","session_dir":session}));
+        let badge = process.badge(|m| {
+            m["view"] == view
+                && if context == "a" {
+                    m["face"]["percent"].as_f64() == Some(7.5)
+                } else {
+                    has_line(m, "Провайдер не сообщает лимиты.")
+                }
+        });
+        assert_eq!(badge["session_dir"], session);
+        assert_eq!(served.load(Ordering::SeqCst), idx.min(2));
+    }
+    // No active session: display the current model label, but do not read quota.
+    process.send(json!({"type":"render","context":"home","view":"home","surface":"popup","session_dir":null}));
+    let popup = process.badge(|m| m["view"] == "home");
+    let body = popup["root"].to_string();
+    assert!(
+        body.contains("Нет активной сессии.") && body.contains("same model"),
+        "{body}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}

@@ -146,9 +146,25 @@ pub struct Line {
     pub path: String,
     pub label: String,
     pub depth: usize,
-    pub kind: Kind,
-    /// `None` for files.
-    pub expanded: Option<bool>,
+    pub kind: LineKind,
+}
+
+/// Unlike a raw listing, a visible folder knows whether it is open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LineKind {
+    Folder(bool),
+    File,
+    Symlink,
+    Other,
+}
+
+impl LineKind {
+    pub fn expanded(self) -> Option<bool> {
+        match self {
+            Self::Folder(open) => Some(open),
+            _ => None,
+        }
+    }
 }
 
 pub type Loader<'a> = dyn FnMut(&str) -> Result<Listing> + 'a;
@@ -157,9 +173,10 @@ pub struct Project {
     /// Listings until refresh; `None` memoizes a failed attempt, not absence.
     listings: HashMap<String, Option<Rc<Listing>>>,
     pub expanded: HashSet<String>,
+    // A delayed recursive expansion belongs to this tree and its target subtree.
+    expanding_subtree: Option<String>,
     /// First folder of each folded row by its deepest folder.
     heads: HashMap<String, String>,
-    pub truncated: bool,
 }
 
 impl Default for Project {
@@ -167,8 +184,8 @@ impl Default for Project {
         Self {
             listings: HashMap::new(),
             expanded: HashSet::from([String::new()]),
+            expanding_subtree: None,
             heads: HashMap::new(),
-            truncated: false,
         }
     }
 }
@@ -225,13 +242,13 @@ impl Project {
     }
 
     /// Resolve the root label from the same listing that seeds traversal.
-    /// Fails only when the session folder itself cannot be listed.
+    /// Returns whether any displayed listing was truncated. A failed root emits no rows.
     pub fn visit_lines(
         &mut self,
         root_label: impl FnOnce(Option<&str>) -> String,
         load: &mut Loader,
         mut emit: impl FnMut(Line),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let root = match self.listings.get("").and_then(Option::as_ref) {
             Some(root) => Rc::clone(root),
             None => {
@@ -246,17 +263,13 @@ impl Project {
             path: String::new(),
             label,
             depth: 0,
-            kind: Kind::Directory,
-            expanded: Some(open),
+            kind: LineKind::Folder(open),
         });
-        self.truncated = false;
         self.heads.clear();
-        if open {
-            let mut budget = LOOKAHEAD;
-            self.visit(&root, 1, load, &mut budget, &mut emit);
-        }
+        let mut budget = LOOKAHEAD;
+        let truncated = open && self.visit(&root, 1, load, &mut budget, &mut emit);
         self.prune();
-        Ok(())
+        Ok(truncated)
     }
 
     #[cfg(test)]
@@ -273,16 +286,21 @@ impl Project {
         load: &mut Loader,
         budget: &mut usize,
         emit: &mut impl FnMut(Line),
-    ) {
-        self.truncated |= listing.truncated;
+    ) -> bool {
+        let mut truncated = listing.truncated;
         for entry in &listing.entries {
-            if entry.kind != Kind::Directory {
+            let leaf = match entry.kind {
+                Kind::Directory => None,
+                Kind::File => Some(LineKind::File),
+                Kind::Symlink => Some(LineKind::Symlink),
+                Kind::Other => Some(LineKind::Other),
+            };
+            if let Some(kind) = leaf {
                 emit(Line {
                     path: entry.path.clone(),
                     label: entry.name().to_owned(),
                     depth,
-                    kind: entry.kind,
-                    expanded: None,
+                    kind,
                 });
                 continue;
             }
@@ -298,14 +316,15 @@ impl Project {
                 path,
                 label,
                 depth,
-                kind: Kind::Directory,
-                expanded: Some(open),
+                kind: LineKind::Folder(open),
             });
             // Keep the immutable child listing alive across insertions during recursion.
             if let Some(child) = child {
-                self.visit(&child, depth + 1, load, budget, emit);
+                // Always visit siblings, even after finding an incomplete listing.
+                truncated |= self.visit(&child, depth + 1, load, budget, emit);
             }
         }
+        truncated
     }
 
     /// The deepest folder of the chain starting at `entry` and its `a/b/c` label.
@@ -371,6 +390,7 @@ impl Project {
 
     /// Collapses a row with the folders folded into it.
     pub fn collapse(&mut self, path: &str) {
+        self.stop_overlapping_expansion(path);
         let head = self.heads.get(path).map_or(path, String::as_str);
         let mut open = path;
         // Only the path and its ancestors can be part of this folded row.
@@ -398,6 +418,36 @@ impl Project {
 
     /// Zed's `Развернуть всё`: every folder below `path`, within limits.
     pub fn expand_all(&mut self, path: &str, load: &mut Loader) {
+        self.expanding_subtree = Some(path.to_owned());
+        self.continue_expansion(load);
+    }
+
+    pub fn continue_expansion(&mut self, load: &mut Loader) {
+        let Some(path) = self.expanding_subtree.take() else {
+            return;
+        };
+        let mut pending = false;
+        self.expand_subtree(&path, &mut |folder| {
+            let result = load(folder);
+            pending |= result
+                .as_ref()
+                .is_err_and(|error| error.is::<proteus_extension::HttpPending>());
+            result
+        });
+        if pending {
+            self.expanding_subtree = Some(path);
+        }
+    }
+
+    fn stop_overlapping_expansion(&mut self, path: &str) {
+        if self.expanding_subtree.as_deref().is_some_and(|target| {
+            paths::within(target, path) || paths::within(path, target)
+        }) {
+            self.expanding_subtree = None;
+        }
+    }
+
+    fn expand_subtree(&mut self, path: &str, load: &mut Loader) {
         // The row's folded ancestors share its expansion/refresh intent.
         // Do not list them here or spend the descendant traversal budget.
         if let Some(head) = self.heads.get(path) {
@@ -431,6 +481,7 @@ impl Project {
 
     /// Forget this subtree's expanded state without closing the session root.
     pub fn clear_expanded_subtree(&mut self, path: &str) {
+        self.stop_overlapping_expansion(path);
         self.expanded
             .retain(|open| open.is_empty() || !paths::within(open, path));
     }

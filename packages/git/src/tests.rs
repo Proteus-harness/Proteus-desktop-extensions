@@ -252,6 +252,24 @@ fn button<'a>(all: &'a [Value], action: &str) -> &'a Value {
 }
 
 #[test]
+fn completing_one_history_page_preserves_the_other_request() {
+    let mut fake = Fake::new();
+    for all in [false, true] {
+        fake.git.ensure_history(&fake.host, all).unwrap();
+    }
+    // A graph click arrived while the branch page was awaiting its HTTP reply.
+    fake.git.pending_log_page = true;
+    fake.act("graph_more", Value::Null);
+    assert!(fake.git.pending_log_page);
+    assert_eq!(fake.git.graph.as_ref().unwrap().entries.len(), 2);
+    fake.git.continue_history(&fake.host);
+    assert_eq!(fake.git.log.as_ref().unwrap().entries.len(), 2);
+    let reads = log_reads(&fake);
+    fake.git.continue_history(&fake.host);
+    assert_eq!(log_reads(&fake), reads, "both requests have settled");
+}
+
+#[test]
 fn late_graph_more_does_not_probe_beyond_the_final_page() {
     let mut fake = Fake::new();
     fake.git.ensure_history(&fake.host, true).unwrap();
@@ -547,7 +565,7 @@ fn branch_menu_uses_catalog_selection_when_worktree_status_is_stale() {
 #[test]
 fn menus_distinguish_exclusive_values_from_boolean_toggles() {
     let mut fake = Fake::new();
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     let grouping = find(&root, "menu").unwrap().list("items");
     let status = grouping
         .iter()
@@ -560,7 +578,7 @@ fn menus_distinguish_exclusive_values_from_boolean_toggles() {
     assert!(status.bool("selected") && !staging.bool("selected"));
     assert!(status.get("checked").is_none() && staging.get("checked").is_none());
     fake.act("group", json!("staging"));
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     let grouping = find(&root, "menu").unwrap().list("items");
     assert!(
         grouping
@@ -598,7 +616,7 @@ fn menus_distinguish_exclusive_values_from_boolean_toggles() {
 #[test]
 fn panel_follows_zed() {
     let mut fake = Fake::new();
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     let tabs = find(&root, "tabs").unwrap();
     assert_eq!(
         (tabs["tabs"][0].str("label"), &tabs["tabs"][0]["count"]),
@@ -663,7 +681,7 @@ fn panel_follows_zed() {
     assert_eq!(input.str("placeholder"), "Введите сообщение коммита");
 
     fake.act("toggle_editor", Value::Null);
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     assert!(find(&root, "input").is_none());
     let mut all = Vec::new();
     buttons(&root, &mut all);
@@ -671,12 +689,12 @@ fn panel_follows_zed() {
     fake.act("toggle_editor", Value::Null);
 
     fake.act("group", json!("staging"));
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     let rows = find(&root, "tree").unwrap().list("rows").to_vec();
     let ids: Vec<&str> = rows.iter().map(|row| row.str("id")).collect();
     assert!(ids.contains(&"staged:src/a.rs") && ids.contains(&"unstaged:src/a.rs"));
     fake.act("tree", json!({"id": "section:staged", "event": "collapse"}));
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     let rows = find(&root, "tree").unwrap().list("rows").to_vec();
     assert!(!rows.iter().any(|row| row.str("id") == "staged:src/a.rs"));
 }
@@ -713,7 +731,7 @@ fn commit_sends_options_and_amend_prefills_the_message() {
     changes["entries"].as_array_mut().unwrap().pop();
     fake.git.update(changes);
     fake.act("amend", Value::Null);
-    assert_eq!(fake.git.message, "Last\n\nBody");
+    assert_eq!(fake.git.message.as_ref(), "Last\n\nBody");
     fake.act("signoff", Value::Null);
     fake.act("commit", json!("Fix"));
     assert_eq!(
@@ -724,10 +742,34 @@ fn commit_sends_options_and_amend_prefills_the_message() {
                    "no_verify": false, "all_tracked": false})
         )
     );
-    assert_eq!((fake.git.message.as_str(), fake.git.amend), ("", false));
+    assert_eq!((fake.git.message.as_ref(), fake.git.amend), ("", false));
     fake.act("amend", Value::Null);
     fake.act("amend", Value::Null);
-    assert_eq!(fake.git.message, "");
+    assert_eq!(fake.git.message.as_ref(), "");
+}
+
+#[test]
+fn completed_commit_leaves_a_new_amend_choice_and_its_draft_alone() {
+    for initial_amend in [false, true] {
+        let mut fake = Fake::new();
+        let mut changes = changes();
+        changes["entries"].as_array_mut().unwrap().pop();
+        fake.git.update(changes);
+        fake.act("message", json!("Same text"));
+        if initial_amend {
+            fake.act("amend", Value::Null);
+        }
+        // Submit, but do not process the worker's response until after the next edit.
+        fake.git.commit(&fake.host, None);
+        assert!(fake.git.mutation.is_some());
+        fake.git
+            .action(&mut fake.host, "panel", "amend", &Value::Null)
+            .unwrap();
+        assert!(fake.finish_mutation());
+        assert_eq!(fake.last().1["amend"], initial_amend);
+        assert_eq!(&*fake.git.message, "Same text");
+        assert_eq!(fake.git.amend, !initial_amend);
+    }
 }
 
 #[test]
@@ -844,11 +886,11 @@ fn panel_actions_reach_the_api() {
 #[test]
 fn history_and_documents_render() {
     let mut fake = Fake::new();
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     let history = &find(&root, "tabs").unwrap()["tabs"][1];
     assert_eq!(history["children"][0]["text"], "Загрузка истории…");
-    fake.act("tab", json!(1));
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    select_panel_tab(&mut fake, "panel", json!(1));
+    let root = fake.git.panel(&fake.host, "panel");
     let list = find(&root, "list").unwrap();
     let row = &list["rows"][0];
     let meta = row.list("meta");
@@ -862,8 +904,9 @@ fn history_and_documents_render() {
     let mut all = Vec::new();
     buttons(&root, &mut all);
     assert!(all.iter().any(|node| node.str("action") == "more"));
+    fake.git.commit = Some("feedface".into());
     fake.act("log", json!({"id": "abc1234", "event": "open"}));
-    assert_eq!(fake.git.commit.as_deref(), Some("abc1234"));
+    assert_eq!(fake.git.commit.as_deref(), Some("feedface"));
     assert_eq!(fake.git.commit_argument("abc1234"), "Коммит abc1234");
     let document = crate::model::Document::parse("Коммит abc1234");
     let root = fake.git.document(&fake.host, &document).unwrap();
@@ -873,6 +916,25 @@ fn history_and_documents_render() {
         .document(&fake.host, &crate::model::Document::Graph)
         .unwrap();
     assert!(find(&root, "lanes").is_some());
+}
+
+#[test]
+fn truncated_commit_targets_its_own_graph_position() {
+    let mut fake = Fake::new();
+    fake.git.commit = Some("feedface".into());
+    let full = "abc1234000000000000000000000000000000000";
+    fake.responses.lock().unwrap().insert(
+        "/workspace/commit".into(),
+        json!({"hash":full,"short":"abc1234","truncated":true,"files":[]}),
+    );
+    let root = fake
+        .git
+        .document(&fake.host, &crate::model::Document::Commit("abc1234"))
+        .unwrap();
+    let mut items = Vec::new();
+    buttons(&root, &mut items);
+    assert_eq!(button(&items, "graph").str("value"), full);
+    assert_eq!(fake.git.commit.as_deref(), Some("feedface"));
 }
 
 #[test]
@@ -1112,13 +1174,12 @@ fn render_panel_view(fake: &mut Fake, view: &str) -> Value {
         .unwrap();
     // Inspect the same production builder after render has applied its
     // new/unshown-view reset. This is not an SDK wire/GPUI test.
-    fake.git.panel(&fake.host, view).unwrap()
+    fake.git.panel(&fake.host, view)
 }
 
 fn select_panel_tab(fake: &mut Fake, view: &str, value: Value) {
-    fake.git
-        .action(&mut fake.host, view, "tab", &value)
-        .unwrap();
+    // Direct unit fixtures have no SDK routes; stdio exercises the action gate.
+    fake.git.select_panel_tab(view, &value);
 }
 
 fn panel_history(root: &Value) -> &Value {
@@ -1181,7 +1242,7 @@ fn addressed_tab_actions_keep_shared_history_lazy() {
 #[test]
 fn selected_history_reuses_the_new_head_row_for_undo() {
     let mut fake = Fake::new();
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     assert!(find(panel_history(&root), "list").is_none());
     assert!(fake.git.log.is_none());
     assert_eq!(
@@ -1191,13 +1252,7 @@ fn selected_history_reuses_the_new_head_row_for_undo() {
     );
 
     select_panel_tab(&mut fake, "panel", json!(1));
-    assert!(
-        find(
-            panel_history(&fake.git.panel(&fake.host, "panel").unwrap()),
-            "list"
-        )
-        .is_some()
-    );
+    assert!(find(panel_history(&fake.git.panel(&fake.host, "panel")), "list").is_some());
     let reads = log_reads(&fake);
 
     let mut next = changes();
@@ -1208,7 +1263,7 @@ fn selected_history_reuses_the_new_head_row_for_undo() {
         "/workspace/log".into(),
         json!({"entries":[{"hash":"def5678","short":"def5678","parents":["abc1234"]}]}),
     );
-    let root = fake.git.panel(&fake.host, "panel").unwrap();
+    let root = fake.git.panel(&fake.host, "panel");
     assert!(find(panel_history(&root), "list").is_some());
     let mut controls = Vec::new();
     buttons(&root, &mut controls);
@@ -1219,7 +1274,7 @@ fn selected_history_reuses_the_new_head_row_for_undo() {
     next["head"]["short"] = json!("9999999");
     next["refs_revision"] = json!("refs-3");
     fake.git.update(next);
-    fake.git.panel(&fake.host, "panel").unwrap();
+    fake.git.panel(&fake.host, "panel");
     assert_eq!(
         log_reads(&fake),
         reads + 3,
@@ -1237,10 +1292,10 @@ fn closing_a_panel_discards_only_its_selection_not_shared_data() {
     }
     // Invoke the production callback. SDK route removal itself is not run here.
     fake.git.closed(&mut fake.host, "a");
-    assert!(!fake.git.tabs.contains_key("a"));
-    assert_eq!(fake.git.tabs.get("b"), Some(&1));
+    assert!(!fake.git.history_panels.contains("a"));
+    assert!(fake.git.history_panels.contains("b"));
     assert!(fake.git.log.is_some());
-    let reopened = fake.git.panel(&fake.host, "a").unwrap();
+    let reopened = fake.git.panel(&fake.host, "a");
     assert_eq!(
         panel_history(&reopened)["children"][0]["text"],
         "Загрузка истории…"
@@ -1256,15 +1311,55 @@ fn unshown_view_reset_is_local_even_with_a_stale_selection_entry() {
     select_panel_tab(&mut fake, "a", json!(1));
     render_panel_view(&mut fake, "a");
     // Synthetic stale-entry control for the existing !is_shown reset rule.
-    fake.git.tabs.insert("unshown".into(), 1);
+    fake.git.history_panels.insert("unshown".into());
     assert!(!fake.host.is_shown("unshown"));
     let root = render_panel_view(&mut fake, "unshown");
-    assert!(!fake.git.tabs.contains_key("unshown"));
+    assert!(!fake.git.history_panels.contains("unshown"));
     assert_eq!(
         panel_history(&root)["children"][0]["text"],
         "Загрузка истории…"
     );
-    assert_eq!(fake.git.tabs.get("a"), Some(&1));
+    assert!(fake.git.history_panels.contains("a"));
+}
+
+#[test]
+fn only_views_requesting_history_are_retained() {
+    let mut fake = panel_view_fixture();
+    for n in 0..64 {
+        let view = format!("panel-{n}");
+        for index in [json!(0), json!(2), json!(4_294_967_298_u64), Value::Null] {
+            select_panel_tab(&mut fake, &view, index);
+        }
+    }
+    assert!(fake.git.history_panels.is_empty());
+    for _ in 0..8 {
+        select_panel_tab(&mut fake, "keep", json!(1));
+    }
+    assert_eq!(fake.git.history_panels.len(), 1);
+    select_panel_tab(&mut fake, "keep", json!(0));
+    assert!(fake.git.history_panels.is_empty());
+}
+
+#[test]
+fn rebound_panel_releases_only_its_history_tab() {
+    let mut fake = panel_view_fixture();
+    for view in ["a", "b"] {
+        render_panel_view(&mut fake, view);
+        select_panel_tab(&mut fake, view, json!(1));
+        assert!(find(panel_history(&render_panel_view(&mut fake, view)), "list").is_some());
+    }
+    fake.git
+        .render(
+            &mut fake.host,
+            "a",
+            proteus_extension::Surface::Preview,
+            None,
+        )
+        .unwrap();
+    let a = render_panel_view(&mut fake, "a");
+    assert!(find(panel_history(&a), "list").is_none());
+    assert!(find(panel_history(&render_panel_view(&mut fake, "b")), "list").is_some());
+    assert_eq!(log_reads(&fake), 1);
 }
 
 #[test]
@@ -1273,7 +1368,7 @@ fn session_change_keeps_the_existing_tab_reset_policy() {
     select_panel_tab(&mut fake, "a", json!(1));
     select_panel_tab(&mut fake, "b", json!(1));
     fake.git.session_changed(&mut fake.host);
-    assert!(fake.git.tabs.is_empty());
+    assert!(fake.git.history_panels.is_empty());
     // This checks the extension callback, not native selected-tab reconciliation.
 }
 
@@ -1461,4 +1556,19 @@ fn badge_projection_keeps_legacy_count_and_distinguishes_detached_from_symbolic(
         assert_eq!(badge.count, count);
         assert_eq!(badge.sync, sync);
     }
+}
+
+#[test]
+fn branch_failure_keeps_the_loaded_worktree_and_editor() {
+    let mut fake = Fake::new();
+    fake.fail.store(true, Ordering::SeqCst);
+    let panel = fake.git.panel(&fake.host, "panel");
+    let encoded = panel.to_string();
+    assert!(find(&panel, "tabs").is_some());
+    assert!(find(&panel, "tree").is_some());
+    assert!(encoded.contains("nothing is staged to commit"));
+    assert!(encoded.contains("\"action\":\"message\""));
+    assert!(encoded.contains("\"action\":\"refresh\""));
+    assert!(!encoded.contains("\"action\":\"checkout\""));
+    assert!(!encoded.contains("\"action\":\"create_branch\""));
 }

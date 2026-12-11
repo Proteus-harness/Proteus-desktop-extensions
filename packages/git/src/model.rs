@@ -102,6 +102,51 @@ impl Section {
     }
 }
 
+/// A partial file occurs twice in the staging tree; its row, not the
+/// whole-file status, determines what its checkbox shows and toggles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FileRow {
+    File,
+    Staged,
+    Unstaged,
+}
+
+impl FileRow {
+    pub(super) fn in_section(section: Section) -> Self {
+        match section {
+            Section::Staged => Self::Staged,
+            Section::Unstaged => Self::Unstaged,
+            _ => Self::File,
+        }
+    }
+
+    pub(super) fn parse(identity: &str) -> (Self, &str) {
+        match identity.split_once(':') {
+            Some(("staged", path)) => (Self::Staged, path),
+            Some(("unstaged", path)) => (Self::Unstaged, path),
+            Some(("file", path)) => (Self::File, path),
+            _ => (Self::File, identity),
+        }
+    }
+
+    pub(super) fn id(self, path: &str) -> String {
+        let prefix = match self {
+            Self::File => "file",
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+        };
+        format!("{prefix}:{path}")
+    }
+
+    pub(super) fn staging(self, entry: &Value) -> Staging {
+        match self {
+            Self::Staged => Staging::Staged,
+            Self::Unstaged => Staging::Unstaged,
+            Self::File => staging(entry),
+        }
+    }
+}
+
 /// How much of a file is in the index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Staging {
@@ -137,6 +182,11 @@ fn created_status(status: &str) -> bool {
 
 pub fn untracked(entry: &Value) -> bool {
     entry.str("status") == "untracked" && !entry.at("staged").truthy()
+}
+
+/// Git omits both line statistics for e.g. a binary; a partial pair is not a total.
+pub(super) fn line_counts(file: &Value) -> Option<(u64, u64)> {
+    Some((file.at("added").as_u64()?, file.at("deleted").as_u64()?))
 }
 
 pub fn name(path: &str) -> &str {
@@ -379,7 +429,7 @@ pub fn suggestion(candidate: Option<&Value>) -> Option<String> {
 }
 
 /// The message a commit uses: the typed text or, when nothing is typed, the suggestion.
-pub fn message<'a>(typed: &'a str, suggestion: Option<&'a str>) -> Option<&'a str> {
+fn message<'a>(typed: &'a str, suggestion: Option<&'a str>) -> Option<&'a str> {
     if !typed.trim().is_empty() {
         Some(typed)
     } else if typed.is_empty() {
@@ -393,33 +443,36 @@ pub fn message<'a>(typed: &'a str, suggestion: Option<&'a str>) -> Option<&'a st
 pub const EDITOR_LINES: usize = 6;
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CommitButton {
+pub struct CommitButton<'a> {
     pub label: &'static str,
-    /// Why the button is disabled.
-    pub blocked: Option<&'static str>,
+    /// Text submitted by an enabled button, or the reason it is disabled.
+    pub message: Result<&'a str, &'static str>,
     /// Stage tracked changes first: nothing is in the index.
     pub all_tracked: bool,
 }
 
-pub fn commit_button(counts: Counts, amend: bool, has_message: bool) -> CommitButton {
+pub fn commit_button<'a>(
+    counts: Counts,
+    amend: bool,
+    typed: &'a str,
+    suggestion: Option<&'a str>,
+) -> CommitButton<'a> {
     let label = match (amend, counts.staged > 0, counts.tracked > 0) {
         (true, false, true) => "Amend Tracked",
         (true, ..) => "Amend",
         (false, true, _) => "Commit",
         (false, false, _) => "Commit Tracked",
     };
-    let blocked = if counts.unstaged_conflicts > 0 {
-        Some("Сначала разрешите конфликты")
+    let message = if counts.unstaged_conflicts > 0 {
+        Err("Сначала разрешите конфликты")
     } else if counts.staged == 0 && counts.tracked == 0 && !amend {
-        Some("Нет изменений для коммита")
-    } else if !has_message {
-        Some("Нет сообщения коммита")
+        Err("Нет изменений для коммита")
     } else {
-        None
+        message(typed, suggestion).ok_or("Нет сообщения коммита")
     };
     CommitButton {
         label,
-        blocked,
+        message,
         all_tracked: counts.staged == 0 && counts.tracked > 0,
     }
 }
@@ -731,28 +784,31 @@ mod tests {
     fn commit_button_explains_why_it_is_disabled() {
         let counts = Counts::scan(&sample()).0;
         assert_eq!(
-            commit_button(counts, false, true).blocked,
+            commit_button(counts, false, "Fix", None).message.err(),
             Some("Сначала разрешите конфликты")
         );
         let tracked = Counts::scan(&[entry("a", "modified", None, Some("modified"))]).0;
-        let button = commit_button(tracked, false, true);
+        let button = commit_button(tracked, false, "Fix", None);
         assert_eq!(
-            (button.label, button.blocked, button.all_tracked),
+            (button.label, button.message.err(), button.all_tracked),
             ("Commit Tracked", None, true)
         );
         assert_eq!(
-            commit_button(tracked, false, false).blocked,
+            commit_button(tracked, false, "", None).message.err(),
             Some("Нет сообщения коммита")
         );
-        assert_eq!(commit_button(tracked, true, true).label, "Amend Tracked");
+        assert_eq!(
+            commit_button(tracked, true, "Fix", None).label,
+            "Amend Tracked"
+        );
         let empty = Counts::default();
         assert_eq!(
-            commit_button(empty, false, true).blocked,
+            commit_button(empty, false, "Fix", None).message.err(),
             Some("Нет изменений для коммита")
         );
-        assert_eq!(commit_button(empty, true, true).blocked, None);
+        assert_eq!(commit_button(empty, true, "Fix", None).message.err(), None);
         let staged = Counts::scan(&[entry("a", "modified", Some("modified"), None)]).0;
-        assert_eq!(commit_button(staged, false, true).label, "Commit");
+        assert_eq!(commit_button(staged, false, "Fix", None).label, "Commit");
     }
 
     #[test]

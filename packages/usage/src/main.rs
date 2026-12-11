@@ -3,38 +3,24 @@ mod report;
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use proteus_extension::ui::{Node, row, text};
-use proteus_extension::{
-    Analytics, Extension, Host, Result, Surface, Value, ValueExt, exact, json, run,
-};
+use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, exact, json, run};
 
 const POLL: Duration = Duration::from_secs(5);
 const TITLE: &str = "Объём сессии";
 
+#[derive(Default)]
 struct Usage {
-    analytics: Analytics,
     views: HashSet<String>,
     summary: SummaryCache,
-}
-
-impl Default for Usage {
-    fn default() -> Self {
-        Self {
-            analytics: Analytics::new(Some(POLL)),
-            views: HashSet::new(),
-            summary: SummaryCache::default(),
-        }
-    }
 }
 
 impl Usage {
     fn release_view(&mut self, view: &str) {
         if self.views.remove(view) && self.views.is_empty() {
-            self.analytics.clear();
             self.summary = SummaryCache::default();
         }
     }
@@ -45,9 +31,8 @@ impl Usage {
             return None;
         }
         self.views.insert(view.to_owned());
-        if let Ok(snapshot) =
-            self.analytics
-                .fetch_shared(host, "/usage", &[("source", "cache")], true)
+        if self.summary.fetched.is_none_or(|at| at.elapsed() >= POLL)
+            && let Ok(snapshot) = host.api("/usage", &[("source", "cache")])
         {
             self.summary.update(&snapshot);
         }
@@ -67,24 +52,30 @@ impl Extension for Usage {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // A view ID can be rebound without closing. Only popup and metric
         // badges own a usage poll; settings, demos and title/icon badges do not.
-        let totals =
-            if surface == Surface::Popup || surface == Surface::Badge && badge::needs_usage(host) {
+        if surface == Surface::Badge {
+            let mode = badge::Mode::read(host.preferences());
+            let totals = if mode.needs_usage() {
                 self.totals(host, view)
             } else {
                 self.release_view(view);
                 None
             };
+            let face = mode.face(host.preferences(), totals);
+            host.badge(view, TITLE, vec![], Some(face));
+            return Ok(());
+        }
+        if surface != Surface::Popup {
+            self.release_view(view);
+        }
         match surface {
-            Surface::Badge => {
-                host.badge(view, TITLE, vec![], Some(badge::face(host, totals)));
-            }
             Surface::Preview => host.show(
                 view,
-                render_summary(summarize_snapshot(&preview_snapshot()).as_ref()),
+                render_summary(Some(&summarize_snapshot(&preview_snapshot()))),
             ),
-            Surface::Page => host.show(view, badge::settings(host)),
+            Surface::Page => host.show(view, badge::settings(host.preferences())),
             Surface::Popup => {
-                host.show(view, render_summary(totals));
+                let summary = render_summary(self.totals(host, view));
+                host.show(view, summary);
             }
             _ => {}
         }
@@ -100,7 +91,7 @@ impl Extension for Usage {
 
     fn event(&mut self, _: &mut Host, event: &str) {
         if event == "run_settled" {
-            self.analytics.forget("/usage");
+            self.summary.fetched = None;
         }
     }
 
@@ -111,23 +102,23 @@ impl Extension for Usage {
 
 #[derive(Default)]
 struct SummaryCache {
-    // Analytics alone owns the full reply and its freshness. A weak pointer
-    // safely identifies its immutable snapshot without keeping the data alive.
-    snapshot: Weak<Value>,
+    // The SDK scopes this instance to one session; only its derived totals
+    // survive a read. A confirmed cache miss is fresh but need not erase them.
+    fetched: Option<Instant>,
     totals: Option<report::Totals>,
 }
 
 impl SummaryCache {
-    fn update(&mut self, snapshot: &Arc<Value>) {
-        if !snapshot.is_null() && self.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
-            self.snapshot = Arc::downgrade(snapshot);
-            self.totals = summarize_snapshot(snapshot);
+    fn update(&mut self, snapshot: &Value) {
+        if !snapshot.is_null() {
+            self.totals = Some(summarize_snapshot(snapshot));
         }
+        self.fetched = Some(Instant::now());
     }
 }
 
-fn summarize_snapshot(snapshot: &Value) -> Option<report::Totals> {
-    (!snapshot.is_null()).then(|| report::summarize(snapshot.list("requests")))
+fn summarize_snapshot(snapshot: &Value) -> report::Totals {
+    report::summarize(snapshot.list("requests"))
 }
 
 fn render_summary(totals: Option<&report::Totals>) -> Value {
@@ -139,15 +130,13 @@ fn render_summary(totals: Option<&report::Totals>) -> Value {
         metric(
             "Cache hit",
             totals
-                .and_then(report::Totals::cache_hit_rate)
+                .and_then(report::Totals::cache_hit_percent)
+                .map(|n| format!("{n} %"))
                 .unwrap_or_else(|| "—".into()),
         ),
     ];
-    if let Some(totals) = totals.filter(|totals| totals.priced > 0) {
-        metrics.push(metric(
-            "Стоимость",
-            format!("≈ {}", report::money(totals.cost)),
-        ));
+    if let Some(cost) = totals.and_then(|totals| totals.cost) {
+        metrics.push(metric("Стоимость", format!("≈ {}", report::money(cost))));
     }
     row(metrics).with("gap", "medium")
 }
@@ -168,7 +157,7 @@ mod tests {
     use super::*;
 
     fn summary(snapshot: &Value) -> Value {
-        render_summary(summarize_snapshot(snapshot).as_ref())
+        render_summary(Some(&summarize_snapshot(snapshot)))
     }
 
     #[test]
@@ -229,6 +218,11 @@ mod tests {
         let metrics = body.list("children");
         assert_eq!(metrics[1]["text"], "Выход 0");
         assert_eq!(metrics[3]["text"], "Стоимость ≈ $0.024");
+
+        let free = summary(&json!({"requests":[
+            {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":0,"output_tokens":0}}
+        ]}));
+        assert_eq!(free["children"][3]["text"], "Стоимость ≈ $0.00");
     }
 
     #[test]
@@ -268,7 +262,7 @@ mod tests {
         for view in ["a", "b"] {
             usage.render(&mut host, view, Surface::Popup, None).unwrap();
         }
-        usage.summary.update(&Arc::new(preview_snapshot()));
+        usage.summary.update(&preview_snapshot());
         usage.render(&mut host, "a", Surface::Page, None).unwrap();
         assert_eq!(usage.poll(), Some(POLL));
         assert!(usage.summary.totals.is_some());
@@ -278,14 +272,33 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_run_invalidates_freshness_without_forgetting_the_display() {
+        let mut usage = Usage::default();
+        let mut host = Host::default();
+        usage.summary.update(&preview_snapshot());
+        let fetched = usage.summary.fetched;
+        assert!(fetched.is_some());
+        usage.event(&mut host, "navigation_changed");
+        assert_eq!(usage.summary.fetched, fetched);
+        usage.event(&mut host, "run_settled");
+        assert!(usage.summary.fetched.is_none());
+        assert_eq!(usage.summary.totals.as_ref().unwrap().output, Some(270));
+        usage.summary.update(&Value::Null);
+        assert!(usage.summary.fetched.is_some());
+        assert_eq!(usage.summary.totals.as_ref().unwrap().output, Some(270));
+    }
+
+    #[test]
     fn a_cache_miss_keeps_the_last_confirmed_totals() {
         let mut cache = SummaryCache::default();
-        cache.update(&Arc::new(preview_snapshot()));
-        cache.update(&Arc::new(Value::Null));
+        cache.update(&Value::Null);
+        assert!(cache.totals.is_none());
+        cache.update(&preview_snapshot());
+        cache.update(&Value::Null);
         assert_eq!(cache.totals.as_ref().unwrap().output, Some(270));
-        cache.update(&Arc::new(
-            json!({"requests":[{"usage":{"output_tokens":280}}]}),
-        ));
+        cache.update(&json!({"requests":[{"usage":{"output_tokens":280}}]}));
         assert_eq!(cache.totals.as_ref().unwrap().output, Some(280));
+        cache.update(&json!({"requests":[]}));
+        assert_eq!(cache.totals.as_ref().unwrap().output, None);
     }
 }

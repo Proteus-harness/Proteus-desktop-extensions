@@ -2,16 +2,23 @@
 // (replace only completed top-level registered fences).
 //! Exact source offsets and stable ordinal identity of root code/math blocks.
 use super::RenderLanguages;
-use std::{borrow::Cow, ops::Range};
+use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Fence<'a> {
     pub ordinal: usize,
     pub range: Range<usize>,
     pub language: String,
-    pub code: Cow<'a, str>,
-    pub claimed: bool,
-    pub closed: bool,
+    pub body: Body<'a>,
+}
+
+/// Only a completed, registered fence may delegate to a child renderer.
+/// Indented code and unfinished fences use the parser's normalized buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Body<'a> {
+    ParserCode(String),
+    ClosedCode(&'a str),
+    Child(&'a str),
 }
 
 #[derive(Default)]
@@ -99,32 +106,29 @@ pub(super) fn parse<'a>(
             let position = position?;
             let range = position.start.offset..position.end.offset;
             let raw = text.get(range.clone())?;
-            let closed = closed_source(raw);
-            let (language, claimed) = if let Some(mut language) = code_language {
+            let closed = closed_source(raw).map(|source| &raw[source]);
+            let (language, body) = if let Some(mut language) = code_language {
                 language.make_ascii_lowercase();
-                let claimed = closed.is_some() && languages.can_embed(&language);
-                (language, claimed)
+                let body = match closed {
+                    Some(source) if languages.can_embed(&language) => Body::Child(source),
+                    Some(source) => Body::ClosedCode(source),
+                    None => Body::ParserCode(value),
+                };
+                (language, body)
             } else {
-                // markdown-rs accepts EOF as a math terminator. Keep
-                // unfinished display math in prose, including its opener.
-                closed.as_ref()?;
-                (
-                    languages.math.unwrap_or("latex").to_owned(),
-                    languages.math.is_some(),
-                )
+                // The parser accepts EOF as a math terminator. Leave an
+                // unfinished formula in prose, including its opening delimiter.
+                let source = closed?;
+                match languages.math {
+                    Some(language) => (language.to_owned(), Body::Child(source)),
+                    None => ("latex".to_owned(), Body::ClosedCode(source)),
+                }
             };
             Some(Fence {
                 ordinal,
                 range,
                 language,
-                closed: closed.is_some(),
-                // A closed block uses exact input bytes, not the normalized
-                // parser body. Borrow them until the view needs an owned node.
-                code: match closed {
-                    Some(source) => Cow::Borrowed(&raw[source]),
-                    None => Cow::Owned(value),
-                },
-                claimed,
+                body,
             })
         })
         .collect();
@@ -215,7 +219,7 @@ fn closed_source(raw: &str) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod line_ending_tests {
-    use super::{RenderLanguages, closed_source, parse};
+    use super::{Body, RenderLanguages, closed_source, parse};
 
     #[test]
     fn single_line_prose_fast_path_matches_gfm_block_parser() {
@@ -267,9 +271,8 @@ mod line_ending_tests {
             );
             assert_eq!(document.blocks.len(), 1);
             let fence = &document.blocks[0];
-            assert!(fence.claimed && fence.closed);
             assert_eq!(fence.language, "mermaid");
-            assert_eq!(fence.code, format!("α --> β{separator}"));
+            assert_eq!(fence.body, Body::Child(&format!("α --> β{separator}")));
             assert_eq!(&source[fence.range.clone()], source);
         }
     }
@@ -289,13 +292,15 @@ mod line_ending_tests {
                         let [block] = doc.blocks.as_slice() else {
                             panic!("{input:?}")
                         };
-                        assert!(!block.claimed && !block.closed, "{input:?}");
-                        assert!(block.code.ends_with(&closing), "{input:?}");
+                        assert!(
+                            matches!(&block.body, Body::ParserCode(code) if code.ends_with(&closing)),
+                            "{input:?}"
+                        );
                     }
                 }
                 let valid = format!("{open}{eol}x{eol}   {marker} \t");
                 let doc = parse(&valid, true, &policy, false);
-                assert!(doc.blocks[0].closed && doc.blocks[0].claimed, "{valid:?}");
+                assert!(matches!(doc.blocks[0].body, Body::Child(_)), "{valid:?}");
             }
         }
     }
@@ -358,7 +363,7 @@ mod routing_tests {
                 let input = format!("before{eol}{eol}{indent}indented");
                 let result = parse(&input, true, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1, "{input:?}");
-                assert_eq!(result.blocks[0].code, "indented");
+                assert_eq!(result.blocks[0].body, Body::ParserCode("indented".into()));
             }
             for (open, close, language) in [
                 ("```mermaid", "```", "mermaid"),
@@ -369,7 +374,7 @@ mod routing_tests {
                 let result = parse(&input, true, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1);
                 assert_eq!(result.blocks[0].language, language);
-                assert!(result.blocks[0].claimed);
+                assert!(matches!(result.blocks[0].body, Body::Child(_)));
             }
             let input = format!("> [late{eol}> label]: https://example.org/x");
             assert_eq!(
@@ -401,7 +406,7 @@ mod unsplit_prose_tests {
             let routed = parse(&with_routes, false, &policy, false);
             assert_eq!(routed.definitions.len(), 1);
             assert_eq!(routed.blocks.len(), 1);
-            assert!(routed.blocks[0].claimed);
+            assert!(matches!(routed.blocks[0].body, Body::Child(_)));
             assert!(routed.prose_breaks.is_empty());
         }
     }

@@ -4,7 +4,7 @@
 use proteus_extension::ui::{Node, confirm, item, prompt};
 use proteus_extension::{Value, json};
 
-use crate::paths;
+use crate::{git::RowStatus, paths};
 
 /// What the menu of one row may offer.
 pub struct Target<'a> {
@@ -13,10 +13,7 @@ pub struct Target<'a> {
     /// Absolute path, or the relative one when the session folder is unknown.
     pub absolute: &'a str,
     pub repository: bool,
-    /// The file has changes to show.
-    pub changed: bool,
-    /// Tracked edits that can be restored from HEAD.
-    pub restorable: bool,
+    pub status: RowStatus,
 }
 
 pub fn build(target: &Target) -> Vec<Value> {
@@ -28,8 +25,8 @@ pub fn build(target: &Target) -> Vec<Value> {
     } else {
         paths::parent(path)
     };
-    let restore = target.repository && !target.directory && target.restorable;
-    let diff = target.repository && !target.directory && target.changed;
+    let restore = target.repository && !target.directory && target.status.restorable();
+    let diff = target.repository && !target.directory && target.status.changed();
     let count = if root {
         4
     } else {
@@ -154,8 +151,7 @@ mod tests {
             directory,
             absolute: "/w/x",
             repository: true,
-            changed: true,
-            restorable: true,
+            status: RowStatus::Changed(Some(crate::git::Status::Modified)),
         }
     }
 
@@ -227,7 +223,7 @@ mod tests {
     #[test]
     fn unchanged_files_offer_only_ignore_entries() {
         let mut file = target("a.rs", false);
-        (file.changed, file.restorable) = (false, false);
+        file.status = RowStatus::Clean;
         let items = build(&file);
         let actions: Vec<&str> = items.iter().map(|item| item.str("action")).collect();
         assert_eq!(

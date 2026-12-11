@@ -32,6 +32,10 @@ fn preview_selection_belongs_to_one_mount() {
         .map(|line| {
             let frame: serde_json::Value = serde_json::from_str(line).unwrap();
             let rows = frame["root"]["rows"].as_array().unwrap();
+            assert!(
+                rows.iter().all(|row| row.get("menu").is_none()),
+                "the demo must not advertise live workspace operations"
+            );
             let selected = rows
                 .iter()
                 .filter(|row| row["selected"] == true)

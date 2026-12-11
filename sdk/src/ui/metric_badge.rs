@@ -20,20 +20,21 @@ pub fn hide_when_empty(host: &Host, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-fn format(host: &Host) -> (&'static str, &'static str) {
-    let saved = host.preferences().get(DISPLAY).and_then(Value::as_str);
-    FORMATS
-        .into_iter()
-        .find(|&(id, _)| Some(id) == saved)
-        .unwrap_or(FORMATS[0])
+fn known_format(value: &Value) -> Option<(&'static str, &'static str)> {
+    let requested = value.as_str()?;
+    FORMATS.into_iter().find(|&(id, _)| id == requested)
 }
 
 pub fn ring(host: &Host, percent: f64, tone: &str) -> Value {
-    let (display, _) = format(host);
-    json!({"type":"ring", "percent":percent, "tone":tone}).maybe(
-        "display",
-        (display != FORMATS[0].0 && host.has_feature(DISPLAY_FEATURE)).then_some(display),
-    )
+    let face = json!({"type":"ring", "percent":percent, "tone":tone});
+    if host.has_feature(DISPLAY_FEATURE)
+        && let Some((display, _)) = host.preferences().get(DISPLAY).and_then(known_format)
+        && display != FORMATS[0].0
+    {
+        face.with("display", display)
+    } else {
+        face
+    }
 }
 
 pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
@@ -63,7 +64,11 @@ pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
     );
     let mut rows = vec![visibility];
     if configurable_ring {
-        let (selected, label) = format(host);
+        let (selected, label) = host
+            .preferences()
+            .get(DISPLAY)
+            .and_then(known_format)
+            .unwrap_or(FORMATS[0]);
         let choices = FORMATS.map(|(id, label)| (json!(id), label.to_owned()));
         rows.push(
             setting_row(
@@ -95,10 +100,7 @@ pub fn action(
         }
         "reset_hide_when_empty" => host.set_visual_preference(HIDE, None)?,
         DISPLAY if configurable_ring => {
-            if let Some(display) = value
-                .as_str()
-                .filter(|&id| FORMATS.iter().any(|format| format.0 == id))
-            {
+            if let Some((display, _)) = known_format(value) {
                 host.set_visual_preference(
                     DISPLAY,
                     (display != FORMATS[0].0).then(|| json!(display)),
