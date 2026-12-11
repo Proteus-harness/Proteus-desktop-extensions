@@ -273,6 +273,26 @@ fn unsupported_mermaid_is_an_addressed_content_error() {
     let starts = harness.trace.started();
     assert_eq!(starts.len(), 1);
     wait_until(|| !exists(starts[0]));
+
+    // Reuse the same mount after the failed worker has gone. The new worker
+    // must answer this request, not replay the failed diagram.
+    let recovered = harness.render(
+        "left",
+        "/synthetic/session",
+        "bad",
+        "flowchart LR\n A[Fresh]-->B",
+    );
+    assert_eq!(recovered["type"], "view", "{recovered}");
+    assert!(
+        recovered["root"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("Fresh")
+    );
+    let starts = harness.trace.started();
+    assert_eq!(starts.len(), 2);
+    harness.finish();
+    wait_until(|| !exists(starts[1]));
 }
 
 #[test]

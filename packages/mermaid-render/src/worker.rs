@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -14,14 +14,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 type Reply = Result<(String, Value)>;
 
-struct Request {
-    line: String,
-    reply: SyncSender<Reply>,
-}
-
 pub(super) struct Worker {
     child: Child,
-    requests: Option<SyncSender<Request>>,
+    requests: Option<SyncSender<String>>,
+    replies: Receiver<Reply>,
     io_thread: Option<JoinHandle<()>>,
 }
 
@@ -41,9 +37,10 @@ impl Worker {
             .context("Mermaid requires Node.js >= 20 on PATH")?;
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (requests, receiver) = mpsc::sync_channel::<Request>(1);
+        let (requests, receiver) = mpsc::sync_channel::<String>(1);
+        let (reply, replies) = mpsc::sync_channel::<Reply>(1);
         let io_thread = thread::spawn(move || {
-            while let Ok(Request { line, reply }) = receiver.recv() {
+            while let Ok(line) = receiver.recv() {
                 let result = (|| {
                     writeln!(stdin, "{line}")?;
                     stdin.flush()?;
@@ -54,8 +51,7 @@ impl Worker {
                     Ok((line, value))
                 })();
                 let failed = result.is_err();
-                let _ = reply.send(result);
-                if failed {
+                if reply.send(result).is_err() || failed {
                     break;
                 }
             }
@@ -63,23 +59,27 @@ impl Worker {
         Ok(Self {
             child,
             requests: Some(requests),
+            replies,
             io_thread: Some(io_thread),
         })
     }
 
     pub fn render(&mut self, line: String) -> Reply {
-        let (sender, reply) = mpsc::sync_channel(1);
+        // &mut self permits one in-flight request. Its reply queue belongs to
+        // this worker, not to every individual diagram.
         self.requests
             .as_ref()
-            .unwrap()
-            .send(Request {
-                line,
-                reply: sender,
-            })
+            .ok_or_else(|| anyhow!("Mermaid worker stopped"))?
+            .send(line)
             .map_err(|_| anyhow!("Mermaid worker stopped"))?;
-        let (line, result) = reply
-            .recv_timeout(TIMEOUT)
-            .context("Mermaid worker timed out or stopped")??;
+        let (line, result) = match self.replies.recv_timeout(TIMEOUT) {
+            Ok(reply) => reply?,
+            Err(error) => {
+                // Retire this lane: a late answer must never serve a new request.
+                self.requests.take();
+                return Err(error).context("Mermaid worker timed out or stopped");
+            }
+        };
         Ok((line, svg_root(result)?))
     }
 }

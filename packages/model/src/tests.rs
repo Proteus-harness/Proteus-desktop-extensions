@@ -771,6 +771,38 @@ fn picker_labels_keep_first_catalog_match_and_unknown_model_names() {
 }
 
 #[test]
+fn grouped_picker_keeps_distinct_provider_ids_when_friendly_names_collide() {
+    let mut host = host(json!({"model":{"provider":"openai_codex","name":"shared"},
+    "model_options":[
+        {"provider":"openai_codex","name":"shared"},
+        {"provider":"ChatGPT","name":"shared"},
+        {"provider":"opencode","name":"shared"},
+        {"provider":"OpenCode","name":"shared","hidden":true}
+    ]}));
+    host.features.insert(GROUPED_PICKER.into());
+    let menu = popup::render(&host, true);
+    let rows = menu["children"][0].list("options");
+    let groups: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.str("group"),
+                row.at("value").str("provider"),
+                row.bool("selected"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("ChatGPT", "ChatGPT", false),
+            ("openai_codex", "openai_codex", true),
+            ("OpenCode", "opencode", false),
+        ]
+    );
+}
+
+#[test]
 fn grouped_picker_keeps_provider_order_and_distinguishes_equal_model_ids() {
     let mut host = host(json!({
         "model": {"provider": "opencode", "name": "shared"},

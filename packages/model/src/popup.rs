@@ -255,7 +255,15 @@ fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -
     // Keep groups borrowed and build each final option once with exact map
     // capacity. Moving the array avoids a second serialization of the rows.
     let mut options = Vec::with_capacity(count);
-    for ((group, provider), choices) in groups {
+    // The client groups adjacent rows by displayed text. If two visible
+    // providers share a friendly name, show their actual IDs instead.
+    let mut groups = groups.into_iter().peekable();
+    let mut previous = None;
+    while let Some(((title, provider), choices)) = groups.next() {
+        let collision = previous == Some(title)
+            || groups.peek().is_some_and(|((next, _), _)| *next == title);
+        let group = if collision { provider } else { title };
+        previous = Some(title);
         for route in choices {
             let value = Value::Object(
                 [
