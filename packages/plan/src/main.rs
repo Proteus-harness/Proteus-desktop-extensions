@@ -13,7 +13,7 @@ struct Plan {
     current_popup: presentation::CurrentPopup,
     current: model::CurrentTool,
     always: cache::Cache,
-    compacted_snapshot: Option<u64>,
+    compacted_entries: Option<(u64, u64)>,
 }
 
 const UNAVAILABLE: &str = "План недоступен";
@@ -40,6 +40,21 @@ fn show_badge(host: &mut Host, view: &str, title: Option<String>) {
     }
 }
 
+impl Plan {
+    fn compact_inputs(&mut self, snapshot: u64, revision: u64, entries: &mut [Value]) {
+        let start = match self.compacted_entries {
+            Some(prev) if prev == (snapshot, revision) => return,
+            // Resolving or finishing a live tool replaces its whole row,
+            // including the original args. Revisit only the tail on a splice.
+            Some((epoch, _)) if epoch == snapshot => entries.len().saturating_sub(1),
+            // A fresh snapshot can contain resolved calls anywhere.
+            _ => 0,
+        };
+        model::discard_shadowed_arguments(&mut entries[start..]);
+        self.compacted_entries = Some((snapshot, revision));
+    }
+}
+
 impl Extension for Plan {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // The tool projection and execution are Plan's only session inputs.
@@ -55,14 +70,12 @@ impl Extension for Plan {
             host.show(view, presentation::details(presentation::DEMO));
             return Ok(());
         }
-        if matches!(surface, Surface::Badge | Surface::Popup)
-            && self.compacted_snapshot != Some(host.mounted_snapshot_epoch())
-        {
-            // A full transcript carries both authored and resolved arguments.
-            // Only the resolved plan can be displayed or used in the cache key
-            // when present. Do not scan the history again on incremental updates.
-            model::discard_shadowed_arguments(&mut host.entries);
-            self.compacted_snapshot = Some(host.mounted_snapshot_epoch());
+        if matches!(surface, Surface::Badge | Surface::Popup) {
+            self.compact_inputs(
+                host.mounted_snapshot_epoch(),
+                host.mounted_entries_epoch(),
+                &mut host.entries,
+            );
         }
         let visibility = settings::visibility(host.preferences());
         let always = self.always.for_view(
@@ -134,7 +147,7 @@ impl Extension for Plan {
     }
 
     fn session_changed(&mut self, _: &mut Host) {
-        self.compacted_snapshot = None;
+        self.compacted_entries = None;
         self.current = model::CurrentTool::default();
         self.current_popup = presentation::CurrentPopup::default();
         self.always.clear();

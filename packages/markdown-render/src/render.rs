@@ -1,6 +1,6 @@
 //! GFM policy, retained segment conversions and closed-fence routing.
-use std::collections::VecDeque;
 use std::sync::Arc;
+use std::vec::IntoIter;
 
 use super::{RenderLanguages, fences};
 use proteus_extension::{Result, Value, json, ui, ui::Node as _};
@@ -85,7 +85,6 @@ fn paragraph_body(node: &Value) -> Option<&str> {
 struct Definitions<'a> {
     prefix: &'a [String],
     tail: &'a [super::references::Definition],
-    changed: bool,
     // Reused only while rendering this update; never retained in Document.
     resolved: String,
     header_len: usize,
@@ -216,7 +215,6 @@ impl Document {
         let mut definitions = Definitions {
             prefix: &self.definitions[..prefix_definitions],
             tail,
-            changed: definitions_changed,
             resolved: String::new(),
             header_len: 0,
         };
@@ -247,9 +245,7 @@ impl Document {
         if !reuse {
             prefix = Prefix::default();
         }
-        // New prose normally asks for candidates in their original order.
-        // The deque can consume the front without shifting the remaining tail.
-        let mut old = VecDeque::from(old);
+        let mut old = old.into_iter();
         let mut start = boundary;
         let mut blocks = ordinal;
         // A closing fence is immutable only once its line has ended. Parse
@@ -380,7 +376,8 @@ fn code_node(id: String, language: String, source: String) -> Value {
 
 // Cache identity is the source position; only a freshly rendered widget needs
 // to own its public string ID.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Document order: a block's initial prose precedes its increasing byte offsets.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ProseId {
     block: usize,
     continuation_at: Option<usize>,
@@ -404,27 +401,27 @@ impl ProseId {
 }
 
 fn segment(
-    old: &mut VecDeque<Segment>,
+    old: &mut IntoIter<Segment>,
     id: ProseId,
     source: &str,
     definitions: &mut Definitions<'_>,
     math_language: Option<&str>,
 ) -> Result<Segment> {
-    // A prose id occurs at most once (before its fence ordinal or at the
-    // final tail). If its source changed, free the old source and widget
-    // before building the replacement.
-    while matches!(old.front(), Some(Segment::Widget(_))) {
-        old.pop_front();
-    }
-    // Old candidates that read this table have already been discarded.
-    if !(definitions.changed && reads_definitions(source))
-        && let Some(index) = old
-            .iter()
-            .position(|segment| matches!(segment, Segment::Prose {id: old_id, ..} if old_id == &id))
-        && let Some(previous) = old.remove(index)
-        && previous.prose_source() == Some(source)
-    {
-        return Ok(previous);
+    // Merge two ordered tails. Never scan past a future candidate: an edit
+    // may change the prose cuts but leave the next block untouched.
+    while let Some(piece) = old.as_slice().first() {
+        if let Segment::Prose { id: key, .. } = piece
+            && *key >= id
+        {
+            if *key == id
+                && let Some(previous) = old.next()
+                && previous.prose_source() == Some(source)
+            {
+                return Ok(previous);
+            }
+            break;
+        }
+        old.next();
     }
     let node = prose_node(id, source, definitions, math_language)?;
     let verbatim = node.as_deref().and_then(paragraph_body) == Some(source)
@@ -566,6 +563,23 @@ mod tests {
         assert!(!Arc::ptr_eq(&before[0], &after[0]));
         assert!(Arc::ptr_eq(&before[1], &after[1]));
         assert!(Arc::ptr_eq(&before[2], &after[2]));
+
+        // Add, shift and remove an extra prose section before the first fence.
+        let long = "x".repeat(fences::PROSE_SECTION_BYTES);
+        for prefix in [
+            format!("{long}\n\nOther"),
+            format!("{long}!\n\nOther"),
+            "Other".into(),
+        ] {
+            let changed = source.replacen("First", &prefix, 1);
+            let warm = doc.render(&changed, &[]).unwrap();
+            assert_eq!(warm, Document::default().render(&changed, &[]).unwrap());
+            let current = prose(&doc);
+            assert_eq!(current.len(), if prefix == "Other" { 3 } else { 4 });
+            for (new, initial) in current.iter().rev().zip(before.iter().rev()).take(2) {
+                assert!(Arc::ptr_eq(new, initial));
+            }
+        }
     }
 
     #[test]

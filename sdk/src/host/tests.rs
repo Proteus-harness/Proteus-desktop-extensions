@@ -949,6 +949,43 @@ fn scoped_message(host: &mut Host, extension: &mut dyn Extension, value: Value) 
 }
 
 #[test]
+fn rehost_releases_the_shown_root_only_when_the_session_changes() {
+    let mut host = Host::default();
+    let mut extension = instances::Instances::new(ScopedProbe::default());
+    for (context, session) in [("a", "/one"), ("b", "/one"), ("c", "/two")] {
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({"type":"context","context":context,"session_dir":session}),
+        );
+    }
+    // Hidden panels do not immediately replace the root on rehost.
+    for hidden in [false, true] {
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({"type":"render","context":"a","session_dir":"/one",
+                "surface":"panel","view":"moving","hidden":hidden}),
+        );
+    }
+    assert!(host.is_shown("moving"));
+    for (context, retained) in [("b", true), ("c", false)] {
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({"type":"rehost","context":context,"view":"moving"}),
+        );
+        assert_eq!(host.is_shown("moving"), retained);
+    }
+    assert_eq!(host.sent.borrow().len(), 2);
+    assert_eq!(last(&host)["type"], "closed_probe");
+    assert_eq!(last(&host)["context"], "b");
+    assert_eq!(last(&host)["session"], "/one");
+    assert_eq!(host.surface("moving"), Some(Surface::Panel));
+    assert_eq!(host.view_session("moving"), Some("/two"));
+}
+
+#[test]
 fn closing_the_last_window_discards_its_active_document() {
     let (mut host, mut ext) = (Host::default(), Flaky::default());
     for msg in [

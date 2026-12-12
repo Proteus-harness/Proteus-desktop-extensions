@@ -129,6 +129,13 @@ impl Extension for Tps {
         Some(|state| {
             if let Some(state) = state.as_object_mut() {
                 state.retain(|key, _| matches!(key.as_str(), "config" | "execution" | "activity"));
+                // Polling depends on active work, not the previous run's error
+                // or the individual IDs contributing to the activity count.
+                for (name, field) in [("execution", "active"), ("activity", "running_runs")] {
+                    if let Some(fields) = state.get_mut(name).and_then(Value::as_object_mut) {
+                        fields.retain(|key, _| key == field);
+                    }
+                }
             }
         })
     }
@@ -308,11 +315,12 @@ mod scope_tests {
     use super::*;
 
     #[test]
-    fn unmounted_tps_keeps_sampling_inputs_but_not_the_queued_draft() {
+    fn unmounted_tps_keeps_sampling_inputs_without_parking_other_runs_or_drafts() {
         let project = Tps::project_session_state().unwrap();
         let mut state = json!({
             "config":{"model":{"provider":"p","name":"m"}},
-            "execution":{"active":false}, "activity":{"running_runs":1},
+            "execution":{"active":false, "last":{"status":"error","error":"diagnostic"}},
+            "activity":{"running_runs":1, "running_run_ids":["other"], "pending_approvals":2},
             "pending":{"queued_user_messages":[{"text":"draft"}]},
             "connected":true, "context":{"used":5}
         });

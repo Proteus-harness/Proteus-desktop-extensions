@@ -222,7 +222,13 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_listing_budget() {
             workspace_path: None,
             entries: if folder == path {
                 (0..EXPAND_ALL)
-                    .map(|i| Entry::new(format!("d{i}"), format!("{path}/d{i}"), Kind::Directory))
+                    .map(|i| {
+                        Entry::new(
+                            format!("d{i}").into(),
+                            format!("{path}/d{i}"),
+                            Kind::Directory,
+                        )
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -547,7 +553,7 @@ fn failed_collapsed_lookahead_still_obeys_per_render_budget() {
         entries: (0..LOOKAHEAD + 8)
             .map(|index| {
                 let path = format!("folder-{index}");
-                Entry::new(path.clone(), path, Kind::Directory)
+                Entry::new(path.clone().into(), path, Kind::Directory)
             })
             .collect(),
         truncated: false,
@@ -654,7 +660,9 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
         ],
         "truncated": true
     });
-    let listed = Listing::parse(source);
+    let reply = Arc::new(source);
+    let listed = Listing::parse(Arc::clone(&reply));
+    assert_eq!(Arc::strong_count(&reply), 1);
     assert!(listed.truncated);
     assert_eq!(
         listed
@@ -709,7 +717,7 @@ fn listing_reuses_owned_root_and_alias_allocations() {
     assert_eq!(listed.workspace_path.as_deref(), Some("/fixture/проект"));
     assert_eq!(listed.entries[0].name(), "Редактор");
     assert_eq!(listed.entries[1].name(), "README");
-    assert_eq!(listed.workspace_path.unwrap().as_ptr(), root);
+    assert_eq!(listed.workspace_path.as_deref().unwrap().as_ptr(), root);
     assert_eq!(listed.entries[0].name().as_ptr(), alias);
     assert_eq!(
         listed.entries[1].name().as_ptr(),
@@ -875,7 +883,7 @@ fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
             p.expanded.insert(path.clone());
             if index % 3 != 0 {
                 entries.push(Entry::new(
-                    index.to_string(),
+                    index.to_string().into(),
                     path,
                     if index % 3 == 1 {
                         Kind::Directory
@@ -916,7 +924,9 @@ fn collapsing_only_cancels_overlapping_deferred_expansions() {
     for cut in ["", "src", "src/dir", "src/dir/deep", "src2", "other"] {
         for subtree in [false, true] {
             let mut project = Project::default();
-            project.expand_all("src/dir", &mut |_| Err(proteus_extension::HttpPending.into()));
+            project.expand_all("src/dir", &mut |_| {
+                Err(proteus_extension::HttpPending.into())
+            });
             if subtree {
                 project.clear_expanded_subtree(cut);
             } else {

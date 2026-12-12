@@ -133,6 +133,7 @@ pub trait Extension {
     fn session_changed(&mut self, _host: &mut Host) {}
 
     /// One surface closed; metadata and source are still available during
-    /// this callback. A rehost preserves the surface and does not call it.
+    /// this callback. A same-session rehost skips it. A cross-session rehost
+    /// calls it on the old instance before retiring that view's shown root.
     fn closed(&mut self, _host: &mut Host, _view: &str) {}
 }

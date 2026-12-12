@@ -203,11 +203,13 @@ impl Host {
         self.view_session_key(view).as_deref()
     }
 
-    pub(super) fn acknowledge(&mut self, session: Option<&str>, id: &str) {
+    pub(super) fn acknowledge(&mut self, session: Option<&str>, id: &str) -> bool {
         if self.session.as_deref() == session {
-            self.pending.acknowledge(id);
-        } else if let Some(state) = self.sessions.get_mut(&session.map(str::to_owned)) {
-            state.pending.acknowledge(id);
+            self.pending.acknowledge(id)
+        } else {
+            self.sessions
+                .get_mut(&session.map(str::to_owned))
+                .is_some_and(|state| state.pending.acknowledge(id))
         }
     }
 

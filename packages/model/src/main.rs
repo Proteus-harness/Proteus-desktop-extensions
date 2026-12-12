@@ -115,18 +115,22 @@ impl Model {
 }
 
 impl Extension for Model {
-    fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        // Tool and module inventories belong to other consumers of ConfigSummary.
-        // The selector (including pending edits) uses its own catalog and settings.
-        if let Some(Value::Object(config)) = host
-            .state
-            .as_mut()
-            .and_then(|state| state.get_mut("config"))
-        {
-            for name in ["registered_tools", "tools_enabled", "modules", "components"] {
-                config.remove(name);
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        // The selector reads pending edits from Host::pending_setting, not
+        // the server's queued chat messages, prompts or approval requests.
+        Some(|state| {
+            if let Some(state) = state.as_object_mut() {
+                state.remove("pending");
+                if let Some(Value::Object(config)) = state.get_mut("config") {
+                    for name in ["registered_tools", "tools_enabled", "modules", "components"] {
+                        config.remove(name);
+                    }
+                }
             }
-        }
+        })
+    }
+
+    fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // A render may rebind a live view ID without a close. Demo configuration
         // and the real selector must never inherit each other's navigation.
         if surface != Surface::Preview

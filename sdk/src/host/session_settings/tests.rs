@@ -193,3 +193,67 @@ fn failed_command_results_release_only_the_addressed_requests() {
     assert_eq!(host.command_error.as_deref(), Some("fixture failure"));
     verify(&host, "next", &Value::Null);
 }
+
+#[test]
+fn late_rejection_refreshes_only_surviving_views_and_restores_the_routed_window() {
+    struct Probe;
+    impl crate::Extension for Probe {
+        fn render(
+            &mut self,
+            host: &mut Host,
+            view: &str,
+            _: crate::Surface,
+            _: Option<&str>,
+        ) -> Result {
+            host.send(json!([
+                view,
+                host.session,
+                host.setting_value_ref("mode"),
+                host.command_error
+            ]));
+            Ok(())
+        }
+    }
+    let mut host = fixture();
+    let mut extension = Probe;
+    for context in ["right", "left"] {
+        host.handle(
+            &mut extension,
+            json!({"type":"render","view":context,"surface":"panel",
+            "context":context,"session_dir":"/one"}),
+        )
+        .unwrap();
+    }
+    host.set_session("mode", json!("first")).unwrap();
+    host.set_session("mode", json!("second")).unwrap();
+    host.handle(
+        &mut extension,
+        json!({"type":"context","context":"left",
+        "workspace":"/new","session_dir":"/two"}),
+    )
+    .unwrap();
+    host.set_session("mode", json!("other")).unwrap();
+    host.sent.borrow_mut().clear();
+    let rejected = |id| {
+        json!({"type":"command_result","context":"left","session_dir":"/one",
+        "id":id,"error":"denied","config":{"ignored":true}})
+    };
+    host.handle(&mut extension, rejected("setting-3")).unwrap();
+    assert!(host.sent.borrow().is_empty());
+    host.handle(&mut extension, rejected("setting-2")).unwrap();
+    assert_eq!(
+        &*host.sent.borrow(),
+        &[json!(["right", "/one", "first", null])]
+    );
+    assert_eq!(host.current_context.as_deref(), Some("left"));
+    assert_eq!(host.workspace.as_deref(), Some("/new"));
+    assert_eq!(host.session.as_deref(), Some("/two"));
+    assert_eq!(host.setting_value("mode"), Some(json!("other")));
+    assert!(host.command_error.is_none());
+    assert!(host.state.is_none());
+    host.handle(&mut extension, rejected("setting-2")).unwrap();
+    assert_eq!(host.sent.borrow().len(), 1);
+    host.activate_context("right");
+    assert!(host.state.is_none());
+    verify(&host, "next", &Value::Null);
+}

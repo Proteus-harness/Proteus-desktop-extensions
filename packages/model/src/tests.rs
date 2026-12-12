@@ -25,6 +25,23 @@ fn host(config: Value) -> Host {
 }
 
 #[test]
+fn queued_chat_drafts_do_not_belong_to_the_picker_or_replace_pending_settings() {
+    let mut h = host(json!({"model": {"provider":"p", "name":"current"}}));
+    let next = json!({"provider":"p", "model":"next"});
+    h.set_session("model", next.clone()).unwrap();
+    let state = h.state.as_mut().unwrap();
+    state["connected"] = json!(true);
+    state["activity"] = json!({"status":"running"});
+    let expected = state.clone();
+    state["pending"] = json!({"queued_user_messages":[{"text":"draft"}]});
+    let project = Model::project_session_state().unwrap();
+    project(state);
+    project(state);
+    assert_eq!(*state, expected);
+    assert_eq!(h.pending_setting("model"), Some(&next));
+}
+
+#[test]
 fn selector_keeps_model_catalog_settings_and_unknown_fields_on_mount() {
     let mut extension = Model::default();
     let mut h = host(json!({"model":{"provider":"p","name":"first"},
@@ -37,6 +54,7 @@ fn selector_keeps_model_catalog_settings_and_unknown_fields_on_mount() {
     for field in ["registered_tools", "tools_enabled", "modules", "components"] {
         expected["config"].as_object_mut().unwrap().remove(field);
     }
+    Model::project_session_state().unwrap()(h.state.as_mut().unwrap());
     for surface in [Surface::Preview, Surface::Badge, Surface::Popup] {
         extension.render(&mut h, "sample", surface, None).unwrap();
         assert_eq!(h.state.as_ref(), Some(&expected));

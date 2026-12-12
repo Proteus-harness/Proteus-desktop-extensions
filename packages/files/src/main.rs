@@ -265,7 +265,7 @@ impl Files {
 
     // Retained Core versions do not send the root in the listing.
     fn legacy_workspace_path(host: &Host) -> Option<String> {
-        let sessions = host.deferred_api("/sessions/current", &[]).ok()?;
+        let sessions = host.deferred_shared_api("/sessions/current", &[]).ok()?;
         sessions
             .as_array()?
             .iter()
@@ -552,7 +552,7 @@ impl Files {
 
 fn workspace_listing(host: &Host) -> impl FnMut(&str) -> Result<tree::Listing> + '_ {
     |path| {
-        host.deferred_api("/workspace/list", &[("path", path)])
+        host.deferred_shared_api("/workspace/list", &[("path", path)])
             .map(tree::Listing::parse)
     }
 }

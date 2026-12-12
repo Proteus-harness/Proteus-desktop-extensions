@@ -217,6 +217,39 @@ class RenderAckTests(unittest.TestCase):
             self.assertEqual(done["type"], "render_done")
             self.assertEqual(done["render_request_id"], str(revision))
 
+    def test_real_markdown_keeps_nested_content_after_edit_and_view_reopen(self):
+        if "markdown" not in self.binaries:
+            self.skipTest("Markdown binary not provided")
+        peer = self.peer("markdown")
+        self.enabled(peer)
+        fence = "\n\n```mermaid\nA --> B\n```\n\n"
+        initial = "First" + fence + "Read [doc]\n\n[doc]: /old"
+        edited = "я" * 900 + "\n\nSecond" + fence + "Read [doc]\n\n[doc]: /new"
+        roots = []
+        for request, source, revision in [("initial", initial, 1), ("edited", edited, 2),
+                                          ("revisited", edited, 2), ("reopened", edited, 1)]:
+            if request == "reopened":
+                peer.send({"type": "close", "view": "content:fixture"})
+            message = render(source, request=request, revision=revision)
+            message["content"]["context"]["languages"] = ["mermaid"]
+            peer.send(message)
+            frame = peer.receive()
+            self.assertEqual(frame["type"], "view")
+            self.assertEqual(frame["source_revision"], revision)
+            self.assertEqual(frame["content_render"], {"request_id": request})
+            roots.append(frame["root"])
+            done = peer.receive()
+            self.assertEqual((done["type"], done["render_request_id"], done["outcome"]),
+                             ("render_done", request, "complete"))
+
+        diagram = {"type": "content", "id": "code-0", "language": "mermaid", "source": "A --> B\n"}
+        for root, destination in zip(roots, ["/old", "/new", "/new", "/new"]):
+            self.assertIn(diagram, root["children"])
+            self.assertTrue(any(f'href="{destination}"' in child.get("html", "")
+                                for child in root["children"]))
+        self.assertEqual(roots[1], roots[2])
+        self.assertEqual(roots[1], roots[3])
+
     def test_close_after_queued_render_and_reopen_keep_distinct_completions(self):
         peer = self.peer()
         self.enabled(peer)

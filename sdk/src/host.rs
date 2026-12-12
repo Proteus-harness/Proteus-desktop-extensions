@@ -859,6 +859,9 @@ impl Host {
                 if changed_session {
                     self.activate_view_context(view);
                     self.close_callback(extension, view);
+                    // The view ID survives the move, but its previous root belongs
+                    // to the session whose close callback just ran.
+                    self.shown.remove(view);
                 }
                 if let Some(old) = self.view_contexts.insert(view.into(), context.into()) {
                     if old != context {
@@ -896,9 +899,21 @@ impl Host {
                 self.visual_preferences_result(extension, message)?;
             }
             "command_result" => {
-                let id = message.str("id");
-                self.acknowledge(message.opt_str("session_dir"), id);
-                if message.opt_str("session_dir") != self.session.as_deref() {
+                let session = message.opt_str("session_dir");
+                let removed = self.acknowledge(session, message.str("id"));
+                if session != self.session.as_deref() {
+                    // The source window moved on. A rejection still invalidates
+                    // the optimistic value in surviving views of the old chat.
+                    // Do not install the late config or error in either chat.
+                    if removed
+                        && message.opt_str("error").is_some()
+                        && let Some(route) = self.current_context.clone()
+                    {
+                        self.render_matching_views(extension, None, |host, view| {
+                            host.view_session(view) == session
+                        });
+                        self.activate_context(&route);
+                    }
                     return Ok(());
                 }
                 self.command_error = message.opt_str("error").map(str::to_owned);

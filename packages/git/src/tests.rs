@@ -359,11 +359,16 @@ fn branch_names_move_strings_and_keep_legacy_blank_rows() {
         true,
     ]});
     let first = response["branches"][0]["name"].as_str().unwrap().as_ptr();
-    let names = crate::branch_names(response);
+    let shared = Arc::new(response);
+    let projected = crate::branch_names(Arc::clone(&shared));
+    assert_eq!(Arc::strong_count(&shared), 1);
+    assert_eq!(shared["branches"][0]["upstream"], "unused");
+    let names = crate::branch_names(shared);
+    assert_eq!(projected, names);
     assert_eq!(names, ["папка/β", "папка/β", "", "", "", "", "", ""]);
     assert_eq!(names[0].as_ptr(), first);
-    assert!(crate::branch_names(json!({"branches":{}})).is_empty());
-    assert!(crate::branch_names(Value::Null).is_empty());
+    assert!(crate::branch_names(json!({"branches":{}}).into()).is_empty());
+    assert!(crate::branch_names(Value::Null.into()).is_empty());
 }
 
 #[test]

@@ -51,7 +51,8 @@ impl PendingSettings {
         self.requests.push(PendingRequest { request, bytes });
     }
 
-    pub(super) fn acknowledge(&mut self, id: &str) {
+    pub(super) fn acknowledge(&mut self, id: &str) -> bool {
+        let before = self.len();
         self.requests.retain(|pending| {
             if pending.request.0 == id {
                 self.request_bytes -= pending.bytes;
@@ -60,6 +61,7 @@ impl PendingSettings {
                 true
             }
         });
+        self.len() != before
     }
 }
 

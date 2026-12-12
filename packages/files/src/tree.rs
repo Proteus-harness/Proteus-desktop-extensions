@@ -2,8 +2,10 @@
 //! Lazily listed project tree with Zed's auto-folded directories: a folder
 //! whose only child is a folder shows as one row `a/b/c`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use proteus_extension::{Result, Value, ValueExt};
 
@@ -54,14 +56,14 @@ enum EntryName {
 }
 
 impl Entry {
-    fn new(name: String, path: String, kind: Kind) -> Self {
+    fn new(name: Cow<'_, str>, path: String, kind: Kind) -> Self {
         // Reuse bytes only when the exact display name is already in the
         // immutable normalized path. An alias keeps its original label.
-        let name = match path.strip_suffix(name.as_str()) {
+        let name = match path.strip_suffix(name.as_ref()) {
             Some(prefix) if prefix.is_empty() || prefix.ends_with(['/', '\\']) => {
                 EntryName::PathSuffix(prefix.len())
             }
-            _ => EntryName::Override(name.into_boxed_str()),
+            _ => EntryName::Override(name.into()),
         };
         Self { name, path, kind }
     }
@@ -82,40 +84,50 @@ pub struct Listing {
     pub truncated: bool,
 }
 
-fn take_text(value: &mut Value, key: &str) -> Option<String> {
-    match value.get_mut(key).map(Value::take) {
-        Some(Value::String(text)) => Some(text),
-        _ => None,
-    }
-}
-
-fn take_path(entry: &mut Value) -> String {
-    match entry.get_mut("path") {
-        // Keep the same path capacity as the former normalized copy.
-        Some(Value::String(path)) if path.capacity() == path.len() && !path.starts_with("./") => {
-            std::mem::take(path)
-        }
-        Some(Value::String(path)) => path.trim_start_matches("./").to_owned(),
-        _ => String::new(),
+fn take_text<'a>(value: &mut Cow<'a, Value>, key: &str) -> Option<Cow<'a, str>> {
+    match value {
+        Cow::Borrowed(row) => row.opt_str(key).map(Cow::Borrowed),
+        Cow::Owned(row) => match row.get_mut(key).map(Value::take) {
+            Some(Value::String(text)) => Some(Cow::Owned(text)),
+            _ => None,
+        },
     }
 }
 
 impl Listing {
-    pub fn parse(mut value: Value) -> Self {
+    pub fn parse(reply: impl Into<Arc<Value>>) -> Self {
+        // Borrow the SDK snapshot for this projection only. Standalone reads
+        // can still move their original strings and drop each row as we go.
+        match Arc::try_unwrap(reply.into()) {
+            Err(root) => Self::from_rows(
+                Cow::Borrowed(&root),
+                root.list("entries").iter().map(Cow::Borrowed),
+            ),
+            Ok(mut root) => {
+                let rows = match root.get_mut("entries").map(Value::take) {
+                    Some(Value::Array(rows)) => rows,
+                    _ => Vec::new(),
+                };
+                Self::from_rows(Cow::Owned(root), rows.into_iter().map(Cow::Owned))
+            }
+        }
+    }
+
+    fn from_rows<'a>(
+        mut root: Cow<'a, Value>,
+        entries: impl Iterator<Item = Cow<'a, Value>>,
+    ) -> Self {
         let mut listing = Self {
-            workspace_path: take_text(&mut value, "workspace_path")
+            workspace_path: take_text(&mut root, "workspace_path")
                 .filter(|path| !path.is_empty())
-                .map(|path| path.into_boxed_str().into_string()),
-            truncated: value.bool("truncated"),
+                .map(|path| path.into_owned().into_boxed_str().into_string()),
+            truncated: root.bool("truncated"),
             ..Self::default()
         };
-        let Some(Value::Array(entries)) = value.get_mut("entries").map(Value::take) else {
-            return listing;
-        };
-        drop(value);
+        drop(root);
         for mut entry in entries {
             let name = take_text(&mut entry, "name").unwrap_or_default();
-            if EXCLUDED.contains(&name.as_str()) {
+            if EXCLUDED.contains(&name.as_ref()) {
                 continue;
             }
             let kind = match entry.str("kind") {
@@ -124,8 +136,12 @@ impl Listing {
                 "symlink" => Kind::Symlink,
                 _ => Kind::Other,
             };
-            // Release the decoded object as soon as its typed row is built.
-            let path = take_path(&mut entry);
+            let path = match take_text(&mut entry, "path").unwrap_or_default() {
+                Cow::Owned(path) if path.capacity() == path.len() && !path.starts_with("./") => {
+                    path
+                }
+                path => path.trim_start_matches("./").to_owned(),
+            };
             listing.entries.push(Entry::new(name, path, kind));
         }
         listing
@@ -473,9 +489,11 @@ impl Project {
     }
 
     fn stop_overlapping_expansion(&mut self, path: &str) {
-        if self.expanding_subtree.as_deref().is_some_and(|target| {
-            paths::within(target, path) || paths::within(path, target)
-        }) {
+        if self
+            .expanding_subtree
+            .as_deref()
+            .is_some_and(|target| paths::within(target, path) || paths::within(path, target))
+        {
             self.expanding_subtree = None;
         }
     }

@@ -422,6 +422,32 @@ fn idle_execution_does_not_keep_an_unchanged_running_plan_row() {
 }
 
 #[test]
+fn live_plan_replacements_release_shadowed_inputs_without_losing_previous_turns() {
+    let mut extension = Plan::default();
+    let mut rows = vec![user(), plan("previous", "pending"), user()];
+    extension.compact_inputs(1, 1, &mut rows);
+    let mut live = plan("draft", "pending");
+    live["tool"]["status"] = json!("running");
+    rows.push(live.clone());
+    extension.compact_inputs(1, 2, &mut rows);
+    assert_eq!(rows[3], live);
+    live["tool"]["effective_args"] = json!({"plan":[{"step":"resolved","status":"pending"}]});
+    for (epoch, status) in [(3, "running"), (4, "done")] {
+        live["tool"]["status"] = json!(status);
+        rows[3] = live.clone();
+        extension.compact_inputs(1, epoch, &mut rows);
+        assert_eq!(rows[3]["tool"]["args"], Value::Null);
+        assert_eq!(current(&rows, true).unwrap().steps[0].text, "resolved");
+    }
+    rows.truncate(2);
+    extension.compact_inputs(1, 5, &mut rows);
+    assert_eq!(current(&rows, false).unwrap().steps[0].text, "previous");
+    rows.clear();
+    extension.compact_inputs(1, 6, &mut rows);
+    assert!(current(&rows, true).is_none());
+}
+
+#[test]
 fn discarding_shadowed_arguments_preserves_positions_user_boundaries_and_fallbacks() {
     let mut fallback = plan("authored", "pending");
     fallback["tool"]["effective_args"] = Value::Null;

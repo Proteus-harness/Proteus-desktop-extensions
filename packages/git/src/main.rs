@@ -194,7 +194,19 @@ impl BranchSnapshot {
     }
 }
 
-fn branch_names(mut reply: Value) -> Vec<String> {
+fn branch_names(reply: Arc<Value>) -> Vec<String> {
+    // A cached GET also contains upstream and commit metadata. Copy only the
+    // picker labels; an uncached response can still donate its own strings.
+    let mut reply = match Arc::try_unwrap(reply) {
+        Ok(reply) => reply,
+        Err(shared) => {
+            return shared
+                .list("branches")
+                .iter()
+                .map(|row| row.str("name").to_owned())
+                .collect();
+        }
+    };
     let Some(Value::Array(branches)) = reply.get_mut("branches").map(Value::take) else {
         return Vec::new();
     };
@@ -1007,9 +1019,9 @@ impl Git {
             .as_ref()
             .is_none_or(|snapshot| Instant::now() >= snapshot.refresh_at)
         {
-            let mut reply = host.deferred_api("/workspace/branches", &[])?;
-            let current = match reply.get_mut("current").map(Value::take) {
-                Some(Value::String(name)) if !name.is_empty() => Some(name),
+            let reply = host.deferred_shared_api("/workspace/branches", &[])?;
+            let current = match reply.get("current") {
+                Some(Value::String(name)) if !name.is_empty() => Some(name.as_str()),
                 // Older or partial replies can reuse a known symbolic branch.
                 // An explicit null means detached HEAD or no repository.
                 None => match &self.badge_summary {
@@ -1018,10 +1030,10 @@ impl Git {
                         .changes
                         .opt_str("branch")
                         .filter(|name| !name.is_empty()),
-                }
-                .map(str::to_owned),
+                },
                 _ => None,
-            };
+            }
+            .map(str::to_owned);
             self.branches = Some(BranchSnapshot {
                 current,
                 truncated: reply.bool("truncated"),
