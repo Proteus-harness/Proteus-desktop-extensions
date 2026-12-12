@@ -1,11 +1,11 @@
 //! Real extension process against a loopback usage API; no model requests.
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -16,6 +16,10 @@ struct Api {
 }
 
 fn serve() -> Api {
+    serve_with_ledger(None)
+}
+
+fn serve_with_ledger(ledger: Option<mpsc::Sender<TcpStream>>) -> Api {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
@@ -44,6 +48,12 @@ fn serve() -> Api {
                     .to_lowercase()
                     .contains("authorization: bearer fixture")
             );
+            if !latest && let Some(ledger) = &ledger {
+                if ledger.send(stream).is_err() {
+                    break;
+                }
+                continue;
+            }
             let (status, body) = if failure.load(Ordering::SeqCst) {
                 (
                     "500 Internal Server Error",
@@ -81,6 +91,18 @@ fn serve() -> Api {
         requests,
         fail,
     }
+}
+
+fn reply_ledger(mut stream: TcpStream, model: &str, output: u64) {
+    let body = json!({"requests":[{"origin":"direct","status":"completed",
+        "model":{"provider":"fixture","model":model},
+        "started_at_ms":1000,"finished_at_ms":2000,"usage":{"output_tokens":output}}]})
+    .to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
 }
 
 struct Process {
@@ -127,11 +149,12 @@ impl Process {
         self.send(json!({"type":"render","context":"fixture","view":view,"surface":surface,"session_dir":session}));
     }
 
-    fn read(&self, predicate: impl Fn(&Value) -> bool) -> Value {
+    fn read(&self, mut predicate: impl FnMut(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let message = self
                 .messages
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("extension response");
             if predicate(&message) {
                 return message;
@@ -161,7 +184,8 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
     assert_eq!(badge["title"], "TPS последнего запроса");
     assert_eq!(badge["lines"], json!([]));
     process.render("popup", "popup", Some("/a"));
-    let popup = process.read(|m| m["view"] == "popup");
+    let popup =
+        process.read(|m| m["view"] == "popup" && m.to_string().contains("В среднем · 60 TPS"));
     assert!(
         popup["root"]["children"]
             .as_array()
@@ -282,4 +306,100 @@ fn interleaved_windows_and_unaddressed_popup_keep_their_own_samples() {
         );
         assert_eq!(api.requests.load(Ordering::SeqCst), reads);
     }
+}
+
+#[test]
+fn slow_session_average_preserves_live_updates_and_discards_an_old_model_reply() {
+    let (send, ledger) = mpsc::channel();
+    let api = serve_with_ledger(Some(send));
+    let mut process = Process::start(&api.origin);
+    let state = |model: &str, rate: f64| {
+        json!({"config":{"model":{"provider":"fixture","name":model}},
+            "activity":{"running_runs":1},
+            "generation_metrics":{"model":{"provider":"fixture","model":model},
+                "live_tps":rate,"ttft_ms_sum":1200,"ttft_samples":2}})
+    };
+    let update = |model, rate| {
+        json!({"type":"session_update","context":"fixture","session_dir":"/a",
+            "update":{"type":"state","state":state(model,rate)}})
+    };
+    process.send(
+        json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
+        "entries":[],"state":state("model",42.)}),
+    );
+    process.render("badge", "badge", Some("/a"));
+    process.render("popup", "popup", Some("/a"));
+    let old = ledger.recv_timeout(Duration::from_secs(2)).unwrap();
+    let first = process.read(|m| m["view"] == "popup");
+    assert!(first.to_string().contains("Сейчас ≈42 TPS"), "{first}");
+    assert!(first.to_string().contains("600\u{a0}мс"), "{first}");
+
+    process.send(update("model", 43.));
+    let (mut popup_updated, mut badge_updated) = (false, false);
+    process.read(|m| {
+        popup_updated |= m["view"] == "popup" && m.to_string().contains("Сейчас ≈43 TPS");
+        badge_updated |= m["view"] == "badge" && m["face"]["text"] == "≈43 TPS";
+        popup_updated && badge_updated
+    });
+    process.render("sibling", "popup", Some("/a"));
+    process.read(|m| m["view"] == "sibling" && m.to_string().contains("Сейчас ≈43 TPS"));
+    assert!(matches!(
+        ledger.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    process.send(update("other", 17.));
+    let current = ledger.recv_timeout(Duration::from_secs(2)).unwrap();
+    process.read(|m| m["view"] == "popup" && m.to_string().contains("Сейчас ≈17 TPS"));
+    // Include a row for the current model in the obsolete reply. Filtering
+    // rows by model alone would display 310 TPS from the discarded request.
+    reply_ledger(old, "other", 310);
+    reply_ledger(current, "other", 90);
+    let (mut popup_updated, mut sibling_updated) = (false, false);
+    process.read(|m| {
+        let text = m.to_string();
+        assert!(!text.contains("В среднем · 310 TPS"), "{m}");
+        if text.contains("В среднем · 90 TPS") {
+            assert!(text.contains("Сейчас ≈17 TPS"), "{m}");
+            popup_updated |= m["view"] == "popup";
+            sibling_updated |= m["view"] == "sibling";
+        }
+        popup_updated && sibling_updated
+    });
+}
+
+#[test]
+fn releasing_popup_to_settings_does_not_publish_a_late_session_average() {
+    let (send, ledger) = mpsc::channel();
+    let api = serve_with_ledger(Some(send));
+    let mut process = Process::start(&api.origin);
+    process.render("slot", "popup", Some("/a"));
+    let stale = ledger.recv_timeout(Duration::from_secs(2)).unwrap();
+    process.read(|m| m["view"] == "slot" && m.to_string().contains("Последний · 60 TPS"));
+    process.render("slot", "page", Some("/a"));
+    process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["type"] != "text");
+    reply_ledger(stale, "model", 310);
+    assert!(matches!(
+        ledger.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(
+        process
+            .messages
+            .try_iter()
+            .all(|m| { !m.to_string().contains("В среднем") })
+    );
+    process
+        .send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
+    process.render("slot", "popup", Some("/a"));
+    reply_ledger(
+        ledger.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "model",
+        60,
+    );
+    process.read(|m| {
+        let text = m.to_string();
+        assert!(!text.contains("В среднем · 310 TPS"), "{m}");
+        m["view"] == "slot" && text.contains("В среднем · 60 TPS")
+    });
 }

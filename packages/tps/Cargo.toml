@@ -11,5 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 proteus-extension.workspace = true
-serde = "1"
 serde_json.workspace = true

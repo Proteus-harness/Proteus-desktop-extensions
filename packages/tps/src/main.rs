@@ -213,6 +213,7 @@ impl Extension for Tps {
         let state = host.state.as_ref().unwrap_or(&Value::Null);
         let model = Model::selected(state);
         if self.model.as_ref().map(Model::key) != model {
+            host.invalidate_http_reads();
             *self = Self {
                 model: model.map(|(provider, name)| Model {
                     provider: provider.to_owned(),
@@ -253,23 +254,31 @@ impl Extension for Tps {
             }
             self.deadline = Some(Instant::now() + POLL);
         }
+        // SDK coalesces and bounds the background read and wakes only its
+        // attached popup views. Draw live and latest rates while it runs.
+        if surface == Surface::Popup
+            && self.average.is_none()
+            && addressed
+            && host.server.is_some()
+            && matches!(self.measurement, Measurement::Loaded(_))
+            && self.usage_retries == 0
+        {
+            self.average = host
+                .deferred_shared_api("/usage", &[("source", "cache")])
+                .ok()
+                .and_then(|snapshot| performance::mean(&snapshot, self.model.as_ref()));
+            if self.average.is_some() {
+                // All views of this session share the scalar. Release the
+                // SDK's copy of the ledger as soon as the fold completes.
+                host.invalidate_http_reads();
+            }
+        }
         let reading = if addressed {
             self.measurement.reading(self.model.is_some())
         } else {
             Err("Нет активной сессии.")
         };
         if surface == Surface::Popup {
-            // Fetch the usage ledger once on explicit popup demand. The badge
-            // only uses the bounded latest sample while a request streams.
-            if self.average.is_none()
-                && addressed
-                && host.server.is_some()
-                && matches!(self.measurement, Measurement::Loaded(_))
-                && self.usage_retries == 0
-                && let Ok(text) = host.api_text("/usage", &[("source", "cache")])
-            {
-                self.average = performance::mean(&text, self.model.as_ref());
-            }
             rates.average = self.average.flatten();
             host.show(view, metrics_popup(reading, precision, rates));
         } else {
@@ -302,13 +311,14 @@ impl Extension for Tps {
         Ok(())
     }
 
-    fn event(&mut self, _: &mut Host, event: &str) {
+    fn event(&mut self, host: &mut Host, event: &str) {
         if matches!(event, "session_opened" | "run_settled") {
             // Discard the old freshness deadline: live surfaces sample immediately,
             // while settings and previews do not trigger a read.
             self.deadline = None;
             self.average = None;
             self.usage_retries = CACHED_USAGE_RETRIES;
+            host.invalidate_http_reads();
         }
     }
 

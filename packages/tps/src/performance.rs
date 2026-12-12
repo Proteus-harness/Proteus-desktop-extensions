@@ -43,72 +43,20 @@ pub(super) fn duration(ms: f64) -> String {
     }
 }
 
-/// None retries on the next popup; Some(None) caches a valid, empty result.
-/// Fold the ledger one row at a time, without a second full copy as a JSON tree.
-pub(super) fn mean(text: &str, selected: Option<&Model>) -> Option<Option<f64>> {
-    use serde::Deserializer;
-    let mut decoder = serde_json::Deserializer::from_str(text);
-    match decoder.deserialize_map(Mean(selected)) {
-        Ok(rate) => decoder.end().is_ok().then_some(rate),
-        // Legacy shapes (e.g. requests: null) keep Value's last-key-wins
-        // semantics. Never cache a null or an invalid response.
-        Err(e) if e.is_data() => {
-            let snapshot = serde_json::from_str::<Value>(text).ok()?;
-            if snapshot.is_null() {
-                return None;
-            }
-            let mut total = Total::default();
-            for row in snapshot.list("requests") {
-                total.add(row, selected);
-            }
-            Some(total.rate())
-        }
-        Err(_) => None,
+/// None retries on a later popup render; Some(None) caches an empty result.
+/// The SDK parsed and bounded this snapshot on its worker. Borrow its rows.
+pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<Option<f64>> {
+    if snapshot.is_null() {
+        return None;
     }
+    let mut total = Total::default();
+    for row in snapshot.list("requests") {
+        total.add(row, selected);
+    }
+    Some(total.rate())
 }
 
-#[derive(Clone, Copy)]
-struct Mean<'a>(Option<&'a Model>);
-
-impl<'de> serde::de::DeserializeSeed<'de> for Mean<'_> {
-    type Value = Option<f64>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for Mean<'_> {
-    type Value = Option<f64>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("usage snapshot or its requests array")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut rate = None;
-        while let Some(key) = map.next_key::<String>()? {
-            if key == "requests" {
-                rate = map.next_value_seed(self)?;
-            } else {
-                // IgnoredAny would also skip malformed metadata such as 1e999.
-                map.next_value::<Value>()?;
-            }
-        }
-        Ok(rate)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
-        let mut total = Total::default();
-        while let Some(row) = rows.next_element::<Value>()? {
-            total.add(&row, self.0);
-        }
-        Ok(total.rate())
-    }
-}
-
-/// Weight by elapsed time, not by averaging separate rates. Continue validating
-/// the rest of the document even if either u64 sum overflows.
+/// Weight by elapsed time. Keep u128 sums until both have been checked.
 #[derive(Default)]
 struct Total {
     tokens: u128,
@@ -166,38 +114,23 @@ mod tests {
             provider: "f".into(),
             name: "x".into(),
         };
-        assert_eq!(mean(&v.to_string(), Some(&m)), Some(Some(25.)));
-        assert_eq!(mean(r#"{"requests":[]}"#, None), Some(None));
+        assert_eq!(mean(&v, Some(&m)), Some(Some(25.)));
+        assert_eq!(mean(&json!({"requests":[]}), None), Some(None));
         assert_eq!(
-            mean(&json!({"requests":[request(50,0)]}).to_string(), None),
+            mean(&json!({"requests":[request(50,0)]}), None),
             Some(Some(0.))
         );
     }
 
     #[test]
-    fn cache_distinguishes_empty_overflow_and_invalid_responses() {
-        let row = r#"{"origin":"direct","status":"completed","started_at_ms":0,"finished_at_ms":1000,"usage":{"output_tokens":1}}"#;
-        let max = row.replace("tokens\":1", "tokens\":18446744073709551615");
-        assert_eq!(
-            mean(&format!(r#"{{"requests":[{max},{row}]}}"#), None),
-            Some(None)
-        );
-        assert_eq!(
-            mean(
-                &format!(r#"{{"requests":[{max},{row}],"requests":[{row}]}}"#),
-                None
-            ),
-            Some(Some(1.))
-        );
-        assert_eq!(mean(r#"{"requests":null}"#, None), Some(None));
-        for text in [
-            "null",
-            r#"{"requests":[],"x":1e999}"#,
-            r#"{"requests":[]}[]"#,
-            r#"{"requests":[{"x":"\ud800"}]}"#,
-        ] {
-            assert_eq!(mean(text, None), None);
-        }
+    fn cache_distinguishes_null_empty_and_overflow() {
+        let row = json!({"origin":"direct","status":"completed","started_at_ms":0,
+            "finished_at_ms":1000,"usage":{"output_tokens":1}});
+        let mut max = row.clone();
+        max["usage"]["output_tokens"] = json!(u64::MAX);
+        assert_eq!(mean(&json!({"requests":[max,row]}), None), Some(None));
+        assert_eq!(mean(&json!({"requests":null}), None), Some(None));
+        assert_eq!(mean(&Value::Null, None), None);
     }
 
     #[test]
