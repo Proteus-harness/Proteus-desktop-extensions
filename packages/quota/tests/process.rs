@@ -70,6 +70,27 @@ fn serve() -> (String, Arc<AtomicUsize>) {
                     "500 Internal Server Error",
                     json!({"error":"refresh failed"}),
                 )
+            } else if path.contains("session_dir=%2Fcodex-") {
+                let index = counter.load(Ordering::SeqCst);
+                if path.ends_with("%2Fcodex-flaky") && index > 0 {
+                    (
+                        "500 Internal Server Error",
+                        json!({"error":"refresh failed"}),
+                    )
+                } else {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    (
+                        "200 OK",
+                        json!({"observed_at":now,"buckets":[
+                            {"id":"codex","name":"Codex","windows":[
+                                {"id":"weekly","used_percent":10 + 10 * index, "resets_at":now + 86_400}
+                            ]}
+                        ]}),
+                    )
+                }
             } else {
                 (
                     "200 OK",
@@ -250,14 +271,21 @@ fn popup_shows_windows_budget_and_permission_notice() {
     process.send(json!({"type":"render","context":"fixture","view":"details","surface":"popup","session_dir":"/rich"}));
     let popup = process.badge(|value| value["view"] == "details");
     let children = popup["root"]["children"].as_array().unwrap();
+    let header = &children[0]["children"][0];
+    assert_eq!(header["direction"], "row");
+    assert_eq!(header["children"][0]["text"], "Общий лимит");
     assert_eq!(
-        children.last().unwrap()["text"],
+        header["children"][1]["text"],
         format!(
-            "Demo model · Тариф Quota fixture · Данные на {}",
+            "· Quota fixture · {}",
             proteus_extension::local_time(1_700_000_000.)
         )
     );
+    assert_eq!(header["children"][2]["action"], "refresh");
     let serialized = popup.to_string();
+    assert!(!serialized.contains("Demo model"));
+    assert_eq!(serialized.matches("Quota fixture").count(), 1);
+    assert_eq!(serialized.matches("Обновить").count(), 1);
     for expected in [
         "Обновить",
         "5 ч",
@@ -275,10 +303,11 @@ fn popup_shows_windows_budget_and_permission_notice() {
     }
     for reset in [4_000_000_000., 4_000_003_600.] {
         let reset = format!("Сброс {}", proteus_extension::local_time(reset));
-        assert_eq!(serialized.matches(&reset).count(), 1);
+        assert!(has_line(&badge, &reset));
+        assert!(!serialized.contains(&reset));
     }
     assert_eq!(serialized.matches("79%").count(), 1);
-    assert!(!serialized.contains("через "));
+    assert_eq!(serialized.matches("сброс через ").count(), 2);
 }
 
 #[test]
@@ -307,6 +336,73 @@ fn switching_model_refreshes_same_session_quota() {
             "update":{"type":"state","state":{"config":{"model":{"provider":"fixture","name":name}}}}}));
         process.badge(|value| value["face"]["type"] == "ring");
     }
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+}
+
+fn open_codex(process: &mut Process, session: &str, profile: &str) {
+    // Desktop sends the new snapshot before session_opened and render.
+    process.send(
+        json!({"type":"session_snapshot","context":"fixture","session_dir":session,
+        "state":{"config":{"profile":profile, "config_path":"/config.toml","module_epoch":1,
+            "model":{"provider":"openai_codex", "name":"demo", "label":"Codex/demo"}}},
+        "entries":[]}),
+    );
+    process.send(
+        json!({"type":"event","context":"fixture","session_dir":session,
+        "event":"session_opened"}),
+    );
+    process.send(
+        json!({"type":"render","context":"fixture","session_dir":session,
+        "view":"badge","surface":"badge"}),
+    );
+}
+
+#[test]
+fn switching_codex_chats_reuses_a_fresh_ring_from_the_same_profile_without_flicker() {
+    let (origin, served) = serve();
+    let mut process = Process::start(&origin);
+    open_codex(&mut process, "/codex-a", "work");
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(90.));
+    for session in ["/codex-b", "/codex-a"] {
+        open_codex(&mut process, session, "work");
+        let first = process.badge(|v| v["session_dir"] == session);
+        assert_eq!(first["face"]["percent"].as_f64(), Some(90.), "{first}");
+    }
+    process.send(
+        json!({"type":"render","context":"fixture","session_dir":"/codex-a",
+        "view":"popup","surface":"popup"}),
+    );
+    let popup = process.badge(|v| v["view"] == "popup");
+    assert!(popup.to_string().contains("осталось 90%"));
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+    process.send(json!({"type":"action","context":"fixture","view":"popup","action":"refresh"}));
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(80.));
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+    process.send(
+        json!({"type":"event","context":"fixture","session_dir":"/codex-a",
+        "event":"run_settled"}),
+    );
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(70.));
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+    open_codex(&mut process, "/codex-c", "personal");
+    let first = process.badge(|v| v["view"] == "badge" && v["session_dir"] == "/codex-c");
+    assert!(has_line(&first, "Загрузка"));
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(60.));
+    assert_eq!(served.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn a_failed_codex_refresh_cannot_resurrect_a_previous_ring_in_another_chat() {
+    let (origin, served) = serve();
+    let mut process = Process::start(&origin);
+    open_codex(&mut process, "/codex-flaky", "work");
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(90.));
+    process.send(json!({"type":"action","context":"fixture","view":"badge","action":"refresh"}));
+    process.badge(|v| has_line(v, "refresh failed"));
+    open_codex(&mut process, "/codex-b", "work");
+    let first = process.badge(|v| v["session_dir"] == "/codex-b");
+    assert!(has_line(&first, "Загрузка"));
+    process.badge(|v| v["face"]["percent"].as_f64() == Some(70.));
     assert_eq!(served.load(Ordering::SeqCst), 3);
 }
 
@@ -573,12 +669,12 @@ fn active_quota_model_belongs_to_its_sdk_instance_not_the_last_window() {
         assert_eq!(badge["session_dir"], session);
         assert_eq!(served.load(Ordering::SeqCst), idx.min(2));
     }
-    // No active session: display the current model label, but do not read quota.
+    // No active session: report that state without a redundant model label.
     process.send(json!({"type":"render","context":"home","view":"home","surface":"popup","session_dir":null}));
     let popup = process.badge(|m| m["view"] == "home");
     let body = popup["root"].to_string();
     assert!(
-        body.contains("Нет активной сессии.") && body.contains("same model"),
+        body.contains("Нет активной сессии.") && !body.contains("same model"),
         "{body}"
     );
     assert_eq!(served.load(Ordering::SeqCst), 2);

@@ -1,7 +1,7 @@
-//! Quota details reuse the standard extension cards and progress primitives.
+//! Quota details use the provider's own heading and compact progress rows.
 
-use proteus_extension::ui::{Node, card, kv, note, progress, text};
-use proteus_extension::{Value, ValueExt, local_time};
+use proteus_extension::ui::{Node, button, kv, note, progress, row, stack, text};
+use proteus_extension::{Value, ValueExt, local, local_time};
 
 use crate::describe::{
     BucketStatus, bucket_name, credit_value, credits, decimal_comma, include_window, window_line,
@@ -10,18 +10,32 @@ use crate::describe::{
 /// Detail nodes and the enforced remainder for a preview's badge.
 pub fn render(
     snapshot: &Value,
-    model: Option<&str>,
     now: f64,
     hide_zero_credits: bool,
+    refresh: bool,
 ) -> (Vec<Value>, Option<f64>) {
     let mut children = Vec::new();
     let mut limiting = None;
-    for bucket in snapshot.list("buckets") {
+    let metadata = metadata(snapshot, now);
+    let buckets = snapshot.list("buckets");
+    if buckets.is_empty() {
+        children.push(heading("Лимиты", metadata.as_deref(), refresh));
+    }
+    for (index, bucket) in buckets.iter().enumerate() {
         let name = bucket_name(bucket);
         let informational = bucket.bool("informational");
-        let mut windows = Vec::new();
+        let mut windows = vec![if index == 0 {
+            heading(name, metadata.as_deref(), refresh)
+        } else {
+            text(name)
+        }];
+        if informational {
+            windows.push(note(crate::describe::INFORMATIONAL_SCOPE));
+        }
         if let Some((message, tone)) = BucketStatus::reported(bucket).notice() {
             windows.push(note(message).with("tone", tone));
+        } else if bucket.list("windows").is_empty() {
+            windows.push(note("Провайдер не сообщил окна лимита"));
         }
         for window in bucket.list("windows") {
             let Some((left, line)) = window_line(window, now, None) else {
@@ -35,14 +49,7 @@ pub fn render(
                 windows.push(kv(amount));
             }
         }
-        if windows.is_empty() {
-            windows.push(note("Провайдер не сообщил окна лимита"));
-        }
-        // Keep the scope on the existing title: one more widget per bucket
-        // would shrink the set of snapshots that fit the client's node budget.
-        let scoped =
-            informational.then(|| format!("{name} · {}", crate::describe::INFORMATIONAL_SCOPE));
-        children.push(card(Some(scoped.as_deref().unwrap_or(name)), windows));
+        children.push(stack(windows).with("gap", "small"));
     }
     for notice in snapshot.list("notices").iter().filter_map(Value::as_str) {
         children.push(note(notice).with("tone", "warning"));
@@ -50,32 +57,46 @@ pub fn render(
     if let Some(credits) =
         credits(snapshot, hide_zero_credits).filter(|credits| credits.is_object())
     {
-        children.push(card(Some("Кредиты"), vec![text(credit_value(credits))]));
+        children.push(text(format!("Кредиты · {}", credit_value(credits))));
     }
-    children.extend(metadata(snapshot, model));
     (children, limiting)
 }
 
-pub fn metadata(snapshot: &Value, model: Option<&str>) -> Option<Value> {
-    let populated = |part: &&str| !part.trim().is_empty();
-    let model = model.filter(populated);
-    let plan = snapshot.opt_str("plan").filter(populated);
-    let observed = crate::describe::observed_at(snapshot).map(local_time);
-
-    let mut line = String::new();
-    for (prefix, part) in [
-        ("", model),
-        ("Тариф ", plan),
-        ("Данные на ", observed.as_deref()),
-    ] {
-        let Some(part) = part else { continue };
-        let separator = if line.is_empty() { "" } else { " · " };
-        line.reserve(separator.len() + prefix.len() + part.len());
-        line.push_str(separator);
-        line.push_str(prefix);
-        line.push_str(part);
+pub fn heading(name: &str, metadata: Option<&str>, refresh: bool) -> Value {
+    let mut items = vec![text(name).with("size", "large")];
+    if let Some(metadata) = metadata {
+        items.push(note(format!("· {metadata}")));
     }
-    (!line.is_empty()).then(|| note(line))
+    if refresh {
+        items.push(
+            button("", "refresh")
+                .with("variant", "ghost")
+                .with("icon", "refresh-cw")
+                .with("hint", "Обновить"),
+        );
+    }
+    row(items).with("gap", "small")
+}
+
+fn metadata(snapshot: &Value, now: f64) -> Option<String> {
+    let plan = snapshot
+        .opt_str("plan")
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty());
+    let observed = crate::describe::observed_at(snapshot).map(|timestamp| {
+        let seen = local(timestamp);
+        let today = local(now);
+        if (seen.year, seen.month, seen.day) == (today.year, today.month, today.day) {
+            format!("{:02}:{:02}", seen.hour, seen.minute)
+        } else {
+            local_time(timestamp)
+        }
+    });
+    match (plan, observed) {
+        (Some(plan), Some(time)) => Some(format!("{plan} · {time}")),
+        (Some(plan), None) => Some(plan.to_owned()),
+        (None, time) => time,
+    }
 }
 
 fn amount(value: &Value) -> Option<Vec<(&'static str, String)>> {
@@ -115,16 +136,15 @@ mod tests {
                 informational
             );
             assert!(lines.contains(&"shared: лимит исчерпан".to_owned()));
-            let (cards, preview_left) = render(&snapshot, None, 1., true);
+            let (cards, preview_left) = render(&snapshot, 1., true, false);
             assert_eq!(preview_left, remaining);
             let shared = &cards[1]["children"];
-            let expected = if informational {
-                format!("shared · {INFORMATIONAL_SCOPE}")
-            } else {
-                "shared".to_owned()
-            };
-            assert_eq!(cards[1]["title"], expected);
-            assert_eq!(shared.as_array().unwrap().len(), 3);
+            assert_eq!(shared[0]["text"], "shared");
+            assert_eq!(shared[1]["text"] == INFORMATIONAL_SCOPE, informational);
+            assert_eq!(
+                shared.as_array().unwrap().len(),
+                4 + usize::from(informational)
+            );
             assert!(
                 shared
                     .as_array()
@@ -148,14 +168,14 @@ mod tests {
                 "name": name,
                 "allowed": false
             }]});
-            let (cards, _) = render(&snapshot, None, 1700000000., true);
+            let (cards, _) = render(&snapshot, 1700000000., true, false);
             let summary = crate::describe::describe(&snapshot, 1700000000., true);
-            assert_eq!(cards[0]["title"], expected);
+            assert_eq!(cards[0]["children"][0]["children"][0]["text"], expected);
             assert_eq!(
                 summary.lines[0],
                 format!("{expected}: использование недоступно")
             );
-            assert_eq!(cards[0]["children"][0]["text"], "Использование недоступно");
+            assert_eq!(cards[0]["children"][1]["text"], "Использование недоступно");
         }
     }
 
@@ -164,13 +184,13 @@ mod tests {
         let snapshot = json!({"observed_at":1700000000,"notices":["Budgets Read required"],"buckets":[
             {"id":"shared","name":"Общий лимит","windows":[{"id":"monthly","used_percent":20}]},
             {"id":"budget","windows":[{"id":"budget","used_percent":25,"amount":{"used":12.5,"limit":50,"unit":"USD"}}]}]});
-        let (nodes, _) = render(&snapshot, None, 1700000000., true);
+        let (nodes, _) = render(&snapshot, 1700000000., true, false);
         let row = &nodes[0]["children"];
         assert_eq!(
-            row[0]["text"],
+            row[1]["text"],
             "Месяц · осталось 80% · Время сброса не указано"
         );
-        let bar = &row[1];
+        let bar = &row[2];
         assert!(bar.get("label").is_none());
         assert_eq!(bar["value"].as_f64(), Some(80.));
         let rendered = serde_json::to_string(&nodes).unwrap();
@@ -220,53 +240,73 @@ mod tests {
                 lines[0],
                 format!("shared · 7 дн.: осталось {expected} · Время сброса не указано")
             );
-            let (nodes, preview_left) = render(&data, None, 1_700_000_000., true);
+            let (nodes, preview_left) = render(&data, 1_700_000_000., true, false);
             assert_eq!(preview_left, left);
             let children = &nodes[0]["children"];
-            assert_eq!(children[1]["type"], "progress");
-            assert!(children[1].get("label").is_none());
-            assert_eq!(children[1]["value"].as_f64(), left);
-            assert_eq!(children[1]["max"], 100.0);
+            assert_eq!(children[2]["type"], "progress");
+            assert!(children[2].get("label").is_none());
+            assert_eq!(children[2]["value"].as_f64(), left);
+            assert_eq!(children[2]["max"], 100.0);
             assert_eq!(
-                children[0]["text"],
+                children[1]["text"],
                 format!("7 дн. · осталось {expected} · Время сброса не указано")
             );
         }
     }
 
     #[test]
-    fn metadata_joins_only_the_available_labels_without_trimming_them() {
-        let date = local_time(1_700_000_000.);
-        for (model, snapshot, expected) in [
-            (
-                Some(" \t"),
-                json!({"plan": "  ", "observed_at": "invalid"}),
-                None,
-            ),
-            (Some(" модель "), Value::Null, Some(" модель ".to_owned())),
-            (
-                None,
-                json!({"plan": " pro "}),
-                Some("Тариф  pro ".to_owned()),
-            ),
-            (
-                None,
-                json!({"observed_at": 1_700_000_000}),
-                Some(format!("Данные на {date}")),
-            ),
-            (
-                Some("Модель β"),
-                json!({"plan": " ", "observed_at": 1_700_000_000}),
-                Some(format!("Модель β · Данные на {date}")),
-            ),
-            (
-                Some("Модель β"),
-                json!({"plan": "pro", "observed_at": 1_700_000_000}),
-                Some(format!("Модель β · Тариф pro · Данные на {date}")),
-            ),
-        ] {
-            assert_eq!(metadata(&snapshot, model), expected.map(note));
-        }
+    fn one_header_shows_plan_and_local_time_with_a_single_refresh_control() {
+        let now = 1_700_000_000.;
+        let snapshot = json!({"plan":" prolite ", "observed_at":now, "buckets":[{
+            "id":"codex", "name":"Codex", "windows":[{
+                "id":"weekly","used_percent":89,"resets_at":now + 124. * 3600. + 600.
+            }]
+        }]});
+        let (nodes, left) = render(&snapshot, now, true, true);
+        assert_eq!(left, Some(11.));
+        assert_eq!(nodes.len(), 1);
+        let rows = nodes[0].list("children");
+        assert_eq!(rows.len(), 3);
+        let header = rows[0].list("children");
+        assert_eq!(header[0]["text"], "Codex");
+        let seen = local(now);
+        assert_eq!(
+            header[1]["text"],
+            format!("· prolite · {:02}:{:02}", seen.hour, seen.minute)
+        );
+        assert_eq!(header[2]["hint"], "Обновить");
+        assert_eq!(header[2]["action"], "refresh");
+        assert_eq!(
+            rows[1]["text"],
+            "7 дн. · осталось 11% · сброс через 124 ч 10 мин"
+        );
+        assert_eq!(rows[2]["type"], "progress");
+        let (later, _) = render(&snapshot, now + 2. * 86400., true, false);
+        let rows = later[0].list("children");
+        assert_eq!(rows[0].list("children").len(), 2);
+        assert_eq!(
+            rows[0]["children"][1]["text"],
+            format!("· prolite · {}", local_time(now))
+        );
+        assert_eq!(
+            rows[1]["text"],
+            "7 дн. · осталось 11% · сброс через 76 ч 10 мин"
+        );
+    }
+
+    #[test]
+    fn absent_metadata_and_credits_only_snapshots_keep_the_refresh_action() {
+        let snapshot = json!({"plan":" ", "observed_at":"missing", "credits":{"balance":2}});
+        assert_eq!(metadata(&snapshot, 10.), None);
+        assert_eq!(
+            metadata(&json!({"plan": " pro "}), 10.).as_deref(),
+            Some("pro")
+        );
+        let (nodes, left) = render(&snapshot, 10., true, true);
+        assert_eq!(left, None);
+        assert_eq!(nodes[0]["children"][0]["text"], "Лимиты");
+        assert_eq!(nodes[0]["children"][1]["action"], "refresh");
+        assert_eq!(nodes[1]["text"], "Кредиты · 2");
     }
 
     #[test]
@@ -287,7 +327,7 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             assert_eq!(lines, expected.as_deref().into_iter().collect::<Vec<_>>());
-            assert_eq!(metadata(&snapshot, None), expected.map(note));
+            assert_eq!(metadata(&snapshot, 1_800_000_000.), time.map(local_time));
         }
     }
 

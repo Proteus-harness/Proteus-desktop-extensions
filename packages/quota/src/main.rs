@@ -1,15 +1,16 @@
 mod describe;
 mod fetch;
+mod recent;
 mod view;
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use describe::{BadgeSummary, describe, remaining_number};
 use proteus_extension::ui::{
-    Node as _, badge_preview_with, button, checkbox, metric_badge, note, row, setting_reset,
-    setting_row, stack, text,
+    Node as _, badge_preview_with, checkbox, metric_badge, note, setting_reset, setting_row, stack,
 };
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
 
@@ -24,16 +25,22 @@ struct Quota {
     // Only badges and popups can publish a completed quota request.
     live_views: HashSet<String>,
     // The SDK owns the session. An active session can have a null model.
-    active_model: Option<Value>,
-    response: Option<std::result::Result<Value, String>>,
+    active_config: Option<Value>,
+    response: Option<std::result::Result<Rc<Value>, String>>,
     deadline: Option<Instant>,
     stale: bool,
     request: Option<fetch::Pending>,
+    share: Option<recent::Request>,
     expedite_next_poll: Cell<bool>,
 }
 
-fn quota_model(state: &Value) -> &Value {
-    state.at("config").at("model")
+fn quota_config(state: &Value) -> &Value {
+    let config = state.at("config");
+    if config.at("model").is_null() {
+        &Value::Null
+    } else {
+        config
+    }
 }
 
 fn live_surface(surface: Surface) -> bool {
@@ -48,14 +55,19 @@ impl Extension for Quota {
             if let Some(fields) = state.as_object_mut() {
                 fields.retain(|key, _| key == "config");
                 if let Some(config) = fields.get_mut("config").and_then(Value::as_object_mut) {
-                    config.retain(|key, _| key == "model");
+                    config.retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "model" | "profile" | "config_path" | "config_files" | "module_epoch"
+                        )
+                    });
                 }
             }
         })
     }
 
     fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
-        Some(quota_model)
+        Some(quota_config)
     }
 
     fn poll_during_input() -> bool {
@@ -63,7 +75,7 @@ impl Extension for Quota {
     }
 
     fn poll(&self) -> Option<Duration> {
-        self.active_model.as_ref()?;
+        self.active_config.as_ref()?;
         if self.live_views.is_empty() {
             return None;
         }
@@ -97,8 +109,7 @@ impl Extension for Quota {
         let hide_zero = hide_zero_credits(host);
         if surface == Surface::Preview {
             let sample = preview();
-            let (children, left) =
-                view::render(&sample, Some("gpt-6.2-sol"), PREVIEW_TIME, hide_zero);
+            let (children, left) = view::render(&sample, PREVIEW_TIME, hide_zero, false);
             let body = stack(children).with("gap", "medium");
             let root = match left {
                 Some(left) => badge_preview_with(host, body, || badge_face(host, left)),
@@ -129,34 +140,29 @@ impl Extension for Quota {
         if !live_surface(surface) {
             bail!("Unsupported quota surface");
         }
-        let model = quota_model(host.state.as_ref().unwrap_or(&Value::Null));
-        // Keep the complete provider snapshot as the invalidation key, not the session path.
-        let active_model = host.session.as_ref().map(|_| model);
-        if self.active_model.as_ref() != active_model {
+        let config = quota_config(host.state.as_ref().unwrap_or(&Value::Null));
+        let active_config = host.session.as_ref().map(|_| config);
+        if self.active_config.as_ref() != active_config {
+            let opening = self.active_config.as_ref().is_none_or(Value::is_null);
             *self = Quota {
                 live_views: std::mem::take(&mut self.live_views),
-                active_model: active_model.cloned(),
+                active_config: active_config.cloned(),
                 ..Quota::default()
             };
+            if opening {
+                self.restore(host);
+            }
         }
         if !self.live_views.contains(view) {
             self.live_views.insert(view.to_owned());
         }
         self.refresh(host);
         if surface == Surface::Popup {
-            let mut children = vec![row(vec![
-                text("Лимиты модели").with("size", "large"),
-                button("Обновить", "refresh").with("icon", "refresh-cw"),
-            ])];
-            let model = model.opt_str("name");
-            match self.snapshot() {
-                Ok(snapshot) => children.extend(view::render(snapshot, model, now(), hide_zero).0),
-                Err(message) => {
-                    children.push(note(message));
-                    children.extend(view::metadata(&Value::Null, model));
-                }
-            }
-            host.show(view, stack(children).with("gap", "medium"));
+            let children = match self.snapshot() {
+                Ok(snapshot) => view::render(snapshot, now(), hide_zero, true).0,
+                Err(message) => vec![view::heading("Лимиты", None, true), note(message)],
+            };
+            host.show(view, stack(children).with("gap", "small"));
         } else {
             self.present(host, view, hide_zero);
         }
@@ -167,9 +173,13 @@ impl Extension for Quota {
         self.live_views.remove(view);
     }
 
-    fn event(&mut self, _: &mut Host, event: &str) {
-        if event == "run_settled" || event == "session_opened" && self.request.is_none() {
+    fn event(&mut self, host: &mut Host, event: &str) {
+        if event == "run_settled" {
+            recent::invalidate();
             self.stale = true;
+        } else if event == "session_opened" && self.request.is_none() {
+            // Desktop announces the snapshot before its open event.
+            self.stale = !self.restore(host);
         }
     }
 
@@ -190,6 +200,7 @@ impl Extension for Quota {
             };
         }
         if action == "refresh" && host.surface(view).is_some_and(live_surface) {
+            recent::invalidate();
             self.stale = true;
         }
         Ok(())
@@ -197,6 +208,19 @@ impl Extension for Quota {
 }
 
 impl Quota {
+    fn restore(&mut self, host: &Host) -> bool {
+        let Some((snapshot, deadline)) = self
+            .active_config
+            .as_ref()
+            .and_then(|config| recent::lookup(host, config))
+        else {
+            return false;
+        };
+        self.response = Some(Ok(snapshot));
+        self.deadline = Some(deadline);
+        true
+    }
+
     fn refresh(&mut self, host: &Host) {
         if let Some(request) = &mut self.request {
             if !host.is_poll_render() {
@@ -218,6 +242,10 @@ impl Quota {
                 .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline);
         if due && host.session.is_some() && host.server.is_some() {
+            self.share = self
+                .active_config
+                .as_ref()
+                .and_then(|config| recent::Request::start(host, config));
             match fetch::start(host) {
                 Ok(Some(request)) => {
                     self.request = Some(request);
@@ -239,16 +267,23 @@ impl Quota {
 
     fn finish(&mut self, reply: fetch::Reply) {
         let fetch::Reply { received, result } = reply;
-        self.response = Some(result.map_err(|error| error.to_string()));
-        self.deadline = Some(received + REFRESH);
+        let deadline = received + REFRESH;
+        let result = result.map(Rc::new).map_err(|error| error.to_string());
+        if let (Some(request), Some(config), Ok(snapshot)) =
+            (self.share.take(), &self.active_config, &result)
+        {
+            request.publish(config, snapshot, deadline);
+        }
+        self.response = Some(result);
+        self.deadline = Some(deadline);
     }
 
     fn snapshot(&self) -> std::result::Result<&Value, String> {
         match &self.response {
             Some(Err(error)) => Err(format!("Не удалось получить: {error}")),
-            _ if self.active_model.is_none() => Err("Нет активной сессии.".into()),
+            _ if self.active_config.is_none() => Err("Нет активной сессии.".into()),
             None => Err("Загрузка…".into()),
-            Some(Ok(Value::Null)) => Err("Провайдер не сообщает лимиты.".into()),
+            Some(Ok(snapshot)) if snapshot.is_null() => Err("Провайдер не сообщает лимиты.".into()),
             Some(Ok(snapshot)) => Ok(snapshot),
         }
     }
@@ -364,10 +399,10 @@ fn narrowing_preserves_the_exact_model_key_even_with_unknown_fields() {
         json!({"tools":[1,2,3], "config":{"session_settings":[1],
               "model":{"provider":"a","name":"b","revision":{"opaque":[1,2]}}}}),
     ] {
-        let key = quota_model(&state).clone();
+        let key = state.at("config").at("model").clone();
         project(&mut state);
         project(&mut state);
-        assert_eq!(quota_model(&state), &key);
+        assert_eq!(state.at("config").at("model"), &key);
         assert!(state.get("tools").is_none());
         assert!(state.get("execution").is_none());
         assert!(state.at("config").get("session_settings").is_none());

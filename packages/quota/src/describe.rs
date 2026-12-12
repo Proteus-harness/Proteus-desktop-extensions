@@ -50,7 +50,13 @@ pub(crate) fn window_line(window: &Value, now: f64, bucket: Option<&str>) -> Opt
     let used = window.f64("used_percent")?;
     let left = remaining(used);
     let period = duration(window.i64("duration_seconds"), window.str("id"));
-    let reset = reset_label(window.f64("resets_at"), now);
+    let timestamp = window.f64("resets_at");
+    // The badge tooltip keeps the exact local deadline. The open popup
+    // counts down from wall time even when the provider's snapshot is old.
+    let reset = match (bucket, timestamp) {
+        (None, Some(timestamp)) if timestamp > now => countdown(timestamp - now).into(),
+        _ => reset_label(timestamp, now),
+    };
     let (name, after_name, after_period) = match bucket {
         Some(name) => (name, " · ", ": осталось "),
         None => ("", "", " · осталось "),
@@ -111,6 +117,18 @@ fn reset_label(timestamp: Option<f64>, now: f64) -> Cow<'static, str> {
         None => "Время сброса не указано".into(),
         Some(timestamp) if timestamp <= now => "Время сброса прошло · ожидаем новые данные".into(),
         Some(timestamp) => format!("Сброс {}", local_time(timestamp)).into(),
+    }
+}
+
+fn countdown(seconds: f64) -> String {
+    if seconds < 60. {
+        return "сброс менее чем через минуту".into();
+    }
+    let minutes = (seconds / 60.).ceil() as u64;
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("сброс через {minutes} мин"),
+        (hours, 0) => format!("сброс через {hours} ч"),
+        (hours, minutes) => format!("сброс через {hours} ч {minutes} мин"),
     }
 }
 
@@ -294,6 +312,26 @@ mod tests {
         assert_eq!(remaining(130.), 0.);
         assert_eq!(reset_label(None, 10.), "Время сброса не указано");
         assert!(reset_label(Some(5.), 10.).contains("прошло"));
+    }
+
+    #[test]
+    fn popup_counts_down_total_hours_without_reporting_an_early_reset() {
+        let window = json!({"id":"weekly","used_percent":89,"resets_at":1_800_000_000});
+        for (seconds, expected) in [
+            (7. * 86400., "сброс через 168 ч"),
+            (3660., "сброс через 1 ч 1 мин"),
+            (3600.2, "сброс через 1 ч 1 мин"),
+            (3600., "сброс через 1 ч"),
+            (60., "сброс через 1 мин"),
+            (59., "сброс менее чем через минуту"),
+            (0., "Время сброса прошло · ожидаем новые данные"),
+            (-60., "Время сброса прошло · ожидаем новые данные"),
+        ] {
+            let (_, line) = window_line(&window, 1_800_000_000. - seconds, None).unwrap();
+            assert_eq!(line, format!("7 дн. · осталось 11% · {expected}"));
+        }
+        let (_, tip) = window_line(&window, 1_799_000_000., Some("Codex")).unwrap();
+        assert!(tip.ends_with(&format!("Сброс {}", local_time(1_800_000_000.))));
     }
 
     #[test]
