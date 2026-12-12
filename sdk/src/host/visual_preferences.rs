@@ -86,16 +86,16 @@ impl Host {
         if !state.initialized {
             bail!("window visual preferences are not ready");
         }
-        let mut desired = state.preferences.values().clone();
+        let mut desired = Projection::new(&state.preferences);
         for pending in &state.pending {
-            apply(&mut desired, &pending.key, pending.value.as_ref());
+            desired.apply(&pending.key, pending.value.as_ref());
         }
-        apply(&mut desired, key, value.as_ref());
+        desired.apply(key, value.as_ref());
         check_bytes(&desired)?;
+        drop(desired);
         self.counter += 1;
         let id = format!("visual-{}", self.counter);
-        // An idle writer sends this exact, already validated snapshot. Queued
-        // edits must still be rebuilt from the authoritative acknowledgement.
+        // The queue owns the edit. Dispatch borrows the front entry only.
         let first = state.pending.is_empty();
         state.pending.push_back(Write {
             id,
@@ -106,7 +106,7 @@ impl Host {
         state.error = None;
         self.visual_action = true;
         if first {
-            self.send_next_visual(&context, Some(desired));
+            self.send_next_visual(&context);
         }
         Ok(())
     }
@@ -185,12 +185,12 @@ impl Host {
         if state.error.is_some() {
             state.pending.clear();
         }
-        self.send_next_visual(&context, None);
+        self.send_next_visual(&context);
         self.render_visual_context(extension, &context, None);
         Ok(())
     }
 
-    fn send_next_visual(&mut self, context: &str, prepared: Option<Map<String, Value>>) {
+    fn send_next_visual(&mut self, context: &str) {
         let Some(scope) = self.contexts.get_mut(context) else {
             return;
         };
@@ -200,18 +200,31 @@ impl Host {
         }) {
             state.pending.pop_front();
         }
+        let state = &self.contexts[context].visual;
         let Some(write) = state.pending.front() else {
             return;
         };
-        let values = prepared.unwrap_or_else(|| {
-            let mut values = state.preferences.values().clone();
-            apply(&mut values, &write.key, write.value.as_ref());
-            values
-        });
-        let mut message = json!({"type":"set_visual_preferences", "context":context,
-            "view":write.view, "id":write.id, "expected_revision":state.revision, "values":null});
-        message["values"] = Value::Object(values);
-        self.send(message);
+        #[derive(Serialize)]
+        struct Message<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            context: &'a str,
+            view: &'a str,
+            id: &'a str,
+            expected_revision: u64,
+            values: Projection<'a>,
+        }
+        let mut values = Projection::new(&state.preferences);
+        values.apply(&write.key, write.value.as_ref());
+        let message = Message {
+            kind: "set_visual_preferences",
+            context,
+            view: &write.view,
+            id: &write.id,
+            expected_revision: state.revision,
+            values,
+        };
+        self.send_ref(&message);
     }
 
     pub(super) fn forget_visual_view(&mut self, context: &str, view: &str) {
@@ -223,7 +236,7 @@ impl Host {
                 .is_some_and(|write| write.view == view);
             state.pending.retain(|write| write.view != view);
             if invalidates {
-                self.send_next_visual(context, None);
+                self.send_next_visual(context);
             }
         }
     }
@@ -240,11 +253,38 @@ impl Host {
     }
 }
 
-fn apply(values: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
-    if let Some(value) = value {
-        values.insert(key.into(), value.clone());
-    } else {
-        values.remove(key);
+// Admission and dispatch need a JSON object, not another owned copy of
+// every nested preference. At most MAX_PENDING edits apply to this list.
+struct Projection<'a>(Vec<(&'a str, &'a Value)>);
+
+impl<'a> Projection<'a> {
+    fn new(preferences: &'a Preferences) -> Self {
+        let values = preferences.values();
+        let mut rows = Vec::with_capacity(values.len() + 1);
+        rows.extend(values.iter().map(|(k, v)| (k.as_str(), v)));
+        Self(rows)
+    }
+
+    fn apply(&mut self, key: &'a str, value: Option<&'a Value>) {
+        let index = self.0.iter().position(|(name, _)| *name == key);
+        match (index, value) {
+            (Some(i), Some(v)) => self.0[i].1 = v,
+            (None, Some(v)) => self.0.push((key, v)),
+            (Some(i), None) => {
+                // Match serde_json::Map::remove with preserve_order enabled.
+                self.0.swap_remove(i);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+impl Serialize for Projection<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().copied())
     }
 }
 

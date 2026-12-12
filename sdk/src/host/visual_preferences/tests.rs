@@ -395,3 +395,25 @@ fn badge_frames_keep_hidden_default_null_and_context_error_order() {
     );
     assert!(!host.is_shown("nested-null"));
 }
+
+#[test]
+fn visual_reset_keeps_map_order_and_queued_null_is_not_a_reset() {
+    let (mut host, mut extension) = setup();
+    host.activate_context("a");
+    host.current_view = Some("a".into());
+    let state = &mut host.contexts.get_mut("a").unwrap().visual;
+    let mut values = json!({"z":[1,2],"key":true,"a":3,"last":{"x":"λ"}});
+    state.preferences = Preferences::from_values(values.as_object().unwrap().clone()).unwrap();
+    host.set_visual_preference("key", None).unwrap();
+    host.set_visual_preference("key", Some(Value::Null))
+        .unwrap();
+    let first = writes(&host).pop().unwrap();
+    values.as_object_mut().unwrap().remove("key");
+    assert_eq!(first["values"].to_string(), values.to_string());
+    values["server"] = json!(true);
+    ack(&mut host, &mut extension, &first, 9, values.clone(), None);
+    let second = writes(&host).pop().unwrap();
+    values["key"] = Value::Null;
+    assert_eq!(second["values"].to_string(), values.to_string());
+    assert_eq!(second["expected_revision"], 9);
+}

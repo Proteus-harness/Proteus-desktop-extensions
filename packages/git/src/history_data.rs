@@ -18,14 +18,22 @@ pub struct Log {
 /// The top-level log record has a fixed set of fields used by History and Graph.
 #[derive(Debug)]
 pub struct LogEntry {
-    pub hash: Box<str>,
-    pub short: Box<str>,
+    hash: Box<str>,
+    short: ShortHash,
     pub author: Box<str>,
     pub email: Box<str>,
     summary: Box<str>,
     pub(super) parents: Parents,
     pub(super) refs: Box<[LogRef]>,
     pub(super) time: Option<f64>,
+}
+
+// Git chooses the abbreviation length. Reuse the immutable full hash
+// only for an exact prefix, preserving any other label byte for byte.
+#[derive(Debug)]
+enum ShortHash {
+    Prefix(usize),
+    Label(Box<str>),
 }
 
 /// Graph lanes read string IDs only. The HEAD check also needs to know
@@ -116,9 +124,15 @@ fn text(value: Cow<'_, Value>) -> Option<Box<str>> {
 
 impl LogEntry {
     fn decode(mut entry: Cow<'_, Value>, graph: bool) -> Self {
+        let hash = text(field(&mut entry, "hash")).unwrap_or_default();
+        let short = field(&mut entry, "short");
+        let short = match short.as_str() {
+            Some(label) if hash.starts_with(label) => ShortHash::Prefix(label.len()),
+            _ => ShortHash::Label(text(short).unwrap_or_default()),
+        };
         Self {
-            hash: text(field(&mut entry, "hash")).unwrap_or_default(),
-            short: text(field(&mut entry, "short")).unwrap_or_default(),
+            hash,
+            short,
             author: text(field(&mut entry, "author")).unwrap_or_default(),
             email: if graph {
                 text(field(&mut entry, "email")).unwrap_or_default()
@@ -152,6 +166,17 @@ impl From<Value> for LogEntry {
 }
 
 impl LogEntry {
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    pub fn short(&self) -> &str {
+        match &self.short {
+            ShortHash::Prefix(end) => &self.hash[..*end],
+            ShortHash::Label(label) => label,
+        }
+    }
+
     pub fn summary(&self) -> &str {
         summary_or_placeholder(&self.summary)
     }
@@ -258,8 +283,8 @@ mod tests {
             assert!(branch.email.is_empty() && branch.parents.ids().next().is_none());
             assert_eq!(branch.parents.has_any(), present);
             assert_eq!(
-                (branch.hash, branch.short, branch.author, branch.time),
-                (full.hash, full.short, full.author, full.time)
+                (branch.hash(), branch.short(), &branch.author, branch.time),
+                (full.hash(), full.short(), &full.author, full.time)
             );
             assert!(
                 branch
@@ -268,6 +293,27 @@ mod tests {
                     .map(|chip| chip.name.as_ref())
                     .eq(["b", "a"])
             );
+        }
+    }
+
+    #[test]
+    fn short_labels_borrow_only_exact_prefixes_on_shared_and_owned_pages() {
+        for (label, prefix) in [
+            ("abcdef012", true),
+            ("ab", true),
+            ("abcdef012λ", true),
+            ("ABCDEF0", false),
+            ("alias", false),
+            ("abcdef012λ-extra", false),
+        ] {
+            let row = json!({"hash":"abcdef012λ", "short":label});
+            for entry in [
+                LogEntry::decode(Cow::Borrowed(&row), true),
+                LogEntry::decode(Cow::Owned(row.clone()), false),
+            ] {
+                assert_eq!(entry.short(), label);
+                assert_eq!(entry.hash().as_ptr() == entry.short().as_ptr(), prefix);
+            }
         }
     }
 

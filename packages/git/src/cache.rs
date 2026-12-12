@@ -36,11 +36,21 @@ impl HistorySnapshot {
     }
 }
 
+// Share only the immutable names. A file diff must outlive an evicted commit
+// without pinning its metadata or patch.
+type Aliases = [Box<str>];
+
 struct Entry {
     kind: Kind,
     /// One canonical record, regardless of which full/short alias read it.
-    aliases: Vec<String>,
+    aliases: Rc<Aliases>,
     value: Arc<HistorySnapshot>,
+}
+
+impl Entry {
+    fn has_alias(&self, hash: &str) -> bool {
+        self.aliases.iter().any(|alias| alias.as_ref() == hash)
+    }
 }
 
 struct Weighted<E> {
@@ -334,9 +344,7 @@ impl HistoryCache {
         matches_kind: impl Fn(&Kind) -> bool,
     ) -> Option<Arc<HistorySnapshot>> {
         self.retention
-            .access(|entry| {
-                matches_kind(&entry.kind) && entry.aliases.iter().any(|alias| alias == hash)
-            })
+            .access(|entry| matches_kind(&entry.kind) && entry.has_alias(hash))
             .map(|entry| Arc::clone(&entry.value))
     }
 
@@ -344,10 +352,9 @@ impl HistoryCache {
         &mut self,
         hash: &str,
     ) -> Option<(CommitView, Arc<HistorySnapshot>)> {
-        let entry = self.retention.access(|e| {
-            matches!(e.kind, Kind::Commit | Kind::Summary)
-                && e.aliases.iter().any(|alias| alias == hash)
-        })?;
+        let entry = self
+            .retention
+            .access(|e| matches!(e.kind, Kind::Commit | Kind::Summary) && e.has_alias(hash))?;
         let kind = if entry.kind == Kind::Commit {
             CommitView::Full
         } else {
@@ -368,7 +375,7 @@ impl HistoryCache {
         )
     }
 
-    fn weight(&self, kind: &Kind, aliases: &[String], raw: &Value) -> Option<usize> {
+    fn weight(&self, kind: &Kind, aliases: &Aliases, raw: &Value) -> Option<usize> {
         if aliases.is_empty() {
             return None;
         }
@@ -385,7 +392,7 @@ impl HistoryCache {
         Some(limit - available + encoded_bytes(raw, available)?)
     }
 
-    fn shared_text(&self, kind: &Kind, aliases: &[String], text: &str) -> Option<Arc<String>> {
+    fn shared_text(&self, kind: &Kind, aliases: &Aliases, text: &str) -> Option<Arc<String>> {
         // Peeking does not promote either record. Checking bytes, not just the
         // file count, matters: path-specific diffs differ on e.g. renames.
         self.retention.entries.iter().find_map(|saved| {
@@ -404,7 +411,7 @@ impl HistoryCache {
         })
     }
 
-    fn insert(&mut self, kind: Kind, aliases: Vec<String>, mut raw: Value) -> Arc<HistorySnapshot> {
+    fn insert(&mut self, kind: Kind, aliases: Rc<Aliases>, mut raw: Value) -> Arc<HistorySnapshot> {
         // Each record is still charged its full original wire size, shared or not.
         let bytes = self.weight(&kind, &aliases, &raw);
         let text = match raw.get_mut("patch") {
@@ -448,12 +455,20 @@ impl HistoryCache {
         value: Value,
         view: CommitView,
     ) -> Arc<HistorySnapshot> {
-        let mut aliases = Vec::new();
-        for hash in [value.str("hash"), value.str("short"), requested] {
-            if !hash.is_empty() && !aliases.iter().any(|alias| alias == hash) {
-                aliases.push(hash.to_owned());
+        // Deduplicate borrowed names in place before allocating the final slice.
+        let mut names = [value.str("hash"), value.str("short"), requested];
+        let mut count = 0;
+        for hash in names {
+            if !hash.is_empty() && !names[..count].contains(&hash) {
+                names[count] = hash;
+                count += 1;
             }
         }
+        let aliases = names[..count]
+            .iter()
+            .copied()
+            .map(Box::<str>::from)
+            .collect();
         self.insert(
             match view {
                 CommitView::Full => Kind::Commit,
@@ -476,11 +491,10 @@ impl HistoryCache {
             .iter()
             .map(|entry| &entry.entry)
             .find(|entry| {
-                matches!(entry.kind, Kind::Commit | Kind::Summary)
-                    && entry.aliases.iter().any(|alias| alias == hash)
+                matches!(entry.kind, Kind::Commit | Kind::Summary) && entry.has_alias(hash)
             })
-            .map(|entry| entry.aliases.clone())
-            .unwrap_or_else(|| vec![hash.to_owned()]);
+            .map(|entry| Rc::clone(&entry.aliases))
+            .unwrap_or_else(|| Rc::from([Box::<str>::from(hash)]));
         self.insert(Kind::Diff(path.into()), aliases, value)
     }
 }

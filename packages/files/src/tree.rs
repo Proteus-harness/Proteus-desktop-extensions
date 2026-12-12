@@ -56,14 +56,7 @@ enum EntryName {
 
 impl Entry {
     fn new(name: Cow<'_, str>, path: String, kind: Kind) -> Self {
-        // Reuse bytes only when the exact display name is already in the
-        // immutable normalized path. An alias keeps its original label.
-        let name = match path.strip_suffix(name.as_ref()) {
-            Some(prefix) if prefix.is_empty() || prefix.ends_with(['/', '\\']) => {
-                EntryName::PathSuffix(prefix.len())
-            }
-            _ => EntryName::Override(name.into()),
-        };
+        let name = EntryName::new(name, &path);
         Self { name, path, kind }
     }
 
@@ -73,6 +66,17 @@ impl Entry {
 }
 
 impl EntryName {
+    fn new(name: Cow<'_, str>, path: &str) -> Self {
+        // Reuse bytes only when the exact display name is already in the
+        // immutable normalized path. An alias keeps its original label.
+        match path.strip_suffix(name.as_ref()) {
+            Some(prefix) if prefix.is_empty() || prefix.ends_with(['/', '\\']) => {
+                EntryName::PathSuffix(prefix.len())
+            }
+            _ => EntryName::Override(name.into()),
+        }
+    }
+
     fn text<'a>(&'a self, path: &'a str) -> &'a str {
         match self {
             Self::PathSuffix(start) => &path[*start..],
@@ -84,7 +88,9 @@ impl EntryName {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Listing {
-    entries: Vec<Entry>,
+    // Cached even for collapsed folders during lookahead. The list is
+    // immutable after projection; retain only slots for visible entries.
+    entries: Box<[Entry]>,
     pub workspace_path: Option<String>,
     pub truncated: bool,
 }
@@ -120,16 +126,14 @@ impl Listing {
 
     fn from_rows<'a>(
         mut root: Cow<'a, Value>,
-        entries: impl Iterator<Item = Cow<'a, Value>>,
+        entries: impl ExactSizeIterator<Item = Cow<'a, Value>>,
     ) -> Self {
-        let mut listing = Self {
-            workspace_path: take_text(&mut root, "workspace_path")
-                .filter(|path| !path.is_empty())
-                .map(|path| path.into_owned().into_boxed_str().into_string()),
-            truncated: root.bool("truncated"),
-            ..Self::default()
-        };
+        let workspace_path = take_text(&mut root, "workspace_path")
+            .filter(|path| !path.is_empty())
+            .map(|path| path.into_owned().into_boxed_str().into_string());
+        let truncated = root.bool("truncated");
         drop(root);
+        let mut visible = Vec::with_capacity(entries.len());
         for mut entry in entries {
             let name = take_text(&mut entry, "name").unwrap_or_default();
             if EXCLUDED.contains(&name.as_ref()) {
@@ -147,14 +151,18 @@ impl Listing {
                 }
                 path => path.trim_start_matches("./").to_owned(),
             };
-            listing.entries.push(Entry::new(name, path, kind));
+            visible.push(Entry::new(name, path, kind));
         }
-        listing
+        Self {
+            entries: visible.into_boxed_slice(),
+            workspace_path,
+            truncated,
+        }
     }
 
     /// The only child when it is a folder.
     fn single_folder(&self) -> Option<&Entry> {
-        match self.entries.as_slice() {
+        match self.entries.as_ref() {
             [entry] if entry.kind == Kind::Directory && !self.truncated => Some(entry),
             _ => None,
         }
@@ -171,7 +179,7 @@ pub struct Line {
 }
 
 impl Line {
-    // The root and folded directories have their own display labels.
+    // The root has its own display label, independent of the empty path.
     pub(super) fn labelled(path: String, label: String, depth: usize, kind: LineKind) -> Self {
         Self {
             path,
@@ -385,7 +393,12 @@ impl Project {
             } else {
                 None
             };
-            emit(Line::labelled(path, label, depth, LineKind::Folder(open)));
+            emit(Line {
+                path,
+                label,
+                depth,
+                kind: LineKind::Folder(open),
+            });
             // Keep the immutable child listing alive across insertions during recursion.
             if let Some(child) = child {
                 // Always visit siblings, even after finding an incomplete listing.
@@ -396,9 +409,16 @@ impl Project {
     }
 
     /// The deepest folder of the chain starting at `entry` and its `a/b/c` label.
-    fn fold(&mut self, entry: &Entry, load: &mut Loader, budget: &mut usize) -> (String, String) {
+    fn fold(
+        &mut self,
+        entry: &Entry,
+        load: &mut Loader,
+        budget: &mut usize,
+    ) -> (String, EntryName) {
         let mut path = entry.path.clone();
-        let mut label = entry.name().to_owned();
+        // Most directories are not folded. Materialize a joined label only
+        // for a chain, and retain it only if the final path cannot supply it.
+        let mut label: Cow<'_, str> = Cow::Borrowed(entry.name());
         for _ in 0..CHAIN {
             if self.folded_stops.contains(&path) && !self.expanded.contains(&path) {
                 break;
@@ -416,6 +436,7 @@ impl Project {
             let Some(child) = listing.and_then(Listing::single_folder) else {
                 break;
             };
+            let label = label.to_mut();
             label.push('/');
             label.push_str(child.name());
             path.clone_from(&child.path);
@@ -423,6 +444,7 @@ impl Project {
         if path != entry.path {
             self.heads.insert(path.clone(), entry.path.clone());
         }
+        let label = EntryName::new(label, &path);
         (path, label)
     }
 

@@ -132,8 +132,8 @@ impl Default for Tps {
 
 impl Extension for Tps {
     fn project_session_state() -> Option<fn(&mut Value)> {
-        // Never park queued messages in the TPS worker, even without a view.
-        // Keep config intact until render narrows it to the model selection.
+        // Snapshots and config replacements can arrive before the first
+        // render. Keep the selected model, not the tools and settings catalog.
         Some(|state| {
             if let Some(state) = state.as_object_mut() {
                 state.retain(|key, _| {
@@ -144,7 +144,11 @@ impl Extension for Tps {
                 });
                 // Polling depends on active work, not the previous run's error
                 // or the individual IDs contributing to the activity count.
-                for (name, field) in [("execution", "active"), ("activity", "running_runs")] {
+                for (name, field) in [
+                    ("config", "model"),
+                    ("execution", "active"),
+                    ("activity", "running_runs"),
+                ] {
                     if let Some(fields) = state.get_mut(name).and_then(Value::as_object_mut) {
                         fields.retain(|key, _| key == field);
                     }
@@ -165,14 +169,6 @@ impl Extension for Tps {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        // Only the selected model is read from config.
-        if let Some(Value::Object(config)) = host
-            .state
-            .as_mut()
-            .and_then(|state| state.get_mut("config"))
-        {
-            config.retain(|key, _| key == "model");
-        }
         if matches!(surface, Surface::Page | Surface::Preview) {
             // A view can change surface without closing. Pause, rather than
             // exhaust, pending cache retries when only static views remain.
@@ -270,10 +266,9 @@ impl Extension for Tps {
                 && host.server.is_some()
                 && matches!(self.measurement, Measurement::Loaded(_))
                 && self.usage_retries == 0
-                && let Ok(snapshot) = host.api("/usage", &[("source", "cache")])
-                && !snapshot.is_null()
+                && let Ok(text) = host.api_text("/usage", &[("source", "cache")])
             {
-                self.average = Some(performance::mean(&snapshot, self.model.as_ref()));
+                self.average = performance::mean(&text, self.model.as_ref());
             }
             rates.average = self.average.flatten();
             host.show(view, metrics_popup(reading, precision, rates));
@@ -359,10 +354,12 @@ mod scope_tests {
     use super::*;
 
     #[test]
-    fn unmounted_tps_keeps_sampling_inputs_without_parking_other_runs_or_drafts() {
+    fn unmounted_tps_keeps_sampling_inputs_without_parking_the_catalog_or_drafts() {
         let project = Tps::project_session_state().unwrap();
         let mut state = json!({
-            "config":{"model":{"provider":"p","name":"m"}},
+            "config":{"model":{"provider":"p","name":"m","custom":42},
+                "model_options":[1,2],"registered_tools":[3],"session_settings":[4]},
+            "generation_metrics":{"model":{"provider":"p","model":"m"},"live_tps":12.5},
             "execution":{"active":false, "last":{"status":"error","error":"diagnostic"}},
             "activity":{"running_runs":1, "running_run_ids":["other"], "pending_approvals":2},
             "pending":{"queued_user_messages":[{"text":"draft"}]},
@@ -370,7 +367,8 @@ mod scope_tests {
         });
         project(&mut state);
         let expected = json!({
-            "config":{"model":{"provider":"p","name":"m"}},
+            "config":{"model":{"provider":"p","name":"m","custom":42}},
+            "generation_metrics":{"model":{"provider":"p","model":"m"},"live_tps":12.5},
             "execution":{"active":false}, "activity":{"running_runs":1}
         });
         assert_eq!(state, expected);
@@ -395,6 +393,7 @@ mod scope_tests {
             ] {
                 host.state = Some(json!({"config":{"model":model,"other":["unused"]},
                     "execution":execution,"activity":activity}));
+                Tps::project_session_state().unwrap()(host.state.as_mut().unwrap());
                 tps.render(&mut host, "slot", Surface::Preview, None)
                     .unwrap();
                 assert_eq!(

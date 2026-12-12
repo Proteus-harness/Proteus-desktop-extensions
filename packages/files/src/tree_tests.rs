@@ -231,7 +231,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_listing_budget() {
                     })
                     .collect()
             } else {
-                Vec::new()
+                Box::default()
             },
             truncated: false,
         })
@@ -253,11 +253,11 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_descendant_depth() {
         reads.push(folder.to_owned());
         Ok(Listing {
             workspace_path: None,
-            entries: vec![Entry::new(
+            entries: Box::new([Entry::new(
                 "child".into(),
                 format!("{folder}/child"),
                 Kind::Directory,
-            )],
+            )]),
             truncated: false,
         })
     });
@@ -504,7 +504,7 @@ fn only_complete_parent_absence_prunes_unknown_descendants() {
         "a".into(),
         Some(Rc::new(Listing {
             workspace_path: None,
-            entries: Vec::new(),
+            entries: Box::default(),
             truncated: true,
         })),
     );
@@ -637,6 +637,14 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
         ("a/β", &[("new.rs", false), ("sub", true)]),
     ]);
     let fresh = project.lines("p", &mut loader(&after)).unwrap();
+    // Both the folded and the plain folder labels use their own path,
+    // even after the listing and its aliases have been replaced.
+    for row in [&rows[2], &rows[4]] {
+        assert_eq!(
+            row.label().as_ptr(),
+            row.path()[row.path().len() - row.label().len()..].as_ptr()
+        );
+    }
     assert_eq!(rows[3].label(), "visible.rs");
     assert_eq!(fresh[3].label(), "new.rs");
     assert_eq!(
@@ -918,7 +926,7 @@ fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
         p.listings.insert(
             parent.into(),
             Some(Rc::new(Listing {
-                entries,
+                entries: entries.into_boxed_slice(),
                 truncated: parent == "partial",
                 workspace_path: None,
             })),

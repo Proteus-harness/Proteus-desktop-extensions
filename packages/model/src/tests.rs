@@ -51,17 +51,90 @@ fn selector_keeps_model_catalog_settings_and_unknown_fields_on_mount() {
         "model_options":[{"provider":"p","name":"first"}], "session_settings":[],
         "registered_tools":[{"name":"other","description":"not a model"}],
         "tools_enabled":["other"], "modules":["m"], "components":["c"],
-        "future_config":{"key":true}}));
+        "config_path":"config.toml", "config_files":["common.toml"], "cwd":"workspace",
+        "session_dir":"other", "module_epoch":7, "permission_mode":"default",
+        "activity":{"status":"idle"}, "reasoning":{"effort":"high","effort_options":["high"]},
+        "future_config":{"key":true}, "profile":"work", "model_catalog_error":"offline"}));
     h.state.as_mut().unwrap()["activity"] = json!({"status":"running"});
-    let mut expected = h.state.clone().unwrap();
-    for field in ["registered_tools", "tools_enabled", "modules", "components"] {
-        expected["config"].as_object_mut().unwrap().remove(field);
-    }
+    let expected = json!({
+        "activity":{"status":"running"},
+        "config":{
+            "model":{"provider":"p","name":"first"},
+            "model_options":[{"provider":"p","name":"first"}], "session_settings":[],
+            "future_config":{"key":true}, "profile":"work", "model_catalog_error":"offline"
+        }
+    });
     Model::project_session_state().unwrap()(h.state.as_mut().unwrap());
     for surface in [Surface::Preview, Surface::Badge, Surface::Popup] {
         extension.render(&mut h, "sample", surface, None).unwrap();
         assert_eq!(h.state.as_ref(), Some(&expected));
     }
+}
+
+#[test]
+fn model_releases_mode_selectors_without_reordering_other_controls() {
+    let first = select("org.example/mode", "a", &["a", "b"]);
+    let second = select("org.example/mode", "b", &["b"]);
+    let other = json!({"id":"mode","control":{"type":"future"}});
+    let mut h = host(json!({"session_settings":[
+        select("mode", "normal", &["normal"]), first,
+        select("behavior_mode", "_default", &["_default", "review"]), other,
+        select("mode", "plan", &["plan"]), second
+    ]}));
+    let before = popup::render(&h, false);
+    let project = Model::project_session_state().unwrap();
+    project(h.state.as_mut().unwrap());
+    project(h.state.as_mut().unwrap());
+    assert_eq!(
+        settings::config(&h)["session_settings"],
+        json!([first, other, second])
+    );
+    assert_eq!(popup::render(&h, false), before);
+    assert!(settings::can_change_extra(&h, "org.example/mode"));
+    assert!(!settings::can_change_extra(&h, "mode"));
+    assert!(!settings::can_change_extra(&h, "behavior_mode"));
+}
+
+#[test]
+fn model_releases_only_unused_text_in_both_picker_sources() {
+    let mut h = host(json!({
+        "model":{"provider":"p","name":"a"},
+        "model_options":[
+            {"provider":"p","name":"a","label":"A","description":"catalog"},
+            {"provider":"p","name":"b","description":null},
+            {"description":{"future":true}}, null
+        ],
+        "display_text":"Tool inventory",
+        "session_settings":[
+            {"id":"model","control":{"type":"select","value":"a","options":[
+                {"value":"a","name":"A","description":"legacy"},
+                {"value":{"description":"opaque"},"name":"B","description":1}
+            ]}},
+            {"id":"model","control":{"type":"future","options":[{"description":"opaque"}]}},
+            {"id":"vendor/model","control":{"type":"select","options":[{"description":"custom"}]}}
+        ]
+    }));
+    let mut expected = h.state.clone().unwrap();
+    let config = &mut expected["config"];
+    config.as_object_mut().unwrap().remove("display_text");
+    config["model_options"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("description");
+    config["session_settings"][0]["control"]["options"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("description");
+    let legacy = popup::render(&h, true);
+    h.features.insert(GROUPED_PICKER.into());
+    let grouped = popup::render(&h, true);
+    let project = Model::project_session_state().unwrap();
+    project(h.state.as_mut().unwrap());
+    project(h.state.as_mut().unwrap());
+    assert_eq!(h.state.as_ref(), Some(&expected));
+    assert_eq!(popup::render(&h, true), grouped);
+    h.features.remove(GROUPED_PICKER);
+    assert_eq!(popup::render(&h, true), legacy);
 }
 
 #[test]

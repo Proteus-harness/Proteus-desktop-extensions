@@ -509,14 +509,26 @@ impl Host {
         self.show_shared_root_with_keys(view, root, json!({}));
     }
 
+    /// On Content, release this root after delivery. The renderer must own
+    /// any roots it wants to reuse. Other surfaces retain their error fallback.
+    pub fn show_transient_root(&mut self, view: &str, root: Arc<Value>) {
+        self.show_root(view, Shown::TransientRoot(root), None, Some(json!({})));
+    }
+
     /// Show an immutable root with this view's own key bindings.
     pub fn show_shared_root_with_keys(&mut self, view: &str, root: Arc<Value>, keys: Value) {
         self.show_root(view, Shown::Shared(root), None, Some(keys));
     }
 
-    /// Show an immutable column backed by the widgets of a render cache.
+    /// Show an immutable column, retaining its children until replacement or close.
     pub fn show_shared_column(&mut self, view: &str, root: SharedColumn) {
         self.show_root(view, Shown::Column(root), None, Some(json!({})));
+    }
+
+    /// On Content, release this column after delivery. The renderer must own
+    /// any children it wants to reuse. Other surfaces retain their error fallback.
+    pub fn show_transient_column(&mut self, view: &str, root: SharedColumn) {
+        self.show_root(view, Shown::TransientColumn(root), None, Some(json!({})));
     }
 
     /// Show a fill view without copying its immutable children from a cache.
@@ -836,11 +848,11 @@ impl Host {
             "enable_content_render_ack" => self.enable_content_render_ack(&message)?,
             "context" => {
                 let visual_changed = self.update_visual_context(&mut message)?;
-                let session = message.opt_str("session_dir").map(str::to_owned);
+                let session = take_text(&mut message, "session_dir");
                 self.change_session(extension, session);
                 // The active host owns this path. activate_context parks it
                 // in the outgoing scope before switching to a sibling window.
-                self.workspace = message.opt_str("workspace").map(str::to_owned);
+                self.workspace = take_text(&mut message, "workspace");
                 if visual_changed {
                     self.render_visual_context(extension, message.str("context"), None);
                 }
@@ -888,7 +900,7 @@ impl Host {
                     origin: server.str("origin").to_owned(),
                     token: server.str("token").to_owned(),
                 });
-                self.workspace = message.opt_str("workspace").map(str::to_owned);
+                self.workspace = take_text(&mut message, "workspace");
                 if self.features.contains(content_requests::FEATURE) {
                     self.send(
                         json!({"type":"capabilities", "features":[content_requests::FEATURE]}),
@@ -916,7 +928,7 @@ impl Host {
                     }
                     return Ok(());
                 }
-                self.command_error = message.opt_str("error").map(str::to_owned);
+                self.command_error = take_text(&mut message, "error");
                 if let Some(config) = message.get_mut("config").filter(|config| !config.is_null()) {
                     let state = self.state.get_or_insert_with(|| json!({}));
                     state["config"] = config.take();
@@ -929,7 +941,7 @@ impl Host {
             "session_snapshot" => {
                 self.session_event_epoch = self.session_event_epoch.wrapping_add(1);
                 self.session_snapshot_epoch = self.session_snapshot_epoch.wrapping_add(1);
-                self.change_session(extension, message.opt_str("session_dir").map(str::to_owned));
+                self.change_session(extension, take_text(&mut message, "session_dir"));
                 self.mounted_snapshot_epoch = self.session_snapshot_epoch;
                 self.awaiting_snapshot = false;
                 self.state = Some(self.take_projected_state(&mut message));
@@ -964,7 +976,14 @@ impl Host {
                                     // new buffer, not the previous session high-water mark.
                                     self.entries = added;
                                 } else {
+                                    let old_len = self.entries.len();
                                     self.entries.splice(start..end, added);
+                                    // A surviving prefix or suffix can pin an entire old
+                                    // window. Reclaim only after a large contraction and
+                                    // leave room for a new tail without reallocating.
+                                    if self.entries.len() <= old_len / 4 {
+                                        self.entries.shrink_to(self.entries.len() * 2);
+                                    }
                                 }
                                 self.mounted_entries_epoch = self.session_event_epoch;
                             }
@@ -977,7 +996,7 @@ impl Host {
                 }
             }
             "render" => {
-                let session = message.opt_str("session_dir").map(str::to_owned);
+                let session = take_text(&mut message, "session_dir");
                 let surface = Surface::parse(message.str("surface"))
                     .ok_or_else(|| anyhow!("unknown surface"))?;
                 let changed_session = self.change_session(extension, session);
@@ -988,26 +1007,25 @@ impl Host {
                 } else {
                     None
                 };
+                let argument = take_text(&mut message, "argument");
                 let view = message.str("view");
                 if let Some(content) = content {
                     set_view(&mut self.content, view, content);
                 } else {
                     self.content.remove(view);
                 }
-                let argument = message.opt_str("argument");
                 if let Some(route) = self.views.get_mut(view) {
-                    let changed_argument = route.1.as_deref() != argument;
+                    let changed_argument = route.1 != argument;
                     if route.0 != surface || changed_argument {
                         // A reused view ID is not evidence that its new route has shown a root.
                         self.shown.remove(view);
                     }
                     route.0 = surface;
                     if changed_argument {
-                        route.1 = argument.map(str::to_owned);
+                        route.1 = argument;
                     }
                 } else {
-                    self.views
-                        .insert(view.to_owned(), (surface, argument.map(str::to_owned)));
+                    self.views.insert(view.to_owned(), (surface, argument));
                 }
                 if surface == Surface::Panel && message.bool("hidden") {
                     self.hidden_panels.insert(view.to_owned());
@@ -1045,17 +1063,19 @@ impl Host {
                 }
             }
             "event" => {
-                self.active_document =
-                    Some(message.at("document").clone()).filter(|document| !document.is_null());
-                let event = message.str("event");
-                if matches!(event, "session_opened" | "run_settled") {
+                self.active_document = message
+                    .get_mut("document")
+                    .map(Value::take)
+                    .filter(|document| !document.is_null());
+                let event = take_text(&mut message, "event").unwrap_or_default();
+                if matches!(event.as_str(), "session_opened" | "run_settled") {
                     self.session_event_epoch = self.session_event_epoch.wrapping_add(1);
                 }
                 if event == "session_opened" {
-                    let session = message.opt_str("session_dir").map(str::to_owned);
+                    let session = take_text(&mut message, "session_dir");
                     self.change_session(extension, session);
                 }
-                extension.event(self, event);
+                extension.event(self, &event);
                 self.render_all(extension);
             }
             "action" => {
@@ -1100,6 +1120,15 @@ impl Host {
             eprintln!("extension closed: {error}");
         }
         self.current_view = previous;
+    }
+}
+
+// Owned counterpart of opt_str, after routing and validation. Empty strings
+// are present; missing, null and other JSON types are not.
+fn take_text(message: &mut Value, key: &str) -> Option<String> {
+    match message.get_mut(key) {
+        Some(Value::String(text)) => Some(std::mem::take(text)),
+        _ => None,
     }
 }
 

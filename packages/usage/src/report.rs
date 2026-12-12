@@ -55,13 +55,12 @@ fn add_count(total: &mut Option<i64>, count: Option<i64>) {
 pub fn summarize(requests: &[Value]) -> Totals {
     let mut total = Totals::default();
     for request in requests {
-        accumulate(&mut total, request);
+        accumulate(&mut total, request.at("model"), request.at("usage"));
     }
     total
 }
 
-fn accumulate(total: &mut Totals, request: &Value) {
-    let usage = request.at("usage");
+fn accumulate(total: &mut Totals, model: &Value, usage: &Value) {
     let count = |field| usage.i64(field).filter(|count| *count >= 0);
     let (input, output) = (count("input_tokens"), count("output_tokens"));
     add_count(&mut total.input, input);
@@ -78,7 +77,7 @@ fn accumulate(total: &mut Totals, request: &Value) {
     }
     if let Some(output) = output {
         if let Some(cost) = price(
-            request.at("model").str("model"),
+            model.str("model"),
             input,
             output,
             raw_cached.unwrap_or(0),
@@ -86,6 +85,88 @@ fn accumulate(total: &mut Totals, request: &Value) {
         ) {
             *total.cost.get_or_insert(0.) += cost;
         }
+    }
+}
+
+// Only model and usage need owned Values for the reducer.
+#[derive(Default)]
+struct Request {
+    model: Value,
+    usage: Value,
+}
+
+impl<'de> serde::Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
+
+        #[derive(serde::Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Model,
+            Usage,
+            #[serde(other)]
+            Other,
+        }
+
+        // Only the outer object can write to the request. Walk every other
+        // field without owning its strings or building nested Value trees.
+        // IgnoredAny would skip validation of e.g. 1e999 or lone surrogates.
+        struct Row<'a>(Option<&'a mut Request>);
+
+        impl<'de> serde::de::DeserializeSeed<'de> for Row<'_> {
+            type Value = ();
+
+            fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                d.deserialize_any(self)
+            }
+        }
+
+        impl<'de> Visitor<'de> for Row<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a usage request")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key::<Field>()? {
+                    match (self.0.as_deref_mut(), key) {
+                        (Some(row), Field::Model) => row.model = map.next_value()?,
+                        (Some(row), Field::Usage) => row.usage = map.next_value()?,
+                        _ => map.next_value_seed(Row(None))?,
+                    }
+                }
+                Ok(())
+            }
+
+            // Legacy non-objects contribute nothing. Consume them here rather
+            // than forcing a full-history fallback for a single unusual row.
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(Row(None))?.is_some() {}
+                Ok(())
+            }
+            fn visit_unit<E>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+        }
+        let mut row = Request::default();
+        d.deserialize_any(Row(Some(&mut row)))?;
+        Ok(row)
     }
 }
 
@@ -118,8 +199,8 @@ pub fn decode_snapshot(text: &str) -> serde_json::Result<Option<Totals>> {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<Totals, A::Error> {
                 let mut totals = Totals::default();
-                while let Some(row) = rows.next_element::<Value>()? {
-                    accumulate(&mut totals, &row);
+                while let Some(row) = rows.next_element::<Request>()? {
+                    accumulate(&mut totals, &row.model, &row.usage);
                 }
                 Ok(totals)
             }
@@ -172,6 +253,28 @@ pub fn money(value: f64) -> String {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    #[test]
+    fn projected_rows_validate_discarded_fields_and_use_last_matching_key() {
+        let text = r#"{"requests":[null,42,-5,0.1,false,"old",[],
+            [{"usage":{"input_tokens":99}}],
+            {"usage":{"input_tokens":10},"model":null,"extra":{"usage":{}},
+             "us\u0061ge":{"input_tokens":5,"output_tokens":0},
+             "model":{"model":"gpt-6-astra"},
+             "metadata":{"usage":{"input_tokens":99},"x":[{"model":null}]}}]}"#;
+        let totals = decode_snapshot(text).unwrap().unwrap();
+        assert_eq!((totals.input, totals.output), (Some(5), Some(0)));
+        assert_eq!(totals.cost.map(money).as_deref(), Some("$0.00005"));
+        for invalid in [
+            r#"{"requests":[{"other":1e999}]}"#,
+            r#"{"requests":[{"other":"\ud800"}]}"#,
+            r#"{"requests":[[{"other":1e999}]]}"#,
+            r#"{"requests":[{"extra":[{"usage":[{"ignored":1e999}]}]}]}"#,
+            r#"{"requests":[{"extra":{"model":{"\ud800":true}}}]}"#,
+        ] {
+            assert!(decode_snapshot(invalid).is_err());
+        }
+    }
 
     fn percent(total: &Totals) -> Option<String> {
         total.cache_hit_percent().map(|n| n.to_string())

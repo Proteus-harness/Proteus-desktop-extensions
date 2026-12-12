@@ -43,20 +43,88 @@ pub(super) fn duration(ms: f64) -> String {
     }
 }
 
-/// Weight by elapsed time, not by averaging separate rates. An unavailable
-/// request contributes neither tokens nor duration.
-pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<f64> {
-    let mut tokens = 0u64;
-    let mut elapsed = 0u64;
-    for request in snapshot.at("requests").as_array()? {
+/// None retries on the next popup; Some(None) caches a valid, empty result.
+/// Fold the ledger one row at a time, without a second full copy as a JSON tree.
+pub(super) fn mean(text: &str, selected: Option<&Model>) -> Option<Option<f64>> {
+    use serde::Deserializer;
+    let mut decoder = serde_json::Deserializer::from_str(text);
+    match decoder.deserialize_map(Mean(selected)) {
+        Ok(rate) => decoder.end().is_ok().then_some(rate),
+        // Legacy shapes (e.g. requests: null) keep Value's last-key-wins
+        // semantics. Never cache a null or an invalid response.
+        Err(e) if e.is_data() => {
+            let snapshot = serde_json::from_str::<Value>(text).ok()?;
+            if snapshot.is_null() {
+                return None;
+            }
+            let mut total = Total::default();
+            for row in snapshot.list("requests") {
+                total.add(row, selected);
+            }
+            Some(total.rate())
+        }
+        Err(_) => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mean<'a>(Option<&'a Model>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Mean<'_> {
+    type Value = Option<f64>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Mean<'_> {
+    type Value = Option<f64>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("usage snapshot or its requests array")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut rate = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "requests" {
+                rate = map.next_value_seed(self)?;
+            } else {
+                // IgnoredAny would also skip malformed metadata such as 1e999.
+                map.next_value::<Value>()?;
+            }
+        }
+        Ok(rate)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
+        let mut total = Total::default();
+        while let Some(row) = rows.next_element::<Value>()? {
+            total.add(&row, self.0);
+        }
+        Ok(total.rate())
+    }
+}
+
+/// Weight by elapsed time, not by averaging separate rates. Continue validating
+/// the rest of the document even if either u64 sum overflows.
+#[derive(Default)]
+struct Total {
+    tokens: u128,
+    elapsed: u128,
+}
+
+impl Total {
+    fn add(&mut self, request: &Value, selected: Option<&Model>) {
         if request.str("origin") != "direct"
             || request.str("status") != "completed"
             || !matches(request.at("model"), selected)
         {
-            continue;
+            return;
         }
         let Some(output) = request.at("usage").at("output_tokens").as_u64() else {
-            continue;
+            return;
         };
         let Some(duration) = request
             .i64("finished_at_ms")
@@ -64,12 +132,17 @@ pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<f64> {
             .and_then(|(end, start)| end.checked_sub(start))
             .filter(|ms| *ms > 0)
         else {
-            continue;
+            return;
         };
-        tokens = tokens.checked_add(output)?;
-        elapsed = elapsed.checked_add(duration as u64)?;
+        self.tokens += u128::from(output);
+        self.elapsed += duration as u128;
     }
-    (elapsed > 0).then(|| tokens as f64 * 1000. / elapsed as f64)
+
+    fn rate(self) -> Option<f64> {
+        let tokens = u64::try_from(self.tokens).ok()?;
+        let elapsed = u64::try_from(self.elapsed).ok()?;
+        (elapsed > 0).then(|| tokens as f64 * 1000. / elapsed as f64)
+    }
 }
 
 #[cfg(test)]
@@ -93,9 +166,38 @@ mod tests {
             provider: "f".into(),
             name: "x".into(),
         };
-        assert_eq!(mean(&v, Some(&m)), Some(25.));
-        assert_eq!(mean(&json!({"requests":[]}), None), None);
-        assert_eq!(mean(&json!({"requests":[request(50,0)]}), None), Some(0.));
+        assert_eq!(mean(&v.to_string(), Some(&m)), Some(Some(25.)));
+        assert_eq!(mean(r#"{"requests":[]}"#, None), Some(None));
+        assert_eq!(
+            mean(&json!({"requests":[request(50,0)]}).to_string(), None),
+            Some(Some(0.))
+        );
+    }
+
+    #[test]
+    fn cache_distinguishes_empty_overflow_and_invalid_responses() {
+        let row = r#"{"origin":"direct","status":"completed","started_at_ms":0,"finished_at_ms":1000,"usage":{"output_tokens":1}}"#;
+        let max = row.replace("tokens\":1", "tokens\":18446744073709551615");
+        assert_eq!(
+            mean(&format!(r#"{{"requests":[{max},{row}]}}"#), None),
+            Some(None)
+        );
+        assert_eq!(
+            mean(
+                &format!(r#"{{"requests":[{max},{row}],"requests":[{row}]}}"#),
+                None
+            ),
+            Some(Some(1.))
+        );
+        assert_eq!(mean(r#"{"requests":null}"#, None), Some(None));
+        for text in [
+            "null",
+            r#"{"requests":[],"x":1e999}"#,
+            r#"{"requests":[]}[]"#,
+            r#"{"requests":[{"x":"\ud800"}]}"#,
+        ] {
+            assert_eq!(mean(text, None), None);
+        }
     }
 
     #[test]

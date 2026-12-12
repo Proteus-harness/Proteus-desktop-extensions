@@ -25,7 +25,7 @@ impl Write for ByteCounter {
 }
 
 struct Entry {
-    key: String,
+    key: Box<str>,
     root: Arc<Value>,
     owners: HashSet<String>,
     bytes: usize,
@@ -34,6 +34,9 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Cache {
     entries: VecDeque<Entry>,
+    // Each mounted view lives either on one entry or here. Eviction drops
+    // the SVG, not the mount: it still counts for the worker's lifetime.
+    uncached: HashSet<String>,
 }
 
 impl Cache {
@@ -41,7 +44,7 @@ impl Cache {
         let hit = self
             .entries
             .iter()
-            .position(|entry| entry.key == key)
+            .position(|entry| entry.key.as_ref() == key)
             .and_then(|position| self.entries.remove(position));
         let Some(mut entry) = hit else {
             self.closed(view);
@@ -61,33 +64,38 @@ impl Cache {
     pub fn insert(&mut self, key: String, view: &str, root: Arc<Value>) {
         self.closed(view);
         let mut counter = ByteCounter(key.len());
-        if serde_json::to_writer(&mut counter, root.as_ref()).is_err() {
+        if serde_json::to_writer(&mut counter, root.as_ref()).is_err() || counter.0 > MAX_BYTES {
+            self.uncached.insert(view.to_owned());
             return;
         }
         let bytes = counter.0;
-        if bytes > MAX_BYTES {
-            return;
-        }
         self.entries.push_back(Entry {
-            key,
+            // The worker returns a growable JSON line. Keep only the exact
+            // UTF-8 bytes charged to this immutable cache key.
+            key: key.into_boxed_str(),
             root,
             owners: HashSet::from([view.to_owned()]),
             bytes,
         });
-        while self.entries.len() > MAX_ENTRIES {
-            self.entries.pop_front();
-        }
         let mut retained_bytes = self.entries.iter().map(|entry| entry.bytes).sum::<usize>();
-        while retained_bytes > MAX_BYTES {
+        while self.entries.len() > MAX_ENTRIES || retained_bytes > MAX_BYTES {
             let evicted = self
                 .entries
                 .pop_front()
                 .expect("over-budget cache is nonempty");
             retained_bytes -= evicted.bytes;
+            self.uncached.extend(evicted.owners);
         }
     }
 
+    pub fn has_views(&self) -> bool {
+        !self.entries.is_empty() || !self.uncached.is_empty()
+    }
+
     pub fn closed(&mut self, view: &str) {
+        if self.uncached.remove(view) {
+            return;
+        }
         self.entries.retain_mut(|entry| {
             entry.owners.remove(view);
             !entry.owners.is_empty()
@@ -153,7 +161,7 @@ mod tests {
         let expected = "new".len() + escaped.to_string().len();
         cache.insert("new".into(), "second", Arc::new(escaped));
         assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries[0].key, "new");
+        assert_eq!(cache.entries[0].key.as_ref(), "new");
         assert_eq!(cache.entries[0].bytes, expected);
     }
 
@@ -168,10 +176,13 @@ mod tests {
             Arc::new(json!("x".repeat(MAX_BYTES))),
         );
         assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries[0].key, "old");
+        assert_eq!(cache.entries[0].key.as_ref(), "old");
         assert_eq!(cache.entries[0].owners, HashSet::from(["second".into()]));
         cache.closed("second");
         assert!(cache.entries.is_empty());
+        assert!(cache.has_views(), "oversized root is still mounted");
+        cache.closed("first");
+        assert!(!cache.has_views());
     }
 
     #[test]
@@ -225,7 +236,7 @@ mod tests {
                 cache
                     .entries
                     .iter()
-                    .map(|entry| entry.key.as_str())
+                    .map(|entry| entry.key.as_ref())
                     .collect::<Vec<_>>(),
                 ["unrelated", "shared"]
             );
@@ -234,7 +245,7 @@ mod tests {
         assert!(Arc::ptr_eq(&cache.get("shared", "left").unwrap(), &shared));
         cache.closed("left");
         assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries[0].key, "unrelated");
+        assert_eq!(cache.entries[0].key.as_ref(), "unrelated");
     }
 
     #[test]

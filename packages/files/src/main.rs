@@ -323,7 +323,7 @@ impl Files {
     fn panel_snapshot(
         &self,
         view: &str,
-        inputs: PanelInputs,
+        mut inputs: PanelInputs,
         poll: bool,
     ) -> Option<Rc<PanelSnapshot>> {
         let previous = self.panel_inputs.get(view);
@@ -339,6 +339,9 @@ impl Files {
                 .filter(|last| previous.is_none_or(|seen| !Rc::ptr_eq(seen, last)))
                 .filter(|last| last.inputs == inputs)
                 .unwrap_or_else(|| {
+                    // Only a new snapshot keeps these rows. Equal polls and
+                    // sibling views must not resize a temporary comparison.
+                    inputs.rows.shrink_to_fit();
                     Rc::new(PanelSnapshot {
                         inputs,
                         root: RefCell::default(),
@@ -415,7 +418,8 @@ impl Files {
         // The settings sample has a fixed layout. Reading the session Project
         // here would reuse its cached workspace listings and expansion state.
         let rows = PREVIEW_ROWS.map(|row @ (path, ..)| {
-            Self::row_face(row, None, selected, Self::absolute(None, path))
+            let fields = Self::row_fields(row, None, selected, Self::absolute(None, path));
+            Value::Object(fields.collect())
         });
         Self::tree("files-preview", rows.into())
     }
@@ -468,23 +472,28 @@ impl Files {
             repository,
             status,
         });
-        let mut row = Self::row_face(
+        let fields = Self::row_fields(
             (path, line.label(), line.depth, line.kind),
             status.color().map(git::Status::tone),
             selected,
             absolute,
         );
-        row["menu"] = compact_menu(items);
-        row
+        // Include the live menu in the initial size; appending it grows
+        // every retained row after the display fields have been collected.
+        Value::Object(
+            fields
+                .chain([("menu".into(), compact_menu(items))])
+                .collect(),
+        )
     }
 
     // Workspace actions belong to the live tree, not the selectable settings sample.
-    fn row_face(
+    fn row_fields(
         (path, label, depth, kind): (&str, &str, usize, LineKind),
         change_tone: Option<&str>,
         selected: Option<&str>,
         hint: String,
-    ) -> Value {
+    ) -> impl Iterator<Item = (String, Value)> {
         let expanded = kind.expanded();
         let selected = expanded.is_none() && selected == Some(path);
         let icon = match expanded {
@@ -499,7 +508,7 @@ impl Files {
         };
         // The row owns its compact display strings.
         let id = if path.is_empty() { ROOT } else { path };
-        Value::Object(serde_json::Map::from_iter([
+        [
             ("id".into(), id.into()),
             ("label".into(), label.into()),
             ("depth".into(), depth.into()),
@@ -509,7 +518,8 @@ impl Files {
             ("icon".into(), icon.into()),
             ("icon_tone".into(), icon_tone.into()),
             ("hint".into(), tight_text(hint)),
-        ]))
+        ]
+        .into_iter()
     }
 
     fn file(&mut self, host: &Host, id: &str, event: &str) {

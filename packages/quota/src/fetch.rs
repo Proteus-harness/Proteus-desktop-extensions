@@ -1,4 +1,4 @@
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -45,48 +45,57 @@ impl Reply {
 
 /// Dropping the receiver makes obsolete responses ineligible for presentation.
 /// The bounded worker may finish its HTTP call in parallel with the new model.
-pub struct Pending {
-    receiver: Receiver<Reply>,
-    ready: OnceCell<Reply>,
-    publishable: Cell<bool>,
+pub struct Pending(Cell<Option<Stage>>);
+
+// The worker sends exactly once. Even when a view observes a reply before
+// the shared poll, keep either the receiver or the result, never both.
+enum Stage {
+    Waiting(Receiver<Reply>),
+    Staged(Reply),
+    Publishable(Reply),
 }
 
 impl Pending {
     fn new(receiver: Receiver<Reply>) -> Self {
-        Self {
-            receiver,
-            ready: OnceCell::new(),
-            publishable: Cell::new(false),
-        }
+        Self(Cell::new(Some(Stage::Waiting(receiver))))
     }
 
     pub fn is_ready(&self) -> bool {
-        if self.ready.get().is_some() {
-            return true;
-        }
-        let result = match self.receiver.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Reply::new(Err(anyhow!("quota request stopped"))),
-        };
-        // Stage once for the next session-wide publication. An individual
-        // view may observe readiness but must not publish a result alone.
-        let _ = self.ready.set(result);
-        true
+        self.observe(false)
     }
 
     /// Only results staged at the start of the shared poll may be published.
     pub fn begin_poll(&self) -> bool {
-        let ready = self.is_ready();
-        self.publishable.set(ready);
+        self.observe(true)
+    }
+
+    fn observe(&self, for_poll: bool) -> bool {
+        let stage = match self.0.take() {
+            Some(Stage::Waiting(receiver)) => match receiver.try_recv() {
+                Ok(reply) => Stage::Staged(reply),
+                Err(TryRecvError::Empty) => Stage::Waiting(receiver),
+                Err(TryRecvError::Disconnected) => {
+                    Stage::Staged(Reply::new(Err(anyhow!("quota request stopped"))))
+                }
+            },
+            Some(stage) => stage,
+            None => return false,
+        };
+        let ready = !matches!(stage, Stage::Waiting(_));
+        self.0.set(Some(match stage {
+            Stage::Staged(reply) if for_poll => Stage::Publishable(reply),
+            other => other,
+        }));
         ready
     }
 
     pub fn take_for_poll(&mut self) -> Option<Reply> {
-        if self.publishable.take() {
-            self.ready.take()
-        } else {
-            None
+        match self.0.take() {
+            Some(Stage::Publishable(reply)) => Some(reply),
+            other => {
+                self.0.set(other);
+                None
+            }
         }
     }
 }
@@ -124,12 +133,17 @@ mod tests {
         send.send(Reply::new(Ok(serde_json::json!({"used_percent": 20}))))
             .unwrap();
         assert!(pending.is_ready());
+        assert!(matches!(
+            send.try_send(Reply::new(Ok(Value::Null))),
+            Err(mpsc::TrySendError::Disconnected(_))
+        ));
         assert!(pending.is_ready());
         assert!(
             pending.take_for_poll().is_none(),
             "an individual view cannot publish a late result"
         );
         assert!(pending.begin_poll());
+        assert!(pending.is_ready());
         assert_eq!(
             pending.take_for_poll().unwrap().result.unwrap(),
             serde_json::json!({"used_percent": 20})

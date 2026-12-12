@@ -114,31 +114,38 @@ pub(super) fn grid(
     occupancy: Occupancy,
     maximum: Option<i64>,
     trigger: Option<i64>,
-    categories: &[Value],
+    categories: Vec<Value>,
     can_hide_legend: bool,
 ) -> Option<Value> {
     let used = occupancy.tokens() as f64;
     let maximum = maximum.map(|limit| limit as f64);
     let mut parts: Vec<(Cow<'static, str>, &str, f64, bool)> = Vec::new();
     if used > 0. {
+        // Release each input row before building the widget tree. Unknown
+        // labels without separators can become the displayed text directly.
         let categories =
-            categories.iter().filter_map(|item| {
+            categories.into_iter().filter_map(|mut item| {
                 let tokens = item.f64("tokens")?;
-                let name = item.str("name");
+                let Value::String(name) = item.get_mut("name")?.take() else {
+                    return None;
+                };
                 (tokens > 0. && !name.is_empty() && !name.starts_with("provider_cache"))
                     .then_some((name, tokens, item.str("source") != "provider"))
             });
         let mut total = 0.;
         for (index, (name, tokens, estimated)) in categories.enumerate() {
             total += tokens;
-            let (label, color) = category(name)
-                .map(|(label, color)| (Cow::Borrowed(label), color))
-                .unwrap_or_else(|| {
-                    (
-                        Cow::Owned(name.replace('_', " ")),
-                        PALETTE[index % PALETTE.len()],
-                    )
-                });
+            let (label, color) = match category(&name) {
+                Some((label, color)) => (Cow::Borrowed(label), color),
+                None => {
+                    let label = if name.contains('_') {
+                        name.replace('_', " ")
+                    } else {
+                        name
+                    };
+                    (Cow::Owned(label), PALETTE[index % PALETTE.len()])
+                }
+            };
             parts.push((label, color, tokens, estimated));
         }
         if parts.is_empty() {
@@ -217,18 +224,18 @@ mod tests {
 
     #[test]
     fn category_provenance_and_rescaling_do_not_look_like_provider_counts() {
-        let usage = json!({"categories":[
-            {"name":"messages","tokens":40,"source":"estimated"},
-            {"name":"tool_schemas","tokens":50,"source":"provider"},
-            {"name":"files","tokens":10},
-            {"name":"provider_cache_read","tokens":500,"source":"provider"}
-        ]});
+        let categories = vec![
+            json!({"name":"messages","tokens":40,"source":"estimated"}),
+            json!({"name":"tool_schemas","tokens":50,"source":"provider"}),
+            json!({"name":"files","tokens":10}),
+            json!({"name":"provider_cache_read","tokens":500,"source":"provider"}),
+        ];
 
         let matching = grid(
             Occupancy::Measured(100),
             Some(200),
             None,
-            usage.list("categories"),
+            categories.clone(),
             false,
         )
         .unwrap();
@@ -241,14 +248,7 @@ mod tests {
         assert_eq!(matching[3]["label"], "свободно");
         assert_eq!(matching[3]["value"], "100");
 
-        let rescaled = grid(
-            Occupancy::Measured(80),
-            Some(100),
-            None,
-            usage.list("categories"),
-            false,
-        )
-        .unwrap();
+        let rescaled = grid(Occupancy::Measured(80), Some(100), None, categories, false).unwrap();
         let rescaled = rescaled.list("segments");
         assert_eq!(rescaled[1]["value"], "≈ 40");
         assert_eq!(rescaled[1]["detail"], "≈ 40.0%");
@@ -260,7 +260,7 @@ mod tests {
                 .sum::<i64>(),
             CELLS as i64
         );
-        let generic = grid(Occupancy::Measured(80), None, None, &[], false).unwrap();
+        let generic = grid(Occupancy::Measured(80), None, None, Vec::new(), false).unwrap();
         let generic = generic.list("segments");
         assert_eq!(generic[0]["value"], "80");
     }
@@ -281,15 +281,16 @@ mod tests {
 
     #[test]
     fn small_nonzero_categories_keep_cells_and_cache_is_not_counted() {
-        let usage = json!({"categories":[
-            {"name":"messages","tokens":99999}, {"name":"tiny","tokens":1},
-            {"name":"provider_cache_read","tokens":50000}
-        ]});
+        let categories = vec![
+            json!({"name":"messages","tokens":99999}),
+            json!({"name":"tiny","tokens":1}),
+            json!({"name":"provider_cache_read","tokens":50000}),
+        ];
         let map = grid(
             Occupancy::Measured(100_000),
             Some(200_000),
             Some(180_000),
-            usage.list("categories"),
+            categories,
             false,
         )
         .unwrap();

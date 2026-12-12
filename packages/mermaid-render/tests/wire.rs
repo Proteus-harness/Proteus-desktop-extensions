@@ -322,3 +322,37 @@ fn raw_fallback_does_not_hold_the_worker_open_for_a_sibling_view() {
     wait_until(|| !exists(worker));
     assert_eq!(harness.trace.started(), starts);
 }
+
+#[test]
+fn eviction_keeps_mounts_alive_until_their_last_close() {
+    let mut h = Harness::new();
+    let session = "/synthetic/session";
+    h.context("ctx", session);
+    let draw = |h: &mut Harness, view: &str, label: usize| {
+        let value = h.render(
+            "ctx",
+            session,
+            view,
+            &format!("flowchart LR\n A[Item {label}]-->B"),
+        );
+        assert_eq!(value["type"], "view", "{value}");
+    };
+    draw(&mut h, "left", 0);
+    draw(&mut h, "right", 0);
+    for i in 1..=8 {
+        draw(&mut h, &format!("v{i}"), i);
+    }
+    let pids = h.trace.started();
+    assert_eq!(pids.len(), 1);
+    for i in 1..=8 {
+        h.send(json!({"type":"close","view":format!("v{i}")}));
+    }
+    // Only mounts of the evicted root are left. Rebind one, then close it.
+    draw(&mut h, "left", 9);
+    h.send(json!({"type":"close","view":"left"}));
+    draw(&mut h, "right", 10);
+    assert_eq!(h.trace.started(), pids);
+    h.send(json!({"type":"close","view":"right"}));
+    wait_until(|| !exists(pids[0]));
+    h.finish();
+}

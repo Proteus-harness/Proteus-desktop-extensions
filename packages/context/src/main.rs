@@ -22,14 +22,17 @@ struct Context {
 }
 
 impl Extension for Context {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        // A snapshot can arrive before any view mounts. Keep the full
+        // context subtree for the popup key, not the rest of the session.
+        Some(|state| {
+            if let Some(state) = state.as_object_mut() {
+                state.retain(|key, _| key == "context");
+            }
+        })
+    }
+
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        // This package reads only the context window counters. Park them
-        // between callbacks, not the model catalog, tool registry, or pending
-        // requests supplied in every full state snapshot. This is a local SDK
-        // copy in the Context process, not the authoritative session state.
-        if let Some(Value::Object(state)) = &mut host.state {
-            state.retain(|key, _| key == "context");
-        }
         match surface {
             Surface::Preview => {
                 let body =
@@ -205,7 +208,8 @@ mod popup_tests {
     use super::*;
 
     #[test]
-    fn mounted_views_keep_only_window_data_without_inventing_absent_fields() {
+    fn keep_only_window_data_even_before_the_first_render() {
+        let project = Context::project_session_state().unwrap();
         let mut extension = Context::default();
         let mut host = Host::default();
         for (state, expected) in [
@@ -225,6 +229,11 @@ mod popup_tests {
             ),
         ] {
             host.state = state;
+            if let Some(value) = &mut host.state {
+                project(value);
+                project(value);
+            }
+            assert_eq!(host.state, expected);
             for surface in [Surface::Badge, Surface::Page, Surface::Preview] {
                 extension.render(&mut host, "view", surface, None).unwrap();
                 assert_eq!(host.state, expected);

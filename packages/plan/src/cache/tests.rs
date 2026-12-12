@@ -357,3 +357,30 @@ fn mounted_popups_share_one_root_and_only_the_current_attempt() {
     assert_eq!(plan.popup_root(render)["step"], "other");
     assert_eq!(builds.get(), 4);
 }
+
+#[test]
+fn rejected_updates_release_only_the_tool_and_keep_previous_plans_and_boundaries() {
+    let mut host = host();
+    let accepted = tool("saved");
+    let mut draft = tool("new");
+    draft["status"] = json!("running");
+    for status in ["denied", "failed", "interrupted"] {
+        let mut rejected = tool("ignored");
+        rejected["effective_args"] = json!(r#"{"plan":[]}"#);
+        rejected["status"] = json!(status);
+        host.entries = vec![
+            json!({"role":"assistant","tool":accepted}),
+            json!({"role":"user","tool":rejected}),
+            json!({"role":"assistant","tool":draft}),
+            json!({"role":"assistant","tool":rejected}),
+        ];
+        let before = key(&host);
+        crate::model::compact_plan_inputs(&mut host.entries);
+        assert_eq!(key(&host), before);
+        assert_eq!(host.entries.len(), 4);
+        assert_eq!(host.entries[0]["tool"], accepted);
+        assert_eq!(host.entries[1], json!({"role":"user","tool":null}));
+        assert_eq!(host.entries[2]["tool"], draft);
+        assert_eq!(host.entries[3]["tool"], Value::Null);
+    }
+}

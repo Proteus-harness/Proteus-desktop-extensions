@@ -73,10 +73,14 @@ impl Documents {
     }
 }
 
-fn preview_body(mut document: Value, path: &str, diff: bool) -> Value {
-    let source = document
-        .get_mut(if diff { "patch" } else { "text" })
-        .map(Value::take);
+fn preview_body(mut document: Arc<Value>, path: &str, diff: bool) -> Value {
+    // The SDK may still own the reply. Copy only visible text, never
+    // the entire response; take the string when we are the sole owner.
+    let field = if diff { "patch" } else { "text" };
+    let source = match Arc::get_mut(&mut document) {
+        Some(value) => value.get_mut(field).map(Value::take),
+        None => document.get(field).filter(|v| v.is_string()).cloned(),
+    };
     match source {
         Some(Value::String(source)) if diff && source.is_empty() => muted("Изменений нет"),
         Some(Value::String(source)) => {
@@ -255,17 +259,13 @@ impl Documents {
             };
             if let Some(previous) = previous {
                 if previous != source {
-                    saved.body = Arc::new(preview_body(Arc::unwrap_or_clone(reply), path, diff));
+                    saved.body = Arc::new(preview_body(reply, path, diff));
                 }
                 saved.checked = Instant::now();
                 return Arc::clone(&saved.body);
             }
         }
-        self.store(
-            path,
-            mode,
-            preview_body(Arc::unwrap_or_clone(reply), path, diff),
-        )
+        self.store(path, mode, preview_body(reply, path, diff))
     }
 
     fn body(&mut self, host: &Host, path: &str, mode: &str) -> Result<Arc<Value>> {
@@ -322,7 +322,7 @@ mod tests {
                 json!({"kind":"too_large"}),
                 json!({field:3}),
             ] {
-                let expected = preview_body(data.clone(), path, mode == "diff");
+                let expected = preview_body(Arc::new(data.clone()), path, mode == "diff");
                 let reply = Arc::new(data);
                 let got = docs.store_reply(path, mode, Arc::clone(&reply));
                 assert_eq!(*got, expected);
@@ -370,7 +370,9 @@ mod tests {
             path,
             mode,
             preview_body(
-                json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
+                Arc::new(
+                    json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
+                ),
                 path,
                 mode == "diff",
             ),
@@ -399,8 +401,8 @@ mod tests {
     #[test]
     fn markdown_uses_the_document_renderer_and_keeps_its_diff_as_a_patch() {
         for path in ["README.md", "docs/manual.MARKDOWN"] {
-            let file = json!({"text": "# Heading", "patch": "+# Heading"});
-            let preview = preview_body(file.clone(), path, false);
+            let file = Arc::new(json!({"text": "# Heading", "patch": "+# Heading"}));
+            let preview = preview_body(Arc::clone(&file), path, false);
             assert_eq!(preview["type"], "content");
             assert_eq!(preview["language"], "text/markdown");
             assert_eq!(preview["source"], "# Heading");
@@ -436,10 +438,17 @@ mod tests {
                 "Двоичный файл",
             ),
         ] {
-            assert_eq!(preview_body(payload, "sample.rs", diff), muted(expected));
+            assert_eq!(
+                preview_body(Arc::new(payload), "sample.rs", diff),
+                muted(expected)
+            );
         }
         assert_eq!(
-            preview_body(json!({"kind": "text", "text": ""}), "empty.rs", false),
+            preview_body(
+                Arc::new(json!({"kind": "text", "text": ""})),
+                "empty.rs",
+                false
+            ),
             code("content", "", "rust")
         );
     }

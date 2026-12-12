@@ -50,7 +50,7 @@ impl Plan {
             // A fresh snapshot can contain resolved calls anywhere.
             _ => 0,
         };
-        model::discard_shadowed_arguments(&mut entries[start..]);
+        model::compact_plan_inputs(&mut entries[start..]);
         self.compacted_entries = Some((snapshot, revision));
     }
 }

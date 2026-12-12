@@ -131,6 +131,23 @@ def commit_details():
 
 
 class Api(http.server.BaseHTTPRequestHandler):
+    def git_changes(self, session, *, staged=None, paths=()):
+        # Keep the synthetic index consistent across Stage, polls and peer views.
+        data=changes()
+        with self.server.git_lock:
+            index=self.server.git_staging.get(session, {})
+            if staged is not None:
+                for entry in data["entries"]:
+                    if paths is None or entry["path"] in paths:
+                        index[entry["path"]]=staged
+                self.server.git_staging[session]=index
+            for entry in data["entries"]:
+                if entry["path"] in index:
+                    checked=index[entry["path"]]
+                    entry.update(staged=entry["status"] if checked else None,
+                                 unstaged=None if checked else entry["status"])
+        return data
+
     def do_GET(self):
         if self.headers.get("Authorization") != "Bearer fixture":
             self.send_error(403)
@@ -194,7 +211,7 @@ class Api(http.server.BaseHTTPRequestHandler):
             data={"repository":full["repository"],"truncated":full["truncated"],
                   "entries":[{key:entry[key] for key in ("path","status")} for entry in full["entries"]]}
         elif path=="/workspace/changes":
-            data=changes()
+            data=self.git_changes(query.get("session_dir", [None])[0])
             if query.get("view")==["summary"]:
                 data={**{k:data[k] for k in ("repository","branch","upstream","ahead","behind","truncated")},
                       "detached_head":None,"count":len(data["entries"])}
@@ -238,12 +255,13 @@ class Api(http.server.BaseHTTPRequestHandler):
         body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         WRITES.append((self.path.split("?")[0],body))
         path=self.path.split("?")[0]
-        if path=="/workspace/commit": data={"commit":{"short":"bbbbbbb","summary":body.get("message","")},"changes":changes()}
-        elif path=="/workspace/stage":
-            data=changes()
-            for entry in data["entries"]:
-                if entry["path"] in body["paths"]:
-                    entry.update(staged=entry["status"], unstaged=None)
+        if path=="/workspace/commit":
+            with self.server.git_lock:
+                self.server.git_staging.pop(body.get("session_dir"), None)
+            data={"commit":{"short":"bbbbbbb","summary":body.get("message","")},"changes":changes()}
+        elif path in ("/workspace/stage","/workspace/unstage"):
+            data=self.git_changes(body.get("session_dir"), staged=path=="/workspace/stage",
+                                  paths=None if body.get("all") else body["paths"])
         elif path=="/workspace/delete": data={"ok":True}
         else: data=changes()
         if self.path.split("?")[0] in ("/workspace/create","/workspace/rename","/workspace/delete"): data={"ok":True}
@@ -607,8 +625,9 @@ def exercise_metric_widget(process, identity):
         assert all(node["size"] == "small" for node in walk(popup) if node["type"] == "text"), popup
         change_setting("precision", "decimal", {"precision": "decimal"}, 1)
         badge("/session", lambda message: message["face"]["text"] == "1000,0 TPS")
-        popup = process.render("popup", lambda message: any(
-            node.get("text") == "1000,0 TPS" for node in walk(message["root"])))
+        popup = process.render("popup", lambda message:
+            message["root"]["children"][0]["text"] == "Последний · 1000,0 TPS")
+        assert any(node.get("text") == "В среднем · 1000,0 TPS" for node in walk(popup["root"])), popup
         change_setting("precision", "whole", {}, 2)
         badge("/session", lambda message: message["face"]["text"] == "1000 TPS")
         for session,expected in (("/tps-legacy","— TPS"),("/tps-missing","— TPS")):
@@ -665,7 +684,7 @@ def exercise_metric_widget(process, identity):
                 if message.get("view") == "popup":
                     nodes = list(walk(message["root"]))
                     return (not any(node.get("text") == "Загрузка…" for node in nodes)
-                            and any(node.get("title") == "Кредиты" for node in nodes) is (not hidden))
+                            and any(node.get("text") == "Кредиты · 0" for node in nodes) is (not hidden))
                 return False
 
             views = {}
@@ -675,7 +694,7 @@ def exercise_metric_widget(process, identity):
             quota_badge = views["badge"]
             assert quota_badge["hidden"] is hidden, quota_badge
             assert ("Кредиты: 0" in quota_badge["lines"]) is (not hidden), quota_badge
-            assert any(node.get("title") == "Кредиты" for node in walk(views["popup"]["root"])) is (not hidden)
+            assert any(node.get("text") == "Кредиты · 0" for node in walk(views["popup"]["root"])) is (not hidden)
 
         process.send({"type": "context", "workspace": "/workspace", "session_dir": session})
         process.send({"type": "session_snapshot", "session_dir": session, "state": state(), "entries": []})
@@ -812,7 +831,7 @@ def exercise_badge_preview(preview, response, identity):
         expected = 28.75 if identity == "context" else 42
         assert abs(sample["percent"] - expected) < 1e-6, sample
         if identity == "quota":
-            assert not any(node.get("title") == "Кредиты" for node in walk(response["root"]))
+            assert not any(node.get("text") == "Кредиты · 0" for node in walk(response["root"]))
         preview.visual_revision += 1
         preview.visual_values = {"ring_display": "number" if identity == "context" else "ring"}
         if identity == "quota":
@@ -821,7 +840,7 @@ def exercise_badge_preview(preview, response, identity):
         updated = next_preview()
         assert face(updated) == {**sample, "display": preview.visual_values["ring_display"]}, updated
         if identity == "quota":
-            assert any(node.get("title") == "Кредиты" for node in walk(updated["root"]))
+            assert any(node.get("text") == "Кредиты · 0" for node in walk(updated["root"]))
     else:
         expected = {"git": "main", "mode": "По умолчанию", "model": "Модель A", "tps": "48 TPS"}
         assert sample["type"] == "text" and expected[identity] in sample["text"], sample
@@ -863,6 +882,8 @@ def require_ready(packages):
 @contextlib.contextmanager
 def api_server():
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
+        server.git_staging={}
+        server.git_lock=threading.Lock()
         # Only the local fixture needs to stop promptly; the stdlib
         # default can leave each exercise waiting up to half a second.
         thread = threading.Thread(target=server.serve_forever,

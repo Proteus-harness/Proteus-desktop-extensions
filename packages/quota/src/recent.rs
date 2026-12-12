@@ -15,7 +15,7 @@ struct Cache {
 
 struct Reading {
     origin: String,
-    config: Value,
+    config: Rc<Value>,
     snapshot: Rc<Value>,
     deadline: Instant,
 }
@@ -47,7 +47,7 @@ pub(super) fn invalidate() {
     });
 }
 
-pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Instant)> {
+pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Rc<Value>, Instant)> {
     let server = host.server.as_ref()?;
     CACHE.with_borrow_mut(|cache| {
         let reading = cache.reading.as_ref()?;
@@ -55,8 +55,13 @@ pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Instant)
             cache.reading = None;
             return None;
         }
-        (reading.origin == server.origin && reading.config == *config)
-            .then(|| (reading.snapshot.clone(), reading.deadline))
+        (reading.origin == server.origin && *reading.config == *config).then(|| {
+            (
+                reading.config.clone(),
+                reading.snapshot.clone(),
+                reading.deadline,
+            )
+        })
     })
 }
 
@@ -80,7 +85,7 @@ impl Request {
         })
     }
 
-    pub(super) fn publish(self, config: &Value, snapshot: &Rc<Value>, deadline: Instant) {
+    pub(super) fn publish(self, config: &Rc<Value>, snapshot: &Rc<Value>, deadline: Instant) {
         let wall = crate::now();
         let Some(observed) = crate::describe::observed_at(snapshot) else {
             return;
@@ -133,7 +138,7 @@ mod tests {
     use super::*;
     use proteus_extension::{Server, json};
 
-    fn source() -> (Host, Value) {
+    fn source() -> (Host, Rc<Value>) {
         invalidate();
         let mut host = Host::default();
         host.server = Some(Server {
@@ -143,7 +148,7 @@ mod tests {
         let config = json!({"profile":"work", "module_epoch":1,
             "config_path":"/work/config.toml", "config_files":["/work/common.toml"],
             "model":{"name":"demo", "provider":"openai_codex", "extra":{"account":"a"}}});
-        (host, config)
+        (host, Rc::new(config))
     }
 
     fn snapshot() -> Rc<Value> {
@@ -159,7 +164,9 @@ mod tests {
         Request::start(&host, &config)
             .unwrap()
             .publish(&config, &snapshot, original);
-        let (shared, deadline) = lookup(&host, &config).unwrap();
+        let other_window = (*config).clone();
+        let (key, shared, deadline) = lookup(&host, &other_window).unwrap();
+        assert!(Rc::ptr_eq(&key, &config));
         assert!(Rc::ptr_eq(&shared, &snapshot));
         assert_eq!(deadline, original, "reuse must not extend the original TTL");
         for (key, value) in [
@@ -172,13 +179,13 @@ mod tests {
                 json!({"name":"demo", "provider":"openai_codex","extra":{"account":"b"}}),
             ),
         ] {
-            let mut other = config.clone();
+            let mut other = (*config).clone();
             other[key] = value;
             assert!(lookup(&host, &other).is_none(), "{key}");
         }
         host.server.as_mut().unwrap().origin = "http://different".into();
         assert!(lookup(&host, &config).is_none());
-        let mut other = config.clone();
+        let mut other = (*config).clone();
         other["model"]["provider"] = json!("other");
         assert!(Request::start(&host, &other).is_none());
         let anonymous = json!({"model":{"name":"demo","provider":"openai_codex"}});

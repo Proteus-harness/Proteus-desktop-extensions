@@ -91,7 +91,7 @@ fn rows(report: Report, can_hide_legend: bool) -> Vec<Value> {
         None => format!("Занято {}", exact(Some(used))),
     };
     let free = maximum.map(|limit| (limit - used).max(0));
-    let grid = crate::window::grid(occupancy, maximum, trigger, &categories, can_hide_legend);
+    let grid = crate::window::grid(occupancy, maximum, trigger, categories, can_hide_legend);
     let mut body = vec![text(headline)];
     if maximum.is_none() {
         body.push(note(if grid.is_none() {

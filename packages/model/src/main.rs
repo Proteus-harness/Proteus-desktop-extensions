@@ -124,8 +124,33 @@ impl Extension for Model {
                     state.remove(name);
                 }
                 if let Some(Value::Object(config)) = state.get_mut("config") {
-                    for name in ["registered_tools", "tools_enabled", "modules", "components"] {
-                        config.remove(name);
+                    // Keep the picker inputs and unknown fields. Routing belongs to
+                    // Host; effort choices come from the catalog and session controls,
+                    // not the diagnostic copy in config.reasoning.
+                    config.retain(|key, value| match key.as_str() {
+                        "display_text" => !value.is_string(),
+                        "registered_tools" | "tools_enabled" | "modules" | "components"
+                        | "config_path" | "config_files" | "cwd" | "session_dir"
+                        | "module_epoch" | "activity" | "permission_mode" | "reasoning" => false,
+                        _ => true,
+                    });
+                    settings::release_descriptions(config.get_mut("model_options"));
+                    // Mode owns these two selectors. Keep the order and duplicates of
+                    // every other row, including controls supplied by other packages.
+                    if let Some(Value::Array(rows)) = config.get_mut("session_settings") {
+                        rows.retain_mut(|row| {
+                            if row.at("control").str("type") != "select" {
+                                return true;
+                            }
+                            let id = row.str("id");
+                            if settings::mode_id(id) {
+                                return false;
+                            }
+                            if id == "model" {
+                                settings::release_descriptions(row["control"].get_mut("options"));
+                            }
+                            true
+                        });
                     }
                 }
             }

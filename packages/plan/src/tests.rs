@@ -63,7 +63,8 @@ fn user() -> Value {
 }
 
 fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
-    let turn = model::CurrentTool::default().find(entries, 0, running);
+    let mut selection = model::CurrentTool::default();
+    let turn = selection.find(entries, 0, running);
     let popup = turn.snapshot();
     assert_eq!(turn.summary(), popup.as_ref().map(Snapshot::summary));
     popup
@@ -87,6 +88,32 @@ fn shared_current_tool_rechecks_the_turn_boundary_and_running_eligibility() {
     assert_eq!(selected(&entries, 2, false), None);
     entries[1] = plan("replacement", "in_progress");
     assert_eq!(selected(&entries, 3, false).as_deref(), Some("replacement"));
+}
+
+#[test]
+fn current_badge_counts_follow_the_selected_row_and_revision() {
+    let mut selection = model::CurrentTool::default();
+    let mut draft = call(json!(
+        r#"{"plan":[{"step":"done","status":"completed"},{"step":"next","status":"pending"}]}"#
+    ));
+    draft["tool"]["status"] = json!("running");
+    let mut entries = [plan("saved", "pending"), draft];
+    for _ in 0..2 {
+        assert_eq!(
+            selection.find(&entries, 1, true).summary().as_deref(),
+            Some("План 1/2")
+        );
+        assert_eq!(
+            selection.find(&entries, 1, false).summary().as_deref(),
+            Some("План 0/1")
+        );
+    }
+    entries[1] = plan("replacement", "completed");
+    assert_eq!(
+        selection.find(&entries, 2, true).summary().as_deref(),
+        Some("План 1/1")
+    );
+    assert_eq!(selection.find(&entries, 2, false).summary(), None);
 }
 
 #[test]
@@ -478,7 +505,7 @@ fn discarding_shadowed_arguments_preserves_positions_user_boundaries_and_fallbac
     let expected: Vec<_> = (1..=rows.len())
         .map(|end| current(&rows[..end], true).map(|s| presentation::details(s.steps)))
         .collect();
-    model::discard_shadowed_arguments(&mut rows);
+    model::compact_plan_inputs(&mut rows);
     assert_eq!(rows[1], fallback);
     assert_eq!(rows[3]["tool"]["args"], Value::Null);
     assert_eq!(rows[4]["tool"]["args"], Value::Null);

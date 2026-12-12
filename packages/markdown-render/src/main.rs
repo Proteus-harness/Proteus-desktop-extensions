@@ -111,7 +111,8 @@ impl Extension for Markdown {
             .flatten()
             .filter_map(|value| value.as_str());
         let root = self.document_root(view, &content.source, languages)?;
-        host.show_shared_column(view, root);
+        // The document already owns the reusable segments of this content view.
+        host.show_transient_column(view, root);
         Ok(())
     }
 

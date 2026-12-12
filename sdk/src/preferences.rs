@@ -29,7 +29,7 @@ fn budget() -> EncodedByteBudget {
     EncodedByteBudget::new(0, MAX_BYTES, "visual preferences exceed 64 KiB")
 }
 
-pub(crate) fn check_bytes(values: &Map<String, Value>) -> Result {
+pub(crate) fn check_bytes(values: &impl serde::Serialize) -> Result {
     serde_json::to_writer(budget(), values)?;
     Ok(())
 }

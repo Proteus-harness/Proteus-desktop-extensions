@@ -75,9 +75,9 @@ struct FileStatus {
 pub struct Git {
     pub repository: bool,
     /// A changed path remains present even when its server status has no color.
-    files: HashMap<String, FileStatus>,
+    files: HashMap<Box<str>, FileStatus>,
     /// Derived only when a directory is displayed; `""` is the session folder.
-    folders: OnceCell<HashMap<String, Status>>,
+    folders: OnceCell<HashMap<Box<str>, Status>>,
 }
 
 impl Git {
@@ -133,13 +133,9 @@ impl Git {
             return;
         }
         let status = Status::parse(raw);
-        let path = match path {
-            Cow::Owned(path) if path.capacity() == path.len() => path,
-            other => other.as_ref().to_owned(),
-        };
         // The last row owns file actions, but folder color uses every row.
         self.files
-            .entry(path)
+            .entry(path.into())
             .and_modify(|file| {
                 file.latest = status;
                 file.strongest = file.strongest.max(status);
@@ -150,7 +146,7 @@ impl Git {
             });
     }
 
-    fn folder_colors(&self) -> &HashMap<String, Status> {
+    fn folder_colors(&self) -> &HashMap<Box<str>, Status> {
         self.folders.get_or_init(|| {
             let mut folders = HashMap::new();
             for (path, file) in &self.files {
@@ -163,7 +159,7 @@ impl Git {
                         Some(strongest) if *strongest >= status => break,
                         Some(strongest) => *strongest = status,
                         None => {
-                            folders.insert(parent.to_owned(), status);
+                            folders.insert(parent.into(), status);
                         }
                     }
                 }
@@ -249,8 +245,9 @@ mod tests {
                             let mut parent = path.trim_end_matches('/');
                             while !parent.is_empty() {
                                 parent = paths::parent(parent);
-                                let strongest =
-                                    expected_folders.entry(parent.to_owned()).or_insert(status);
+                                let strongest = expected_folders
+                                    .entry(Box::<str>::from(parent))
+                                    .or_insert(status);
                                 *strongest = (*strongest).max(status);
                             }
                         }
@@ -276,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn decoded_git_paths_reuse_their_allocation_without_retaining_spare_capacity() {
+    fn decoded_git_paths_reuse_exact_buffers_and_accept_spare_capacity() {
         let exact = String::from("folder/файл.rs");
         assert_eq!(exact.capacity(), exact.len());
         let exact_ptr = exact.as_ptr();
@@ -293,8 +290,7 @@ mod tests {
         let (owned, status) = git.files.get_key_value("folder/файл.rs").unwrap();
         assert_eq!(owned.as_ptr(), exact_ptr);
         assert_eq!(status.latest, Some(Status::Modified));
-        let (owned, status) = git.files.get_key_value("folder/other.rs").unwrap();
-        assert_eq!(owned.capacity(), owned.len());
+        let status = git.files.get("folder/other.rs").unwrap();
         assert_eq!(status.latest, Some(Status::Deleted));
         assert_eq!(observed(&git, "folder", true).0, Some(Status::Deleted));
     }

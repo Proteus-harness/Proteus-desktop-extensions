@@ -30,6 +30,20 @@ impl<'a> ModelRoute<'a> {
     }
 }
 
+// A visible model can appear twice: in the provider catalog and the legacy
+// select. Both pickers use labels, not descriptions. Never descend into values.
+pub(super) fn release_descriptions(options: Option<&mut Value>) {
+    if let Some(Value::Array(rows)) = options {
+        for row in rows {
+            if let Value::Object(fields) = row
+                && fields.get("description").is_some_and(Value::is_string)
+            {
+                fields.remove("description");
+            }
+        }
+    }
+}
+
 pub(super) fn model_catalog(host: &Host) -> &[Value] {
     config(host).list("model_options")
 }
@@ -827,8 +841,12 @@ pub(super) fn has_badge_source(selection: &ModelSelection<'_>) -> bool {
     }) || grouped_routes(host, None).is_some()
 }
 
+pub(super) fn mode_id(id: &str) -> bool {
+    matches!(id, "mode" | "behavior_mode")
+}
+
 fn extra_id(id: &str) -> bool {
-    !matches!(id, "mode" | "behavior_mode" | "model" | "reasoning_effort")
+    !mode_id(id) && !matches!(id, "model" | "reasoning_effort")
 }
 
 /// Resolve an action against the advertised select, independently of popup traversal.

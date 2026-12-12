@@ -1,5 +1,6 @@
 use super::*;
 use crate::host::scopes::Scope;
+use serde_json::json;
 
 fn owners(host: &Host) -> impl Iterator<Item = &PendingSettings> {
     std::iter::once(&host.pending).chain(host.sessions.values().map(SessionContext::pending))
@@ -256,4 +257,35 @@ fn late_rejection_refreshes_only_surviving_views_and_restores_the_routed_window(
     host.activate_context("right");
     assert!(host.state.is_none());
     verify(&host, "next", &Value::Null);
+}
+
+#[test]
+fn queued_setting_discards_caller_reservations_and_matches_the_sent_frame() {
+    let mut host = fixture();
+    let mut key = String::with_capacity(16384);
+    key.push_str("choice");
+    let mut text = String::with_capacity(65536);
+    text.push_str("режим");
+    let mut items = Vec::with_capacity(4096);
+    items.extend([Value::String(text), Value::Null]);
+    let mut fields = serde_json::Map::with_capacity(1024);
+    fields.insert(key, Value::Array(items));
+    host.set_session("mode", Value::Object(fields)).unwrap();
+    let pending = host.pending_setting("mode").unwrap();
+    assert_eq!(pending, &json!({"choice":["режим",null]}));
+    assert_eq!(
+        host.sent.borrow()[0],
+        json!({
+            "type":"set_session", "context":null, "view":null, "id":"setting-1",
+            "session_dir":"/one", "setting":{"id":"mode", "value":pending}
+        })
+    );
+    let (key, value) = pending.as_object().unwrap().iter().next().unwrap();
+    assert_eq!(key.capacity(), key.len());
+    let items = value.as_array().unwrap();
+    assert_eq!(items.capacity(), items.len());
+    let Value::String(text) = &items[0] else {
+        unreachable!()
+    };
+    assert_eq!(text.capacity(), text.len());
 }

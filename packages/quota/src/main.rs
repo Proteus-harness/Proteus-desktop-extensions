@@ -25,13 +25,19 @@ struct Quota {
     // Only badges and popups can publish a completed quota request.
     live_views: HashSet<String>,
     // The SDK owns the session. An active session can have a null model.
-    active_config: Option<Value>,
+    active_config: Option<Rc<Value>>,
     response: Option<std::result::Result<Rc<Value>, String>>,
     deadline: Option<Instant>,
     stale: bool,
-    request: Option<fetch::Pending>,
-    share: Option<recent::Request>,
+    request: Option<Refresh>,
     expedite_next_poll: Cell<bool>,
+}
+
+// A cache publication belongs to an admitted fetch, never to a retry
+// waiting for a free slot.
+struct Refresh {
+    pending: fetch::Pending,
+    share: Option<recent::Request>,
 }
 
 fn quota_config(state: &Value) -> &Value {
@@ -93,7 +99,7 @@ impl Extension for Quota {
 
     fn poll_ready(&self) -> bool {
         if let Some(request) = &self.request {
-            return request.begin_poll();
+            return request.pending.begin_poll();
         }
         self.stale
             || self
@@ -142,15 +148,16 @@ impl Extension for Quota {
         }
         let config = quota_config(host.state.as_ref().unwrap_or(&Value::Null));
         let active_config = host.session.as_ref().map(|_| config);
-        if self.active_config.as_ref() != active_config {
-            let opening = self.active_config.as_ref().is_none_or(Value::is_null);
+        if self.active_config.as_deref() != active_config {
+            let opening = self.active_config.as_deref().is_none_or(Value::is_null);
             *self = Quota {
                 live_views: std::mem::take(&mut self.live_views),
-                active_config: active_config.cloned(),
                 ..Quota::default()
             };
-            if opening {
-                self.restore(host);
+            if let Some(config) = active_config
+                && (!opening || !self.restore(host, config))
+            {
+                self.active_config = Some(Rc::new(config.clone()));
             }
         }
         if !self.live_views.contains(view) {
@@ -179,7 +186,10 @@ impl Extension for Quota {
             self.stale = true;
         } else if event == "session_opened" && self.request.is_none() {
             // Desktop announces the snapshot before its open event.
-            self.stale = !self.restore(host);
+            self.stale = self
+                .active_config
+                .clone()
+                .is_none_or(|config| !self.restore(host, &config));
         }
     }
 
@@ -208,14 +218,13 @@ impl Extension for Quota {
 }
 
 impl Quota {
-    fn restore(&mut self, host: &Host) -> bool {
-        let Some((snapshot, deadline)) = self
-            .active_config
-            .as_ref()
-            .and_then(|config| recent::lookup(host, config))
-        else {
+    fn restore(&mut self, host: &Host, config: &Value) -> bool {
+        let Some((key, snapshot, deadline)) = recent::lookup(host, config) else {
             return false;
         };
+        // A fresh reading already owns the full source key. Other windows
+        // can share it without cloning the model and the config file list.
+        self.active_config = Some(key);
         self.response = Some(Ok(snapshot));
         self.deadline = Some(deadline);
         true
@@ -226,15 +235,14 @@ impl Quota {
             if !host.is_poll_render() {
                 // An individual callback can request a session-wide redraw
                 // without applying the result to just one of the views.
-                if request.is_ready() {
+                if request.pending.is_ready() {
                     self.expedite_next_poll.set(true);
                 }
                 return;
             }
-            let Some(result) = request.take_for_poll() else {
+            let Some(result) = request.pending.take_for_poll() else {
                 return;
             };
-            self.request = None;
             self.finish(result);
         }
         let due = self.stale
@@ -242,36 +250,31 @@ impl Quota {
                 .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline);
         if due && host.session.is_some() && host.server.is_some() {
-            self.share = self
+            // Invalidate the previous reading even if this attempt must wait.
+            let share = self
                 .active_config
                 .as_ref()
                 .and_then(|config| recent::Request::start(host, config));
-            match fetch::start(host) {
-                Ok(Some(request)) => {
-                    self.request = Some(request);
-                    self.stale = false;
-                }
+            let started = fetch::start(host);
+            self.stale = false;
+            match started {
+                Ok(Some(pending)) => self.request = Some(Refresh { pending, share }),
                 Ok(None) => {
                     // Request slots are shared by all live views in the process.
                     // Recheck the current model when a bounded slot opens.
                     self.deadline = Some(Instant::now() + fetch::POLL);
-                    self.stale = false;
                 }
-                Err(error) => {
-                    self.stale = false;
-                    self.finish(fetch::Reply::new(Err(error)));
-                }
+                Err(error) => self.finish(fetch::Reply::new(Err(error))),
             }
         }
     }
 
     fn finish(&mut self, reply: fetch::Reply) {
+        let share = self.request.take().and_then(|request| request.share);
         let fetch::Reply { received, result } = reply;
         let deadline = received + REFRESH;
         let result = result.map(Rc::new).map_err(|error| error.to_string());
-        if let (Some(request), Some(config), Ok(snapshot)) =
-            (self.share.take(), &self.active_config, &result)
-        {
+        if let (Some(request), Some(config), Ok(snapshot)) = (share, &self.active_config, &result) {
             request.publish(config, snapshot, deadline);
         }
         self.response = Some(result);

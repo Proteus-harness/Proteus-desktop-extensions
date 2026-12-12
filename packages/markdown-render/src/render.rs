@@ -187,6 +187,11 @@ impl Document {
                         && fingerprint(bytes) == prefix.hash
                 });
         let mut boundary = if prefix_matches { prefix.bytes } else { 0 };
+        // The merge can reuse prose only. Drop every unverified widget before
+        // parsing its replacement, even when a paragraph follows the fence.
+        let keep = if prefix_matches { prefix.segments } else { 0 };
+        old.extract_if(keep.., |piece| matches!(piece, Segment::Widget(_)))
+            .for_each(drop);
         let check_prose_start = prefix_matches && prefix.inside_prose;
         let mut parsed =
             fences::parse(&source[boundary..], split_prose, &policy, check_prose_start);
@@ -194,6 +199,12 @@ impl Document {
         // suffix can change from a paragraph to a table after one appended line.
         if check_prose_start && !parsed.prose_at_start {
             boundary = 0;
+            // A table can invalidate a paragraph split without introducing
+            // any routed block. Only prose is reusable; release old widgets
+            // before reparsing. Keep the allocation order for block edits.
+            if parsed.blocks.is_empty() {
+                old.retain(|piece| matches!(piece, Segment::Prose { .. }));
+            }
             parsed = fences::parse(source, split_prose, &policy, false);
         }
         let reuse = boundary > 0;

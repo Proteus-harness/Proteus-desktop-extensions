@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 use proteus_extension::{Value, ValueExt};
 
@@ -54,14 +55,19 @@ pub(super) fn args_key(tool: &Value) -> &'static str {
     }
 }
 
-pub(super) fn discard_shadowed_arguments(entries: &mut [Value]) {
+pub(super) fn compact_plan_inputs(entries: &mut [Value]) {
     for entry in entries {
-        let Value::Object(entry) = entry else { continue };
         let Some(tool) = entry.get_mut("tool") else {
             continue;
         };
-        if tool.str("name") == "update_plan"
-            && args_key(tool) == "effective_args"
+        if tool.str("name") != "update_plan" {
+            continue;
+        }
+        // Neither reader can select a rejected update. Keep the row and
+        // user boundary: later splices address positions and replace whole rows.
+        if matches!(tool.str("status"), "failed" | "denied" | "interrupted") {
+            *tool = Value::Null;
+        } else if args_key(tool) == "effective_args"
             && let Some(original) = tool.get_mut("args")
         {
             *original = Value::Null;
@@ -182,13 +188,21 @@ pub(super) struct CurrentTool {
     epoch: u64,
     // Both lookup policies share the entries; neither evicts the other.
     // An initialized None is a known miss for this revision.
-    positions: [std::cell::OnceCell<Option<usize>>; 2],
+    positions: [OnceCell<Option<Selected>>; 2],
+}
+
+// Counts belong to the selected row, not a view. Only a badge asks for them;
+// never retain parsed arguments or a second copy of the step labels.
+struct Selected {
+    index: usize,
+    counts: OnceCell<(usize, usize)>,
 }
 
 /// Selection and visibility must use the same execution state.
 #[derive(Clone, Copy)]
-pub(super) struct CurrentTurn<'a> {
-    tool: Option<&'a Value>,
+pub(super) struct CurrentTurn<'a, 's> {
+    entries: &'a [Value],
+    selected: Option<&'s Selected>,
     running: bool,
 }
 
@@ -200,32 +214,34 @@ impl CurrentTool {
         entries: &'a [Value],
         epoch: u64,
         running: bool,
-    ) -> CurrentTurn<'a> {
+    ) -> CurrentTurn<'a, '_> {
         if self.epoch != epoch {
             self.positions = Default::default();
             self.epoch = epoch;
         }
-        let index = *self.positions[usize::from(running)].get_or_init(|| {
+        let selected = self.positions[usize::from(running)].get_or_init(|| {
             entries
                 .iter()
                 .enumerate()
                 .rev()
                 .take_while(|(_, entry)| entry.str("role") != "user")
                 .find(|(_, entry)| plan_update(entry.at("tool"), running))
-                .map(|(index, _)| index)
+                .map(|(index, _)| Selected {
+                    index,
+                    counts: OnceCell::new(),
+                })
         });
         CurrentTurn {
-            tool: index
-                .and_then(|i| entries.get(i))
-                .map(|entry| entry.at("tool")),
+            entries,
+            selected: selected.as_ref(),
             running,
         }
     }
 }
 
-impl<'a> CurrentTurn<'a> {
+impl<'a> CurrentTurn<'a, '_> {
     pub(super) fn snapshot(self) -> Option<Snapshot<'a>> {
-        let tool = self.tool?;
+        let tool = self.entries.get(self.selected?.index)?.at("tool");
         if !self.running
             && let Some(rows) = tool.at(args_key(tool)).at("plan").as_array()
         {
@@ -248,13 +264,16 @@ impl<'a> CurrentTurn<'a> {
     }
 
     pub(super) fn summary(self) -> Option<String> {
-        let args = parsed_args(self.tool?);
-        // The badge needs the same validated counts, but no owned rows.
-        let (done, total) = borrowed_steps(&args).fold((0, 0), |(done, total), step| {
-            (
-                done + usize::from(step.status == Status::Completed),
-                total + 1,
-            )
+        let selected = self.selected?;
+        let tool = self.entries.get(selected.index)?.at("tool");
+        let &(done, total) = selected.counts.get_or_init(|| {
+            let args = parsed_args(tool);
+            borrowed_steps(&args).fold((0, 0), |(done, total), step| {
+                (
+                    done + usize::from(step.status == Status::Completed),
+                    total + 1,
+                )
+            })
         });
         visible(done, total, self.running).then(|| summary(done, total))
     }

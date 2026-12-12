@@ -80,8 +80,11 @@ impl Git {
     }
 
     fn diff_document(&mut self, host: &Host, path: &str) -> proteus_extension::Result<Vec<Value>> {
-        let changes = Arc::clone(&self.changes);
-        let entry = changes
+        // A deferred read may suspend the render. Resolve it before scanning
+        // the status and building controls that cannot be shown yet.
+        let diff = self.working_diff(host, path, true)?;
+        let entry = self
+            .changes
             .list("entries")
             .iter()
             .find(|entry| entry.str("path") == path);
@@ -107,7 +110,6 @@ impl Git {
             );
         }
         header.push(icon_button("copy", "copy", path, "Копировать путь"));
-        let diff = self.working_diff(host, path, true)?;
         Ok(vec![row(header), patch_view("diff", diff.data(), entry)])
     }
 
@@ -144,7 +146,10 @@ impl Git {
             };
             return Ok(vec![header, muted(message)]);
         }
-        let mut patch = String::new();
+        // A deferred read may suspend this render once per missing file.
+        // Keep handles, not a growing patch that each retry would throw away.
+        let mut parts = Vec::new();
+        let mut patch_len = 0;
         let mut files = Vec::new();
         let mut bytes = 0;
         let retained = self.diffs.entry_limit();
@@ -179,11 +184,21 @@ impl Git {
             };
             bytes += cost;
             files.push(file);
-            if let Some(text) = text {
-                patch.push_str(text);
-                if !patch.ends_with('\n') {
-                    patch.push('\n');
-                }
+            if let Some(text) = text
+                && (!text.is_empty() || parts.is_empty())
+            {
+                // A leading empty patch contributes one newline. Later empty
+                // patches follow an already terminated prefix.
+                let newline = !text.ends_with('\n');
+                patch_len += text.len() + usize::from(newline);
+                parts.push((diff, newline));
+            }
+        }
+        let mut patch = String::with_capacity(patch_len);
+        for (part, newline) in parts {
+            patch.push_str(part.data().str("patch"));
+            if newline {
+                patch.push('\n');
             }
         }
         let mut children = vec![header];
@@ -211,13 +226,15 @@ impl Git {
         host: &Host,
         hash: &str,
     ) -> proteus_extension::Result<Vec<Value>> {
-        let picked = self.commit_files.get(hash).cloned();
-        // A selected file has its own patch (and limit), independent of the
-        // aggregate commit patch. Only All Files needs the latter.
-        let snapshot = if picked.is_some() {
-            self.commit_inspector_data(host, hash)?
-        } else {
-            self.commit_details(host, hash)?
+        // Finish both reads before allocating the header and commit body.
+        // A selected file needs its own patch, never the aggregate one.
+        let (snapshot, picked) = match self.commit_files.get(hash).cloned() {
+            Some(path) => {
+                let snapshot = self.commit_inspector_data(host, hash)?;
+                let diff = self.commit_diff(host, snapshot.fields.str("hash"), &path)?;
+                (snapshot, Some((path, diff)))
+            }
+            None => (self.commit_details(host, hash)?, None),
         };
         let commit = &snapshot.fields;
         let full = commit.str("hash");
@@ -259,10 +276,14 @@ impl Git {
         }
         header.push(row(meta));
         let patch = match picked {
-            Some(path) => {
-                let diff = self.commit_diff(host, full, &path)?;
-                single_patch("commit-patch", diff.patch(), diff_info(&diff.fields, files.iter().find(|file| file.str("path") == path)))
-            }
+            Some((path, diff)) => single_patch(
+                "commit-patch",
+                diff.patch(),
+                diff_info(
+                    &diff.fields,
+                    files.iter().find(|file| file.str("path") == path),
+                ),
+            ),
             None => diff("commit-patch", snapshot.patch()).with("files", files.iter().map(|file| {
                 let message = if truncated {
                     Some("Выберите файл в дереве графа коммитов")
@@ -290,6 +311,39 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_keeps_file_order_and_separators_across_empty_and_missing_text() {
+        let mut git = Git::default();
+        let mut entries = Vec::new();
+        for (index, patch) in [
+            None,
+            Some(""),
+            Some(""),
+            Some("+λ"),
+            Some(""),
+            None,
+            Some("-x\r\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = index.to_string();
+            entries.push(json!({"path":path, "status":"modified"}));
+            git.diffs.insert(
+                path.clone(),
+                WorkingDiff::shared(json!({"path":path, "patch":patch})),
+            );
+        }
+        git.changes = Arc::new(json!({"entries":entries}));
+        let body = git.changes_document(&Host::default()).unwrap();
+        assert_eq!(body[1]["patch"], "\n+λ\n-x\r\n");
+        let files = body[1].list("files");
+        assert_eq!(files.len(), 7);
+        for (index, file) in files.iter().enumerate() {
+            assert_eq!(file["path"], index.to_string());
+        }
+    }
 
     #[test]
     fn truncated_changes_do_not_present_loaded_files_as_the_whole_worktree() {

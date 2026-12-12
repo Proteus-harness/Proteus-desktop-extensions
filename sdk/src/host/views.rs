@@ -13,7 +13,9 @@ use crate::widget_primitives::SharedColumn;
 pub(super) enum Shown {
     Owned(Value),
     Shared(Arc<Value>),
+    TransientRoot(Arc<Value>),
     Column(SharedColumn),
+    TransientColumn(SharedColumn),
     Fill(Fill<Vec<Arc<Value>>>),
 }
 
@@ -132,7 +134,12 @@ impl Host {
             keys,
         });
         let fallback = match (&root, self.surface(view)) {
-            (Shown::Owned(_), Some(crate::Surface::Content)) => None,
+            // Content errors return the source. A shared publication may back
+            // a weak cache unless its renderer explicitly opts out.
+            (
+                Shown::Owned(_) | Shown::TransientRoot(_) | Shown::TransientColumn(_),
+                Some(crate::Surface::Content),
+            ) => None,
             _ => Some(root),
         };
         set_view(&mut self.shown, view, fallback);
@@ -184,6 +191,28 @@ mod tests {
     }
 
     #[test]
+    fn transient_root_releases_only_on_content_after_delivery() {
+        for surface in [Surface::Content, Surface::Preview] {
+            let mut host = Host::default();
+            host.views.insert("v".into(), (surface, None));
+            let root = Arc::new(ui::svg("<svg/>", 12.0, 12.0));
+            let weak = Arc::downgrade(&root);
+            host.show_shared_root("v", root.clone());
+            host.show_transient_root("v", root);
+            assert!(host.is_shown("v"));
+            assert_eq!(weak.upgrade().is_none(), surface == Surface::Content);
+            host.failed("v", "failed");
+            let sent = host.sent.borrow();
+            assert_eq!(sent[0], sent[1]);
+            if surface == Surface::Content {
+                assert_eq!(sent[2]["type"], "content_error");
+            } else {
+                assert_eq!(sent[2]["root"]["children"][1], sent[0]["root"]);
+            }
+        }
+    }
+
+    #[test]
     fn shared_root_preserves_wire_and_lives_until_replaced() {
         let mut host = Host::default();
         let root = Arc::new(ui::svg("<svg><!-- shared 🧪 --></svg>", 100.0, 200.0));
@@ -228,6 +257,49 @@ mod tests {
         }
         host.show("file", expected);
         assert_eq!(Arc::strong_count(&content), 1);
+    }
+
+    #[test]
+    fn shared_content_column_keeps_weak_cache_until_replaced() {
+        let mut host = Host::default();
+        host.views.insert("v".into(), (Surface::Content, None));
+        let segment = Arc::new(ui::text("first"));
+        let weak = Arc::downgrade(&segment);
+        host.show_shared_column("v", ui::SharedColumn::new("medium", vec![segment]));
+        assert!(weak.upgrade().is_some());
+        host.failed("v", "bad revision");
+        assert!(weak.upgrade().is_some());
+        host.show("v", ui::text("replacement"));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn transient_column_keeps_non_content_fallback() {
+        let mut host = Host::default();
+        host.views.insert("page".into(), (Surface::Page, None));
+        let column = ui::SharedColumn::new("medium", vec![Arc::new(ui::text("first"))]);
+        host.show_transient_column("page", column);
+        host.failed("page", "retry");
+        let sent = host.sent.borrow();
+        assert_eq!(sent[1]["root"]["children"][1], sent[0]["root"]);
+    }
+
+    #[test]
+    fn content_column_delivers_without_pinning_the_renderers_previous_widgets() {
+        let mut host = Host::default();
+        host.views.insert("md".into(), (Surface::Content, None));
+        let segment = Arc::new(ui::text("first"));
+        let weak = Arc::downgrade(&segment);
+        host.show_transient_column("md", ui::SharedColumn::new("medium", vec![segment.clone()]));
+        assert!(host.is_shown("md"));
+        assert_eq!(
+            host.sent.borrow().last().unwrap()["root"]["children"][0],
+            *segment
+        );
+        drop(segment);
+        assert!(weak.upgrade().is_none());
+        host.failed("md", "bad revision");
+        assert_eq!(host.sent.borrow().last().unwrap()["type"], "content_error");
     }
 
     #[test]

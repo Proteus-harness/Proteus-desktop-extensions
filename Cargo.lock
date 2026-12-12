@@ -122,6 +122,7 @@ name = "extension-tps"
 version = "0.1.0"
 dependencies = [
  "proteus-extension",
+ "serde",
  "serde_json",
 ]
 

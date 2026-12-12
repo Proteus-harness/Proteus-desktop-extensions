@@ -138,13 +138,14 @@ impl GraphQuery {
             .iter()
             .take(if query.is_empty() { 0 } else { entries.len() })
             .filter(move |e| {
+                let hash = e.hash();
                 if separate_fields {
-                    return [e.hash.as_ref(), e.summary(), &e.author, &e.email]
+                    return [hash, e.summary(), &e.author, &e.email]
                         .iter()
                         .any(|field| field.contains(query));
                 }
                 text.clear();
-                write!(text, "{} {} {} {}", e.hash, e.summary(), e.author, e.email)
+                write!(text, "{hash} {} {} {}", e.summary(), e.author, e.email)
                     .expect("writing to a String");
                 if !case {
                     if !text.is_ascii() {
@@ -156,7 +157,7 @@ impl GraphQuery {
                 }
                 text.contains(query)
             })
-            .map(|e| e.hash.as_ref())
+            .map(LogEntry::hash)
     }
 
 }

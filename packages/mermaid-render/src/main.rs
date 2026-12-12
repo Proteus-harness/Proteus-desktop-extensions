@@ -3,7 +3,6 @@ mod cache;
 mod worker;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -40,7 +39,6 @@ impl Default for Mermaid {
 #[derive(Default)]
 struct Pool {
     worker: Option<(worker::Worker, Instant)>,
-    views: HashSet<String>,
     cache: cache::Cache,
 }
 
@@ -82,10 +80,9 @@ impl Pool {
                 return Err(error);
             }
         };
-        if !self.views.contains(view) {
-            self.views.insert(view.to_owned());
-        }
-        host.show_shared_root(view, root);
+        // Only the bounded cache should keep a sent Content SVG alive.
+        // Preview still requires the SDK's previous-root error fallback.
+        host.show_transient_root(view, root);
         Ok(())
     }
 
@@ -143,9 +140,8 @@ impl Pool {
     }
 
     fn closed(&mut self, view: &str) {
-        self.views.remove(view);
         self.cache.closed(view);
-        if self.views.is_empty() {
+        if !self.cache.has_views() {
             self.worker.take(); // Drop kills and waits; no orphan renderer remains.
             self.cache = cache::Cache::default();
         }
@@ -186,7 +182,6 @@ mod preview_tests {
         let root = Arc::new(serde_json::json!({"type":"svg","source":"<svg/>"}));
         {
             let mut pool = extension.shared.borrow_mut();
-            pool.views.insert("visible".into());
             pool.cache
                 .insert("request".into(), "visible", Arc::clone(&root));
             pool.worker = Some((
@@ -199,7 +194,7 @@ mod preview_tests {
         extension.shared.borrow_mut().worker.as_mut().unwrap().1 = Instant::now() - WORKER_IDLE;
         assert!(extension.poll().is_none());
         let mut pool = extension.shared.borrow_mut();
-        assert!(pool.worker.is_none() && pool.views.contains("visible"));
+        assert!(pool.worker.is_none() && pool.cache.has_views());
         assert!(Arc::ptr_eq(
             &pool.cache.get("request", "visible").unwrap(),
             &root

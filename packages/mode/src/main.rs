@@ -61,6 +61,14 @@ impl Extension for Mode {
                 state.retain(|key, _| key == "config");
                 if let Some(config) = state.get_mut("config").and_then(Value::as_object_mut) {
                     config.retain(|key, _| key == "session_settings");
+                    // Keep the same selectors as render and action. Other packages'
+                    // select lists must not pin a model catalog or invalidate this badge.
+                    if let Some(Value::Array(rows)) = config.get_mut("session_settings") {
+                        rows.retain(|row| {
+                            row.at("control").str("type") != "select"
+                                || Selector::for_action(row.str("id")).is_some()
+                        });
+                    }
                 }
             }
         })
@@ -297,7 +305,7 @@ mod tests {
         host
     }
     #[test]
-    fn parked_mode_state_keeps_the_full_select_list_not_the_full_registry() {
+    fn parked_mode_state_keeps_its_controls_and_unknown_shapes_not_the_full_registry() {
         let project = Mode::project_session_state().unwrap();
         let mut state = json!({"config":{"registered_tools":[{"name":"read"}],
             "session_settings":[{"id":"mode","control":{"type":"select","future":true}},
@@ -312,6 +320,32 @@ mod tests {
             project(&mut state);
             assert_eq!(state, before);
         }
+    }
+
+    #[test]
+    fn other_selectors_neither_survive_projection_nor_refresh_mode() {
+        let project = Mode::project_session_state().unwrap();
+        let key = Mode::session_state_render_key().unwrap();
+        let mut h = host(behavior_preview());
+        let mut other = h.state.clone().unwrap();
+        let rows = other["config"]["session_settings"].as_array_mut().unwrap();
+        rows.insert(
+            0,
+            json!({"id":"model","control":{"type":"select","options":[{"name":"A"}]}}),
+        );
+        rows.push(json!({"id":"custom","control":{"type":"select","value":1}}));
+        project(&mut other);
+        project(&mut other);
+        assert_eq!(key(&other), key(h.state.as_ref().unwrap()));
+
+        let state = h.state.as_mut().unwrap();
+        state["config"]["session_settings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"mode","control":{"type":"select","value":"duplicate"}}));
+        project(state);
+        assert_ne!(key(&other), key(state));
+        assert_eq!(controls(&h).0.unwrap().str("value"), "normal");
     }
 
     #[test]

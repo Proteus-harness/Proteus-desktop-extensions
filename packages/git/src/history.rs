@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use proteus_extension::ui::{Node, item, lane_row, lane_segment, lanes, list, list_row, note};
+use proteus_extension::ui::{Node, lane_row, lane_segment, lanes, list, list_row, note};
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::Git;
@@ -60,13 +60,13 @@ fn segments(segments: &[Segment]) -> Vec<Value> {
 pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
     let layout = graph::layout(entries.iter().map(|entry| {
         let parents = entry.parents.ids();
-        (entry.hash.as_ref(), parents)
+        (entry.hash(), parents)
     }));
     entries
         .iter()
         .zip(layout)
         .map(|(entry, lane)| {
-            let hash = entry.hash.as_ref();
+            let hash = entry.hash();
             let refs: Vec<Value> = entry
                 .refs
                 .iter()
@@ -74,7 +74,7 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
                 .collect();
             let time = crate::history_data::commit_time(entry.time);
             let menu = commit_menu(hash);
-            lane_row(hash, entry.summary(), lane.lane, lane.color)
+            lane_row(hash, entry.summary(), lane.lane.into(), lane.color.into())
                 .with("up", segments(lane.up()))
                 .with("down", segments(lane.down()))
                 .with("refs", refs)
@@ -85,7 +85,7 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
                         entry.summary().into(),
                         time.into(),
                         entry.author.as_ref().into(),
-                        entry.short.as_ref().into(),
+                        entry.short().into(),
                     ]),
                 )
                 .with("selected", Some(hash) == selected)
@@ -109,16 +109,20 @@ pub fn widget(id: &str, action: &str, rows: Vec<Value>) -> Value {
 }
 
 fn commit_menu(hash: &str) -> Vec<Value> {
+    // All three actions have the same fixed shape. Collect the four fields
+    // together so each retained menu item owns one right-sized map.
+    let action = |label: &str, name: &str, icon: &str| {
+        Value::Object(serde_json::Map::from_iter([
+            ("label".into(), label.into()),
+            ("action".into(), name.into()),
+            ("value".into(), hash.into()),
+            ("icon".into(), icon.into()),
+        ]))
+    };
     vec![
-        item("View Commit", "open_commit")
-            .with("value", hash)
-            .with("icon", "git-commit-horizontal"),
-        item("Keep Commit", "keep_commit")
-            .with("value", hash)
-            .with("icon", "pin"),
-        item("Копировать хеш", "copy")
-            .with("value", hash)
-            .with("icon", "copy"),
+        action("View Commit", "open_commit", "git-commit-horizontal"),
+        action("Keep Commit", "keep_commit", "pin"),
+        action("Копировать хеш", "copy", "copy"),
     ]
 }
 
@@ -127,7 +131,7 @@ fn panel_rows(entries: &[LogEntry], now: f64) -> Vec<Value> {
     entries
         .iter()
         .map(|entry| {
-            let (hash, short) = (entry.hash.as_ref(), entry.short.as_ref());
+            let (hash, short) = (entry.hash(), entry.short());
             let tags: Vec<&str> = entry
                 .refs
                 .iter()
@@ -211,7 +215,7 @@ impl Git {
             return *parent;
         }
         let parent = match self.log.as_ref().and_then(|log| log.entries.first()) {
-            Some(entry) if entry.short.as_ref() == short => entry.parents.has_any(),
+            Some(entry) if entry.short() == short => entry.parents.has_any(),
             _ => {
                 let reply = host
                     .deferred_shared_api(
@@ -316,8 +320,8 @@ impl Git {
         logs.into_iter()
             .flatten()
             .flat_map(|log| &log.entries)
-            .find(|entry| entry.hash.as_ref() == hash)
-            .map(|entry| entry.short.as_ref())
+            .find(|entry| entry.hash() == hash)
+            .map(LogEntry::short)
             .unwrap_or_else(|| {
                 let end = hash
                     .char_indices()
@@ -370,6 +374,12 @@ mod tests {
         assert_eq!(rows[1]["up"], rows[0]["down"]);
         assert!(rows[1].bool("selected"));
         assert_eq!(rows[1]["cells"][3], "Y");
+        let open = proteus_extension::ui::item("View Commit", "open_commit")
+            .with("value", "a")
+            .with("icon", "git-commit-horizontal");
+        assert_eq!(rows[1]["menu"][0], open);
+        assert_eq!(rows[0]["menu"][1]["value"], "b");
+        assert_eq!(rows[0]["menu"][2]["action"], "copy");
     }
 
     #[test]
@@ -459,7 +469,7 @@ mod tests {
         let first = &page.entries[0];
         assert_eq!(
             (
-                first.hash.as_ptr(),
+                first.hash().as_ptr(),
                 first.parents.ids().next().unwrap().as_ptr(),
                 first.refs[0].name.as_ptr()
             ),
@@ -470,7 +480,7 @@ mod tests {
         assert_eq!(first.time, Some(2.5));
         for entry in &page.entries[1..] {
             assert_eq!(
-                (&*entry.hash, &*entry.short, &*entry.author, &*entry.email),
+                (entry.hash(), entry.short(), &*entry.author, &*entry.email),
                 ("", "", "", "")
             );
             assert_eq!(entry.summary(), "(без описания)");

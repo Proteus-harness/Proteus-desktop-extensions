@@ -126,9 +126,20 @@ struct ReadKey {
     query: Vec<(String, String)>,
 }
 
-struct ReadEntry {
-    pending: Option<(PendingHttp, Wake)>,
-    cached: Option<(Instant, usize, Result<Arc<Value>>)>,
+// A GET owns its receiver until completion, then only its budgeted reply.
+enum ReadEntry {
+    Pending(PendingHttp, Wake),
+    Cached {
+        deadline: Instant,
+        bytes: usize,
+        result: Result<Arc<Value>>,
+    },
+}
+
+impl ReadEntry {
+    fn expired(&self, now: Instant) -> bool {
+        matches!(self, Self::Cached { deadline, .. } if *deadline <= now)
+    }
 }
 
 // One token per in-flight GET (or retry round); rendering and delivery both
@@ -163,7 +174,7 @@ impl Reads {
             if self.first_expiry.is_some_and(|d| d <= now) {
                 let mut next = None;
                 self.requests.retain(|_, entry| {
-                    if let Some((deadline, _, _)) = &entry.cached {
+                    if let ReadEntry::Cached { deadline, .. } = entry {
                         if *deadline <= now {
                             return false;
                         }
@@ -205,18 +216,24 @@ impl Reads {
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.retry.is_some() || self.requests.values().any(|entry| entry.pending.is_some())
+        self.retry.is_some()
+            || self
+                .requests
+                .values()
+                .any(|entry| matches!(entry, ReadEntry::Pending(..)))
     }
 
     pub(super) fn tick(&mut self, live: impl Fn(Option<&str>, Option<&str>) -> bool) -> bool {
         let now = Instant::now();
+        let mut retained_bytes = 0;
         self.requests.retain(|key, entry| {
-            live(key.session.as_deref(), key.workspace.as_deref())
-                && (entry.pending.is_some()
-                    || entry
-                        .cached
-                        .as_ref()
-                        .is_some_and(|(deadline, _, _)| now < *deadline))
+            if !live(key.session.as_deref(), key.workspace.as_deref()) || entry.expired(now) {
+                return false;
+            }
+            if let ReadEntry::Cached { bytes, .. } = entry {
+                retained_bytes += *bytes;
+            }
+            true
         });
         self.unscoped_completion = false;
         let mut updated = false;
@@ -225,14 +242,8 @@ impl Reads {
             wake.ready.store(true, Ordering::Relaxed);
             updated = true;
         }
-        let mut retained_bytes = self
-            .requests
-            .values()
-            .filter_map(|entry| entry.cached.as_ref())
-            .map(|(_, bytes, _)| *bytes)
-            .sum::<usize>();
         for entry in self.requests.values_mut() {
-            let Some((pending, wake)) = &entry.pending else {
+            let ReadEntry::Pending(pending, wake) = entry else {
                 continue;
             };
             let Some(result) = pending.try_sized_result() else {
@@ -240,7 +251,6 @@ impl Reads {
             };
             self.unscoped_completion |= wake.without_view.load(Ordering::Relaxed);
             wake.ready.store(true, Ordering::Relaxed);
-            entry.pending = None;
             let deadline = now + Duration::from_secs(1);
             // Fixed TTL and monotonically assigned deadlines: no new completion
             // expires earlier. Invalidation may leave one harmless early wake.
@@ -253,7 +263,11 @@ impl Reads {
                 Err(error) => (0, Err(error)),
             };
             retained_bytes += bytes;
-            entry.cached = Some((deadline, bytes, result));
+            *entry = ReadEntry::Cached {
+                deadline,
+                bytes,
+                result,
+            };
             updated = true;
         }
         updated
@@ -287,10 +301,10 @@ impl Reads {
             None => wake.without_view.store(true, Ordering::Relaxed),
             Some(_) => {}
         };
-        if let Some(entry) = self.requests.get(&key) {
-            if let Some((deadline, _, result)) = &entry.cached
-                && now < *deadline
-            {
+        match self.requests.get(&key) {
+            Some(ReadEntry::Cached {
+                deadline, result, ..
+            }) if now < *deadline => {
                 return match result {
                     Ok(value) => Ok(Arc::clone(value)),
                     Err(error) if error.is::<ApiError>() => {
@@ -299,31 +313,20 @@ impl Reads {
                     Err(error) => Err(anyhow!("{error:#}")),
                 };
             }
-            if let Some((_, wake)) = &entry.pending {
+            Some(ReadEntry::Pending(_, wake)) => {
                 subscribe(wake);
                 return Err(HttpPending.into());
             }
+            _ => {}
         }
-        self.requests.retain(|_, entry| {
-            entry.pending.is_some()
-                || entry
-                    .cached
-                    .as_ref()
-                    .is_some_and(|(deadline, _, _)| *deadline > now)
-        });
+        self.requests.retain(|_, entry| !entry.expired(now));
         if self.requests.len() < MAX_READS
             && let Some(pending) =
                 PendingHttp::start(host.prepare_http(path, query, None, None, inspector)?)?
         {
             let wake = Wake::default();
             subscribe(&wake);
-            self.requests.insert(
-                key,
-                ReadEntry {
-                    pending: Some((pending, wake)),
-                    cached: None,
-                },
-            );
+            self.requests.insert(key, ReadEntry::Pending(pending, wake));
         } else {
             subscribe(self.retry.get_or_insert_with(Wake::default));
         }
@@ -440,9 +443,10 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(60);
             host.http_reads.get_mut().requests.insert(
                 key,
-                ReadEntry {
-                    pending: None,
-                    cached: Some((deadline, 64, Ok(Arc::clone(reply)))),
+                ReadEntry::Cached {
+                    deadline,
+                    bytes: 64,
+                    result: Ok(Arc::clone(reply)),
                 },
             );
         }
@@ -478,9 +482,10 @@ mod tests {
             reads.first_expiry.get_or_insert(deadline);
             reads.requests.insert(
                 key(path),
-                ReadEntry {
-                    pending: None,
-                    cached: Some((deadline, 3, Ok(Arc::new(Value::Null)))),
+                ReadEntry::Cached {
+                    deadline,
+                    bytes: 3,
+                    result: Ok(Arc::new(Value::Null)),
                 },
             );
         }

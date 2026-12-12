@@ -10,9 +10,13 @@ pub const COLORS: usize = 8;
 /// Lanes the widget accepts; wider graphs are squeezed into the last lane.
 pub const LANES: usize = 64;
 
-// Only the bounded display coordinates are compact. Active lanes and
-// commit offsets stay full width until the segment is emitted.
+// Only the display coordinates and palette indices are compact. Active
+// lanes and commit offsets stay full width even in very wide merges.
 const _: () = assert!(LANES <= 256 && COLORS <= 256);
+
+fn display_lane(column: usize) -> u8 {
+    column.min(LANES - 1) as u8
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -24,8 +28,8 @@ pub struct Segment {
 /// One commit row: its dot and the lines above (`up`) and below (`down`) it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
-    pub lane: usize,
-    pub color: usize,
+    pub lane: u8,
+    pub color: u8,
     up: Lines<Segment>,
     down: Lines<Segment>,
 }
@@ -48,7 +52,7 @@ enum Lane {
     Empty,
     First {
         start: usize,
-        color: usize,
+        color: u8,
     },
     Merge {
         start: usize,
@@ -63,7 +67,7 @@ impl Lane {
         end: usize,
         column: usize,
         parent: usize,
-        parent_color: usize,
+        parent_color: u8,
         last_commit_end: usize,
     ) {
         let (start, merge_from, middle, color) = match std::mem::take(self) {
@@ -103,18 +107,19 @@ impl Lane {
 struct LaneSlot {
     active: Lane,
     // Palette color survives the active line and belongs to this lane index.
-    palette: Option<usize>,
+    palette: Option<u8>,
     // Exclusive end of the last commit placed on this lane (0 if unused).
     last_commit_end: usize,
 }
 
-// A linear history needs just one segment per half-row and one incoming
-// lane per parent. Allocate a list only when lines actually meet.
+// Linear history and ordinary two-way merges fit in the row itself.
+// Both half-rows and incoming lanes spill only on the third item.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Lines<T> {
     #[default]
     Empty,
     One(T),
+    Pair([T; 2]),
     Many(Vec<T>),
 }
 
@@ -123,6 +128,7 @@ impl<T: Copy> Lines<T> {
         match self {
             Self::Empty => &[],
             Self::One(line) => std::slice::from_ref(line),
+            Self::Pair(pair) => pair,
             Self::Many(lines) => lines,
         }
     }
@@ -130,9 +136,10 @@ impl<T: Copy> Lines<T> {
     fn push(&mut self, line: T) {
         match self {
             Self::Empty => *self = Self::One(line),
-            Self::One(first) => {
+            Self::One(first) => *self = Self::Pair([*first, line]),
+            Self::Pair([first, second]) => {
                 let mut lines = Vec::with_capacity(4);
-                lines.extend([*first, line]);
+                lines.extend([*first, *second, line]);
                 *self = Self::Many(lines);
             }
             Self::Many(lines) => lines.push(line),
@@ -169,9 +176,9 @@ impl<'a> Graph<'a> {
         candidate
     }
 
-    fn lane_color(&mut self, lane: usize) -> usize {
+    fn lane_color(&mut self, lane: usize) -> u8 {
         *self.lanes[lane].palette.get_or_insert_with(|| {
-            let color = self.next_color;
+            let color = self.next_color as u8;
             self.next_color = (self.next_color + 1) % COLORS;
             color
         })
@@ -192,7 +199,7 @@ impl<'a> Graph<'a> {
         // Every incoming line ends at this commit. Materialize this row first,
         // then draw closed lines in their original order.
         self.rows.push(Row {
-            lane: lane.min(LANES - 1),
+            lane: display_lane(lane),
             color,
             ..Row::default()
         });
@@ -248,14 +255,14 @@ impl<'a> Graph<'a> {
     }
 }
 
-fn put(halves: &mut [Row], index: usize, up: bool, from: usize, to: usize, color: usize) {
+fn put(halves: &mut [Row], index: usize, up: bool, from: usize, to: usize, color: u8) {
     let Some(row) = halves.get_mut(index) else {
         return;
     };
     let segment = Segment {
-        from: from.min(LANES - 1) as u8,
-        to: to.min(LANES - 1) as u8,
-        color: color as u8,
+        from: display_lane(from),
+        to: display_lane(to),
+        color,
     };
     let list = if up { &mut row.up } else { &mut row.down };
     if !list.as_slice().contains(&segment) {
@@ -307,7 +314,7 @@ mod tests {
             ("b", vec!["c"]),
             ("c", vec![]),
         ]);
-        let lanes: Vec<usize> = rows.iter().map(|row| row.lane).collect();
+        let lanes: Vec<_> = rows.iter().map(|row| row.lane).collect();
         assert_eq!(lanes, [0, 0, 1, 0]);
         assert_eq!(rows[0].down(), [segment(0, 0, 0), segment(0, 1, 1)]);
         assert!(rows[1].up().contains(&segment(1, 1, 1)));
@@ -348,6 +355,20 @@ mod tests {
             .map(|lane| segment(0, lane.min(LANES - 1) as u8, (lane % COLORS) as u8))
             .collect();
         assert_eq!(rows[0].down(), expected);
+    }
+
+    #[test]
+    fn late_parent_keeps_its_real_lane_but_displays_a_clipped_dot() {
+        let width = 256 + COLORS + 2;
+        let ids: Vec<_> = (0..width).map(|i| i.to_string()).collect();
+        let rows = layout([
+            ("merge", ids.iter().map(String::as_str).collect::<Vec<_>>()),
+            (ids[width - 1].as_str(), vec![]),
+        ]);
+        // All parents except the first are assigned a color on first use.
+        assert_eq!((rows[1].lane, rows[1].color), ((LANES - 1) as u8, 1));
+        let edge = (LANES - 1) as u8;
+        assert_eq!(rows[1].up().first(), Some(&segment(edge, edge, 1)));
     }
 
     #[test]

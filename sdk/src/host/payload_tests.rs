@@ -86,6 +86,25 @@ fn projection_applies_to_unmounted_snapshots_silent_updates_and_config_replaceme
 }
 
 #[test]
+fn document_routes_move_owned_fields_and_keep_optional_text_semantics() {
+    let (mut host, mut extension) = (Host::default(), Observe::default());
+    let render = json!({"type":"render","surface":"document","context":"fixture",
+        "view":"doc","session_dir":"/one","argument":"src/файл.rs"});
+    let session = render.str("session_dir").as_ptr();
+    let argument = render.str("argument").as_ptr();
+    host.handle(&mut extension, render).unwrap();
+    assert_eq!(host.session.as_deref().unwrap().as_ptr(), session);
+    assert_eq!(host.argument("doc").unwrap().as_ptr(), argument);
+
+    for value in [json!(""), json!(null), json!(false), json!(["text"])] {
+        let mut frame = json!({"argument":value});
+        let expected = frame.opt_str("argument").map(str::to_owned);
+        assert_eq!(take_text(&mut frame, "argument"), expected);
+    }
+    assert_eq!(take_text(&mut json!({}), "argument"), None);
+}
+
+#[test]
 fn snapshot_moves_state_and_the_original_entry_allocation() {
     let (mut host, mut extension) = (Host::default(), Observe::default());
     let message = snapshot(
@@ -203,6 +222,35 @@ fn replacing_all_entries_detaches_the_large_window_but_a_partial_update_keeps_it
     .unwrap();
     assert!(host.entries.is_empty());
     assert_eq!(host.entries.capacity(), 0);
+}
+
+#[test]
+fn partial_collapse_releases_spare_slots_without_shrinking_each_edit() {
+    let (mut host, mut extension) = (Host::default(), Observe::default());
+    let mut entries = vec![Value::Null; 4096];
+    entries[0] = json!("prefix");
+    entries[4095] = json!("suffix");
+    host.handle(
+        &mut extension,
+        snapshot("/one", Value::Null, Value::Array(entries)),
+    )
+    .unwrap();
+    let change = |removed| {
+        json!({"type":"session_update", "context":"fixture", "session_dir":"/one",
+        "update":{"type":"entries", "start":1, "removed":removed, "entries":["middle"]}})
+    };
+    let capacity = host.entries.capacity();
+    host.handle(&mut extension, change(2)).unwrap();
+    assert_eq!(host.entries.capacity(), capacity);
+    host.handle(&mut extension, change(4093)).unwrap();
+    assert_eq!(
+        host.entries,
+        vec![json!("prefix"), json!("middle"), json!("suffix")]
+    );
+    assert!(host.entries.capacity() < capacity);
+    let slots = host.entries.as_ptr();
+    host.handle(&mut extension, change(0)).unwrap();
+    assert_eq!(host.entries.as_ptr(), slots);
 }
 
 #[test]
