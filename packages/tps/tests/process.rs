@@ -34,7 +34,8 @@ fn serve() -> Api {
                 request.push_str(&line);
             }
             let path = request.split(' ').nth(1).unwrap_or("");
-            assert!(path.starts_with("/usage/latest?"));
+            let latest = path.starts_with("/usage/latest?");
+            assert!(latest || path.starts_with("/usage?"));
             let query = path.split_once('?').unwrap().1;
             let has = |pair| query.split('&').any(|part| part == pair);
             assert!(has("source=cache"));
@@ -64,7 +65,9 @@ fn serve() -> Api {
                 }
                 ("200 OK", json!({"requests":[sample]}))
             };
-            count.fetch_add(1, Ordering::SeqCst);
+            if latest {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
             let body = body.to_string();
             let _ = write!(
                 stream,
@@ -167,7 +170,13 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
             .all(|node| node["type"] == "text")
     );
     let body = popup.to_string();
-    for text in ["60 TPS", "fixture/model", "120", "2,0 с"] {
+    for text in [
+        "60 TPS",
+        "fixture/model",
+        "120",
+        "2,0\u{a0}с",
+        "В среднем · 60 TPS",
+    ] {
         assert!(body.contains(text), "missing {text}");
     }
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
@@ -203,11 +212,13 @@ fn session_reopen_during_settings_marks_the_next_live_view_due_without_reading()
     let api = serve();
     let mut process = Process::start(&api.origin);
     process.render("slot", "popup", Some("/a"));
-    process.read(|m| m["root"]["children"][0]["text"] == "60 TPS");
+    process.read(|m| m["root"]["children"][0]["text"] == "Последний · 60 TPS");
     process.render("slot", "page", Some("/a"));
     process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["type"] != "text");
     api.fail.store(true, Ordering::SeqCst);
-    process.send(json!({"type":"event","context":"fixture","event":"session_opened","session_dir":"/a"}));
+    process.send(
+        json!({"type":"event","context":"fixture","event":"session_opened","session_dir":"/a"}),
+    );
     process.render("settings", "page", Some("/a"));
     process.read(|m| m["view"] == "settings");
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
@@ -215,8 +226,10 @@ fn session_reopen_during_settings_marks_the_next_live_view_due_without_reading()
     process.read(|m| m["view"] == "slot" && m.to_string().contains("fixture failure"));
     assert_eq!(api.requests.load(Ordering::SeqCst), 2);
     api.fail.store(false, Ordering::SeqCst);
-    process.send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
-    process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["text"] == "60 TPS");
+    process
+        .send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
+    process
+        .read(|m| m["view"] == "slot" && m["root"]["children"][0]["text"] == "Последний · 60 TPS");
     assert_eq!(api.requests.load(Ordering::SeqCst), 3);
 }
 
@@ -263,7 +276,10 @@ fn interleaved_windows_and_unaddressed_popup_keep_their_own_samples() {
             "view":view, "surface":"popup"}),
         );
         let reply = process.read(|m| m["view"] == view);
-        assert_eq!(reply["root"]["children"][0]["text"], label);
+        assert_eq!(
+            reply["root"]["children"][0]["text"],
+            format!("Последний · {label}")
+        );
         assert_eq!(api.requests.load(Ordering::SeqCst), reads);
     }
 }

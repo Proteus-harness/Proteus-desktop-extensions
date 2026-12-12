@@ -2,7 +2,7 @@
   "protocol": 4,
   "id": "tps",
   "title": "TPS",
-  "description": "Средняя скорость последнего завершённого запроса модели.",
+  "description": "Текущая и средняя скорость модели в чате, время до первого токена.",
   "icon": "gauge",
   "command": ["bin/tps"],
   "session_events": true,

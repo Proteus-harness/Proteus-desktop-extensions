@@ -1,4 +1,6 @@
+mod performance;
 mod sample;
+use performance::Rates;
 
 use std::time::{Duration, Instant};
 
@@ -60,13 +62,17 @@ impl Precision {
     }
 
     fn rate(self, sample: Option<&Sample>) -> String {
-        let number = match sample {
-            Some(sample) => match self {
-                Self::Whole => match sample.rate() {
+        self.speed(sample.map(Sample::rate))
+    }
+
+    fn speed(self, rate: Option<f64>) -> String {
+        let number = match rate {
+            Some(rate) => match self {
+                Self::Whole => match rate {
                     rate if rate > 0.0 && rate < 0.5 => "<1".into(),
                     rate => format!("{:.0}", rate.round()),
                 },
-                Self::Decimal => decimal(sample.rate()),
+                Self::Decimal => decimal(rate),
             },
             None => "—".into(),
         };
@@ -103,6 +109,7 @@ impl Measurement {
 struct Tps {
     model: Option<Model>,
     measurement: Measurement,
+    average: Option<Option<f64>>,
     running: bool,
     sampling_visible: bool,
     deadline: Option<Instant>,
@@ -114,6 +121,7 @@ impl Default for Tps {
         Self {
             model: None,
             measurement: Measurement::Loading,
+            average: None,
             running: false,
             sampling_visible: false,
             deadline: None,
@@ -128,7 +136,12 @@ impl Extension for Tps {
         // Keep config intact until render narrows it to the model selection.
         Some(|state| {
             if let Some(state) = state.as_object_mut() {
-                state.retain(|key, _| matches!(key.as_str(), "config" | "execution" | "activity"));
+                state.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "config" | "execution" | "activity" | "generation_metrics"
+                    )
+                });
                 // Polling depends on active work, not the previous run's error
                 // or the individual IDs contributing to the activity count.
                 for (name, field) in [("execution", "active"), ("activity", "running_runs")] {
@@ -175,7 +188,15 @@ impl Extension for Tps {
         let precision = Precision::read(host);
         if surface == Surface::Preview {
             let sample = preview();
-            let body = popup(Ok(&sample), precision);
+            let body = metrics_popup(
+                Ok(&sample),
+                precision,
+                Rates {
+                    live: Some(55.),
+                    average: Some(43.),
+                    ttft: Some(640.),
+                },
+            );
             let root = badge_preview_with(host, body, || badge_face(Some(&sample), precision));
             host.show(view, root);
             return Ok(());
@@ -211,6 +232,7 @@ impl Extension for Tps {
                 .at("activity")
                 .i64("running_runs")
                 .is_some_and(|count| count > 0);
+        let mut rates = Rates::read(state, self.model.as_ref(), self.running && addressed);
         let due = self
             .deadline
             .is_none_or(|deadline| self.needs_periodic_sample() && Instant::now() >= deadline);
@@ -241,23 +263,44 @@ impl Extension for Tps {
             Err("Нет активной сессии.")
         };
         if surface == Surface::Popup {
-            host.show(view, popup(reading, precision));
+            // Fetch the usage ledger once on explicit popup demand. The badge
+            // only uses the bounded latest sample while a request streams.
+            if self.average.is_none()
+                && addressed
+                && host.server.is_some()
+                && matches!(self.measurement, Measurement::Loaded(_))
+                && self.usage_retries == 0
+                && let Ok(snapshot) = host.api("/usage", &[("source", "cache")])
+                && !snapshot.is_null()
+            {
+                self.average = Some(performance::mean(&snapshot, self.model.as_ref()));
+            }
+            rates.average = self.average.flatten();
+            host.show(view, metrics_popup(reading, precision, rates));
         } else {
             let sample = reading.ok();
-            let tooltip = match &self.measurement {
-                Measurement::Loaded(Some(_)) => "TPS последнего запроса",
-                Measurement::FetchFailed(_) => "Не удалось получить TPS",
-                Measurement::Loading if addressed => "Загрузка TPS…",
-                _ => "Нет данных TPS",
+            let tooltip = if rates.live.is_some() {
+                "Текущая скорость, оценка"
+            } else {
+                match &self.measurement {
+                    Measurement::Loaded(Some(_)) => "TPS последнего запроса",
+                    Measurement::FetchFailed(_) => "Не удалось получить TPS",
+                    Measurement::Loading if addressed => "Загрузка TPS…",
+                    _ => "Нет данных TPS",
+                }
             };
-            let hidden = sample.is_none()
+            let hidden = rates.live.is_none()
+                && sample.is_none()
                 && !matches!(self.measurement, Measurement::FetchFailed(_))
                 && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT);
             host.send_badge(
                 view,
                 tooltip,
                 vec![],
-                Some(badge_face(sample, precision)),
+                Some(match rates.live {
+                     Some(live) => json!({"type":"text","text":format!("≈{}",precision.speed(Some(live))),"tone":"muted"}),
+                     None => badge_face(sample, precision),
+                }),
                 hidden,
             );
         }
@@ -269,6 +312,7 @@ impl Extension for Tps {
             // Discard the old freshness deadline: live surfaces sample immediately,
             // while settings and previews do not trigger a read.
             self.deadline = None;
+            self.average = None;
             self.usage_retries = CACHED_USAGE_RETRIES;
         }
     }
@@ -404,18 +448,39 @@ fn badge_face(sample: Option<&Sample>, precision: Precision) -> Value {
     json!({"type":"text", "text":precision.rate(sample), "tone":"muted"})
 }
 
+#[cfg(test)]
 fn popup(reading: Reading<'_>, precision: Precision) -> Value {
-    let mut children = vec![text(precision.rate(reading.ok())).with("size", "small")];
-    match reading {
-        Ok(sample) => {
-            children.push(note(sample.model.label()));
-            children.push(note(format!(
-                "{} выходных токенов · {} с",
-                sample.output,
-                decimal(sample.elapsed_ms as f64 / 1000.)
-            )));
-        }
-        Err(reason) => children.push(note(reason)),
+    metrics_popup(reading, precision, Rates::default())
+}
+
+fn metrics_popup(reading: Reading<'_>, precision: Precision, rates: Rates) -> Value {
+    let label = match rates.live {
+        Some(rate) => format!("Сейчас ≈{}", precision.speed(Some(rate))),
+        None => format!("Последний · {}", precision.rate(reading.ok())),
+    };
+    let mut children = vec![text(label).with("size", "small")];
+    if let Ok(sample) = reading {
+        children.push(note(sample.model.label()));
+        children.push(note(format!(
+            "{} ток. за {}",
+            sample.output,
+            performance::duration(sample.elapsed_ms as f64)
+        )));
+    } else if let Err(reason) = reading
+        && rates.live.is_none()
+    {
+        children.push(note(reason));
+    }
+    if let Some(avg) = rates.average {
+        children.push(
+            text(format!("В среднем · {}", precision.speed(Some(avg)))).with("size", "small"),
+        );
+    }
+    if let Some(ttft) = rates.ttft {
+        children.push(note(format!(
+            "До первого токена · {}",
+            performance::duration(ttft)
+        )));
     }
     stack(children).with("gap", "small")
 }
@@ -459,7 +524,7 @@ mod presentation_tests {
             assert_eq!(root["children"][1]["text"], expected);
             assert_eq!(
                 root["children"][0]["text"],
-                badge_face(Some(&sample), Precision::Whole)["text"]
+                format!("Последний · {}", Precision::Whole.rate(Some(&sample)))
             );
         }
     }
