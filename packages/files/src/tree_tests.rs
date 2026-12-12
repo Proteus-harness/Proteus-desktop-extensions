@@ -30,7 +30,7 @@ fn loader(folders: &HashMap<String, Listing>) -> impl FnMut(&str) -> Result<List
 fn shown(lines: &[Line]) -> Vec<(String, usize, Option<bool>)> {
     lines
         .iter()
-        .map(|line| (line.label.clone(), line.depth, line.kind.expanded()))
+        .map(|line| (line.label().to_owned(), line.depth, line.kind.expanded()))
         .collect()
 }
 
@@ -290,7 +290,7 @@ fn folds_single_folder_chains_into_one_row() {
 
     project.expand("a/b/c", &mut load);
     let lines = project.lines("proj", &mut load).unwrap();
-    let labels: Vec<&str> = lines.iter().map(|line| line.label.as_str()).collect();
+    let labels: Vec<&str> = lines.iter().map(Line::label).collect();
     assert_eq!(labels, ["proj", "a/b/c", "x.rs", "y.rs", "top.rs"]);
     assert_eq!(lines[2].depth, 2);
     assert_eq!(project.kind("a/b/c/x.rs"), Some(Kind::File));
@@ -299,7 +299,7 @@ fn folds_single_folder_chains_into_one_row() {
     project.collapse("a/b/c");
     assert_eq!(project.expanded, HashSet::from([String::new()]));
     let lines = project.lines("proj", &mut load).unwrap();
-    assert_eq!(lines[1].label, "a/b/c");
+    assert_eq!(lines[1].label(), "a/b/c");
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
         assert_eq!(opened[1].path, *path);
         assert_eq!(opened[1].kind.expanded(), Some(true));
         assert_eq!(
-            opened[2].label,
+            opened[2].label(),
             if length > CHAIN + 1 { "d" } else { "leaf" }
         );
         assert_eq!(
@@ -364,7 +364,7 @@ fn a_folder_with_files_does_not_fold() {
         .lines("p", &mut load)
         .unwrap()
         .into_iter()
-        .map(|line| line.label)
+        .map(|line| line.label().to_owned())
         .collect();
     assert_eq!(labels, ["p", "src", "lib", "main.rs"]);
 }
@@ -620,9 +620,7 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
         .unwrap();
     assert_eq!(reads, ["", "a", "a/β", "a/β/sub"]);
     assert_eq!(
-        rows.iter()
-            .map(|line| line.label.as_str())
-            .collect::<Vec<_>>(),
+        rows.iter().map(Line::label).collect::<Vec<_>>(),
         ["p", "first.rs", "a/β", "visible.rs", "sub", "last.rs"]
     );
     let warm = project
@@ -639,8 +637,12 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
         ("a/β", &[("new.rs", false), ("sub", true)]),
     ]);
     let fresh = project.lines("p", &mut loader(&after)).unwrap();
-    assert_eq!(rows[3].label, "visible.rs");
-    assert_eq!(fresh[3].label, "new.rs");
+    assert_eq!(rows[3].label(), "visible.rs");
+    assert_eq!(fresh[3].label(), "new.rs");
+    assert_eq!(
+        rows[3].label().as_ptr(),
+        rows[3].path()["a/β/".len()..].as_ptr()
+    );
 }
 
 #[test]
@@ -691,6 +693,22 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
             ("visible", ".git", Kind::File, false),
         ]
     );
+    let rows = Project::default()
+        .lines("project", &mut |path| {
+            Ok(if path.is_empty() {
+                listed.clone()
+            } else {
+                Listing::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(rows.len(), listed.entries.len() + 1);
+    for (row, entry) in rows[1..].iter().zip(&listed.entries) {
+        assert_eq!(
+            (row.path(), row.label()),
+            (entry.path.as_str(), entry.name())
+        );
+    }
     let malformed = Listing::parse(json!({
         "entries":false,"workspace_path":"/fixture/project","truncated":true
     }));
@@ -854,7 +872,7 @@ fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
                 |line| rows.push(line),
             )
             .unwrap();
-        assert_eq!(rows[0].label, "/fixture/same-root");
+        assert_eq!(rows[0].label(), "/fixture/same-root");
         assert_eq!(rows[1].path, "файл.rs");
     }
     assert_eq!(reads.get(), 1);

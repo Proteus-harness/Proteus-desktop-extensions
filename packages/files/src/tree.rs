@@ -48,8 +48,7 @@ struct Entry {
     kind: Kind,
 }
 
-#[derive(Debug)]
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone, Debug, PartialEq)]
 enum EntryName {
     PathSuffix(usize),
     Override(Box<str>),
@@ -69,9 +68,15 @@ impl Entry {
     }
 
     fn name(&self) -> &str {
-        match &self.name {
-            EntryName::PathSuffix(start) => &self.path[*start..],
-            EntryName::Override(name) => name,
+        self.name.text(&self.path)
+    }
+}
+
+impl EntryName {
+    fn text<'a>(&'a self, path: &'a str) -> &'a str {
+        match self {
+            Self::PathSuffix(start) => &path[*start..],
+            Self::Override(name) => name,
         }
     }
 }
@@ -157,12 +162,32 @@ impl Listing {
 }
 
 /// A visible row: `path` is the deepest folder of a folded chain.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Line {
-    pub path: String,
-    pub label: String,
+    path: String,
+    label: EntryName,
     pub depth: usize,
     pub kind: LineKind,
+}
+
+impl Line {
+    // The root and folded directories have their own display labels.
+    pub(super) fn labelled(path: String, label: String, depth: usize, kind: LineKind) -> Self {
+        Self {
+            path,
+            label: EntryName::Override(label.into_boxed_str()),
+            depth,
+            kind,
+        }
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(super) fn label(&self) -> &str {
+        self.label.text(&self.path)
+    }
 }
 
 /// Unlike a raw listing, a visible folder knows whether it is open.
@@ -305,12 +330,12 @@ impl Project {
         };
         let label = root_label(root.workspace_path.as_deref());
         let open = self.expanded.contains("");
-        emit(Line {
-            path: String::new(),
+        emit(Line::labelled(
+            String::new(),
             label,
-            depth: 0,
-            kind: LineKind::Folder(open),
-        });
+            0,
+            LineKind::Folder(open),
+        ));
         self.heads.clear();
         let mut budget = LOOKAHEAD;
         let truncated = open && self.visit(&root, 1, load, &mut budget, &mut emit);
@@ -344,7 +369,9 @@ impl Project {
             if let Some(kind) = leaf {
                 emit(Line {
                     path: entry.path.clone(),
-                    label: entry.name().to_owned(),
+                    // Copy the suffix offset, not a second copy of the file name.
+                    // Neither this row nor a sibling panel keeps the listing alive.
+                    label: entry.name.clone(),
                     depth,
                     kind,
                 });
@@ -358,12 +385,7 @@ impl Project {
             } else {
                 None
             };
-            emit(Line {
-                path,
-                label,
-                depth,
-                kind: LineKind::Folder(open),
-            });
+            emit(Line::labelled(path, label, depth, LineKind::Folder(open)));
             // Keep the immutable child listing alive across insertions during recursion.
             if let Some(child) = child {
                 // Always visit siblings, even after finding an incomplete listing.

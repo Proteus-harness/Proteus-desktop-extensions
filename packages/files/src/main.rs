@@ -380,7 +380,7 @@ impl Files {
             .iter()
             .map(|(line, status)| {
                 Self::project_row(
-                    line.clone(),
+                    line,
                     *status,
                     inputs.repository,
                     inputs.cwd.as_deref(),
@@ -414,18 +414,8 @@ impl Files {
     fn preview(selected: Option<&str>) -> Value {
         // The settings sample has a fixed layout. Reading the session Project
         // here would reuse its cached workspace listings and expansion state.
-        let rows = PREVIEW_ROWS.map(|(path, label, depth, kind)| {
-            Self::row_face(
-                Line {
-                    path: path.into(),
-                    label: label.into(),
-                    depth,
-                    kind,
-                },
-                None,
-                selected,
-                Self::absolute(None, path),
-            )
+        let rows = PREVIEW_ROWS.map(|row @ (path, ..)| {
+            Self::row_face(row, None, selected, Self::absolute(None, path))
         });
         Self::tree("files-preview", rows.into())
     }
@@ -441,7 +431,7 @@ impl Files {
     fn row(&self, line: Line) -> Value {
         let status = Self::row_status(&self.git, &line);
         Self::project_row(
-            line,
+            &line,
             status,
             self.git.repository,
             self.cwd.as_deref(),
@@ -453,21 +443,21 @@ impl Files {
         let directory = matches!(line.kind, LineKind::Folder(_));
         // Open folders and the root use fixed tones, and folder menus do not
         // expose file diff/restore actions. Only a collapsed folder needs tint.
-        if directory && (line.kind == LineKind::Folder(true) || line.path.is_empty()) {
+        if directory && (line.kind == LineKind::Folder(true) || line.path().is_empty()) {
             git::RowStatus::Clean
         } else {
-            git.row(&line.path, directory)
+            git.row(line.path(), directory)
         }
     }
 
     fn project_row(
-        line: Line,
+        line: &Line,
         status: git::RowStatus,
         repository: bool,
         cwd: Option<&str>,
         selected: Option<&str>,
     ) -> Value {
-        let path = line.path.as_str();
+        let path = line.path();
         let expanded = line.kind.expanded();
         let directory = expanded.is_some();
         let absolute = Self::absolute(cwd, path);
@@ -479,7 +469,7 @@ impl Files {
             status,
         });
         let mut row = Self::row_face(
-            line,
+            (path, line.label(), line.depth, line.kind),
             status.color().map(git::Status::tone),
             selected,
             absolute,
@@ -490,17 +480,16 @@ impl Files {
 
     // Workspace actions belong to the live tree, not the selectable settings sample.
     fn row_face(
-        line: Line,
+        (path, label, depth, kind): (&str, &str, usize, LineKind),
         change_tone: Option<&str>,
         selected: Option<&str>,
         hint: String,
     ) -> Value {
-        let path = line.path.as_str();
-        let expanded = line.kind.expanded();
+        let expanded = kind.expanded();
         let selected = expanded.is_none() && selected == Some(path);
         let icon = match expanded {
             Some(open) => icons::folder(open),
-            None => icons::file(path, line.kind == LineKind::Symlink),
+            None => icons::file(path, kind == LineKind::Symlink),
         };
         let (tone, icon_tone) = match expanded {
             Some(true) => ("default", "default"),
@@ -509,15 +498,11 @@ impl Files {
             None => ("default", change_tone.unwrap_or("default")),
         };
         // The row owns its compact display strings.
-        let id = if line.path.is_empty() {
-            Value::from(ROOT)
-        } else {
-            tight_text(line.path)
-        };
+        let id = if path.is_empty() { ROOT } else { path };
         Value::Object(serde_json::Map::from_iter([
-            ("id".into(), id),
-            ("label".into(), tight_text(line.label)),
-            ("depth".into(), line.depth.into()),
+            ("id".into(), id.into()),
+            ("label".into(), label.into()),
+            ("depth".into(), depth.into()),
             ("expanded".into(), expanded.map_or(Value::Null, Value::Bool)),
             ("tone".into(), tone.into()),
             ("selected".into(), selected.into()),
@@ -570,12 +555,7 @@ mod tests {
     use super::*;
 
     fn line(path: &str, label: &str, kind: LineKind) -> Line {
-        Line {
-            path: path.to_owned(),
-            label: label.to_owned(),
-            depth: 1,
-            kind,
-        }
+        Line::labelled(path.to_owned(), label.to_owned(), 1, kind)
     }
 
     #[test]
@@ -666,7 +646,7 @@ mod tests {
                             {"name": file, "path": file, "kind": "file"}
                         ]})))
                     },
-                    |line| paths.push(line.path),
+                    |line| paths.push(line.path().to_owned()),
                 )
                 .unwrap();
             paths
@@ -784,7 +764,7 @@ mod tests {
         files.file(&host, "src", "expand");
         assert!(files.project.is_expanded("src"));
         let row = Files::project_row(
-            line("README.md", "README.md", LineKind::File),
+            &line("README.md", "README.md", LineKind::File),
             git::RowStatus::Clean,
             false,
             None,
@@ -825,10 +805,11 @@ mod tests {
             ]})),
             ..Files::default()
         };
-        let mut edited = line("src/main.rs", "main.rs", LineKind::File);
-        edited.path.reserve(256);
-        edited.label.reserve(256);
-        let row = files.row(edited);
+        let mut path = "src/main.rs".to_owned();
+        let mut label = "main.rs".to_owned();
+        path.reserve(256);
+        label.reserve(256);
+        let row = files.row(Line::labelled(path, label, 1, LineKind::File));
         for field in ["id", "label", "hint"] {
             let Value::String(text) = &row[field] else {
                 panic!("expected string");
@@ -883,10 +864,12 @@ mod tests {
             assert_eq!(files.row(line(path, name, LineKind::File)), expected);
         }
 
-        let root = files.row(Line {
-            depth: 0,
-            ..line("", "proj", LineKind::Folder(true))
-        });
+        let root = files.row(Line::labelled(
+            String::new(),
+            "proj".into(),
+            0,
+            LineKind::Folder(true),
+        ));
         assert_eq!((root.str("id"), root.str("icon")), (ROOT, "folder-open"));
         assert_eq!(
             (root.str("tone"), root.str("icon_tone")),

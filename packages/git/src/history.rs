@@ -169,7 +169,7 @@ impl Git {
     fn fetch_log(host: &Host, all: bool, skip: usize) -> Result<Log> {
         let (limit, skip) = (PAGE.to_string(), skip.to_string());
         let scope = if all { "true" } else { "false" };
-        let page = host.deferred_api(
+        let page = host.deferred_shared_api(
             "/workspace/log",
             &[("limit", &limit), ("skip", &skip), ("all", scope)],
         )?;
@@ -214,7 +214,7 @@ impl Git {
             Some(entry) if entry.short.as_ref() == short => entry.parents.has_any(),
             _ => {
                 let reply = host
-                    .deferred_api(
+                    .deferred_shared_api(
                         "/workspace/log",
                         &[("limit", "1"), ("skip", "0"), ("all", "false")],
                     )
@@ -448,8 +448,13 @@ mod tests {
             .as_str()
             .unwrap()
             .as_ptr();
-        let page = Log::from_page(raw);
-        assert!(page.more);
+        let raw = Arc::new(raw);
+        let shared = Log::decode_page(Arc::clone(&raw), true);
+        assert_eq!(Arc::strong_count(&raw), 1);
+        assert_eq!(raw["entries"][0]["unused"], "drop");
+        let page = Log::decode_page(raw, true);
+        assert_eq!(rows(&shared.entries, None), rows(&page.entries, None));
+        assert!(shared.more && page.more);
         assert_eq!(page.entries.len(), 3);
         let first = &page.entries[0];
         assert_eq!(

@@ -1,5 +1,8 @@
 //! Decoded Git history pages and records, shared by state and presentation.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use proteus_extension::{Value, ValueExt};
 
 /// Loaded pages of `/workspace/log`.
@@ -21,7 +24,7 @@ pub struct LogEntry {
     pub email: Box<str>,
     summary: Box<str>,
     pub(super) parents: Parents,
-    pub(super) refs: Vec<LogRef>,
+    pub(super) refs: Box<[LogRef]>,
     pub(super) time: Option<f64>,
 }
 
@@ -32,33 +35,26 @@ pub(super) enum Parents {
     Root,
     // Parent presence is sufficient for branch history and malformed graph rows.
     Present,
-    Single(String),
-    Merge(Vec<Value>),
+    Single(Box<str>),
+    Merge(Box<[Box<str>]>),
 }
 
 impl Parents {
-    fn from_values(mut values: Vec<Value>) -> Self {
-        if values.is_empty() {
+    fn from_values(parents: Cow<'_, Value>, graph: bool) -> Self {
+        if parents.as_array().is_none_or(Vec::is_empty) {
             return Self::Root;
         }
-        values.retain(Value::is_string);
-        match values.len() {
-            0 => Self::Present,
-            1 => {
-                let Some(Value::String(name)) = values.pop() else {
-                    unreachable!("retained only strings");
-                };
-                Self::Single(name)
-            }
-            _ => {
-                // Reuse the array for wide merges. Only give up a mostly
-                // empty allocation after filtering invalid entries.
-                if values.len() < values.capacity() / 2 {
-                    values.shrink_to_fit();
-                }
-                Self::Merge(values)
-            }
+        if !graph {
+            return Self::Present;
         }
+        let mut ids = rows(parents).filter_map(text);
+        let Some(first) = ids.next() else {
+            return Self::Present;
+        };
+        let Some(second) = ids.next() else {
+            return Self::Single(first);
+        };
+        Self::Merge([first, second].into_iter().chain(ids).collect())
     }
 
     pub(super) fn has_any(&self) -> bool {
@@ -66,14 +62,12 @@ impl Parents {
     }
 
     pub(super) fn ids(&self) -> impl Iterator<Item = &str> {
-        let (single, merge) = match self {
-            Self::Root | Self::Present => (None, &[][..]),
-            Self::Single(name) => (Some(name.as_str()), &[][..]),
-            Self::Merge(names) => (None, names.as_slice()),
+        let names: &[Box<str>] = match self {
+            Self::Root | Self::Present => &[],
+            Self::Single(name) => std::slice::from_ref(name),
+            Self::Merge(names) => names,
         };
-        single
-            .into_iter()
-            .chain(merge.iter().filter_map(Value::as_str))
+        names.iter().map(AsRef::as_ref)
     }
 }
 
@@ -91,45 +85,49 @@ pub(super) enum RefKind {
     Other,
 }
 
+// The SDK may still own a cached page. Borrow only until projection; a
+// one-owner page can instead donate the strings in its rows and ref chips.
+fn field<'a>(row: &mut Cow<'a, Value>, key: &str) -> Cow<'a, Value> {
+    match row {
+        Cow::Borrowed(row) => Cow::Borrowed(row.at(key)),
+        Cow::Owned(row) => Cow::Owned(row.get_mut(key).map(Value::take).unwrap_or_default()),
+    }
+}
+
+fn rows(value: Cow<'_, Value>) -> impl Iterator<Item = Cow<'_, Value>> {
+    let (borrowed, owned) = match value {
+        Cow::Borrowed(Value::Array(items)) => (items.as_slice(), Vec::new()),
+        Cow::Owned(Value::Array(items)) => (&[][..], items),
+        _ => (&[][..], Vec::new()),
+    };
+    borrowed
+        .iter()
+        .map(Cow::Borrowed)
+        .chain(owned.into_iter().map(Cow::Owned))
+}
+
+fn text(value: Cow<'_, Value>) -> Option<Box<str>> {
+    match value {
+        Cow::Borrowed(Value::String(text)) => Some(text.as_str().into()),
+        Cow::Owned(Value::String(text)) => Some(text.into_boxed_str()),
+        _ => None,
+    }
+}
+
 impl LogEntry {
-    fn decode(mut entry: Value, graph: bool) -> Self {
-        fn take(entry: &mut Value, key: &str) -> Value {
-            entry.get_mut(key).map(Value::take).unwrap_or_default()
-        }
-
-        fn text(entry: &mut Value, key: &str) -> Box<str> {
-            match take(entry, key) {
-                Value::String(text) => text.into_boxed_str(),
-                _ => Box::default(),
-            }
-        }
-
-        fn list(entry: &mut Value, key: &str) -> Vec<Value> {
-            match take(entry, key) {
-                Value::Array(items) => items,
-                _ => Vec::new(),
-            }
-        }
-
+    fn decode(mut entry: Cow<'_, Value>, graph: bool) -> Self {
         Self {
-            hash: text(&mut entry, "hash"),
-            short: text(&mut entry, "short"),
-            author: text(&mut entry, "author"),
+            hash: text(field(&mut entry, "hash")).unwrap_or_default(),
+            short: text(field(&mut entry, "short")).unwrap_or_default(),
+            author: text(field(&mut entry, "author")).unwrap_or_default(),
             email: if graph {
-                text(&mut entry, "email")
+                text(field(&mut entry, "email")).unwrap_or_default()
             } else {
                 Box::default()
             },
-            summary: text(&mut entry, "summary"),
-            parents: if graph {
-                Parents::from_values(list(&mut entry, "parents"))
-            } else if entry.list("parents").is_empty() {
-                Parents::Root
-            } else {
-                Parents::Present
-            },
-            refs: list(&mut entry, "refs")
-                .into_iter()
+            summary: text(field(&mut entry, "summary")).unwrap_or_default(),
+            parents: Parents::from_values(field(&mut entry, "parents"), graph),
+            refs: rows(field(&mut entry, "refs"))
                 .filter(|chip| graph || chip.str("kind") == "tag")
                 .map(|mut chip| LogRef {
                     kind: match chip.str("kind") {
@@ -138,7 +136,7 @@ impl LogEntry {
                         "tag" => RefKind::Tag,
                         _ => RefKind::Other,
                     },
-                    name: text(&mut chip, "name"),
+                    name: text(field(&mut chip, "name")).unwrap_or_default(),
                 })
                 .collect(),
             time: entry.f64("time"),
@@ -149,7 +147,7 @@ impl LogEntry {
 #[cfg(test)]
 impl From<Value> for LogEntry {
     fn from(entry: Value) -> Self {
-        Self::decode(entry, true)
+        Self::decode(Cow::Owned(entry), true)
     }
 }
 
@@ -162,31 +160,28 @@ impl LogEntry {
 impl Log {
     #[cfg(test)]
     pub(super) fn from_page(page: Value) -> Self {
-        Self::decode_page(page, true)
+        Self::decode_page(Arc::new(page), true)
     }
 
     // The branch panel preserves pages and offsets when closed, but never
     // draws lanes, searches email, or shows non-tag ref chips. The graph
     // loads its own all-refs pages, including their full identities.
-    pub(super) fn decode_page(mut page: Value, graph: bool) -> Self {
+    pub(super) fn decode_page(mut page: Arc<Value>, graph: bool) -> Self {
+        let mut page = match Arc::get_mut(&mut page) {
+            Some(owned) => Cow::Owned(owned.take()),
+            None => Cow::Borrowed(page.as_ref()),
+        };
         let more = page.bool("has_more");
-        let head = match page.get_mut("head").map(Value::take) {
-            Some(Value::String(oid))
-                if matches!(oid.len(), 40 | 64)
-                    && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-            {
-                Some(oid)
-            }
+        let valid =
+            |oid: &str| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit());
+        let head = match field(&mut page, "head") {
+            Cow::Owned(Value::String(oid)) if valid(&oid) => Some(oid),
+            Cow::Borrowed(Value::String(oid)) if valid(oid) => Some(oid.clone()),
             _ => None,
         };
-        let entries = match page.get_mut("entries").map(Value::take) {
-            Some(Value::Array(items)) => {
-                let mut entries = Vec::with_capacity(items.len());
-                entries.extend(items.into_iter().map(|row| LogEntry::decode(row, graph)));
-                entries
-            }
-            _ => Vec::new(),
-        };
+        let entries = rows(field(&mut page, "entries"))
+            .map(|entry| LogEntry::decode(entry, graph))
+            .collect();
         Self {
             entries,
             more,
@@ -255,8 +250,8 @@ mod tests {
             let row = json!({"hash":"abc","short":"a","author":"author","email":"find-in-graph",
                 "summary":"original","time":9,"parents":parents,
                 "refs":[{"kind":"head","name":"HEAD"},{"kind":"tag","name":"b"},{"kind":"tag","name":"a"},{"kind":"custom","name":"other"}]});
-            let full = LogEntry::decode(row.clone(), true);
-            let branch = LogEntry::decode(row, false);
+            let full = LogEntry::decode(Cow::Owned(row.clone()), true);
+            let branch = LogEntry::decode(Cow::Owned(row), false);
             assert_eq!(&*full.email, "find-in-graph");
             assert_eq!(full.refs.len(), 4);
             assert_eq!(full.parents.has_any(), present);
