@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use describe::{BadgeSummary, describe, remaining_number};
 use proteus_extension::ui::{
-    Node as _, badge_preview_with, checkbox, metric_badge, note, setting_reset, setting_row, stack,
+    Node as _, badge_preview_with, checkbox, metric_badge, setting_reset, setting_row, stack,
 };
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
 
@@ -116,7 +116,7 @@ impl Extension for Quota {
         let hide_zero = hide_zero_credits(host);
         if surface == Surface::Preview {
             let sample = preview();
-            let (children, left) = view::render(&sample, PREVIEW_TIME, hide_zero, false);
+            let (children, left) = view::render(&sample, PREVIEW_TIME, hide_zero);
             let body = stack(children).with("gap", "medium");
             let root = match left {
                 Some(left) => badge_preview_with(host, body, || badge_face(host, left)),
@@ -167,8 +167,8 @@ impl Extension for Quota {
         self.refresh(host);
         if surface == Surface::Popup {
             let children = match self.snapshot() {
-                Ok(snapshot) => view::render(snapshot, now(), hide_zero, true).0,
-                Err(message) => vec![view::heading("Лимиты", None, true), note(message)],
+                Ok(snapshot) => view::render(snapshot, now(), hide_zero).0,
+                Err(message) => view::status(message, self.can_retry()),
             };
             host.show(view, stack(children).with("gap", "small"));
         } else {
@@ -216,7 +216,9 @@ impl Extension for Quota {
                 _ => metric_badge::action(host, action, value, HIDE_BY_DEFAULT, true),
             };
         }
-        if action == "refresh" && host.surface(view).is_some_and(live_surface) {
+        // A delayed retry from a previous popup must not invalidate a newer
+        // successful reading, or enqueue another request during the retry.
+        if action == "refresh" && host.surface(view) == Some(Surface::Popup) && self.can_retry() {
             recent::invalidate();
             self.stale = true;
         }
@@ -297,8 +299,13 @@ impl Quota {
         );
     }
 
+    fn can_retry(&self) -> bool {
+        self.request.is_none() && matches!(self.response, Some(Err(_)))
+    }
+
     fn snapshot(&self) -> std::result::Result<&Value, String> {
         match &self.response {
+            Some(Err(_)) if self.request.is_some() => Err("Загрузка…".into()),
             Some(Err(error)) => Err(format!("Не удалось получить: {error}")),
             _ if self.active_config.is_none() => Err("Нет активной сессии.".into()),
             None => Err("Загрузка…".into()),

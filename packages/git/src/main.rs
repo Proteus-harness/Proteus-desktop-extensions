@@ -527,7 +527,8 @@ impl Extension for Git {
                 }
             }
             "diff_all" => {
-                // The panel opens this document; the document's own button refreshes it.
+                // The panel opens this document. A retry in the document
+                // also drops the failed read before reloading its patches.
                 let argument = Document::Changes.argument();
                 if host.surface(view) == Some(Surface::Document)
                     && host.argument(view) == Some(argument.as_str())

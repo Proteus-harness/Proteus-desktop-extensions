@@ -8,24 +8,19 @@ use crate::describe::{
 };
 
 /// Detail nodes and the enforced remainder for a preview's badge.
-pub fn render(
-    snapshot: &Value,
-    now: f64,
-    hide_zero_credits: bool,
-    refresh: bool,
-) -> (Vec<Value>, Option<f64>) {
+pub fn render(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Vec<Value>, Option<f64>) {
     let mut children = Vec::new();
     let mut limiting = None;
     let metadata = metadata(snapshot, now);
     let buckets = snapshot.list("buckets");
     if buckets.is_empty() {
-        children.push(heading("Лимиты", metadata.as_deref(), refresh));
+        children.push(heading("Лимиты", metadata.as_deref()));
     }
     for (index, bucket) in buckets.iter().enumerate() {
         let name = bucket_name(bucket);
         let informational = bucket.bool("informational");
         let mut windows = vec![if index == 0 {
-            heading(name, metadata.as_deref(), refresh)
+            heading(name, metadata.as_deref())
         } else {
             text(name)
         }];
@@ -62,20 +57,28 @@ pub fn render(
     (children, limiting)
 }
 
-pub fn heading(name: &str, metadata: Option<&str>, refresh: bool) -> Value {
+fn heading(name: &str, metadata: Option<&str>) -> Value {
     let mut items = vec![text(name).with("size", "large")];
     if let Some(metadata) = metadata {
         items.push(note(format!("· {metadata}")));
     }
-    if refresh {
-        items.push(
-            button("", "refresh")
-                .with("variant", "ghost")
-                .with("icon", "refresh-cw")
-                .with("hint", "Обновить"),
-        );
-    }
     row(items).with("gap", "small")
+}
+
+pub fn status(message: String, failed: bool) -> Vec<Value> {
+    if !failed {
+        return vec![heading("Лимиты", None), note(message)];
+    }
+    vec![
+        row(vec![
+            text("Лимиты").with("size", "large"),
+            button("Повторить", "refresh")
+                .with("variant", "ghost")
+                .with("icon", "refresh-cw"),
+        ])
+        .with("gap", "small"),
+        note(message).with("tone", "danger"),
+    ]
 }
 
 fn metadata(snapshot: &Value, now: f64) -> Option<String> {
@@ -136,7 +139,7 @@ mod tests {
                 informational
             );
             assert!(lines.contains(&"shared: лимит исчерпан".to_owned()));
-            let (cards, preview_left) = render(&snapshot, 1., true, false);
+            let (cards, preview_left) = render(&snapshot, 1., true);
             assert_eq!(preview_left, remaining);
             let shared = &cards[1]["children"];
             assert_eq!(shared[0]["text"], "shared");
@@ -168,7 +171,7 @@ mod tests {
                 "name": name,
                 "allowed": false
             }]});
-            let (cards, _) = render(&snapshot, 1700000000., true, false);
+            let (cards, _) = render(&snapshot, 1700000000., true);
             let summary = crate::describe::describe(&snapshot, 1700000000., true);
             assert_eq!(cards[0]["children"][0]["children"][0]["text"], expected);
             assert_eq!(
@@ -184,7 +187,7 @@ mod tests {
         let snapshot = json!({"observed_at":1700000000,"notices":["Budgets Read required"],"buckets":[
             {"id":"shared","name":"Общий лимит","windows":[{"id":"monthly","used_percent":20}]},
             {"id":"budget","windows":[{"id":"budget","used_percent":25,"amount":{"used":12.5,"limit":50,"unit":"USD"}}]}]});
-        let (nodes, _) = render(&snapshot, 1700000000., true, false);
+        let (nodes, _) = render(&snapshot, 1700000000., true);
         let row = &nodes[0]["children"];
         assert_eq!(
             row[1]["text"],
@@ -240,7 +243,7 @@ mod tests {
                 lines[0],
                 format!("shared · 7 дн.: осталось {expected} · Время сброса не указано")
             );
-            let (nodes, preview_left) = render(&data, 1_700_000_000., true, false);
+            let (nodes, preview_left) = render(&data, 1_700_000_000., true);
             assert_eq!(preview_left, left);
             let children = &nodes[0]["children"];
             assert_eq!(children[2]["type"], "progress");
@@ -255,14 +258,14 @@ mod tests {
     }
 
     #[test]
-    fn one_header_shows_plan_and_local_time_with_a_single_refresh_control() {
+    fn header_shows_only_the_plan_and_local_time_beside_the_provider() {
         let now = 1_700_000_000.;
         let snapshot = json!({"plan":" prolite ", "observed_at":now, "buckets":[{
             "id":"codex", "name":"Codex", "windows":[{
                 "id":"weekly","used_percent":89,"resets_at":now + 124. * 3600. + 600.
             }]
         }]});
-        let (nodes, left) = render(&snapshot, now, true, true);
+        let (nodes, left) = render(&snapshot, now, true);
         assert_eq!(left, Some(11.));
         assert_eq!(nodes.len(), 1);
         let rows = nodes[0].list("children");
@@ -274,14 +277,15 @@ mod tests {
             header[1]["text"],
             format!("· prolite · {:02}:{:02}", seen.hour, seen.minute)
         );
-        assert_eq!(header[2]["hint"], "Обновить");
-        assert_eq!(header[2]["action"], "refresh");
+        assert_eq!(header.len(), 2);
+        assert_eq!(header[0]["size"], "large");
+        assert_eq!(header[1]["tone"], "muted");
         assert_eq!(
             rows[1]["text"],
             "7 дн. · осталось 11% · сброс через 124 ч 10 мин"
         );
         assert_eq!(rows[2]["type"], "progress");
-        let (later, _) = render(&snapshot, now + 2. * 86400., true, false);
+        let (later, _) = render(&snapshot, now + 2. * 86400., true);
         let rows = later[0].list("children");
         assert_eq!(rows[0].list("children").len(), 2);
         assert_eq!(
@@ -295,17 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn absent_metadata_and_credits_only_snapshots_keep_the_refresh_action() {
+    fn credits_only_snapshot_has_no_empty_header_slot() {
         let snapshot = json!({"plan":" ", "observed_at":"missing", "credits":{"balance":2}});
         assert_eq!(metadata(&snapshot, 10.), None);
         assert_eq!(
             metadata(&json!({"plan": " pro "}), 10.).as_deref(),
             Some("pro")
         );
-        let (nodes, left) = render(&snapshot, 10., true, true);
+        let (nodes, left) = render(&snapshot, 10., true);
         assert_eq!(left, None);
         assert_eq!(nodes[0]["children"][0]["text"], "Лимиты");
-        assert_eq!(nodes[0]["children"][1]["action"], "refresh");
+        assert_eq!(nodes[0].list("children").len(), 1);
         assert_eq!(nodes[1]["text"], "Кредиты · 2");
     }
 

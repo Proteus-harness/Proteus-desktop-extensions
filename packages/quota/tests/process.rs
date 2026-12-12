@@ -257,6 +257,15 @@ fn api_session_switch_and_refresh() {
         badge["session_dir"] == "/empty" && has_line(badge, "Провайдер не сообщает лимиты.")
     });
     assert_eq!(badge["face"]["type"], "icon");
+    process.send(json!({"type":"render","context":"fixture","view":"empty","surface":"popup","session_dir":"/empty"}));
+    let unavailable = process.badge(|frame| frame["view"] == "empty");
+    assert!(
+        unavailable
+            .to_string()
+            .contains("Провайдер не сообщает лимиты.")
+    );
+    assert!(!unavailable.to_string().contains("refresh"));
+    assert_eq!(unavailable["root"]["children"][1]["tone"], "muted");
 
     let before = served.load(Ordering::SeqCst);
     process.send(json!({"type": "event", "context":"fixture", "event": "run_settled", "session_dir": "/empty"}));
@@ -264,7 +273,8 @@ fn api_session_switch_and_refresh() {
     assert_eq!(served.load(Ordering::SeqCst), before + 1);
 
     process.send(json!({"type": "event", "context":"fixture", "event": "session_opened", "session_dir": "/fail"}));
-    let badge = process.badge(|badge| has_line(badge, "Не удалось получить"));
+    let badge =
+        process.badge(|badge| badge["view"] == "badge" && has_line(badge, "Не удалось получить"));
     assert_eq!(
         badge["lines"],
         json!(["Не удалось получить: fixture failure"])
@@ -295,13 +305,15 @@ fn popup_shows_windows_budget_and_permission_notice() {
             proteus_extension::local_time(1_700_000_000.)
         )
     );
-    assert_eq!(header["children"][2]["action"], "refresh");
+    assert_eq!(header["children"].as_array().unwrap().len(), 2);
+    assert_eq!(header["children"][1]["tone"], "muted");
     let serialized = popup.to_string();
     assert!(!serialized.contains("Demo model"));
     assert_eq!(serialized.matches("Quota fixture").count(), 1);
-    assert_eq!(serialized.matches("Обновить").count(), 1);
+    assert!(!serialized.contains("refresh"));
+    assert!(!serialized.contains("Обновить"));
+    assert!(children.iter().any(|node| node["tone"] == "warning"));
     for expected in [
-        "Обновить",
         "5 ч",
         "7 дн.",
         "Месяц",
@@ -331,7 +343,7 @@ fn refresh_failure_removes_old_successful_ring() {
     process.send(json!({"type":"render","context":"fixture","view":"badge","surface":"badge","session_dir":"/flaky"}));
     process.badge(|value| value["face"]["type"] == "ring");
     process.send(
-        json!({"type":"action","context":"fixture","view":"badge","action":"refresh","value":null}),
+        json!({"type":"event","context":"fixture","session_dir":"/flaky","event":"run_settled"}),
     );
     let badge = process.badge(|value| has_line(value, "Не удалось получить"));
     assert_eq!(badge["title"], "Лимиты модели");
@@ -417,7 +429,10 @@ fn reopening_live_codex_chat_keeps_its_own_quota_after_shared_eviction() {
         requests.recv_timeout(Duration::from_millis(300)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
-    process.send(json!({"type":"action","context":"work","view":"work-popup","action":"refresh"}));
+    assert!(!popup.to_string().contains("refresh"));
+    process.send(
+        json!({"type":"event","context":"work","session_dir":"/codex-work","event":"run_settled"}),
+    );
     reply(30);
     process.badge(|v| v["view"] == "work" && v["face"]["percent"].as_f64() == Some(70.));
     process.send(
@@ -446,7 +461,10 @@ fn switching_codex_chats_reuses_a_fresh_ring_from_the_same_profile_without_flick
     let popup = process.badge(|v| v["view"] == "popup");
     assert!(popup.to_string().contains("осталось 90%"));
     assert_eq!(served.load(Ordering::SeqCst), 1);
-    process.send(json!({"type":"action","context":"fixture","view":"popup","action":"refresh"}));
+    assert!(!popup.to_string().contains("refresh"));
+    process.send(
+        json!({"type":"event","context":"fixture","session_dir":"/codex-a","event":"run_settled"}),
+    );
     process.badge(|v| v["face"]["percent"].as_f64() == Some(80.));
     assert_eq!(served.load(Ordering::SeqCst), 2);
     process.send(
@@ -474,7 +492,7 @@ fn a_failed_codex_refresh_cannot_resurrect_a_previous_ring_in_another_chat() {
     let mut process = Process::start(&origin);
     open_codex(&mut process, "/codex-flaky", "work");
     process.badge(|v| v["face"]["percent"].as_f64() == Some(90.));
-    process.send(json!({"type":"action","context":"fixture","view":"badge","action":"refresh"}));
+    process.send(json!({"type":"event","context":"fixture","session_dir":"/codex-flaky","event":"run_settled"}));
     process.badge(|v| has_line(v, "refresh failed"));
     open_codex(&mut process, "/codex-b", "work");
     let first = process.badge(|v| v["session_dir"] == "/codex-b");
@@ -684,7 +702,7 @@ fn quota_completion_does_not_poll_a_settings_only_view() {
 }
 
 #[test]
-fn refresh_from_a_rebound_preview_does_not_invalidate_live_quota() {
+fn only_a_failed_popup_can_retry_and_late_clicks_cannot_invalidate_new_quota() {
     let (origin, requests) = controlled_server();
     let mut process = Process::start(&origin);
     let render = |view: &str, surface: &str| json!({"type":"render","context":"fixture","session_dir":"/a","view":view,"surface":surface});
@@ -694,9 +712,19 @@ fn refresh_from_a_rebound_preview_does_not_invalidate_live_quota() {
     };
 
     process.send(render("badge", "badge"));
-    reply(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 20);
-    process.badge(|v| v["face"]["percent"].as_f64() == Some(80.));
+    let mut stream = requests.recv_timeout(Duration::from_secs(2)).unwrap();
     process.send(render("slot", "popup"));
+    let loading = process.badge(|v| v["view"] == "slot");
+    assert!(loading.to_string().contains("Загрузка"));
+    assert!(!loading.to_string().contains("refresh"));
+    write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+    drop(stream);
+    let failed = process.badge(|v| v["view"] == "slot" && v.to_string().contains("Повторить"));
+    let rows = &failed["root"]["children"];
+    assert_eq!(rows[0]["direction"], "row");
+    assert_eq!(rows[0]["children"][1]["label"], "Повторить");
+    assert_eq!(rows[0]["children"][1]["action"], "refresh");
+    assert_eq!(rows[1]["tone"], "danger");
     process.send(render("slot", "preview"));
     process.send(refresh("slot"));
     // The new popup is a FIFO fence and a live consumer of any stale flag.
@@ -711,8 +739,21 @@ fn refresh_from_a_rebound_preview_does_not_invalidate_live_quota() {
     );
 
     process.send(refresh("fence"));
-    reply(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 30);
-    process.badge(|v| v["face"]["percent"].as_f64() == Some(70.));
+    let retry = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    let loading = process.badge(|v| v["view"] == "fence" && v.to_string().contains("Загрузка"));
+    assert!(!loading.to_string().contains("refresh"));
+    process.send(refresh("fence"));
+    reply(retry, 30);
+    let success = process.badge(|v| v["view"] == "fence" && v.to_string().contains("осталось 70%"));
+    assert!(!success.to_string().contains("refresh"));
+    process.send(refresh("fence"));
+    process.send(render("done", "popup"));
+    let done = process.badge(|v| v["view"] == "done");
+    assert!(done.to_string().contains("осталось 70%"));
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
 
 #[test]
@@ -751,7 +792,9 @@ fn active_quota_model_belongs_to_its_sdk_instance_not_the_last_window() {
     let popup = process.badge(|m| m["view"] == "home");
     let body = popup["root"].to_string();
     assert!(
-        body.contains("Нет активной сессии.") && !body.contains("same model"),
+        body.contains("Нет активной сессии.")
+            && !body.contains("same model")
+            && !body.contains("refresh"),
         "{body}"
     );
     assert_eq!(served.load(Ordering::SeqCst), 2);

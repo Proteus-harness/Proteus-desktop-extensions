@@ -6,7 +6,7 @@ use crate::{
     document::diff_info,
     widgets::icon_button,
 };
-use proteus_extension::ui::{Node, diff_owned, muted, note, row, spacer, text};
+use proteus_extension::ui::{Node, button, diff_owned, muted, note, row, spacer, text};
 use proteus_extension::{Host, HttpPending, Result, Value, ValueExt, json};
 use std::{rc::Rc, sync::Arc};
 
@@ -237,18 +237,18 @@ impl Git {
         } else {
             format!("+{added} −{deleted}")
         };
-        let header = |mut label: Vec<Value>| {
-            label.extend([
-                note(lines),
-                spacer(),
-                icon_button("refresh-cw", "diff_all", Value::Null, "Обновить"),
-            ]);
+        let header = |mut label: Vec<Value>, retry: bool| {
+            label.push(note(lines));
+            if retry {
+                label.push(spacer());
+                label.push(button("Повторить", "diff_all").with("icon", "refresh-cw"));
+            }
             row(label)
         };
         if entries.is_empty() {
             self.change_pages.remove(view);
             return Ok(vec![
-                header(vec![text(format!("{count}: 0"))]),
+                header(vec![text(format!("{count}: 0"))], false),
                 muted(if truncated {
                     INCOMPLETE
                 } else {
@@ -279,7 +279,12 @@ impl Git {
         } else {
             vec![text(format!("{count}: {}", entries.len()))]
         };
-        let mut children = vec![header(label)];
+        let retry = ready
+            && page
+                .parts
+                .iter()
+                .any(|part| part.diff.data().str("kind") == "unavailable");
+        let mut children = vec![header(label, retry)];
         if truncated {
             children.push(note(INCOMPLETE));
         }
@@ -367,6 +372,43 @@ mod tests {
         assert_eq!(page.parts.len(), 6);
         assert!(page.load(&files, patch));
         assert!(page.content(&files, true).str("patch").contains("+46.txt"));
+    }
+
+    #[test]
+    fn only_an_unavailable_patch_offers_retry_until_the_next_successful_poll() {
+        let mut git = Git::default();
+        let host = Host::default();
+        let empty = git.changes_document(&host, "doc").unwrap();
+        assert_eq!(empty[0].list("children").len(), 2);
+        let files = entries(2);
+        let status = json!({"entries":files, "added":2, "deleted":1});
+        git.update(status.clone());
+        let page = git.change_pages.entry("doc".to_owned()).or_default();
+        assert!(page.load(&files, |path, revision| {
+            if path == "1.txt" {
+                return Err(std::io::Error::other("fixture").into());
+            }
+            patch(path, revision)
+        }));
+        let failure = git.changes_document(&host, "doc").unwrap();
+        let action = failure[0].list("children").last().unwrap();
+        assert_eq!(action["action"], "diff_all");
+        assert_eq!(action["label"], "Повторить");
+        assert_eq!(failure[1]["files"][1]["message"], "Diff недоступен");
+
+        // The next status poll keeps the first patch's source token and
+        // retries the missing file even when paths and counts did not change.
+        git.update(status);
+        assert_eq!(git.change_pages["doc"].parts.len(), 1);
+        git.diffs
+            .insert("1.txt".to_owned(), patch("1.txt", Some("r1")).unwrap());
+        let success = git.changes_document(&host, "doc").unwrap();
+        let header = success[0].list("children");
+        assert_eq!(header.len(), 2);
+        assert_eq!(header[0]["text"], "Изменения: 2");
+        assert_eq!(header[1]["text"], "+2 −1");
+        assert_eq!(header[1]["tone"], "muted");
+        assert_eq!(success[1]["patch"], "+0.txt\n+1.txt\n");
     }
 
     #[test]
