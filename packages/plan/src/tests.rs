@@ -3,38 +3,48 @@ use model::{Snapshot, Status};
 use proteus_extension::json;
 
 #[test]
-fn first_mount_retains_execution_and_projected_entries() {
+fn plan_projects_run_keys_before_mount_and_preserves_active_presence() {
+    let project = Plan::project_session_state().unwrap();
     let mut host = Host::default();
     let mut extension = Plan::default();
-    for execution in [
-        json!(null),
-        json!({}),
-        json!({
-            "active":{"run_id":"r","status":"running","future":123},
-            "last":{"run_id":"prior","status":"done"}
-        }),
+    host.entries = vec![user(), plan("preserved", "pending")];
+    extension
+        .render(&mut host, "preview", Surface::Preview, None)
+        .unwrap();
+    assert!(host.state.is_none());
+    for (mut state, expected) in [
+        (Value::Null, Value::Null),
+        (json!({"connected":true}), json!({})),
+        (json!({"execution":null}), json!({"execution":null})),
+        (json!({"execution":{}}), json!({"execution":{}})),
+        (
+            json!({"execution":{"active":null,"last":null}}),
+            json!({"execution":{"active":null,"last":null}}),
+        ),
+        (
+            json!({"execution":{"active":{"options":{}},"other":123}}),
+            json!({"execution":{"active":{}}}),
+        ),
+        (
+            json!({"execution":{
+                "active":{"run_id":"r","status":"running","options":{"intent":"other"}},
+                "last":{"run_id":"prior","status":"error","error":"diagnostic"}
+            }, "config":{"model_options":["other"]}, "pending":{"requests":[1,2]}}),
+            json!({"execution":{
+                "active":{"run_id":"r","status":"running"},
+                "last":{"run_id":"prior","status":"error"}
+            }}),
+        ),
     ] {
-        host.state = Some(
-            json!({"execution":execution, "config":{"model_options":["other"]},
-            "context":{"used":123}, "pending":{"requests":[1,2]}, "activity":{}}),
-        );
-        host.entries = vec![user(), plan("preserved", "pending")];
+        project(&mut state);
+        assert_eq!(state, expected);
+        project(&mut state);
+        host.state = Some(state);
         extension
             .render(&mut host, "view", Surface::Page, None)
             .unwrap();
-        assert_eq!(host.state, Some(json!({"execution": execution})));
+        assert_eq!(host.state, Some(expected));
         assert_eq!(host.entries, [user(), plan("preserved", "pending")]);
-    }
-    for (state, expected) in [
-        (None, None),
-        (Some(Value::Null), Some(Value::Null)),
-        (Some(json!({"connected":true})), Some(json!({}))),
-    ] {
-        host.state = state;
-        extension
-            .render(&mut host, "view", Surface::Preview, None)
-            .unwrap();
-        assert_eq!(host.state, expected);
     }
 }
 

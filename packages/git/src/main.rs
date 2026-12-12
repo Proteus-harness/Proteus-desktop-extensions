@@ -309,7 +309,8 @@ impl Extension for Git {
                 .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline)
             {
-                let changes = host.deferred_api("/workspace/changes", &[("view", "summary")])?;
+                let changes =
+                    host.deferred_shared_api("/workspace/changes", &[("view", "summary")])?;
                 self.badge_summary = Some(BadgeSummary::from_changes(&changes));
                 self.deadline = Some(Instant::now() + POLL);
             }
@@ -718,7 +719,7 @@ impl Git {
         {
             return Ok(());
         }
-        match host.deferred_api("/workspace/changes/refs", &[]) {
+        match host.deferred_shared_api("/workspace/changes/refs", &[]) {
             Ok(reply) => match reply.get("refs_revision") {
                 Some(Value::String(revision)) => self.observe_graph_refs(Some(revision)),
                 Some(Value::Null) => self.observe_graph_refs(None),

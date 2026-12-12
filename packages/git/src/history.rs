@@ -52,7 +52,7 @@ fn tone(kind: RefKind) -> &'static str {
 fn segments(segments: &[Segment]) -> Vec<Value> {
     segments
         .iter()
-        .map(|segment| lane_segment(segment.from, segment.to, segment.color))
+        .map(|segment| lane_segment(segment.from.into(), segment.to.into(), segment.color.into()))
         .collect()
 }
 
@@ -75,8 +75,8 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
             let time = crate::history_data::commit_time(entry.time);
             let menu = commit_menu(hash);
             lane_row(hash, entry.summary(), lane.lane, lane.color)
-                .with("up", segments(&lane.up))
-                .with("down", segments(&lane.down))
+                .with("up", segments(lane.up()))
+                .with("down", segments(lane.down()))
                 .with("refs", refs)
                 .with(
                     "cells",

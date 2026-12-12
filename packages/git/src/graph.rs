@@ -10,11 +10,15 @@ pub const COLORS: usize = 8;
 /// Lanes the widget accepts; wider graphs are squeezed into the last lane.
 pub const LANES: usize = 64;
 
+// Only the bounded display coordinates are compact. Active lanes and
+// commit offsets stay full width until the segment is emitted.
+const _: () = assert!(LANES <= 256 && COLORS <= 256);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segment {
-    pub from: usize,
-    pub to: usize,
-    pub color: usize,
+    pub from: u8,
+    pub to: u8,
+    pub color: u8,
 }
 
 /// One commit row: its dot and the lines above (`up`) and below (`down`) it.
@@ -22,8 +26,18 @@ pub struct Segment {
 pub struct Row {
     pub lane: usize,
     pub color: usize,
-    pub up: Vec<Segment>,
-    pub down: Vec<Segment>,
+    up: Lines<Segment>,
+    down: Lines<Segment>,
+}
+
+impl Row {
+    pub fn up(&self) -> &[Segment] {
+        self.up.as_slice()
+    }
+
+    pub fn down(&self) -> &[Segment] {
+        self.down.as_slice()
+    }
 }
 
 // An open line follows its first parent straight down, or leaves a merge
@@ -94,27 +108,34 @@ struct LaneSlot {
     last_commit_end: usize,
 }
 
-enum Incoming {
-    One(usize),
-    Many(Vec<usize>),
+// A linear history needs just one segment per half-row and one incoming
+// lane per parent. Allocate a list only when lines actually meet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Lines<T> {
+    #[default]
+    Empty,
+    One(T),
+    Many(Vec<T>),
 }
 
-impl Incoming {
-    fn as_slice(&self) -> &[usize] {
+impl<T: Copy> Lines<T> {
+    fn as_slice(&self) -> &[T] {
         match self {
-            Self::One(lane) => std::slice::from_ref(lane),
-            Self::Many(lanes) => lanes,
+            Self::Empty => &[],
+            Self::One(line) => std::slice::from_ref(line),
+            Self::Many(lines) => lines,
         }
     }
 
-    fn push(&mut self, lane: usize) {
+    fn push(&mut self, line: T) {
         match self {
+            Self::Empty => *self = Self::One(line),
             Self::One(first) => {
-                let mut lanes = Vec::with_capacity(4);
-                lanes.extend([*first, lane]);
-                *self = Self::Many(lanes);
+                let mut lines = Vec::with_capacity(4);
+                lines.extend([*first, line]);
+                *self = Self::Many(lines);
             }
-            Self::Many(lanes) => lanes.push(lane),
+            Self::Many(lines) => lines.push(line),
         }
     }
 }
@@ -124,7 +145,7 @@ struct Graph<'a> {
     lanes: Vec<LaneSlot>,
     // Every lane strictly before this index is active. The candidate itself may be empty.
     first_candidate: usize,
-    parent_to_lanes: HashMap<&'a str, Incoming>,
+    parent_to_lanes: HashMap<&'a str, Lines<usize>>,
     next_color: usize,
     rows: Vec<Row>,
 }
@@ -158,8 +179,8 @@ impl<'a> Graph<'a> {
 
     fn add(&mut self, hash: &'a str, parents: impl IntoIterator<Item = &'a str>) {
         let row = self.rows.len();
-        let incoming = self.parent_to_lanes.remove(hash);
-        let columns = incoming.as_ref().map_or(&[][..], Incoming::as_slice);
+        let incoming = self.parent_to_lanes.remove(hash).unwrap_or_default();
+        let columns = incoming.as_slice();
         let lane = columns
             .iter()
             .min()
@@ -200,10 +221,7 @@ impl<'a> Graph<'a> {
                 )
             };
             self.lanes[column].active = line;
-            self.parent_to_lanes
-                .entry(parent)
-                .and_modify(|lanes| lanes.push(column))
-                .or_insert(Incoming::One(column));
+            self.parent_to_lanes.entry(parent).or_default().push(column);
         }
         self.lanes[lane].last_commit_end = row + 1;
     }
@@ -235,12 +253,12 @@ fn put(halves: &mut [Row], index: usize, up: bool, from: usize, to: usize, color
         return;
     };
     let segment = Segment {
-        from: from.min(LANES - 1),
-        to: to.min(LANES - 1),
-        color,
+        from: from.min(LANES - 1) as u8,
+        to: to.min(LANES - 1) as u8,
+        color: color as u8,
     };
     let list = if up { &mut row.up } else { &mut row.down };
-    if !list.contains(&segment) {
+    if !list.as_slice().contains(&segment) {
         list.push(segment);
     }
 }
@@ -266,7 +284,7 @@ where
 mod tests {
     use super::*;
 
-    fn segment(from: usize, to: usize, color: usize) -> Segment {
+    fn segment(from: u8, to: u8, color: u8) -> Segment {
         Segment { from, to, color }
     }
 
@@ -274,10 +292,10 @@ mod tests {
     fn a_linear_history_stays_on_one_lane() {
         let rows = layout([("c", vec!["b"]), ("b", vec!["a"]), ("a", vec![])]);
         assert!(rows.iter().all(|row| row.lane == 0 && row.color == 0));
-        assert_eq!(rows[0].up, []);
-        assert_eq!(rows[0].down, [segment(0, 0, 0)]);
-        assert_eq!(rows[1].up, [segment(0, 0, 0)]);
-        assert_eq!(rows[2].down, []);
+        assert_eq!(rows[0].up(), []);
+        assert_eq!(rows[0].down(), [segment(0, 0, 0)]);
+        assert_eq!(rows[1].up(), [segment(0, 0, 0)]);
+        assert_eq!(rows[2].down(), []);
     }
 
     #[test]
@@ -291,16 +309,16 @@ mod tests {
         ]);
         let lanes: Vec<usize> = rows.iter().map(|row| row.lane).collect();
         assert_eq!(lanes, [0, 0, 1, 0]);
-        assert_eq!(rows[0].down, [segment(0, 0, 0), segment(0, 1, 1)]);
-        assert!(rows[1].up.contains(&segment(1, 1, 1)));
-        assert!(rows[1].down.contains(&segment(1, 1, 1)));
-        let mut up = rows[2].up.clone();
+        assert_eq!(rows[0].down(), [segment(0, 0, 0), segment(0, 1, 1)]);
+        assert!(rows[1].up().contains(&segment(1, 1, 1)));
+        assert!(rows[1].down().contains(&segment(1, 1, 1)));
+        let mut up = rows[2].up().to_vec();
         up.sort_by_key(|segment| segment.from);
         assert_eq!(up, [segment(0, 0, 0), segment(1, 1, 1)]);
-        assert!(rows[2].down.contains(&segment(1, 1, 1)));
-        assert!(rows[3].up.contains(&segment(1, 0, 1)));
-        assert!(rows[3].up.contains(&segment(0, 0, 0)));
-        assert_eq!(rows[3].down, []);
+        assert!(rows[2].down().contains(&segment(1, 1, 1)));
+        assert!(rows[3].up().contains(&segment(1, 0, 1)));
+        assert!(rows[3].up().contains(&segment(0, 0, 0)));
+        assert_eq!(rows[3].down(), []);
     }
 
     #[test]
@@ -319,8 +337,17 @@ mod tests {
     fn unloaded_parents_run_off_the_bottom() {
         let rows = layout([("b", vec!["a"]), ("x", vec!["y"])]);
         assert_eq!((rows[0].lane, rows[1].lane), (0, 1));
-        assert_eq!(rows[1].up, [segment(0, 0, 0)]);
-        assert_eq!(rows[1].down, [segment(0, 0, 0), segment(1, 1, 1)]);
+        assert_eq!(rows[1].up(), [segment(0, 0, 0)]);
+        assert_eq!(rows[1].down(), [segment(0, 0, 0), segment(1, 1, 1)]);
+    }
+
+    #[test]
+    fn wide_merge_clips_only_visible_lanes_and_preserves_palette_order() {
+        let rows = layout([("merge", vec!["outside"; LANES + COLORS + 256])]);
+        let expected: Vec<_> = (0..LANES - 1 + COLORS)
+            .map(|lane| segment(0, lane.min(LANES - 1) as u8, (lane % COLORS) as u8))
+            .collect();
+        assert_eq!(rows[0].down(), expected);
     }
 
     #[test]
@@ -331,9 +358,9 @@ mod tests {
             rows.iter().map(|row| row.lane).collect::<Vec<_>>(),
             [0, 1, 0]
         );
-        assert!(rows[0].down.contains(&segment(0, 1, 1)));
-        assert!(rows[1].up.contains(&segment(1, 1, 1)));
-        assert!(rows[2].up.contains(&segment(1, 0, 1)));
-        assert!(rows[2].up.contains(&segment(0, 0, 0)));
+        assert!(rows[0].down().contains(&segment(0, 1, 1)));
+        assert!(rows[1].up().contains(&segment(1, 1, 1)));
+        assert!(rows[2].up().contains(&segment(1, 0, 1)));
+        assert!(rows[2].up().contains(&segment(0, 0, 0)));
     }
 }

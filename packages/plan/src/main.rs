@@ -56,13 +56,11 @@ impl Plan {
 }
 
 impl Extension for Plan {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        Some(cache::project_session_state)
+    }
+
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        // The tool projection and execution are Plan's only session inputs.
-        // Do not park the catalog, pending requests, and unrelated activity in
-        // this process when the SDK switches to another mounted session.
-        if let Some(Value::Object(state)) = &mut host.state {
-            state.retain(|name, _| name == "execution");
-        }
         if surface == Surface::Preview {
             self.always.release(view);
             // The host opens this only on demand. It owns no retained data and

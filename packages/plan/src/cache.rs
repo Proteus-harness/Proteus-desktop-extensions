@@ -66,6 +66,23 @@ fn entries_fingerprint(host: &Host) -> u64 {
     fingerprint.finish()
 }
 
+const RUNS: [&str; 2] = ["active", "last"];
+const RUN_FIELDS: [&str; 2] = ["run_id", "status"];
+
+// Keep only the inputs of the Always key, even before the first render.
+// Current also distinguishes an empty active object from a null one.
+pub(super) fn project_session_state(state: &mut Value) {
+    let Value::Object(state) = state else { return };
+    state.retain(|key, _| key == "execution");
+    let Some(Value::Object(execution)) = state.get_mut("execution") else {
+        return;
+    };
+    execution.retain(|key, _| RUNS.contains(&key.as_str()));
+    for fields in execution.values_mut().filter_map(Value::as_object_mut) {
+        fields.retain(|key, _| RUN_FIELDS.contains(&key.as_str()));
+    }
+}
+
 fn input_key(host: &Host, previous: Option<&Attempt>) -> (Key, u64) {
     let entries_epoch = host.mounted_entries_epoch();
     // A state-only event can change execution, but not the accepted plan arguments
@@ -75,8 +92,8 @@ fn input_key(host: &Host, previous: Option<&Attempt>) -> (Key, u64) {
         .map_or_else(|| entries_fingerprint(host), |attempt| attempt.key.entries);
     let mut fingerprint = DefaultHasher::new();
     let execution = host.state.as_ref().map(|state| state.at("execution"));
-    for run in ["active", "last"] {
-        for field in ["run_id", "status"] {
+    for run in RUNS {
+        for field in RUN_FIELDS {
             let value = execution
                 .map(|execution| execution.at(run).at(field))
                 .unwrap_or(&Value::Null);

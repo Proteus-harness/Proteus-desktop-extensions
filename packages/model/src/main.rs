@@ -116,11 +116,13 @@ impl Model {
 
 impl Extension for Model {
     fn project_session_state() -> Option<fn(&mut Value)> {
-        // The selector reads pending edits from Host::pending_setting, not
-        // the server's queued chat messages, prompts or approval requests.
+        // Fallback checks connected + activity.status, not the run payload.
+        // Pending edits live in Host::pending_setting, not the chat queue.
         Some(|state| {
             if let Some(state) = state.as_object_mut() {
-                state.remove("pending");
+                for name in ["pending", "execution", "context"] {
+                    state.remove(name);
+                }
                 if let Some(Value::Object(config)) = state.get_mut("config") {
                     for name in ["registered_tools", "tools_enabled", "modules", "components"] {
                         config.remove(name);
