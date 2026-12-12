@@ -1,4 +1,5 @@
 mod cache;
+mod changes;
 mod details;
 mod document;
 mod graph;
@@ -72,6 +73,7 @@ pub struct Git {
     pending_graph_page: bool,
     /// Revision-invalidated working diffs with a separate 16-entry/8 MiB LRU.
     diffs: cache::WorkingCache,
+    change_pages: HashMap<String, changes::Page>,
     /// Immutable commits and file patches share an entry/byte-bounded LRU.
     history_cache: cache::HistoryCache,
     /// File picked in a commit document, by commit hash.
@@ -269,6 +271,7 @@ impl Extension for Git {
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.selected_rows.remove(view);
         self.history_panels.remove(view);
+        self.change_pages.remove(view);
         self.diffs.release_reader(view);
     }
 
@@ -286,6 +289,11 @@ impl Extension for Git {
         }
         if surface != Surface::Panel {
             self.selected_rows.remove(view);
+        }
+        if surface != Surface::Document
+            || !matches!(Document::parse(argument.unwrap_or("")), Document::Changes)
+        {
+            self.change_pages.remove(view);
         }
         if surface != Surface::Document {
             self.diffs.release_reader(view);
@@ -360,7 +368,7 @@ impl Extension for Git {
                     Document::Changes => "Working Tree".into(),
                     Document::Diff(path) => format!("{} · Diff", model::name(path)),
                 };
-                let root = self.document(host, &document)?;
+                let root = self.document(host, view, &document)?;
                 host.show_with_title(view, root, &title);
             }
             Surface::Badge
@@ -508,6 +516,16 @@ impl Extension for Git {
                 self.diffs.remove(path);
                 host.open_document(&Document::Diff(path).argument(), true, true);
             }
+            "changes_page" => {
+                if surface == Some(Surface::Document)
+                    && host
+                        .argument(view)
+                        .is_some_and(|arg| matches!(Document::parse(arg), Document::Changes))
+                    && let Some(page) = self.change_pages.get_mut(view)
+                {
+                    page.navigate(value);
+                }
+            }
             "diff_all" => {
                 // The panel opens this document; the document's own button refreshes it.
                 let argument = Document::Changes.argument();
@@ -517,6 +535,9 @@ impl Extension for Git {
                     self.invalidate_status_read(host);
                 }
                 self.diffs.clear();
+                for page in self.change_pages.values_mut() {
+                    page.refresh();
+                }
                 host.open_document(&argument, true, true);
             }
             "graph" => {
@@ -752,6 +773,21 @@ impl Git {
         // edit can retain both the status and +N/−M. Keep only patches whose
         // per-path source token still matches, preserving unrelated caches.
         self.diffs.retain_revisions(changes.list("entries"));
+        if !self.change_pages.is_empty() {
+            let before = self.changes.list("entries");
+            let after = changes.list("entries");
+            if before
+                .iter()
+                .map(|entry| entry.str("path"))
+                .ne(after.iter().map(|entry| entry.str("path")))
+            {
+                self.change_pages.clear();
+            } else {
+                for page in self.change_pages.values_mut() {
+                    page.revalidate(after);
+                }
+            }
+        }
         // The previous detailed reply already owns these fields. The badge
         // may be newer, but does not establish the catalog/history baseline.
         if matches!(self.draft, AmendDraft::Loading | AmendDraft::Ready)

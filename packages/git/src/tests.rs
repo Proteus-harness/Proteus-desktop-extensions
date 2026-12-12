@@ -662,6 +662,10 @@ fn panel_follows_zed() {
     let mut all = Vec::new();
     buttons(&root, &mut all);
     assert_eq!(button(&all, "stage_all").str("label"), "Stage All");
+    let changes = button(&all, "diff_all");
+    assert_eq!(changes.str("icon"), "file-diff");
+    assert!(changes.str("hint").starts_with("Все изменения"));
+    assert_eq!(changes.str("label"), "");
     let commit = button(&all, "commit");
     assert!(commit.bool("disabled"));
     assert_eq!(commit.str("hint"), "Сначала разрешите конфликты");
@@ -994,11 +998,11 @@ fn history_and_documents_render() {
     assert_eq!(fake.git.commit.as_deref(), Some("feedface"));
     assert_eq!(fake.git.commit_argument("abc1234"), "Коммит abc1234");
     let document = crate::model::Document::parse("Коммит abc1234");
-    let root = fake.git.document(&fake.host, &document).unwrap();
+    let root = fake.git.document(&fake.host, "test", &document).unwrap();
     assert!(find(&root, "diff").is_some());
     let root = fake
         .git
-        .document(&fake.host, &crate::model::Document::Graph)
+        .document(&fake.host, "test", &crate::model::Document::Graph)
         .unwrap();
     assert!(find(&root, "lanes").is_some());
 }
@@ -1022,7 +1026,7 @@ fn selected_file_needs_metadata_and_its_patch_but_not_the_aggregate() {
         .commit_files
         .insert(short.into(), "large.log".into());
     let doc = crate::model::Document::Commit(short);
-    let file = fake.git.document(&fake.host, &doc).unwrap();
+    let file = fake.git.document(&fake.host, "test", &doc).unwrap();
     assert_eq!(
         find(&file, "diff").unwrap()["files"][0]["message"],
         "Diff превышает предел 512 КБ"
@@ -1046,7 +1050,7 @@ fn selected_file_needs_metadata_and_its_patch_but_not_the_aggregate() {
         .unwrap()
         .insert("/workspace/commit".into(), detail);
     fake.git.commit_files.remove(short);
-    let all = fake.git.document(&fake.host, &doc).unwrap();
+    let all = fake.git.document(&fake.host, "test", &doc).unwrap();
     assert_eq!(find(&all, "diff").unwrap()["patch"], "actual aggregate");
     assert!(all.to_string().contains("Общий diff обрезан"));
     assert!(all.to_string().contains("Список файлов коммита неполный"));
@@ -1071,7 +1075,11 @@ fn truncated_commit_targets_its_own_graph_position() {
     );
     let root = fake
         .git
-        .document(&fake.host, &crate::model::Document::Commit("abc1234"))
+        .document(
+            &fake.host,
+            "test",
+            &crate::model::Document::Commit("abc1234"),
+        )
         .unwrap();
     let mut items = Vec::new();
     buttons(&root, &mut items);
@@ -1175,7 +1183,7 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
         json!({"path":"synthetic", "revision":"r", "kind":"text", "patch":"\n\\\"".repeat(160_000)}));
     let root = fake
         .git
-        .document(&fake.host, &crate::model::Document::Changes)
+        .document(&fake.host, "test", &crate::model::Document::Changes)
         .unwrap();
     let encoded = {
         let mut frame = json!({"type":"render", "view":"test", "root":null});
@@ -1192,6 +1200,7 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
         fake.git
             .document(
                 &fake.host,
+                "test",
                 &crate::model::Document::Diff(&format!("file-{n}")),
             )
             .unwrap();
@@ -1199,7 +1208,7 @@ fn aggregate_changes_bounds_encoded_payload_and_rereads_evicted_working_diffs() 
     }
     let before = fake.calls.lock().unwrap().len();
     fake.git
-        .document(&fake.host, &crate::model::Document::Diff("file-0"))
+        .document(&fake.host, "test", &crate::model::Document::Diff("file-0"))
         .unwrap();
     assert_eq!(fake.calls.lock().unwrap().len(), before + 1);
 }
@@ -1242,7 +1251,7 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
         .insert("/workspace/commit".into(), commit);
     let document = crate::model::Document::Commit("abc1234");
     for _ in 0..2 {
-        let root = fake.git.document(&fake.host, &document).unwrap();
+        let root = fake.git.document(&fake.host, "test", &document).unwrap();
         let patch = find(&root, "diff").unwrap().str("patch").as_bytes();
         assert_eq!(patch.len(), PATCH_BYTES);
         assert!(
@@ -1267,11 +1276,14 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
 fn closing_one_preview_keeps_sibling_data_and_session_change_discards_cache() {
     let mut fake = Fake::new();
     let document = crate::model::Document::Commit("abc1234");
-    let first = fake.git.document(&fake.host, &document).unwrap();
-    let sibling = fake.git.document(&fake.host, &document).unwrap();
+    let first = fake.git.document(&fake.host, "test", &document).unwrap();
+    let sibling = fake.git.document(&fake.host, "test", &document).unwrap();
     fake.git.closed(&mut fake.host, "first-preview");
     assert_eq!(sibling, first);
-    assert_eq!(fake.git.document(&fake.host, &document).unwrap(), sibling);
+    assert_eq!(
+        fake.git.document(&fake.host, "test", &document).unwrap(),
+        sibling
+    );
     assert_eq!(
         fake.calls
             .lock()

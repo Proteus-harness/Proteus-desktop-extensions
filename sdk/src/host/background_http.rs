@@ -116,6 +116,7 @@ impl std::error::Error for HttpPending {}
 
 #[derive(Hash, Eq, PartialEq)]
 struct ReadKey {
+    revision: Option<Box<str>>,
     inspector: bool,
     session: Option<String>,
     workspace: Option<String>,
@@ -293,9 +294,11 @@ impl Reads {
         path: &str,
         query: &[(&str, &str)],
         inspector: bool,
+        revision: Option<&str>,
     ) -> Result<Arc<Value>> {
         let now = Instant::now();
         let key = ReadKey {
+            revision: revision.map(Into::into),
             inspector,
             session: host.session.clone(),
             workspace: host.workspace.clone(),
@@ -362,17 +365,31 @@ impl Host {
         }
         self.http_reads
             .borrow_mut()
-            .read(self, path, query, false)
+            .read(self, path, query, false, None)
             .map(|value| value.as_ref().clone())
     }
 
     /// Hold an immutable GET snapshot without copying it out of the SDK cache.
     /// Invalidation and expiry affect subsequent reads, not existing owners.
     pub fn deferred_shared_api(&self, path: &str, query: &[(&str, &str)]) -> Result<Arc<Value>> {
+        self.deferred_shared_api_for_revision(path, query, None)
+    }
+
+    /// Include the observed resource revision in the local cache key. It
+    /// never enters the HTTP query. A late response from an older revision
+    /// cannot replace the new snapshot, even within one session.
+    pub fn deferred_shared_api_for_revision(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        revision: Option<&str>,
+    ) -> Result<Arc<Value>> {
         if !self.deferred_http {
             return self.api(path, query).map(Arc::new);
         }
-        self.http_reads.borrow_mut().read(self, path, query, false)
+        self.http_reads
+            .borrow_mut()
+            .read(self, path, query, false, revision)
     }
 
     /// Ask the same scoped commit endpoint for inspector metadata. Older Core
@@ -383,7 +400,7 @@ impl Host {
         if self.deferred_http {
             self.http_reads
                 .borrow_mut()
-                .read(self, path, &query, true)
+                .read(self, path, &query, true, None)
                 .map(Arc::unwrap_or_clone)
         } else {
             self.prepare_http(path, &query, None, None, true)?()
@@ -449,6 +466,7 @@ mod tests {
         let summary = Arc::new(serde_json::json!({"commit_summary":{"hash":hash}}));
         for (inspector, reply) in [(true, &summary), (false, &full)] {
             let key = ReadKey {
+                revision: None,
                 inspector,
                 session: None,
                 workspace: None,
@@ -485,6 +503,7 @@ mod tests {
     fn cache_expiry_neither_wakes_a_view_nor_renews_its_poll_timeout() {
         let mut reads = Reads::default();
         let key = |path: &str| ReadKey {
+            revision: None,
             inspector: false,
             session: None,
             workspace: None,
@@ -542,6 +561,59 @@ mod tests {
         assert!(reads.ready_views().is_empty());
         other.ready.store(true, Ordering::Relaxed);
         assert_eq!(reads.ready_views(), ["rebound"]);
+    }
+
+    #[test]
+    fn revision_is_local_and_a_late_response_cannot_replace_a_fresher_patch() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let (started, first) = mpsc::channel();
+        let (release, go) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut old = server.accept().unwrap().0;
+            let old_request = read_request(&mut old);
+            assert!(old_request.starts_with("GET /workspace/diff?path=test.txt HTTP/"));
+            started.send(()).unwrap();
+            let mut new = server.accept().unwrap().0;
+            assert_eq!(
+                read_request(&mut new).lines().next(),
+                old_request.lines().next()
+            );
+            reply(&mut new, "\"new\"");
+            go.recv_timeout(Duration::from_secs(3)).unwrap();
+            reply(&mut old, "\"old\"");
+        });
+        let mut host = Host::default();
+        host.deferred_http = true;
+        host.server = Some(super::super::Server {
+            origin,
+            token: "fixture".into(),
+        });
+        let read = |revision| {
+            host.deferred_shared_api_for_revision(
+                "/workspace/diff",
+                &[("path", "test.txt")],
+                Some(revision),
+            )
+        };
+        let settle = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !host.http_reads.borrow_mut().tick(|_, _| true) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert!(read("r1").unwrap_err().is::<HttpPending>());
+        first.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(read("r2").unwrap_err().is::<HttpPending>());
+        settle();
+        let fresh = read("r2").unwrap();
+        assert_eq!(fresh.as_ref(), "new");
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        settle();
+        assert_eq!(read("r1").unwrap().as_ref(), "old");
+        assert!(Arc::ptr_eq(&fresh, &read("r2").unwrap()));
     }
 
     #[test]

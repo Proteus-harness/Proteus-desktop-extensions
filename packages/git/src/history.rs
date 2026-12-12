@@ -88,6 +88,7 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
                         entry.short().into(),
                     ]),
                 )
+                .maybe("github_user_id", entry.github_user_id.map(|id| id.get()))
                 .with("selected", Some(hash) == selected)
                 .with("menu", menu)
         })
@@ -142,6 +143,7 @@ fn panel_rows(entries: &[LogEntry], now: f64) -> Vec<Value> {
             list_row(hash, entry.summary())
                 .with("chips", tags)
                 .with("avatar", true)
+                .maybe("github_user_id", entry.github_user_id.map(|id| id.get()))
                 .with(
                     "meta",
                     Value::Array(vec![
@@ -358,6 +360,34 @@ mod tests {
         assert_eq!(ago(0., 86400. * 3.), "3 дн");
         assert_eq!(ago(0., 86400. * 400.), "1 г");
         assert_eq!(ago(100., 50.), "только что");
+    }
+
+    #[test]
+    fn avatars_in_history_and_graph_expose_only_public_numbers() {
+        for (email, expected) in [
+            ("583231+octocat@users.noreply.github.com", Some(583231)),
+            ("123+test-bot[bot]@USERS.NOREPLY.GITHUB.COM", Some(123)),
+            ("octocat@users.noreply.github.com", None),
+            ("583231+octocat@example.invalid", None),
+            ("583231+octocat@users.noreply.github.com.evil", None),
+            ("0+name@users.noreply.github.com", None),
+            ("2+@users.noreply.github.com", None),
+            ("22+octo/name@users.noreply.github.com", None),
+            ("+42+name@users.noreply.github.com", None),
+            ("+@users.noreply.github.com", None),
+            ("18446744073709551616+name@users.noreply.github.com", None),
+        ] {
+            let page = std::sync::Arc::new(json!({"entries": [{
+                "hash":"a", "author":"Author", "email":email, "summary":"text"
+            }]}));
+            let branch = Log::decode_page(page.clone(), false);
+            let graph = Log::decode_page(page, true);
+            assert!(branch.entries[0].email.is_empty());
+            for row in [panel_rows(&branch.entries, 0.), rows(&graph.entries, None)] {
+                assert_eq!(row[0]["github_user_id"].as_u64(), expected);
+                assert!(!row[0].to_string().contains(email));
+            }
+        }
     }
 
     #[test]

@@ -106,7 +106,10 @@ pub(super) struct GraphQuery {
 
 impl From<&str> for GraphQuery {
     fn from(text: &str) -> Self {
-        Self { text: text.to_owned(), folded: OnceCell::new() }
+        Self {
+            text: text.to_owned(),
+            folded: OnceCell::new(),
+        }
     }
 }
 
@@ -121,10 +124,13 @@ impl GraphQuery {
         if case {
             return &self.text;
         }
-        self.folded.get_or_init(|| {
-            let lower = self.text.to_lowercase();
-            (lower != self.text).then_some(lower)
-        }).as_deref().unwrap_or(&self.text)
+        self.folded
+            .get_or_init(|| {
+                let lower = self.text.to_lowercase();
+                (lower != self.text).then_some(lower)
+            })
+            .as_deref()
+            .unwrap_or(&self.text)
     }
 
     fn matches<'a>(&'a self, entries: &'a [LogEntry], case: bool) -> impl Iterator<Item = &'a str> {
@@ -159,7 +165,6 @@ impl GraphQuery {
             })
             .map(LogEntry::hash)
     }
-
 }
 
 impl Git {
@@ -169,8 +174,10 @@ impl Git {
         if log.entries.is_empty() {
             return Ok(vec![empty("Коммитов нет")]);
         }
-        let (count, current) =
-            match_position(self.graph_query.matches(&log.entries, self.graph_case), self.commit.as_deref());
+        let (count, current) = match_position(
+            self.graph_query.matches(&log.entries, self.graph_case),
+            self.commit.as_deref(),
+        );
         let mut left = vec![bar(vec![
             search(
                 "graph-search",
@@ -281,6 +288,10 @@ impl Git {
             person(
                 commit.str("author"),
                 &history_data::commit_time(commit.f64("time")),
+            )
+            .maybe(
+                "github_user_id",
+                history_data::github_id(commit.str("email")).map(|id| id.get()),
             ),
             bar(vec![
                 icon_button("mail", "copy", commit.str("email"), "Копировать email")
@@ -349,7 +360,11 @@ impl Git {
             .as_ref()
             .map(|g| g.entries.as_slice())
             .unwrap_or(&[]);
-        let first = self.graph_query.matches(entries, self.graph_case).next().map(str::to_owned);
+        let first = self
+            .graph_query
+            .matches(entries, self.graph_case)
+            .next()
+            .map(str::to_owned);
         if let Some(first) = first {
             self.commit = Some(first);
         }
@@ -575,7 +590,12 @@ mod tests {
                 graph_query: graph_query.into(),
                 ..Git::default()
             };
-            assert_eq!(git.graph_query.matches(&entries, git.graph_case).collect::<Vec<_>>(), expected);
+            assert_eq!(
+                git.graph_query
+                    .matches(&entries, git.graph_case)
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 
@@ -593,11 +613,18 @@ mod tests {
             ..Git::default()
         };
         assert_eq!(
-            git.graph_query.matches(&entries, git.graph_case).collect::<Vec<_>>(),
+            git.graph_query
+                .matches(&entries, git.graph_case)
+                .collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
         git.graph_case = true;
-        assert_eq!(git.graph_query.matches(&entries, git.graph_case).collect::<Vec<_>>(), ["c"]);
+        assert_eq!(
+            git.graph_query
+                .matches(&entries, git.graph_case)
+                .collect::<Vec<_>>(),
+            ["c"]
+        );
     }
 
     #[test]

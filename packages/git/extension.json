@@ -25,9 +25,11 @@
   "required_features": [
     "widgets.controls.v1",
     "widgets.diff.v1",
+    "widgets.diff.file_in_tab.v1",
     "widgets.lanes.v2",
     "widgets.disclosure.v1",
     "widgets.person.v1",
+    "widgets.github-avatar.v1",
     "documents.title.v1",
     "widgets.picker.v1",
     "widgets.status.v1",

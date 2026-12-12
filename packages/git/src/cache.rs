@@ -227,8 +227,32 @@ impl WorkingCache {
         }
     }
 
-    pub(crate) fn entry_limit(&self) -> usize {
-        self.retention.entry_limit
+    pub(super) fn read_patch(
+        &mut self,
+        host: &proteus_extension::Host,
+        path: &str,
+        expected: Option<&str>,
+    ) -> proteus_extension::Result<Rc<WorkingDiff>> {
+        if let Some(diff) = self.get(path)
+            && expected.is_none_or(|revision| diff.data().opt_str("revision") == Some(revision))
+        {
+            return Ok(diff);
+        }
+        let diff = WorkingDiff::shared(host.deferred_shared_api_for_revision(
+            "/workspace/diff",
+            &[("path", path)],
+            expected,
+        )?);
+        // A null token means the source changed during the read, or the
+        // filesystem cannot provide a usable revision. Show it once only.
+        if diff
+            .data()
+            .opt_str("revision")
+            .is_some_and(|actual| expected.is_none_or(|revision| actual == revision))
+        {
+            self.insert(path.to_owned(), Rc::clone(&diff));
+        }
+        Ok(diff)
     }
 
     pub(crate) fn get(&mut self, path: &str) -> Option<Rc<WorkingDiff>> {

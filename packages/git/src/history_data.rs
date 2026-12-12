@@ -22,6 +22,7 @@ pub struct LogEntry {
     short: ShortHash,
     pub author: Box<str>,
     pub email: Box<str>,
+    pub github_user_id: Option<std::num::NonZeroU64>,
     summary: Box<str>,
     pub(super) parents: Parents,
     pub(super) refs: Box<[LogRef]>,
@@ -122,6 +123,32 @@ fn text(value: Cow<'_, Value>) -> Option<Box<str>> {
     }
 }
 
+/// Only GitHub's numbered noreply form provides a public account identifier.
+/// Ordinary addresses and legacy names stay local. Never derive an image URL
+/// from email text or submit a hash to a lookup service.
+pub(super) fn github_id(email: &str) -> Option<std::num::NonZeroU64> {
+    let (local, host) = email.split_once('@')?;
+    if !host.eq_ignore_ascii_case("users.noreply.github.com") {
+        return None;
+    }
+    let (number, login) = local.split_once('+')?;
+    let login = login.strip_suffix("[bot]").unwrap_or(login);
+    if number.starts_with('0')
+        || !number.bytes().all(|b| b.is_ascii_digit())
+        || login.is_empty()
+        || login.len() > 39
+        || login.starts_with('-')
+        || login.ends_with('-')
+        || login.contains("--")
+        || !login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    number.parse().ok()
+}
+
 impl LogEntry {
     fn decode(mut entry: Cow<'_, Value>, graph: bool) -> Self {
         let hash = text(field(&mut entry, "hash")).unwrap_or_default();
@@ -130,9 +157,11 @@ impl LogEntry {
             Some(label) if hash.starts_with(label) => ShortHash::Prefix(label.len()),
             _ => ShortHash::Label(text(short).unwrap_or_default()),
         };
+        let github_user_id = github_id(entry.str("email"));
         Self {
             hash,
             short,
+            github_user_id,
             author: text(field(&mut entry, "author")).unwrap_or_default(),
             email: if graph {
                 text(field(&mut entry, "email")).unwrap_or_default()

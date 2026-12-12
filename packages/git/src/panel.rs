@@ -394,19 +394,27 @@ impl Git {
         } else {
             ("Убрать всё", "unstage_all")
         };
-        let mut header = vec![
-            button("Diff", "diff_all")
-                .with("variant", "ghost")
-                .with("icon", "file-diff")
-                .with("hint", "Показать diff")
-                .with("disabled", counts.total == 0),
-        ];
         let (added, deleted) = (
             changes.i64("added").unwrap_or(0),
             changes.i64("deleted").unwrap_or(0),
         );
-        if added + deleted > 0 {
-            header.push(note(format!("+{added} −{deleted}")).with("single_line", true));
+        // Leave enough room for the split button even in a narrow sidebar.
+        // Exact counts remain available on hover and in the full document.
+        let hint = if added > 0 || deleted > 0 {
+            format!("Все изменения · +{added} −{deleted}")
+        } else {
+            "Все изменения".to_owned()
+        };
+        let mut header = vec![
+            crate::widgets::icon_button("file-diff", "diff_all", Value::Null, &hint)
+                .with("disabled", counts.total == 0),
+        ];
+        if added > 0 || deleted > 0 {
+            let compact = |n: i64| proteus_extension::tokens(Some(n as f64));
+            header.push(
+                note(format!("+{} −{}", compact(added), compact(deleted)))
+                    .with("single_line", true),
+            );
         }
         header.extend([
             spacer(),
