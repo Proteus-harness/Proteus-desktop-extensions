@@ -1,23 +1,59 @@
-//! One successful Codex reading can outlive an SDK session instance.
+//! A small set of successful Codex readings can outlive an SDK session.
 //! This stays on the extension's protocol thread and never goes to disk.
 
-use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    io::{self, Write},
+    path::Path,
+    rc::Rc,
+    time::Instant,
+};
 
 use proteus_extension::{Host, Value, ValueExt};
 
 use crate::REFRESH;
 
+const MAX_READINGS: usize = 2;
+const MAX_READING_WIRE_BYTES: usize = 32 * 1024;
+
 #[derive(Default)]
 struct Cache {
     generation: u64,
-    reading: Option<Reading>,
+    request_sequence: u64,
+    readings: VecDeque<Reading>,
 }
 
 struct Reading {
-    origin: String,
     config: Rc<Value>,
     snapshot: Rc<Value>,
-    deadline: Instant,
+    freshness: Freshness,
+}
+
+impl Reading {
+    fn matches(&self, origin: &str, config: &Value) -> bool {
+        self.freshness.origin.as_ref() == origin && self.config.as_ref() == config
+    }
+}
+
+/// A live session can reuse its own reading after the shared entry is evicted.
+/// Explicit invalidation revokes that permission.
+#[derive(Clone)]
+pub(super) struct Freshness {
+    origin: Rc<str>,
+    generation: u64,
+    pub deadline: Instant,
+}
+
+impl Freshness {
+    pub fn is_current(&self, host: &Host) -> bool {
+        Instant::now() < self.deadline
+            && host
+                .server
+                .as_ref()
+                .is_some_and(|server| server.origin.as_str() == self.origin.as_ref())
+            && CACHE.with_borrow(|cache| cache.generation == self.generation)
+    }
 }
 
 thread_local! {
@@ -43,25 +79,29 @@ fn eligible(config: &Value) -> bool {
 pub(super) fn invalidate() {
     CACHE.with_borrow_mut(|cache| {
         cache.generation = cache.generation.wrapping_add(1);
-        cache.reading = None;
+        cache.readings.clear();
     });
 }
 
-pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Rc<Value>, Instant)> {
+pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Rc<Value>, Freshness)> {
     let server = host.server.as_ref()?;
     CACHE.with_borrow_mut(|cache| {
-        let reading = cache.reading.as_ref()?;
-        if Instant::now() >= reading.deadline {
-            cache.reading = None;
-            return None;
-        }
-        (reading.origin == server.origin && *reading.config == *config).then(|| {
-            (
-                reading.config.clone(),
-                reading.snapshot.clone(),
-                reading.deadline,
-            )
-        })
+        let now = Instant::now();
+        cache
+            .readings
+            .retain(|reading| now < reading.freshness.deadline);
+        let index = cache
+            .readings
+            .iter()
+            .position(|reading| reading.matches(&server.origin, config))?;
+        let reading = cache.readings.remove(index)?;
+        let found = (
+            reading.config.clone(),
+            reading.snapshot.clone(),
+            reading.freshness.clone(),
+        );
+        cache.readings.push_front(reading);
+        Some(found)
     })
 }
 
@@ -69,7 +109,8 @@ pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Rc<Value
 /// but cannot revive a reading invalidated by refresh or run completion.
 pub(super) struct Request {
     generation: u64,
-    origin: String,
+    request_sequence: u64,
+    origin: Rc<str>,
 }
 
 impl Request {
@@ -78,35 +119,43 @@ impl Request {
         if !eligible(config) {
             return None;
         }
-        invalidate();
+        let (generation, request_sequence) = CACHE.with_borrow_mut(|cache| {
+            cache.request_sequence = cache.request_sequence.wrapping_add(1);
+            // A failed refresh cannot revive an older answer for its source.
+            cache
+                .readings
+                .retain(|reading| !reading.matches(&server.origin, config));
+            (cache.generation, cache.request_sequence)
+        });
         Some(Self {
-            generation: CACHE.with_borrow(|cache| cache.generation),
-            origin: server.origin.clone(),
+            generation,
+            request_sequence,
+            origin: Rc::from(server.origin.as_str()),
         })
     }
 
-    pub(super) fn publish(self, config: &Rc<Value>, snapshot: &Rc<Value>, deadline: Instant) {
+    pub(super) fn publish(
+        self,
+        config: &Rc<Value>,
+        snapshot: &Rc<Value>,
+        deadline: Instant,
+    ) -> Option<Freshness> {
         let wall = crate::now();
-        let Some(observed) = crate::describe::observed_at(snapshot) else {
-            return;
-        };
+        let observed = crate::describe::observed_at(snapshot)?;
         let age = wall - observed;
         if !(0. ..REFRESH.as_secs_f64()).contains(&age) {
-            return;
+            return None;
         }
-        let Some(codex) = snapshot
+        let codex = snapshot
             .list("buckets")
             .iter()
-            .find(|b| b.str("id") == "codex")
-        else {
-            return;
-        };
+            .find(|b| b.str("id") == "codex")?;
         if !codex
             .list("windows")
             .iter()
             .any(|w| w.f64("used_percent").is_some())
         {
-            return;
+            return None;
         }
         let remaining = snapshot
             .list("buckets")
@@ -117,20 +166,60 @@ impl Request {
                 left.min(reset - wall)
             });
         if remaining <= 0. {
-            return;
+            return None;
         }
         let deadline = deadline.min(Instant::now() + std::time::Duration::from_secs_f64(remaining));
         CACHE.with_borrow_mut(|cache| {
-            if cache.generation == self.generation {
-                cache.reading = Some(Reading {
-                    origin: self.origin,
+            if cache.generation != self.generation {
+                return None;
+            }
+            let freshness = Freshness {
+                origin: self.origin,
+                generation: self.generation,
+                deadline,
+            };
+            if cache.request_sequence == self.request_sequence
+                && within_budget(&freshness.origin, config, snapshot)
+            {
+                if cache.readings.len() == MAX_READINGS {
+                    cache.readings.pop_back();
+                }
+                cache.readings.push_front(Reading {
                     config: config.clone(),
                     snapshot: snapshot.clone(),
-                    deadline,
+                    freshness: freshness.clone(),
                 });
             }
-        });
+            Some(freshness)
+        })
     }
+}
+
+// Count the serialized key and response without constructing another copy.
+// A session can still display a larger response using its existing owner.
+fn within_budget(origin: &str, config: &Value, snapshot: &Value) -> bool {
+    struct Budget(usize);
+
+    impl Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let Some(bytes) = MAX_READING_WIRE_BYTES.checked_sub(origin.len()) else {
+        return false;
+    };
+    let mut budget = Budget(bytes);
+    serde_json::to_writer(&mut budget, config).is_ok()
+        && serde_json::to_writer(&mut budget, snapshot).is_ok()
 }
 
 #[cfg(test)]
@@ -163,12 +252,16 @@ mod tests {
         let original = Instant::now() + std::time::Duration::from_secs(5);
         Request::start(&host, &config)
             .unwrap()
-            .publish(&config, &snapshot, original);
+            .publish(&config, &snapshot, original)
+            .unwrap();
         let other_window = (*config).clone();
         let (key, shared, deadline) = lookup(&host, &other_window).unwrap();
         assert!(Rc::ptr_eq(&key, &config));
         assert!(Rc::ptr_eq(&shared, &snapshot));
-        assert_eq!(deadline, original, "reuse must not extend the original TTL");
+        assert_eq!(
+            deadline.deadline, original,
+            "reuse must not extend the original TTL"
+        );
         for (key, value) in [
             ("profile", json!("personal")),
             ("module_epoch", json!(2)),
@@ -193,17 +286,88 @@ mod tests {
     }
 
     #[test]
+    fn live_reading_keeps_its_own_reset_deadline_and_obeys_invalidation() {
+        let (mut host, work) = source();
+        let mut personal = (*work).clone();
+        personal["profile"] = json!("personal");
+        let personal = Rc::new(personal);
+        let old_request = Request::start(&host, &work).unwrap();
+        let until = Instant::now() + REFRESH;
+        Request::start(&host, &personal)
+            .unwrap()
+            .publish(&personal, &snapshot(), until)
+            .unwrap();
+        let mut near_reset = (*snapshot()).clone();
+        near_reset["buckets"][0]["windows"][0]["resets_at"] = json!(crate::now() + 10.);
+        let mut freshness = old_request
+            .publish(&work, &Rc::new(near_reset), until)
+            .unwrap();
+        assert!(lookup(&host, &work).is_none());
+        assert!(lookup(&host, &personal).is_some());
+        assert!(freshness.is_current(&host));
+        assert!(freshness.deadline < Instant::now() + std::time::Duration::from_secs(11));
+
+        let origin = std::mem::replace(
+            &mut host.server.as_mut().unwrap().origin,
+            "http://other".into(),
+        );
+        assert!(!freshness.is_current(&host));
+        host.server.as_mut().unwrap().origin = origin;
+        let captured = freshness.deadline;
+        freshness.deadline = Instant::now();
+        assert!(!freshness.is_current(&host));
+        freshness.deadline = captured;
+        assert!(freshness.is_current(&host));
+        invalidate();
+        assert!(!freshness.is_current(&host));
+    }
+
+    #[test]
+    fn two_shared_readings_evict_by_access_and_larger_responses_stay_local() {
+        let (host, work) = source();
+        let other_profile = |name: &str| {
+            let mut config = (*work).clone();
+            config["profile"] = json!(name);
+            Rc::new(config)
+        };
+        let personal = other_profile("personal");
+        let third = other_profile("third");
+        let large = other_profile("large");
+        let until = Instant::now() + REFRESH;
+        let fresh = snapshot();
+        let publish = |config: &Rc<Value>, snapshot: &Rc<Value>| {
+            Request::start(&host, config)
+                .unwrap()
+                .publish(config, snapshot, until)
+                .unwrap()
+        };
+        publish(&work, &fresh);
+        publish(&personal, &fresh);
+        assert!(lookup(&host, &work).is_some());
+        publish(&third, &fresh);
+        assert!(lookup(&host, &personal).is_none());
+
+        let mut oversize = (*fresh).clone();
+        oversize["notice"] = json!("x".repeat(MAX_READING_WIRE_BYTES));
+        assert!(publish(&large, &Rc::new(oversize)).is_current(&host));
+        assert!(lookup(&host, &large).is_none());
+        assert!(lookup(&host, &work).is_some());
+        assert!(lookup(&host, &third).is_some());
+    }
+
+    #[test]
     fn expired_undated_reset_and_superseded_readings_are_never_shared() {
         let (host, config) = source();
         let fresh = snapshot();
         let until = Instant::now() + REFRESH;
         let stale = Request::start(&host, &config).unwrap();
         invalidate();
-        stale.publish(&config, &fresh, until);
+        assert!(stale.publish(&config, &fresh, until).is_none());
         assert!(lookup(&host, &config).is_none());
         Request::start(&host, &config)
             .unwrap()
-            .publish(&config, &fresh, Instant::now());
+            .publish(&config, &fresh, Instant::now())
+            .unwrap();
         assert!(lookup(&host, &config).is_none());
         for (key, value) in [
             ("/observed_at", Value::Null),
@@ -216,9 +380,12 @@ mod tests {
         ] {
             let mut expired = (*fresh).clone();
             *expired.pointer_mut(key).unwrap() = value;
-            Request::start(&host, &config)
-                .unwrap()
-                .publish(&config, &Rc::new(expired), until);
+            assert!(
+                Request::start(&host, &config)
+                    .unwrap()
+                    .publish(&config, &Rc::new(expired), until)
+                    .is_none()
+            );
             assert!(lookup(&host, &config).is_none(), "{key}");
         }
     }

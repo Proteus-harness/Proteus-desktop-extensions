@@ -178,6 +178,10 @@ fn has_line(badge: &Value, text: &str) -> bool {
 }
 
 fn controlled_server() -> (String, Receiver<TcpStream>) {
+    controlled_sessions(&["%2Fa"])
+}
+
+fn controlled_sessions(sessions: &'static [&'static str]) -> (String, Receiver<TcpStream>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (sender, requests) = mpsc::channel();
@@ -187,7 +191,11 @@ fn controlled_server() -> (String, Receiver<TcpStream>) {
             let mut reader = BufReader::new(&mut stream);
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
-            assert!(request.starts_with("GET /model/quota?session_dir=%2Fa "));
+            let session = request
+                .strip_prefix("GET /model/quota?session_dir=")
+                .and_then(|uri| uri.split_once(' ').map(|(session, _)| session))
+                .unwrap();
+            assert!(sessions.contains(&session), "{request}");
             let mut line = String::new();
             loop {
                 let count = reader.read_line(&mut line).unwrap();
@@ -204,11 +212,17 @@ fn controlled_server() -> (String, Receiver<TcpStream>) {
     (origin, requests)
 }
 
-fn reply(mut stream: TcpStream, used_percent: u8) {
-    let body = json!({"observed_at": 1_700_000_000, "buckets": [
-        {"id":"fixture","windows":[{"id":"weekly","used_percent":used_percent}]}
-    ]})
-    .to_string();
+fn reply(stream: TcpStream, used_percent: u8) {
+    reply_json(
+        stream,
+        json!({"observed_at": 1_700_000_000, "buckets": [
+            {"id":"fixture","windows":[{"id":"weekly","used_percent":used_percent}]}
+        ]}),
+    );
+}
+
+fn reply_json(mut stream: TcpStream, value: Value) {
+    let body = value.to_string();
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -340,21 +354,78 @@ fn switching_model_refreshes_same_session_quota() {
 }
 
 fn open_codex(process: &mut Process, session: &str, profile: &str) {
+    open_codex_in(process, "fixture", "badge", session, profile);
+}
+
+fn open_codex_in(process: &mut Process, context: &str, view: &str, session: &str, profile: &str) {
     // Desktop sends the new snapshot before session_opened and render.
     process.send(
-        json!({"type":"session_snapshot","context":"fixture","session_dir":session,
+        json!({"type":"session_snapshot","context":context,"session_dir":session,
         "state":{"config":{"profile":profile, "config_path":"/config.toml","module_epoch":1,
             "model":{"provider":"openai_codex", "name":"demo", "label":"Codex/demo"}}},
         "entries":[]}),
     );
     process.send(
-        json!({"type":"event","context":"fixture","session_dir":session,
+        json!({"type":"event","context":context,"session_dir":session,
         "event":"session_opened"}),
     );
     process.send(
-        json!({"type":"render","context":"fixture","session_dir":session,
-        "view":"badge","surface":"badge"}),
+        json!({"type":"render","context":context,"session_dir":session,
+        "view":view,"surface":"badge"}),
     );
+}
+
+#[test]
+fn reopening_live_codex_chat_keeps_its_own_quota_after_shared_eviction() {
+    let (origin, requests) =
+        controlled_sessions(&["%2Fcodex-work", "%2Fcodex-personal", "%2Fcodex-lab"]);
+    let mut process = Process::start(&origin);
+    let reply = |used_percent| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        reply_json(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            json!({"observed_at":now,"buckets":[{"id":"codex",
+                "windows":[{"used_percent":used_percent,"resets_at":now+3600}]}]}),
+        );
+    };
+    open_codex_in(&mut process, "work", "work", "/codex-work", "work");
+    reply(10);
+    process.badge(|v| v["view"] == "work" && v["face"]["percent"].as_f64() == Some(90.));
+    open_codex_in(
+        &mut process,
+        "personal",
+        "personal",
+        "/codex-personal",
+        "personal",
+    );
+    reply(35);
+    process.badge(|v| v["view"] == "personal" && v["face"]["percent"].as_f64() == Some(65.));
+    open_codex_in(&mut process, "lab", "lab", "/codex-lab", "lab");
+    reply(50);
+    process.badge(|v| v["view"] == "lab" && v["face"]["percent"].as_f64() == Some(50.));
+    open_codex_in(&mut process, "work", "work", "/codex-work", "work");
+    process.send(
+        json!({"type":"render","context":"work","session_dir":"/codex-work",
+        "view":"work-popup","surface":"popup"}),
+    );
+    let popup = process.badge(|v| v["view"] == "work-popup");
+    assert!(popup.to_string().contains("осталось 90%"), "{popup}");
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    process.send(json!({"type":"action","context":"work","view":"work-popup","action":"refresh"}));
+    reply(30);
+    process.badge(|v| v["view"] == "work" && v["face"]["percent"].as_f64() == Some(70.));
+    process.send(
+        json!({"type":"event","context":"work","session_dir":"/codex-work",
+        "event":"run_settled"}),
+    );
+    reply(40);
+    process.badge(|v| v["view"] == "work" && v["face"]["percent"].as_f64() == Some(60.));
 }
 
 #[test]
@@ -388,6 +459,12 @@ fn switching_codex_chats_reuses_a_fresh_ring_from_the_same_profile_without_flick
     let first = process.badge(|v| v["view"] == "badge" && v["session_dir"] == "/codex-c");
     assert!(has_line(&first, "Загрузка"));
     process.badge(|v| v["face"]["percent"].as_f64() == Some(60.));
+    assert_eq!(served.load(Ordering::SeqCst), 4);
+    // Only one SDK context exists, so rebinding it can discard its previous
+    // session instance even if Desktop still retains the tab.
+    open_codex(&mut process, "/codex-a", "work");
+    let first = process.badge(|v| v["view"] == "badge" && v["session_dir"] == "/codex-a");
+    assert_eq!(first["face"]["percent"].as_f64(), Some(70.), "{first}");
     assert_eq!(served.load(Ordering::SeqCst), 4);
 }
 

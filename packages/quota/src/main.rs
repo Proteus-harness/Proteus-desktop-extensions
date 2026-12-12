@@ -28,6 +28,7 @@ struct Quota {
     active_config: Option<Rc<Value>>,
     response: Option<std::result::Result<Rc<Value>, String>>,
     deadline: Option<Instant>,
+    freshness: Option<recent::Freshness>,
     stale: bool,
     request: Option<Refresh>,
     expedite_next_poll: Cell<bool>,
@@ -184,12 +185,18 @@ impl Extension for Quota {
         if event == "run_settled" {
             recent::invalidate();
             self.stale = true;
-        } else if event == "session_opened" && self.request.is_none() {
+        } else if event == "session_opened" && self.request.is_none() && !self.stale {
             // Desktop announces the snapshot before its open event.
-            self.stale = self
-                .active_config
-                .clone()
-                .is_none_or(|config| !self.restore(host, &config));
+            let current = quota_config(host.state.as_ref().unwrap_or(&Value::Null));
+            if self.active_config.as_deref() == Some(current)
+                && self
+                    .freshness
+                    .as_ref()
+                    .is_some_and(|freshness| freshness.is_current(host))
+            {
+                return;
+            }
+            self.stale = !self.restore(host, current);
         }
     }
 
@@ -219,14 +226,15 @@ impl Extension for Quota {
 
 impl Quota {
     fn restore(&mut self, host: &Host, config: &Value) -> bool {
-        let Some((key, snapshot, deadline)) = recent::lookup(host, config) else {
+        let Some((key, snapshot, freshness)) = recent::lookup(host, config) else {
             return false;
         };
         // A fresh reading already owns the full source key. Other windows
         // can share it without cloning the model and the config file list.
         self.active_config = Some(key);
         self.response = Some(Ok(snapshot));
-        self.deadline = Some(deadline);
+        self.deadline = Some(freshness.deadline);
+        self.freshness = Some(freshness);
         true
     }
 
@@ -251,6 +259,7 @@ impl Quota {
                 .is_none_or(|deadline| Instant::now() >= deadline);
         if due && host.session.is_some() && host.server.is_some() {
             // Invalidate the previous reading even if this attempt must wait.
+            self.freshness = None;
             let share = self
                 .active_config
                 .as_ref()
@@ -274,11 +283,18 @@ impl Quota {
         let fetch::Reply { received, result } = reply;
         let deadline = received + REFRESH;
         let result = result.map(Rc::new).map_err(|error| error.to_string());
-        if let (Some(request), Some(config), Ok(snapshot)) = (share, &self.active_config, &result) {
-            request.publish(config, snapshot, deadline);
-        }
+        self.freshness = match (share, &self.active_config, &result) {
+            (Some(request), Some(config), Ok(snapshot)) => {
+                request.publish(config, snapshot, deadline)
+            }
+            _ => None,
+        };
         self.response = Some(result);
-        self.deadline = Some(deadline);
+        self.deadline = Some(
+            self.freshness
+                .as_ref()
+                .map_or(deadline, |value| value.deadline),
+        );
     }
 
     fn snapshot(&self) -> std::result::Result<&Value, String> {
