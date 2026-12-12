@@ -112,7 +112,9 @@ pub struct Host {
     session_state_render_key: Option<fn(&Value) -> &Value>,
     pub active_document: Option<Value>,
     pub command_error: Option<String>,
-    views: BTreeMap<String, (Surface, Option<String>)>,
+    // A render borrows its original argument even if the callback retargets
+    // the document. Share that snapshot rather than copying it per redraw.
+    views: BTreeMap<String, (Surface, Option<Arc<String>>)>,
     hidden_panels: HashSet<String>,
     poll_render: bool,
     // None marks delivered owned Content: this route reports content_error
@@ -287,6 +289,18 @@ impl Host {
             .map(|(view, _)| view)
     }
 
+    #[cfg(feature = "http-api")]
+    fn tick_http_reads(&self) -> bool {
+        // Most windows share one chat. Keep it inline, including a live
+        // session-less view (Some(None)), and index only other chats.
+        let mut sessions = self.poll_views().map(|view| self.view_session(view));
+        let first = sessions.next();
+        let others: HashSet<_> = sessions.filter(|session| Some(*session) != first).collect();
+        self.http_reads
+            .borrow_mut()
+            .tick(|session, _| Some(session) == first || others.contains(&session))
+    }
+
     /// Only sessions that can render on a timer contribute a deadline.
     fn poll<E: Extension + Default>(
         &self,
@@ -326,10 +340,18 @@ impl Host {
         waiters: Vec<String>,
         include_poll: bool,
     ) {
-        let mut readiness = HashMap::new();
+        // Like poll(), keep the first session inline. A tick may visit several
+        // views of one chat; even a false readiness result is consumed only once.
+        let mut first = None;
+        let mut others = HashMap::new();
         let mut poll_ready = |view: &String| {
             let session = self.view_session_key(view);
-            *readiness
+            let (key, ready) =
+                *first.get_or_insert_with(|| (session, extension.session_poll_ready(session)));
+            if session == key {
+                return ready;
+            }
+            *others
                 .entry(session)
                 .or_insert_with(|| extension.session_poll_ready(session))
         };
@@ -560,12 +582,12 @@ impl Host {
         self.views.iter().any(|(view, (surface, argument))| {
             !self.hidden_panels.contains(view)
                 && self.view_session(view) == self.session.as_deref()
-                && matches(*surface, argument.as_deref())
+                && matches(*surface, argument.as_deref().map(String::as_str))
         })
     }
 
     pub fn argument(&self, view: &str) -> Option<&str> {
-        self.views.get(view)?.1.as_deref()
+        self.views.get(view)?.1.as_deref().map(String::as_str)
     }
 
     fn sequence(&self, view: &str) -> u64 {
@@ -619,20 +641,6 @@ impl Host {
         {
             self.send_document_open(Some(context), Some(view), argument, preview, focus);
         }
-    }
-
-    fn send_document_open(
-        &self,
-        context: Option<&str>,
-        view: Option<&str>,
-        argument: &str,
-        preview: bool,
-        focus: bool,
-    ) {
-        self.send(
-            json!({"type": "open_document", "context": context, "view": view,
-            "argument": argument, "preview": preview, "focus": focus}),
-        );
     }
 
     /// A single selection replaces the shared preview tab; double click or
@@ -729,8 +737,7 @@ impl Host {
 
     fn failed(&self, view: &str, error: &str) {
         if self.surface(view) == Some(Surface::Content) {
-            self.send(json!({"type":"content_error", "session_dir":self.session,
-                "view":view, "error":error, "sequence":self.sequence(view),"source_revision":self.content(view).and_then(|content| content.source_revision)}));
+            self.send_content_error(view, error);
             return;
         }
         // Прежний вид остаётся под ошибкой, его элементы работают дальше.
@@ -764,7 +771,8 @@ impl Host {
         }
         let previous_view = self.current_view.replace(view.into());
         let previous_rendering = std::mem::replace(&mut self.inside_render, true);
-        if let Err(error) = guard(|| extension.render(self, view, surface, argument.as_deref())) {
+        let argument = argument.as_deref().map(String::as_str);
+        if let Err(error) = guard(|| extension.render(self, view, surface, argument)) {
             if surface == Surface::Badge {
                 self.badge(view, "Ошибка расширения", vec![error], None);
             } else {
@@ -858,28 +866,23 @@ impl Host {
                 }
             }
             "rehost" => {
+                let context = take_text(&mut message, "context").unwrap_or_default();
                 let view = message.str("view");
-                let context = message.str("context");
-                if !self.views.contains_key(view) || !self.contexts.contains_key(context) {
+                let Some(target) = self
+                    .contexts
+                    .get(&context)
+                    .filter(|_| self.views.contains_key(view))
+                else {
                     bail!("rehost requires a live view and context");
-                }
-                let changed_session = self.view_session(view)
-                    != self
-                        .contexts
-                        .get(context)
-                        .and_then(|scope| scope.session.as_deref());
-                if changed_session {
+                };
+                if self.view_session(view) != target.session.as_deref() {
                     self.activate_view_context(view);
                     self.close_callback(extension, view);
                     // The view ID survives the move, but its previous root belongs
                     // to the session whose close callback just ran.
                     self.shown.remove(view);
                 }
-                if let Some(old) = self.view_contexts.insert(view.into(), context.into()) {
-                    if old != context {
-                        self.forget_visual_view(&old, view);
-                    }
-                }
+                self.bind_view_context(view, context);
                 self.render_view(extension, view);
             }
             "close_context" => {
@@ -924,7 +927,7 @@ impl Host {
                         self.render_matching_views(extension, None, |host, view| {
                             host.view_session(view) == session
                         });
-                        self.activate_context(&route);
+                        self.activate_context(route);
                     }
                     return Ok(());
                 }
@@ -1008,6 +1011,7 @@ impl Host {
                     None
                 };
                 let argument = take_text(&mut message, "argument");
+                let context = take_text(&mut message, "context").unwrap_or_default();
                 let view = message.str("view");
                 if let Some(content) = content {
                     set_view(&mut self.content, view, content);
@@ -1015,35 +1019,25 @@ impl Host {
                     self.content.remove(view);
                 }
                 if let Some(route) = self.views.get_mut(view) {
-                    let changed_argument = route.1 != argument;
+                    let changed_argument = route.1.as_deref() != argument.as_ref();
                     if route.0 != surface || changed_argument {
                         // A reused view ID is not evidence that its new route has shown a root.
                         self.shown.remove(view);
                     }
                     route.0 = surface;
                     if changed_argument {
-                        route.1 = argument;
+                        route.1 = argument.map(Arc::new);
                     }
                 } else {
-                    self.views.insert(view.to_owned(), (surface, argument));
+                    self.views
+                        .insert(view.to_owned(), (surface, argument.map(Arc::new)));
                 }
                 if surface == Surface::Panel && message.bool("hidden") {
                     self.hidden_panels.insert(view.to_owned());
                 } else {
                     self.hidden_panels.remove(view);
                 }
-                let context = message.str("context");
-                match self.view_contexts.get_mut(view) {
-                    Some(current) if current.as_str() != context => {
-                        let old = std::mem::replace(current, context.to_owned());
-                        self.forget_visual_view(&old, view);
-                    }
-                    Some(_) => {}
-                    None => {
-                        self.view_contexts
-                            .insert(view.to_owned(), context.to_owned());
-                    }
-                }
+                self.bind_view_context(view, context);
                 if changed_session {
                     self.render_all_from(extension, Some(view));
                 } else {
@@ -1079,11 +1073,11 @@ impl Host {
                 self.render_all(extension);
             }
             "action" => {
-                let view = message.str("view").to_owned();
+                let view = take_text(&mut message, "view").unwrap_or_default();
                 self.current_view = Some(view.clone());
                 self.visual_action = false;
-                self.sequences
-                    .insert(view.clone(), message.at("sequence").as_u64().unwrap_or(0));
+                let sequence = message.at("sequence").as_u64().unwrap_or(0);
+                set_view(&mut self.sequences, &view, sequence);
                 let result = guard(|| {
                     extension.action(self, &view, message.str("action"), message.at("value"))
                 });
@@ -1107,6 +1101,21 @@ impl Host {
         }
         self.prune_sessions();
         Ok(())
+    }
+
+    // Both render and rehost can move a view. Publish its new route before
+    // pruning writes from the previous window: that may dispatch the next one.
+    fn bind_view_context(&mut self, view: &str, context: String) {
+        match self.view_contexts.get_mut(view) {
+            Some(current) if *current != context => {
+                let old = std::mem::replace(current, context);
+                self.forget_visual_view(&old, view);
+            }
+            Some(_) => {}
+            None => {
+                self.view_contexts.insert(view.to_owned(), context);
+            }
+        }
     }
 
     fn close_callback(&mut self, extension: &mut dyn Extension, view: &str) {
@@ -1156,22 +1165,11 @@ pub fn run<E: Extension + Default>(extension: E) {
     let mut poll_deadline: Option<Instant> = None;
     loop {
         #[cfg(feature = "http-api")]
-        if host.http_reads.get_mut().pending() {
-            // The read table changes here, not the views or their session names.
-            let sessions: HashSet<_> = host
-                .poll_views()
-                .map(|view| host.view_session(view))
-                .collect();
-            if host
-                .http_reads
-                .borrow_mut()
-                .tick(|session, _| sessions.contains(&session))
-            {
-                let reads = host.http_reads.get_mut();
-                let unscoped = reads.unscoped_completion;
-                let waiters = reads.ready_views();
-                host.render_ready(&mut extension, waiters, unscoped);
-            }
+        if host.http_reads.get_mut().pending() && host.tick_http_reads() {
+            let reads = host.http_reads.get_mut();
+            let unscoped = reads.unscoped_completion;
+            let waiters = reads.ready_views();
+            host.render_ready(&mut extension, waiters, unscoped);
         }
         let mut poll = host.poll(&extension);
         #[cfg(feature = "http-api")]

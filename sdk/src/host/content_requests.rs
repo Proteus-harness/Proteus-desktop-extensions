@@ -146,11 +146,58 @@ impl Host {
         Ok(())
     }
 
+    pub(super) fn send_content_error(&self, view: &str, error: &str) {
+        // Borrow the live route and diagnostic through the synchronous write.
+        // Preserve the raw legacy field order, including optional ACK last.
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename = "content_error")]
+        struct ContentError<'a> {
+            session_dir: Option<&'a str>,
+            view: &'a str,
+            error: &'a str,
+            sequence: u64,
+            source_revision: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            content_render: Option<ContentRender<'a>>,
+        }
+        let content_render = self.content_render_metadata(view);
+        if content_render.is_some() {
+            self.record_content_output(view, true);
+        }
+        self.send_ref(&ContentError {
+            content_render,
+            error,
+            sequence: self.sequence(view),
+            session_dir: self.session.as_deref(),
+            source_revision: self
+                .content(view)
+                .and_then(|content| content.source_revision),
+            view,
+        });
+    }
+
     fn send_request_error(&self, request: &Request, error: &str) {
-        self.send_ref(&json!({"type":"content_error", "view":request.view,
-            "session_dir":request.session, "sequence":request.sequence,
-            "source_revision":request.revision, "error":error,
-            "content_render":{"request_id":request.id}}));
+        // A rejected request reports its captured route, not the current one.
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename = "content_error")]
+        struct RequestError<'a> {
+            view: &'a str,
+            session_dir: Option<&'a str>,
+            sequence: u64,
+            source_revision: Option<u64>,
+            error: &'a str,
+            content_render: ContentRender<'a>,
+        }
+        self.send_ref(&RequestError {
+            content_render: ContentRender {
+                request_id: Some(&request.id),
+            },
+            error,
+            sequence: request.sequence,
+            session_dir: request.session.as_deref(),
+            source_revision: request.revision,
+            view: &request.view,
+        });
     }
 }
 

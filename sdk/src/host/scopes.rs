@@ -94,10 +94,15 @@ impl Host {
         fresh
     }
 
-    pub(super) fn activate_context(&mut self, context: &str) {
-        if self.current_context.as_deref() == Some(context) {
-            return;
+    // Borrow incoming IDs for the fast path. A routed view may already own
+    // its window ID; move that allocation into current_context on a switch.
+    pub(super) fn activate_context(&mut self, context: impl AsRef<str> + Into<String>) {
+        if self.current_context.as_deref() != Some(context.as_ref()) {
+            self.switch_context(context.into());
         }
+    }
+
+    fn switch_context(&mut self, context: String) {
         if let Some(previous) = self
             .current_context
             .as_ref()
@@ -110,12 +115,12 @@ impl Host {
                 previous.session = self.session.clone();
             }
         }
-        let Some(scope) = self.contexts.get_mut(context) else {
+        let Some(scope) = self.contexts.get_mut(&context) else {
             return;
         };
         self.workspace = scope.workspace.take();
         self.active_document = scope.active_document.take();
-        self.current_context = Some(context.into());
+        self.current_context = Some(context);
         if self.session != scope.session {
             // A parked chat already owns its path. Move it back with its state;
             // only a new session needs a copy of the window's route.
@@ -133,8 +138,7 @@ impl Host {
             return false;
         };
         if self.current_context.as_ref() != Some(context) {
-            let context = context.clone();
-            self.activate_context(&context);
+            self.switch_context(context.clone());
         }
         true
     }
@@ -164,7 +168,7 @@ impl Host {
                     .find(|(_, scope)| scope.session.as_deref() == message.opt_str("session_dir"))
                     .map(|(id, _)| id.clone());
                 if let Some(target) = target {
-                    self.activate_context(&target);
+                    self.activate_context(target);
                 }
                 return Ok(());
             }
@@ -221,7 +225,7 @@ impl Host {
         if self.current_context.as_deref() == Some(context) {
             self.current_context = None;
             if let Some(next) = self.contexts.keys().next().cloned() {
-                self.activate_context(&next);
+                self.switch_context(next);
             } else {
                 self.active_document = None;
             }
@@ -280,7 +284,10 @@ mod tests {
         let path = host.session.as_ref().unwrap().as_ptr();
         host.entries.push(json!("first"));
         let entries = host.entries.as_ptr();
-        host.activate_context("b");
+        let destination = String::from("b");
+        let window_id = destination.as_ptr();
+        host.activate_context(destination);
+        assert_eq!(host.current_context.as_ref().unwrap().as_ptr(), window_id);
         assert_eq!(host.contexts["a"].session.as_ref().unwrap().as_ptr(), route);
         assert!(host.entries.is_empty());
         host.entries.push(json!("second"));

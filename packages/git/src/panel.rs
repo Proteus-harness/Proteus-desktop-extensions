@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use proteus_extension::ui::{
-    Node, bar, button, compact_menu, confirm, empty, fill, icon, input, item, menu, menu_header,
-    muted, note, panel_editor, prompt, spacer, split_button, stats, tree,
+    Node, bar, button, confirm, empty, fill, icon, input, item, menu, menu_header, muted, note,
+    panel_editor, prompt, spacer, split_button, stats, tree,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
@@ -26,9 +26,18 @@ pub fn status_label(status: &str) -> &str {
 }
 
 /// Zed's entry context menu.
-fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Vec<Value> {
+fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Value {
+    // Each row owns seven actions. Allocate their final field count up front
+    // instead of growing them and compacting the entire nested menu afterwards.
+    fn action<const FIELDS: usize>(label: &str, name: &str) -> Value {
+        let mut fields = serde_json::Map::with_capacity(FIELDS);
+        fields.insert("label".into(), label.into());
+        fields.insert("action".into(), name.into());
+        Value::Object(fields)
+    }
+
     let file = model::name(path);
-    let (label, action, title) = if created {
+    let (label, undo, title) = if created {
         ("Удалить файл", "trash", format!("Удалить `{file}`?"))
     } else if status == "deleted" {
         (
@@ -43,34 +52,36 @@ fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Vec<
             format!("Отменить изменения в `{file}`?"),
         )
     };
-    let ask = confirm(&title)
-        .with("message", "Это нельзя отменить.")
-        .with("ok", label)
-        .with("danger", true);
-    vec![
-        stage_action(item, path, staging),
-        item(label, action)
+    let ask = Value::Object(serde_json::Map::from_iter([
+        ("title".into(), title.into_boxed_str().into_string().into()),
+        ("message".into(), "Это нельзя отменить.".into()),
+        ("ok".into(), label.into()),
+        ("danger".into(), true.into()),
+    ]));
+    Value::Array(vec![
+        stage_action(action::<4>, path, staging),
+        action::<6>(label, undo)
             .with("value", json!([path]))
             .with("icon", "undo-2")
             .with("danger", true)
             .with("confirm", ask),
-        item("Копировать путь", "copy_path")
+        action::<5>("Копировать путь", "copy_path")
             .with("value", path)
             .with("icon", "copy")
             .with("separated", true),
-        item("Копировать относительный путь", "copy").with("value", path),
-        item("Add to .gitignore", "ignore")
+        action::<3>("Копировать относительный путь", "copy").with("value", path),
+        action::<5>("Add to .gitignore", "ignore")
             .with("value", json!([path]))
             .with("disabled", !created)
             .with("separated", true),
-        item("Add to .git/info/exclude", "exclude")
+        action::<4>("Add to .git/info/exclude", "exclude")
             .with("value", json!([path]))
             .with("disabled", !created),
-        item("Открыть diff", "diff")
+        action::<5>("Открыть diff", "diff")
             .with("value", path)
             .with("icon", "file-diff")
             .with("separated", true),
-    ]
+    ])
 }
 
 /// Header and file rows of the changes tree.
@@ -136,7 +147,7 @@ pub fn change_rows<'a>(
                 ("strike", (status == "deleted").into()),
                 (
                     "menu",
-                    compact_menu(entry_menu(path, status, staging, model::untracked(entry))),
+                    entry_menu(path, status, staging, model::untracked(entry)),
                 ),
                 ("hint", hint.into_boxed_str().into_string().into()),
             ];

@@ -168,6 +168,23 @@ impl Git {
         })
     }
 
+    pub(super) fn first_folder(&self, path: &str) -> RowStatus {
+        // A second collapsed folder (or an earlier render) has already
+        // paid for the index. Otherwise answer just the one visible query.
+        if self.folders.get().is_some() {
+            return self.row(path, true);
+        }
+        self.files
+            .iter()
+            .filter_map(|(file, status)| {
+                let color = status.strongest?;
+                let file = file.trim_end_matches('/');
+                (file != path && paths::within(file, path)).then_some(color)
+            })
+            .max()
+            .map_or(RowStatus::Clean, RowStatus::Folder)
+    }
+
     pub fn row(&self, path: &str, directory: bool) -> RowStatus {
         if directory {
             return self
@@ -268,7 +285,17 @@ mod tests {
                     "offset {offset}, path {path}"
                 );
             }
+            for (folder, color) in &expected_folders {
+                assert_eq!(git.first_folder(folder), RowStatus::Folder(*color));
+            }
+            for path in ["sr", "src/flat.rs", "src//папка/a.rs", "absent"] {
+                assert_eq!(git.first_folder(path), RowStatus::Clean);
+            }
+            assert!(git.folders.get().is_none());
             assert_eq!(git.folder_colors(), &expected_folders, "offset {offset}");
+            for (folder, color) in &expected_folders {
+                assert_eq!(git.first_folder(folder), RowStatus::Folder(*color));
+            }
         }
     }
 

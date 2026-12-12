@@ -89,25 +89,21 @@ impl Host {
     ) {
         // Callbacks can change the active scope. Freeze only membership and
         // order here; render_view still resolves the live view and context.
-        let views = self
-            .views
-            .keys()
-            .filter(|view| matches(self, view.as_str()))
-            .cloned()
-            .collect();
-        self.render_view_ids(extension, views, first);
-    }
-
-    pub(super) fn render_view_ids(
-        &mut self,
-        extension: &mut dyn Extension,
-        mut views: Vec<String>,
-        first: Option<&str>,
-    ) {
-        if let Some(index) = first.and_then(|first| views.iter().position(|view| view == first)) {
-            views[..=index].rotate_right(1);
+        // The caller already owns the preferred ID. Keep it only if it
+        // belongs to this snapshot, without cloning or rotating the list.
+        let mut preferred = None;
+        let mut others = Vec::new();
+        for view in self.views.keys().filter(|view| matches(self, view)) {
+            if first == Some(view.as_str()) {
+                preferred = first;
+            } else {
+                others.push(view.clone());
+            }
         }
-        for view in views {
+        if let Some(view) = preferred {
+            self.render_view(extension, view);
+        }
+        for view in others {
             self.render_view(extension, &view);
         }
     }

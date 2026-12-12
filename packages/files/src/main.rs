@@ -13,7 +13,7 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, Weak as WeakRoot};
 use std::time::{Duration, Instant};
 
-use proteus_extension::ui::{Node, compact_menu, fill, muted, text};
+use proteus_extension::ui::{Node, fill, muted, text};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
 use git::Git;
@@ -288,6 +288,7 @@ impl Files {
         let cwd = &mut self.cwd;
         let git = &self.git;
         let mut rows = Vec::new();
+        let mut first_folder = None;
         let truncated = self.project.visit_lines(
             |workspace_path| {
                 if cwd.is_none() {
@@ -299,10 +300,23 @@ impl Files {
             },
             &mut load,
             |line| {
-                let status = Self::row_status(git, &line);
+                // Defer one tint until we know whether to index all ancestors.
+                let status = if first_folder.is_none()
+                    && line.kind == LineKind::Folder(false)
+                    && !line.path().is_empty()
+                {
+                    first_folder = Some(rows.len());
+                    git::RowStatus::Clean
+                } else {
+                    Self::row_status(git, &line)
+                };
                 rows.push((line, status));
             },
         )?;
+        if let Some(index) = first_folder {
+            let (line, status) = &mut rows[index];
+            *status = git.first_folder(line.path());
+        }
         if self
             .selected
             .as_deref()
@@ -482,7 +496,7 @@ impl Files {
         // every retained row after the display fields have been collected.
         Value::Object(
             fields
-                .chain([("menu".into(), compact_menu(items))])
+                .chain([("menu".into(), Value::Array(items))])
                 .collect(),
         )
     }

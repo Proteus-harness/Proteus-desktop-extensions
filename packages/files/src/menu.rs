@@ -1,10 +1,8 @@
 // Адаптировано из Zed: crates/project_panel/src/project_panel.rs (deploy_context_menu)
 //! Context menu of a project entry in Zed's order.
 
-use proteus_extension::ui::{Node, confirm, item, prompt};
-use proteus_extension::{Value, json};
-
-use crate::{git::RowStatus, paths};
+use crate::{git::RowStatus, paths, tight_text};
+use proteus_extension::Value;
 
 /// What the menu of one row may offer.
 pub struct Target<'a> {
@@ -36,104 +34,139 @@ pub fn build(target: &Target) -> Vec<Value> {
             + 2 * usize::from(target.directory)
     };
     let mut items = Vec::with_capacity(count);
+    let separated = || ("separated", true.into());
+    let create = |title: &str, action: &str| {
+        let prompt = object([
+            ("title", title.into()),
+            ("ok", "Создать".into()),
+            ("placeholder", "имя или папка/имя".into()),
+        ]);
+        entry(title, action, folder, [("prompt", prompt)])
+    };
     items.extend([
-        item("Новый файл", "new-file").with("value", folder).with(
-            "prompt",
-            ask("Новый файл", "Создать").with("placeholder", "имя или папка/имя"),
-        ),
-        item("Новая папка", "new-folder")
-            .with("value", folder)
-            .with(
-                "prompt",
-                ask("Новая папка", "Создать").with("placeholder", "имя или папка/имя"),
-            ),
-        item("Копировать путь", "copy")
-            .with("value", target.absolute)
-            .with("separated", true),
+        create("Новый файл", "new-file"),
+        create("Новая папка", "new-folder"),
+        entry("Копировать путь", "copy", target.absolute, [separated()]),
     ]);
     if root {
-        items.push(
-            item("Свернуть всё", "collapse-all")
-                .with("value", path)
-                .with("separated", true),
-        );
+        items.push(entry("Свернуть всё", "collapse-all", path, [separated()]));
         return items;
     }
-    items.push(item("Копировать относительный путь", "copy").with("value", path));
+    items.push(entry("Копировать относительный путь", "copy", path, []));
     if target.repository {
         if restore {
-            items.push(
-                item("Discard Changes", "restore")
-                    .with("value", path)
-                    .with(
-                        "confirm",
-                        confirm(&format!("Отменить изменения в `{name}`?"))
-                            .with(
-                                "message",
-                                "Несохранённые в git изменения файла будут потеряны.",
-                            )
-                            .with("ok", "Discard Changes")
-                            .with("danger", true),
-                    )
-                    .with("separated", true),
-            );
+            let confirm = object([
+                (
+                    "title",
+                    tight_text(format!("Отменить изменения в `{name}`?")),
+                ),
+                (
+                    "message",
+                    "Несохранённые в git изменения файла будут потеряны.".into(),
+                ),
+                ("ok", "Discard Changes".into()),
+                ("danger", true.into()),
+            ]);
+            items.push(entry(
+                "Discard Changes",
+                "restore",
+                path,
+                [("confirm", confirm), separated()],
+            ));
         }
-        let ignore = item("Add to .gitignore", "ignore").with("value", json!([path, "gitignore"]));
-        items.push(if restore {
-            ignore
-        } else {
-            ignore.with("separated", true)
-        });
-        items.push(
-            item("Add to .git/info/exclude", "ignore").with("value", json!([path, "exclude"])),
-        );
+        let ignore = |file: &str| Value::Array(vec![path.into(), file.into()]);
+        items.push(entry(
+            "Add to .gitignore",
+            "ignore",
+            ignore("gitignore"),
+            (!restore).then(separated),
+        ));
+        items.push(entry(
+            "Add to .git/info/exclude",
+            "ignore",
+            ignore("exclude"),
+            [],
+        ));
         if diff {
-            items.push(item("View Diff", "diff").with("value", path));
+            items.push(entry("View Diff", "diff", path, []));
         }
     }
+    let rename = object([
+        ("title", "Переименовать".into()),
+        ("ok", "Переименовать".into()),
+        ("value", name.into()),
+        ("stem", (!target.directory).into()),
+    ]);
+    let warning = target
+        .directory
+        .then(|| ("message", "Папка будет удалена со всем содержимым.".into()));
+    let delete = object(
+        [
+            (
+                "title",
+                tight_text(format!("Удалить `{name}` безвозвратно?")),
+            ),
+            ("ok", "Удалить".into()),
+            ("danger", true.into()),
+        ]
+        .into_iter()
+        .chain(warning),
+    );
     items.extend([
-        item("Переименовать", "rename")
-            .with("value", path)
-            .with(
-                "prompt",
-                ask("Переименовать", "Переименовать")
-                    .with("value", name)
-                    .with("stem", !target.directory),
-            )
-            .with("separated", true),
-        item("Удалить", "delete")
-            .with("value", path)
-            .with("danger", true)
-            .with("confirm", {
-                let question = confirm(&format!("Удалить `{name}` безвозвратно?"))
-                    .with("ok", "Удалить")
-                    .with("danger", true);
-                if target.directory {
-                    question.with("message", "Папка будет удалена со всем содержимым.")
-                } else {
-                    question
-                }
-            }),
+        entry(
+            "Переименовать",
+            "rename",
+            path,
+            [("prompt", rename), separated()],
+        ),
+        entry(
+            "Удалить",
+            "delete",
+            path,
+            [("danger", true.into()), ("confirm", delete)],
+        ),
     ]);
     if target.directory {
         items.extend([
-            item("Развернуть всё", "expand-all")
-                .with("value", path)
-                .with("separated", true),
-            item("Свернуть всё", "collapse-all").with("value", path),
+            entry("Развернуть всё", "expand-all", path, [separated()]),
+            entry("Свернуть всё", "collapse-all", path, []),
         ]);
     }
     items
 }
 
-fn ask(title: &str, ok: &str) -> Value {
-    prompt(title).with("ok", ok)
+// Each menu stays in the shared panel tree. Collect its fields at their
+// final size so retaining the row needs no second walk of nested actions.
+fn object(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+fn entry(
+    label: &str,
+    action: &str,
+    value: impl Into<Value>,
+    options: impl IntoIterator<Item = (&'static str, Value)>,
+) -> Value {
+    object(
+        [
+            ("label", label.into()),
+            ("action", action.into()),
+            ("value", value.into()),
+        ]
+        .into_iter()
+        .chain(options),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proteus_extension::ValueExt;
+    use proteus_extension::{ValueExt, json};
 
     fn labels(items: &[Value]) -> Vec<String> {
         items

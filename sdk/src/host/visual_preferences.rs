@@ -112,9 +112,8 @@ impl Host {
     }
 
     pub(super) fn update_visual_context(&mut self, message: &mut Value) -> Result<bool> {
-        let context = message.str("context").to_owned();
         if !self.has_feature(FEATURE) {
-            if let Some(scope) = self.contexts.get_mut(&context) {
+            if let Some(scope) = self.contexts.get_mut(message.str("context")) {
                 scope.visual = VisualState::default();
             }
             return Ok(false);
@@ -131,7 +130,7 @@ impl Host {
         let preferences = Preferences::from_values(values)?;
         let state = &mut self
             .contexts
-            .get_mut(&context)
+            .get_mut(message.str("context"))
             .ok_or_else(|| anyhow!("visual context is closed"))?
             .visual;
         if state.initialized && revision < state.revision {
@@ -157,12 +156,13 @@ impl Host {
         extension: &mut dyn Extension,
         mut message: Value,
     ) -> Result {
-        let context = message.str("context").to_owned();
+        let context = take_text(&mut message, "context").unwrap_or_default();
         let id = message.str("id");
-        let Some(scope) = self.contexts.get(&context) else {
+        let Some(scope) = self.contexts.get_mut(&context) else {
             return Ok(());
         };
-        let Some(sent) = scope.visual.pending.front() else {
+        let state = &mut scope.visual;
+        let Some(sent) = state.pending.front() else {
             return Ok(());
         };
         if sent.id != id {
@@ -171,17 +171,16 @@ impl Host {
         let Some(revision) = message.get("revision").and_then(Value::as_u64) else {
             bail!("visual result revision is required");
         };
-        if revision < scope.visual.revision {
+        if revision < state.revision {
             return Ok(());
         }
-        let error = message.opt_str("error").map(str::to_owned);
         let values = take_values(&mut message, "values")?;
         let preferences = Preferences::from_values(values)?;
-        let state = &mut self.contexts.get_mut(&context).unwrap().visual;
         state.preferences = preferences;
         state.revision = revision;
         state.pending.pop_front();
-        state.error = error;
+        state.error = take_text(&mut message, "error");
+        drop(message);
         if state.error.is_some() {
             state.pending.clear();
         }

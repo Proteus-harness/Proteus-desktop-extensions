@@ -1,7 +1,43 @@
 //! Exact document-argument changes preserve the client's tab/pane ownership.
 use super::*;
 
+// The synchronous writer only needs to borrow the route and opaque arguments.
+// A document command is not a view update and carries no content ACK.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Command<'a> {
+    OpenDocument {
+        context: Option<&'a str>,
+        view: Option<&'a str>,
+        argument: &'a str,
+        preview: bool,
+        focus: bool,
+    },
+    RetargetDocument {
+        context: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
+}
+
 impl Host {
+    pub(super) fn send_document_open(
+        &self,
+        context: Option<&str>,
+        view: Option<&str>,
+        argument: &str,
+        preview: bool,
+        focus: bool,
+    ) {
+        self.send_ref(&Command::OpenDocument {
+            context,
+            view,
+            argument,
+            preview,
+            focus,
+        });
+    }
+
     /// Retarget this package's documents in the addressed session, including
     /// sibling windows. Arguments are opaque; file/folder semantics belong to
     /// the package, which sends one exact pair for each affected argument.
@@ -16,8 +52,11 @@ impl Host {
         if from == to {
             return Ok(());
         }
+        let mut target = None;
         for (view, (surface, argument)) in &mut self.views {
-            if *surface != Surface::Document || argument.as_deref() != Some(from) {
+            if *surface != Surface::Document
+                || argument.as_deref().map(String::as_str) != Some(from)
+            {
                 continue;
             }
             let session = self
@@ -26,7 +65,9 @@ impl Host {
                 .and_then(|context| self.contexts.get(context))
                 .and_then(|scope| scope.session.as_deref());
             if session == self.session.as_deref() {
-                *argument = Some(to.to_owned());
+                *argument = Some(Arc::clone(
+                    target.get_or_insert_with(|| Arc::new(to.to_owned())),
+                ));
                 // The next render already sees the new argument; discard the old root here.
                 self.shown.remove(view);
             }
@@ -41,7 +82,7 @@ impl Host {
                 scope.active_document = Some(Value::String(to.to_owned()));
             }
         }
-        self.send(json!({"type":"retarget_document", "context":context, "from":from, "to":to}));
+        self.send_ref(&Command::RetargetDocument { context, from, to });
         Ok(())
     }
 }
@@ -67,8 +108,10 @@ mod tests {
                 },
             );
             host.view_contexts.insert(context.into(), context.into());
-            host.views
-                .insert(context.into(), (Surface::Document, Some("old".into())));
+            host.views.insert(
+                context.into(),
+                (Surface::Document, Some(Arc::new("old".into()))),
+            );
             host.sequences.insert(context.into(), 17);
             host.show(context, ui::text("old"));
         }
@@ -79,6 +122,10 @@ mod tests {
             assert_eq!(host.surface(view), Some(Surface::Document));
             assert_eq!(host.sequence(view), 17);
         }
+        assert!(std::ptr::eq(
+            host.argument("first").unwrap(),
+            host.argument("sibling").unwrap(),
+        ));
         assert_eq!(host.argument("other"), Some("old"));
         assert!(host.is_shown("other"));
         assert_eq!(host.contexts["other"].active_document, Some(json!("old")));
@@ -124,8 +171,10 @@ mod tests {
     #[test]
     fn unsupported_retarget_does_not_change_arguments() {
         let mut host = Host::default();
-        host.views
-            .insert("doc".into(), (Surface::Document, Some("old".into())));
+        host.views.insert(
+            "doc".into(),
+            (Surface::Document, Some(Arc::new("old".into()))),
+        );
         assert!(host.retarget_document("old", "new").is_err());
         assert_eq!(host.argument("doc"), Some("old"));
         assert!(host.sent.borrow().is_empty());

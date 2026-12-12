@@ -50,15 +50,21 @@ impl std::io::Write for Count {
     }
 }
 
-pub struct PendingHttp {
-    response: Receiver<Result<(Value, usize)>>,
+pub struct PendingHttp(Transfer<Value>);
+
+impl PendingHttp {
+    pub fn try_result(&self) -> Option<Result<Value>> {
+        self.0.try_result()
+    }
+}
+
+struct Transfer<T> {
+    response: Receiver<Result<T>>,
     discarded: Arc<AtomicBool>,
 }
 
-impl PendingHttp {
-    pub(crate) fn start(
-        request: impl FnOnce() -> Result<Value> + Send + 'static,
-    ) -> Result<Option<Self>> {
+impl<T: Send + 'static> Transfer<T> {
+    fn start(request: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Option<Self>> {
         let Some(slot) = Slot::acquire() else {
             return Ok(None);
         };
@@ -70,11 +76,7 @@ impl PendingHttp {
             .spawn(move || {
                 let _slot = slot;
                 if !canceled.load(Ordering::Acquire) {
-                    let result = request().and_then(|value| {
-                        let mut count = Count(0);
-                        serde_json::to_writer(&mut count, &value)?;
-                        Ok((value, count.0))
-                    });
+                    let result = request();
                     if !canceled.load(Ordering::Acquire) {
                         let _ = sender.send(result);
                     }
@@ -86,12 +88,7 @@ impl PendingHttp {
         }))
     }
 
-    pub fn try_result(&self) -> Option<Result<Value>> {
-        self.try_sized_result()
-            .map(|result| result.map(|(value, _)| value))
-    }
-
-    fn try_sized_result(&self) -> Option<Result<(Value, usize)>> {
+    fn try_result(&self) -> Option<Result<T>> {
         match self.response.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -102,7 +99,7 @@ impl PendingHttp {
     }
 }
 
-impl Drop for PendingHttp {
+impl<T> Drop for Transfer<T> {
     fn drop(&mut self) {
         self.discarded.store(true, Ordering::Release);
     }
@@ -126,9 +123,26 @@ struct ReadKey {
     query: Vec<(String, String)>,
 }
 
+// Only cached GETs need the encoded size. Keep that walk on the worker;
+// one-shot POST replies go straight to their caller without re-encoding.
+type ReadTransfer = Transfer<(Value, usize)>;
+
+impl ReadTransfer {
+    fn start_read(
+        request: impl FnOnce() -> Result<Value> + Send + 'static,
+    ) -> Result<Option<Self>> {
+        Self::start(move || {
+            let value = request()?;
+            let mut count = Count(0);
+            serde_json::to_writer(&mut count, &value)?;
+            Ok((value, count.0))
+        })
+    }
+}
+
 // A GET owns its receiver until completion, then only its budgeted reply.
 enum ReadEntry {
-    Pending(PendingHttp, Wake),
+    Pending(ReadTransfer, Wake),
     Cached {
         deadline: Instant,
         bytes: usize,
@@ -246,7 +260,7 @@ impl Reads {
             let ReadEntry::Pending(pending, wake) = entry else {
                 continue;
             };
-            let Some(result) = pending.try_sized_result() else {
+            let Some(result) = pending.try_result() else {
                 continue;
             };
             self.unscoped_completion |= wake.without_view.load(Ordering::Relaxed);
@@ -322,7 +336,7 @@ impl Reads {
         self.requests.retain(|_, entry| !entry.expired(now));
         if self.requests.len() < MAX_READS
             && let Some(pending) =
-                PendingHttp::start(host.prepare_http(path, query, None, None, inspector)?)?
+                ReadTransfer::start_read(host.prepare_http(path, query, None, None, inspector)?)?
         {
             let wake = Wake::default();
             subscribe(&wake);
@@ -389,7 +403,8 @@ impl Host {
         body: Value,
         timeout: Duration,
     ) -> Result<PendingHttp> {
-        PendingHttp::start(self.prepare_http(path, &[], Some(body), Some(timeout), false)?)?
+        Transfer::start(self.prepare_http(path, &[], Some(body), Some(timeout), false)?)?
+            .map(PendingHttp)
             .ok_or_else(|| anyhow!("Слишком много запросов расширения. Повторите действие."))
     }
 }
