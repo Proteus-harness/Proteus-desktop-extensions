@@ -19,6 +19,8 @@
   "required_features": [
     "widgets.controls.v1",
     "widgets.content.v1",
+    "widgets.diff.v1",
+    "widgets.diff.file_in_tab.v1",
     "surfaces.preview.v1",
     "documents.retarget.v1",
     "surfaces.panel.visibility.v1"

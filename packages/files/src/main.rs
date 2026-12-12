@@ -122,7 +122,8 @@ impl Extension for Files {
         }
         if matches!(event, "session_opened" | "run_settled") {
             self.documents.clear();
-            self.changed();
+            self.deadline = None;
+            self.stale = true;
         }
     }
 
@@ -227,8 +228,9 @@ impl Files {
         }
     }
 
-    /// Workspace changed outside the panel: list everything again.
+    /// A completed write invalidates its old directory listings immediately.
     fn changed(&mut self) {
+        self.project.clear_listings();
         self.deadline = None;
         self.stale = true;
     }
@@ -432,7 +434,7 @@ impl Files {
         // The settings sample has a fixed layout. Reading the session Project
         // here would reuse its cached workspace listings and expansion state.
         let rows = PREVIEW_ROWS.map(|row @ (path, ..)| {
-            let fields = Self::row_fields(row, None, selected, Self::absolute(None, path));
+            let fields = Self::row_fields(row, path, None, selected, Self::absolute(None, path));
             Value::Object(fields.collect())
         });
         Self::tree("files-preview", rows.into())
@@ -488,6 +490,7 @@ impl Files {
         });
         let fields = Self::row_fields(
             (path, line.label(), line.depth, line.kind),
+            line.id(),
             status.color().map(git::Status::tone),
             selected,
             absolute,
@@ -504,6 +507,7 @@ impl Files {
     // Workspace actions belong to the live tree, not the selectable settings sample.
     fn row_fields(
         (path, label, depth, kind): (&str, &str, usize, LineKind),
+        id: &str,
         change_tone: Option<&str>,
         selected: Option<&str>,
         hint: String,
@@ -521,7 +525,7 @@ impl Files {
             None => ("default", change_tone.unwrap_or("default")),
         };
         // The row owns its compact display strings.
-        let id = if path.is_empty() { ROOT } else { path };
+        let id = if id.is_empty() { ROOT } else { id };
         [
             ("id".into(), id.into()),
             ("label".into(), label.into()),
@@ -538,17 +542,23 @@ impl Files {
 
     fn file(&mut self, host: &Host, id: &str, event: &str) {
         let path = if id == ROOT { "" } else { id };
+        let resolved = self.project.folder_for_row(path).unwrap_or(path);
         if matches!(event, "select" | "open") {
             self.error = None;
         }
-        if self.project.kind(path) == Some(Kind::Directory) {
+        let Some(kind) = self.project.kind(resolved) else {
+            // A delayed action can target a row from before a workspace write.
+            return;
+        };
+        if kind == Kind::Directory {
+            let path = resolved.to_owned();
             let mut load = workspace_listing(host);
-            let open = self.project.is_expanded(path);
+            let open = self.project.is_expanded(&path);
             match event {
                 // Zed toggles a folder on click and on Enter.
-                "select" | "open" if open => self.project.collapse(path),
-                "select" | "open" | "expand" => self.project.expand(path, &mut load),
-                "collapse" => self.project.collapse(path),
+                "select" | "open" if open => self.project.collapse(&path),
+                "select" | "open" | "expand" => self.project.expand(&path, &mut load),
+                "collapse" => self.project.collapse(&path),
                 _ => {}
             }
         } else if matches!(event, "select" | "preview" | "open") && !path.is_empty() {

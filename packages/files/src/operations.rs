@@ -69,10 +69,11 @@ impl Files {
 
     pub(super) fn remember_mode(&mut self, path: &str, mode: &str) {
         // An explicit "file" must survive a rename over an old diff choice.
-        // Keep that entry, but share the two built-in labels across all paths.
+        // Keep that entry, but share the built-in labels across all paths.
         let own = || match mode {
             "file" => std::borrow::Cow::Borrowed("file"),
             "diff" => std::borrow::Cow::Borrowed("diff"),
+            "source" => std::borrow::Cow::Borrowed("source"),
             other => std::borrow::Cow::Owned(other.to_owned()),
         };
         match self.modes.get_mut(path) {

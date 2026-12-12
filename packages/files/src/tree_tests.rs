@@ -630,13 +630,20 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
 
     let old = Rc::downgrade(project.listings["a/β"].as_ref().unwrap());
     project.invalidate(false);
-    assert!(old.upgrade().is_none(), "rows must not retain a listing");
+    assert!(
+        old.upgrade().is_some(),
+        "the displayed listing awaits replacement"
+    );
     let after = workspace(&[
         ("", &[("first.rs", false), ("a", true), ("last.rs", false)]),
         ("a", &[("β", true)]),
         ("a/β", &[("new.rs", false), ("sub", true)]),
     ]);
     let fresh = project.lines("p", &mut loader(&after)).unwrap();
+    assert!(
+        old.upgrade().is_none(),
+        "rows must not retain a replaced listing"
+    );
     // Both the folded and the plain folder labels use their own path,
     // even after the listing and its aliases have been replaced.
     for row in [&rows[2], &rows[4]] {
@@ -651,6 +658,188 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
         rows[3].label().as_ptr(),
         rows[3].path()["a/β/".len()..].as_ptr()
     );
+}
+
+#[test]
+fn open_branches_keep_their_rows_and_types_while_each_replacement_is_pending() {
+    let mut data = workspace(&[("", &[("a", true), ("b", true), ("c", true)]), ("c", &[])]);
+    for folder in ["a", "b"] {
+        let entries = (0..150)
+            .map(|i| {
+                let name = format!("file-{i:03}");
+                json!({"name": name, "path": format!("{folder}/{name}"), "kind": "file"})
+            })
+            .collect::<Vec<_>>();
+        data.insert(folder.into(), Listing::parse(json!({"entries": entries})));
+    }
+    let mut project = Project::default();
+    project.expanded.extend(["a".into(), "b".into()]);
+    let before = project.lines("p", &mut loader(&data)).unwrap();
+    assert_eq!(before.len(), 304);
+    project.invalidate(false);
+
+    let mut reads = Vec::new();
+    let pending = project
+        .lines("p", &mut |path| {
+            reads.push(path.to_owned());
+            Err(proteus_extension::HttpPending.into())
+        })
+        .unwrap();
+    assert_eq!(pending, before);
+    assert_eq!(reads, ["", "a", "b"]);
+    assert_eq!(project.kind("a"), Some(Kind::Directory));
+    assert_eq!(project.kind("b/file-149"), Some(Kind::File));
+
+    let without_first = |path: &str| -> Result<Listing> {
+        let mut listing = data[path].clone();
+        listing.entries = listing.entries.into_vec().into_iter().skip(1).collect();
+        Ok(listing)
+    };
+    let a_ready = project
+        .lines("p", &mut |path| match path {
+            "" => Ok(data[""].clone()),
+            "a" => without_first("a"),
+            "b" => Err(proteus_extension::HttpPending.into()),
+            _ => panic!("lookahead must wait"),
+        })
+        .unwrap();
+    assert_eq!(
+        a_ready.iter().map(Line::path).collect::<Vec<_>>(),
+        before
+            .iter()
+            .map(Line::path)
+            .filter(|path| *path != "a/file-000")
+            .collect::<Vec<_>>()
+    );
+    assert!(!project.exists("a/file-000") && project.exists("b/file-000"));
+
+    let both_ready = project
+        .lines("p", &mut |path| match path {
+            "b" => without_first("b"),
+            _ => panic!("only the unresolved directory should be read"),
+        })
+        .unwrap();
+    assert_eq!(
+        both_ready.iter().map(Line::path).collect::<Vec<_>>(),
+        a_ready
+            .iter()
+            .map(Line::path)
+            .filter(|path| *path != "b/file-000")
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn one_click_finishes_a_cold_folded_chain_under_its_original_row_id() {
+    let data = workspace(&[
+        ("", &[("a", true)]),
+        ("a", &[("b", true)]),
+        ("a/b", &[("c", true)]),
+        ("a/b/c", &[("leaf", false)]),
+    ]);
+    let phase = std::cell::Cell::new(0);
+    let mut load = |path: &str| {
+        if path.split('/').filter(|part| !part.is_empty()).count() > phase.get() {
+            return Err(proteus_extension::HttpPending.into());
+        }
+        loader(&data)(path)
+    };
+    let mut project = Project::default();
+    let rows = project.lines("p", &mut load).unwrap();
+    assert_eq!((rows[1].id(), rows[1].kind.expanded()), ("a", Some(false)));
+    project.expand(rows[1].path(), &mut load);
+    for (step, expected) in ["a", "a/b", "a/b/c", "a/b/c"].into_iter().enumerate() {
+        phase.set(step);
+        let rows = project.lines("p", &mut load).unwrap();
+        assert_eq!(
+            (rows[1].id(), rows[1].path(), rows[1].kind.expanded()),
+            ("a", expected, Some(true))
+        );
+        assert_eq!(
+            rows.get(2).map(Line::path),
+            (step == 3).then_some("a/b/c/leaf")
+        );
+        if step == 3 {
+            assert_eq!(project.folder_for_row("a"), Some("a/b/c"));
+        }
+    }
+    project.collapse("a/b/c");
+    assert_eq!(project.expanded, HashSet::from([String::new()]));
+}
+
+#[test]
+fn collapse_cancels_the_unfinished_compact_chain() {
+    let data = workspace(&[
+        ("", &[("a", true)]),
+        ("a", &[("b", true)]),
+        ("a/b", &[("leaf", false)]),
+    ]);
+    let mut project = Project::default();
+    let mut pending = |path: &str| {
+        if path.is_empty() {
+            Ok(data[""].clone())
+        } else {
+            Err(proteus_extension::HttpPending.into())
+        }
+    };
+    project.lines("p", &mut pending).unwrap();
+    project.expand("a", &mut pending);
+    project.collapse("a");
+    let rows = project.lines("p", &mut loader(&data)).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[1].id(), rows[1].path(), rows[1].kind.expanded()),
+        ("a", "a/b", Some(false))
+    );
+}
+
+#[test]
+fn an_open_branch_reads_before_earlier_unopened_siblings() {
+    let root = (0..40)
+        .map(|index| {
+            let name = format!("closed-{index:02}");
+            json!({"name": name, "path": name, "kind": "directory"})
+        })
+        .chain([json!({"name":"opened","path":"opened","kind":"directory"})])
+        .collect::<Vec<_>>();
+    let root = Listing::parse(json!({"entries": root}));
+    let mut reads = Vec::new();
+    let mut project = Project::default();
+    project.reveal("opened/file");
+    project
+        .lines("p", &mut |path| {
+            reads.push(path.to_owned());
+            match path {
+                "" => Ok(root.clone()),
+                "opened" => Err(proteus_extension::HttpPending.into()),
+                _ => panic!("speculative read ahead of explicit work: {path}"),
+            }
+        })
+        .unwrap();
+    assert_eq!(reads, ["", "opened"]);
+}
+
+#[test]
+fn a_confirmed_removal_drops_cached_descendants_and_their_open_state() {
+    let data = workspace(&[
+        ("", &[("a", true)]),
+        ("a", &[("b", true)]),
+        ("a/b", &[("leaf", false)]),
+    ]);
+    let mut project = Project::default();
+    project.reveal("a/b/leaf");
+    project.lines("p", &mut loader(&data)).unwrap();
+    project.invalidate(false);
+    let rows = project
+        .lines("p", &mut |path| match path {
+            "" => Ok(Listing::default()),
+            _ => panic!("a confirmed missing subtree must never be listed"),
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(project.listings.keys().all(String::is_empty));
+    assert_eq!(project.expanded, HashSet::from([String::new()]));
+    assert!(project.stale.is_empty());
 }
 
 #[test]
