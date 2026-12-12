@@ -591,7 +591,8 @@ def exercise_metric_widget(process, identity):
                             and message.get("session_dir") == session and predicate(message))
 
     if identity == "context":
-        popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
+        popup = next(message["root"] for message in process.wire if message.get("view") == "popup"
+                     and message["root"]["type"] != "loading")
         assert popup["type"] == "stack", popup
         assert [node["type"] for node in popup["children"]] == ["text", "text", "cells"], popup
         headline, footer, grid = popup["children"]
@@ -614,19 +615,22 @@ def exercise_metric_widget(process, identity):
         start = len(READS)
         for event in ("navigation_changed", "run_settled"):
             process.send({"type": "event", "event": event, "session_dir": "/session"})
-            process.wait(lambda message: message.get("type") == "view" and message.get("view") == "popup")
+            process.wait(lambda message: message.get("type") == "view" and message.get("view") == "popup"
+                         and message["root"]["type"] == "stack")
         assert READS[start:] == [("/context", "/session")], READS[start:]
         assert CONTEXT_VIEWS[before:] == [["usage"]], CONTEXT_VIEWS[before:]
 
     if identity == "tps":
-        regular = next(message for message in process.wire if message.get("type") == "badge")
-        assert regular["face"]["text"] == "1000 TPS", regular
+        regular = next(message for message in process.wire if message.get("type") == "badge"
+                       and message["face"].get("text") == "1000 TPS")
+        assert regular["session_dir"] == "/session", regular
         popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
         assert all(node["size"] == "small" for node in walk(popup) if node["type"] == "text"), popup
         change_setting("precision", "decimal", {"precision": "decimal"}, 1)
         badge("/session", lambda message: message["face"]["text"] == "1000,0 TPS")
         popup = process.render("popup", lambda message:
-            message["root"]["children"][0]["text"] == "Последний · 1000,0 TPS")
+            message["root"]["children"][0]["text"] == "Последний · 1000,0 TPS"
+            and any(n.get("text", "").startswith("В среднем") for n in walk(message["root"])))
         assert any(node.get("text") == "В среднем · 1000,0 TPS" for node in walk(popup["root"])), popup
         change_setting("precision", "whole", {}, 2)
         badge("/session", lambda message: message["face"]["text"] == "1000 TPS")
@@ -943,9 +947,18 @@ def exercise(packages=PACKAGES):
                     ) and not (
                         identity=="usage" and surface=="page"
                     ):
-                        if identity=="files" and surface=="panel":
+                        # The first asynchronous popup frame has no report yet.
+                        # Keep that frame in the protocol trace and check its successor.
+                        if identity=="tps" and surface=="badge":
+                            process.render(surface, lambda message: message["face"].get("text") == "1000 TPS")
+                        elif identity=="context" and surface=="popup":
+                            process.render(surface, lambda message: message["root"]["type"] != "loading")
+                        elif identity=="usage" and surface=="popup":
+                            process.render(surface, lambda message:
+                                any(n.get("text") == "Вход 10 000" for n in walk(message["root"])))
+                        elif identity=="files" and surface=="panel":
                             process.render(surface, lambda message: any(
-                                row["id"]=="src/lib" for row in file_rows(message)))
+                                row["id"]=="src" and row["label"]=="src/lib" for row in file_rows(message)))
                         else:
                             process.render(surface)
                 if identity=="plan":
@@ -974,7 +987,7 @@ def exercise(packages=PACKAGES):
                     assert effort["setting"]=={"id":"reasoning_effort","value":"effort:low"}
                     exercise_model(process, effort)
                 elif identity=="files":
-                    process.action("panel","files",{"id":"src/lib","event":"select"})
+                    process.action("panel","files",{"id":"src","event":"select"})
                     expanded=process.wait(lambda message:message.get("sequence")==1 and any(
                         row["id"]=="src/lib/mod.rs" for row in file_rows(message)))
                     rows=file_rows(expanded)
@@ -1026,7 +1039,7 @@ def exercise(packages=PACKAGES):
                     assert badge["face"]["text"] == "Объём" and badge["face"]["icon"] is True, badge
                     assert badge.get("lines", []) == [], badge
                     assert READS[start:] == [], READS[start:]
-                    popup = next(message["root"] for message in process.wire if message.get("view") == "popup")
+                    popup = next(message["root"] for message in reversed(process.wire) if message.get("view") == "popup")
                     assert [node["text"] for node in popup["children"]] == [
                         "Вход 10 000", "Выход 1 000", "Cache hit 20 %", "Стоимость ≈ $0.132",
                     ], popup
@@ -1089,7 +1102,7 @@ def exercise(packages=PACKAGES):
                                        "window_visual":{"revision":1,"preferences":{"badge_display":"all"}}})
                         start = len(READS)
                         source_start = len(USAGE_SOURCES)
-                        badge = restored.render("badge")
+                        badge = restored.render("badge", lambda m: m["face"].get("text") != "Объём")
                         assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
                         restored.render("popup")
                         assert READS[start:] == [("/usage", "/session")], READS[start:]
@@ -1100,6 +1113,10 @@ def exercise(packages=PACKAGES):
                             restored.send({"type":"event", "event":"run_settled", "session_dir":"/session"})
                             restored.send({"type":"render", "surface":"badge", "view":"still-running", "session_dir":"/session"})
                             badge = restored.wait(lambda message: message["type"] == "badge" and message.get("view") == "still-running")
+                            # A stale badge is available before the asynchronous GET returns.
+                            deadline = time.monotonic() + 5
+                            while len(READS) == start and time.monotonic() < deadline:
+                                time.sleep(0.005)
                             assert READS[start:] == [("/usage", "/session")], READS[start:]
                             assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
                             restored.send({"type":"context", "session_dir":"/cold-usage", "workspace":"/workspace",
@@ -1187,7 +1204,16 @@ def exercise(packages=PACKAGES):
                     for argument in ("sample.py · diff","Коммит bbbbbbb","Граф коммитов","Все изменения"):
                         view="document:"+argument
                         process.send({"type":"render","surface":"document","view":view,"session_dir":"/session","argument":argument})
-                        document=process.wait(lambda message:message.get("view")==view and message["type"]=="view")
+                        def document_ready(message):
+                            if message.get("view") != view or message["type"] != "view":
+                                return False
+                            if argument != "Все изменения":
+                                return True
+                            # Earlier frames contain only the available prefix.
+                            # Keep them on the wire and wait for all text patches.
+                            expected = "".join(patch(entry["path"]) for entry in changes()["entries"])
+                            return any(node.get("patch") == expected for node in walk(message["root"]))
+                        document = process.wait(document_ready)
                         if argument=="Коммит bbbbbbb":
                             assert document["title"]=="Commit bbbbbbb",document
                             assert any(n.get("text")=="Список файлов коммита неполный." for n in walk(document["root"])),document
