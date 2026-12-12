@@ -6,10 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-use proteus_extension::ValueExt;
 use proteus_extension::ui::{Node, row, text};
-use proteus_extension::{Extension, Host, Result, Surface, Value, exact, run};
+use proteus_extension::{
+    Extension, Host, HttpPending, Result, Surface, Value, ValueExt, exact, run,
+};
 
 const POLL: Duration = Duration::from_secs(5);
 const TITLE: &str = "Объём сессии";
@@ -17,27 +17,45 @@ const TITLE: &str = "Объём сессии";
 #[derive(Default)]
 struct Usage {
     views: HashSet<String>,
+    origin: Option<String>,
     summary: SummaryCache,
 }
 
 impl Usage {
-    fn release_view(&mut self, view: &str) {
+    fn release_view(&mut self, host: &Host, view: &str) {
         if self.views.remove(view) && self.views.is_empty() {
+            host.invalidate_http_reads();
+            self.origin = None;
             self.summary = SummaryCache::default();
         }
     }
 
     fn totals(&mut self, host: &Host, view: &str) -> Option<&report::Totals> {
         if host.session.as_deref().is_none_or(str::is_empty) {
-            self.release_view(view);
+            self.release_view(host, view);
             return None;
         }
-        self.views.insert(view.to_owned());
-        if self.summary.fetched.is_none_or(|at| at.elapsed() >= POLL)
-            && let Ok(text) = host.api_text("/usage", &[("source", "cache")])
-            && let Ok(summary) = report::decode_snapshot(&text)
-        {
-            self.summary.accept(summary);
+        if !self.views.contains(view) {
+            self.views.insert(view.to_owned());
+        }
+        let origin = host.server.as_ref().map(|server| &server.origin);
+        if self.origin.as_ref() != origin {
+            host.invalidate_http_reads();
+            self.origin = origin.cloned();
+            self.summary = SummaryCache::default();
+        }
+        if self.summary.refresh_due() {
+            self.summary.deadline = None;
+            match host.deferred_shared_api("/usage", &[("source", "cache")]) {
+                Ok(snapshot) => {
+                    self.summary.update(&snapshot);
+                    // Other visible views share the scalars. Release the SDK's
+                    // temporary ledger immediately after folding it.
+                    host.invalidate_http_reads();
+                }
+                Err(error) if error.is::<HttpPending>() => {}
+                Err(_) => self.summary.complete(true),
+            }
         }
         self.summary.totals.as_ref()
     }
@@ -49,7 +67,16 @@ impl Extension for Usage {
     }
 
     fn poll(&self) -> Option<Duration> {
-        (!self.views.is_empty()).then_some(POLL)
+        if self.views.is_empty() {
+            return None;
+        }
+        self.summary
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn poll_ready(&self) -> bool {
+        self.poll() == Some(Duration::ZERO)
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
@@ -60,7 +87,7 @@ impl Extension for Usage {
             let totals = if mode.needs_usage() {
                 self.totals(host, view)
             } else {
-                self.release_view(view);
+                self.release_view(host, view);
                 None
             };
             let face = mode.face(host.preferences(), totals);
@@ -68,7 +95,7 @@ impl Extension for Usage {
             return Ok(());
         }
         if surface != Surface::Popup {
-            self.release_view(view);
+            self.release_view(host, view);
         }
         match surface {
             Surface::Preview => host.show(view, render_summary(Some(&report::Totals::example()))),
@@ -89,14 +116,17 @@ impl Extension for Usage {
         Ok(())
     }
 
-    fn event(&mut self, _: &mut Host, event: &str) {
-        if event == "run_settled" {
-            self.summary.fetched = None;
+    fn event(&mut self, host: &mut Host, event: &str) {
+        if matches!(event, "session_opened" | "run_settled") {
+            host.invalidate_http_reads();
+            if !self.summary.backoff {
+                self.summary.deadline = None;
+            }
         }
     }
 
-    fn closed(&mut self, _: &mut Host, view: &str) {
-        self.release_view(view);
+    fn closed(&mut self, host: &mut Host, view: &str) {
+        self.release_view(host, view);
     }
 }
 
@@ -104,21 +134,27 @@ impl Extension for Usage {
 struct SummaryCache {
     // The SDK scopes this instance to one session; only its derived totals
     // survive a read. A confirmed cache miss is fresh but need not erase them.
-    fetched: Option<Instant>,
+    deadline: Option<Instant>,
+    backoff: bool,
     totals: Option<report::Totals>,
 }
 
 impl SummaryCache {
-    #[cfg(test)]
-    fn update(&mut self, snapshot: &Value) {
-        self.accept((!snapshot.is_null()).then(|| report::summarize(snapshot.list("requests"))));
+    fn refresh_due(&self) -> bool {
+        self.deadline
+            .is_none_or(|deadline| deadline <= Instant::now())
     }
 
-    fn accept(&mut self, summary: Option<report::Totals>) {
-        if let Some(totals) = summary {
-            self.totals = Some(totals);
+    fn update(&mut self, snapshot: &Value) {
+        if !snapshot.is_null() {
+            self.totals = Some(report::summarize(snapshot.list("requests")));
         }
-        self.fetched = Some(Instant::now());
+        self.complete(false);
+    }
+
+    fn complete(&mut self, failed: bool) {
+        self.backoff = failed;
+        self.deadline = Some(Instant::now() + POLL);
     }
 }
 
@@ -301,7 +337,7 @@ mod tests {
         }
         usage.summary.update(&telemetry_fixture());
         usage.render(&mut host, "a", Surface::Page, None).unwrap();
-        assert_eq!(usage.poll(), Some(POLL));
+        assert!(usage.poll().is_some_and(|remaining| remaining <= POLL));
         assert!(usage.summary.totals.is_some());
         usage.closed(&mut host, "b");
         assert_eq!(usage.poll(), None);
@@ -313,15 +349,15 @@ mod tests {
         let mut usage = Usage::default();
         let mut host = Host::default();
         usage.summary.update(&telemetry_fixture());
-        let fetched = usage.summary.fetched;
+        let fetched = usage.summary.deadline;
         assert!(fetched.is_some());
         usage.event(&mut host, "navigation_changed");
-        assert_eq!(usage.summary.fetched, fetched);
+        assert_eq!(usage.summary.deadline, fetched);
         usage.event(&mut host, "run_settled");
-        assert!(usage.summary.fetched.is_none());
+        assert!(usage.summary.deadline.is_none());
         assert_eq!(usage.summary.totals.as_ref().unwrap().output, Some(270));
         usage.summary.update(&Value::Null);
-        assert!(usage.summary.fetched.is_some());
+        assert!(usage.summary.deadline.is_some());
         assert_eq!(usage.summary.totals.as_ref().unwrap().output, Some(270));
     }
 

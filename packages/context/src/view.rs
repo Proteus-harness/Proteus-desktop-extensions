@@ -48,10 +48,6 @@ impl Report {
         Self { maximum, reading }
     }
 
-    pub(super) fn has_window_reading(&self) -> bool {
-        matches!(self.reading, Reading::Window { .. })
-    }
-
     pub(super) fn root(self, can_hide_legend: bool) -> Value {
         stack(rows(self, can_hide_legend)).with("gap", "medium")
     }

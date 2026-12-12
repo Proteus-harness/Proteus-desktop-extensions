@@ -1,12 +1,15 @@
 mod view;
 mod window;
 
+use std::collections::HashSet;
 use std::io;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
-use proteus_extension::ui::{badge_preview_with, metric_badge, muted};
+use proteus_extension::ui::{Node, badge_preview_with, button, loading, metric_badge, muted, row};
 use proteus_extension::{
-    Extension, Host, Result, Surface, Value, ValueExt, bail, json, run, tokens,
+    ApiError, Extension, Host, HttpPending, Result, Surface, Value, ValueExt, bail, json, run,
+    tokens,
 };
 
 const HIDE_BY_DEFAULT: bool = false;
@@ -14,11 +17,22 @@ const OPTIONAL_LEGEND: &str = "widgets.cells.legend.v1";
 const PREVIEW_USED: u32 = 18_400;
 const PREVIEW_MAXIMUM: u32 = 64_000;
 const PREVIEW_TRIGGER: u32 = 56_000;
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Context {
-    /// The SDK owns one Context per session; only usage belongs in the key.
-    popup_root: Option<(String, Weak<Value>)>,
+    /// The SDK owns one instance per session. A popup or a retry lives only
+    /// while at least one view shows it.
+    popups: HashSet<String>,
+    read: Option<PopupRead>,
+}
+
+struct PopupRead {
+    origin: Option<String>,
+    usage: String,
+    use_compact_route: bool,
+    ready: Option<Arc<Value>>,
+    retry: Option<(Instant, Arc<Value>)>,
 }
 
 impl Extension for Context {
@@ -32,7 +46,23 @@ impl Extension for Context {
         })
     }
 
+    fn poll(&self) -> Option<Duration> {
+        self.retry_at()
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    fn poll_ready(&self) -> bool {
+        self.poll() == Some(Duration::ZERO)
+    }
+
+    fn poll_during_input() -> bool {
+        true
+    }
+
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        if surface != Surface::Popup {
+            self.release_popup(host, view);
+        }
         match surface {
             Surface::Preview => {
                 let body =
@@ -50,7 +80,7 @@ impl Extension for Context {
             }
             Surface::Page => host.show(view, metric_badge::page(host, HIDE_BY_DEFAULT, true)),
             Surface::Popup => {
-                let root = self.popup(host, view)?;
+                let root = self.popup(host, view);
                 host.show_shared_root(view, root);
             }
             Surface::Badge => present(host, view),
@@ -59,17 +89,23 @@ impl Extension for Context {
         Ok(())
     }
 
-    fn event(&mut self, _: &mut Host, event: &str) {
-        if event == "run_settled" {
-            self.popup_root = None;
+    fn event(&mut self, host: &mut Host, event: &str) {
+        if matches!(event, "session_opened" | "run_settled") {
+            self.invalidate(host, false);
         }
     }
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Page) {
             metric_badge::action(host, action, value, HIDE_BY_DEFAULT, true)?;
+        } else if host.surface(view) == Some(Surface::Popup) && action == "refresh" {
+            self.invalidate(host, true);
         }
         Ok(())
+    }
+
+    fn closed(&mut self, host: &mut Host, view: &str) {
+        self.release_popup(host, view);
     }
 }
 
@@ -120,61 +156,130 @@ fn preview_snapshot() -> Value {
 }
 
 impl Context {
-    fn popup(&mut self, host: &Host, view: &str) -> Result<Arc<Value>> {
-        if host.session.is_none() {
-            return Ok(Arc::new(muted("Сессия не открыта.")));
+    fn retry_at(&self) -> Option<Instant> {
+        self.read
+            .as_ref()?
+            .retry
+            .as_ref()
+            .map(|(deadline, _)| *deadline)
+    }
+
+    fn invalidate(&mut self, host: &Host, manual: bool) {
+        host.invalidate_http_reads();
+        if manual || self.retry_at().is_none() {
+            self.read = None;
         }
-        // The view follows the window usage the session reports. Unchanged
-        // mounted popups share the rendered root rather than rebuilding it.
+    }
+
+    fn release_popup(&mut self, host: &Host, view: &str) {
+        if self.popups.remove(view) && self.popups.is_empty() {
+            self.invalidate(host, true);
+        }
+    }
+
+    fn popup(&mut self, host: &Host, view: &str) -> Arc<Value> {
+        if host.session.as_deref().is_none_or(str::is_empty) {
+            self.release_popup(host, view);
+            return Arc::new(muted("Сессия не открыта."));
+        }
+        if !self.popups.contains(view) {
+            self.popups.insert(view.into());
+        }
+        let origin = host.server.as_ref().map(|server| &server.origin);
         let usage = host.state.as_ref().map(|state| state.at("context"));
-        if let Some((known, weak)) = &self.popup_root {
-            match weak.upgrade() {
-                Some(root) if host.is_shown(view) && key_matches(known, usage) => {
-                    return Ok(root);
-                }
-                // No mounted view can reuse the old key, even if the next read fails.
-                None => self.popup_root = None,
-                Some(_) => {}
-            }
+        if self
+            .read
+            .as_ref()
+            .is_none_or(|read| read.origin.as_ref() != origin || !key_matches(&read.usage, usage))
+        {
+            host.invalidate_http_reads();
+            // A new hint must not erase the retry interval of the same server.
+            let retry = self
+                .read
+                .take()
+                .filter(|read| read.origin.as_ref() == origin)
+                .and_then(|read| read.retry);
+            self.read = Some(PopupRead {
+                origin: origin.cloned(),
+                usage: usage.map(ToString::to_string).unwrap_or_default(),
+                use_compact_route: usage
+                    .and_then(|hint| hint.f64("used"))
+                    .is_some_and(|used| used >= 0.),
+                ready: None,
+                retry,
+            });
         }
-        // A new view still fetches, even if a previous popup used the same key.
-        let report = popup_report(host, usage)?;
-        let root = Arc::new(report.root(host.has_feature(OPTIONAL_LEGEND)));
-        let key = usage.map(ToString::to_string).unwrap_or_default();
-        self.popup_root = Some((key, Arc::downgrade(&root)));
-        Ok(root)
+        self.read.as_mut().unwrap().root(host)
     }
 }
 
-/// The session hint chooses the inexpensive request, never the displayed
-/// value. Keep the full report for its history-only fallback when needed.
-fn popup_report(host: &Host, hint: Option<&Value>) -> Result<view::Report> {
-    if hint
-        .and_then(|state| state.f64("used"))
-        .is_some_and(|used| used >= 0.)
-    {
-        match host.api("/context", &[("view", "usage")]) {
+impl PopupRead {
+    fn root(&mut self, host: &Host) -> Arc<Value> {
+        if let Some(root) = &self.ready {
+            return Arc::clone(root);
+        }
+        if let Some((until, root)) = &self.retry
+            && Instant::now() < *until
+        {
+            return Arc::clone(root);
+        }
+
+        match self.snapshot(host) {
             Ok(snapshot) => {
-                // A server which ignores the parameter returned its full report.
-                let complete = snapshot.get("history").is_some();
-                let report = view::Report::read(snapshot);
-                if complete || report.has_window_reading() {
-                    return Ok(report);
-                }
+                // Once projected, this session's views only need the root.
+                host.invalidate_http_reads();
+                let report = view::Report::read(Arc::unwrap_or_clone(snapshot));
+                let root = Arc::new(report.root(host.has_feature(OPTIONAL_LEGEND)));
+                self.ready = Some(Arc::clone(&root));
+                self.retry = None;
+                root
             }
-            // Older routes may reject the query. Do not repeat authorization,
-            // transport or server failures against the same endpoint.
-            Err(err)
-                if !err
-                    .downcast_ref::<proteus_extension::ApiError>()
-                    .is_some_and(|error| matches!(error.status, 400 | 404)) =>
-            {
-                return Err(err);
+            Err(error) if error.is::<HttpPending>() => {
+                self.retry = None;
+                static LOADING: LazyLock<Arc<Value>> =
+                    LazyLock::new(|| Arc::new(loading("Загрузка контекста…")));
+                Arc::clone(&LOADING)
             }
-            Err(_) => {}
+            Err(error) => {
+                let root = Arc::new(row(vec![
+                    muted(format!("Не удалось получить контекст: {error}")),
+                    button("Повторить", "refresh").with("icon", "refresh-cw"),
+                ]));
+                self.retry = Some((Instant::now() + RETRY_DELAY, Arc::clone(&root)));
+                root
+            }
         }
     }
-    host.api("/context", &[]).map(view::Report::read)
+
+    /// The hint picks a route. The actual report always comes from Core.
+    fn snapshot(&mut self, host: &Host) -> Result<Arc<Value>> {
+        if self.use_compact_route {
+            match host.deferred_shared_api("/context", &[("view", "usage")]) {
+                Ok(snapshot) => {
+                    // An older server may have sent a full report already.
+                    if snapshot.get("history").is_some()
+                        || window::Occupancy::read(snapshot.at("latest_usage")).is_some()
+                    {
+                        return Ok(snapshot);
+                    }
+                }
+                Err(error) => {
+                    // Only an unsupported route falls back. Pending, network
+                    // and server failures retain their original meaning.
+                    if !error
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|error| matches!(error.status, 400 | 404))
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            // Stay on this route while it is pending. The compact reply may
+            // expire in the SDK before a slow full response arrives.
+            self.use_compact_route = false;
+        }
+        host.deferred_shared_api("/context", &[])
+    }
 }
 
 fn key_matches(saved_usage: &str, usage: Option<&Value>) -> bool {

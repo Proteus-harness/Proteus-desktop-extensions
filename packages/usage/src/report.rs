@@ -89,12 +89,14 @@ fn accumulate(total: &mut Totals, model: &Value, usage: &Value) {
 }
 
 // Only model and usage need owned Values for the reducer.
+#[cfg(test)]
 #[derive(Default)]
 struct Request {
     model: Value,
     usage: Value,
 }
 
+#[cfg(test)]
 impl<'de> serde::Deserialize<'de> for Request {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
@@ -172,6 +174,7 @@ impl<'de> serde::Deserialize<'de> for Request {
 
 // Do not build a JSON tree for the whole usage history on every visible poll.
 // A provider row retains the same Value semantics as the original reducer.
+#[cfg(test)]
 pub fn decode_snapshot(text: &str) -> serde_json::Result<Option<Totals>> {
     use serde::{
         Deserialize, Deserializer,
