@@ -66,7 +66,7 @@ impl Fixture {
             frames,
             requests,
         };
-        fixture.send(json!({"type":"hello", "protocol":4, "workspace":"/fixture",
+        fixture.send(json!({"type":"hello", "protocol":1, "workspace":"/fixture",
             "server":{"origin":origin, "token":"fixture"}}));
         fixture
     }

@@ -1,4 +1,4 @@
-"""Real ordered NDJSON, including an optional unmodified protocol-4 SDK peer.
+"""Real ordered NDJSON, including an optional unmodified protocol-1 SDK peer.
 
 Discovery builds both current peers once in a locked release Cargo invocation.
 Pass --candidate and --markdown to use prebuilt peers without invoking Cargo.
@@ -104,7 +104,7 @@ class PeerReaderTests(unittest.TestCase):
 
 
 def hello(advertised):
-    return {"type": "hello", "protocol": 4, "workspace": "/synthetic",
+    return {"type": "hello", "protocol": 1, "workspace": "/synthetic",
             "server": {"origin": "", "token": ""},
             "features": [FEATURE] if advertised else []}
 

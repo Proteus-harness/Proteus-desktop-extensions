@@ -117,7 +117,7 @@ impl Harness {
             output,
             trace,
         };
-        harness.send(json!({"type":"hello", "protocol":4,
+        harness.send(json!({"type":"hello", "protocol":1,
             "features":["surfaces.content.v1","widgets.svg.v1"],
             "server":{"origin":"http://127.0.0.1:1","token":"synthetic-unused"}}));
         harness

@@ -1,5 +1,5 @@
 {
-  "protocol": 4,
+  "protocol": 1,
   "id": "mode",
   "title": "Режим",
   "description": "Режим поведения и разрешения текущего чата.",

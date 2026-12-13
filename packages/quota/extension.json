@@ -1,5 +1,5 @@
 {
-  "protocol": 4,
+  "protocol": 1,
   "id": "quota",
   "title": "Лимиты модели",
   "description": "Остаток лимитов у провайдера модели.",

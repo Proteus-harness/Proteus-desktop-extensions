@@ -135,7 +135,7 @@ impl Process {
             messages,
         };
         process.send(
-            json!({"type":"hello","protocol":4,"features":["session.state_only.v1"],
+            json!({"type":"hello","protocol":1,"features":["session.state_only.v1"],
             "workspace":"/fixture","server":{"origin":origin,"token":"fixture"}}),
         );
         process

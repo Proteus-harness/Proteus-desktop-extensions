@@ -140,7 +140,7 @@ impl Process {
             stdin,
             messages,
         };
-        process.send(json!({"type": "hello", "protocol": 4, "features": ["session.settings.v1"], "workspace": "/tmp",
+        process.send(json!({"type": "hello", "protocol": 1, "features": ["session.settings.v1"], "workspace": "/tmp",
                             "server": {"origin": origin, "token": "fixture"}}));
         process
     }

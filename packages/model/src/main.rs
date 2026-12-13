@@ -31,7 +31,9 @@ impl ModelView {
 
     // A late edit never creates a preview and never becomes a session command.
     fn edit_preview(&mut self, action: &str, value: &Value) {
-        let Some(sample) = self.preview.as_mut() else { return };
+        let Some(sample) = self.preview.as_mut() else {
+            return;
+        };
         match action {
             "model" => {
                 self.models_open = false;

@@ -1,5 +1,5 @@
 {
-  "protocol": 4,
+  "protocol": 1,
   "id": "terminal",
   "title": "Terminal",
   "description": "Оболочка в рабочей папке во вкладке.",

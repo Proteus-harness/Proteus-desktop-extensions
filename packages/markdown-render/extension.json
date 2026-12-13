@@ -1,5 +1,5 @@
 {
-  "protocol": 4,
+  "protocol": 1,
   "id": "markdown-render",
   "title": "Markdown",
   "description": "Markdown/GFM на Rust через markdown-rs 1.0.0; адаптация Proteus для потоковых ответов, формул и вложенных визуализаций.",

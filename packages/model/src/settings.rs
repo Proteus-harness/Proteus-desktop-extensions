@@ -771,7 +771,10 @@ pub(super) fn extra_selects(host: &Host) -> Option<impl Iterator<Item = ExtraSel
     Some(std::iter::from_fn(move || {
         let (id, row) = rows.next()?;
         let control = row.at("control");
-        let effective = || host.pending_setting(id).unwrap_or_else(|| control.at("value"));
+        let effective = || {
+            host.pending_setting(id)
+                .unwrap_or_else(|| control.at("value"))
+        };
         let selected = if rows.peek().is_some() {
             *first
                 .get_or_insert_with(HashMap::new)

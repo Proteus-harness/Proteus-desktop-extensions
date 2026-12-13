@@ -1,4 +1,4 @@
-//! Optional protocol-4 request accounting. This does not opt a renderer into
+//! Optional protocol-1 request accounting. This does not opt a renderer into
 //! intermediate source publication or change the source/clipboard contract.
 
 use super::*;

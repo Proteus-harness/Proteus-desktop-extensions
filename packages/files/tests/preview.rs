@@ -14,7 +14,7 @@ fn preview_selection_belongs_to_one_mount() {
         .take()
         .unwrap()
         .write_all(
-            br#"{"type":"hello","protocol":4}
+            br#"{"type":"hello","protocol":1}
 {"type":"context","context":"w","session_dir":"/fixture"}
 {"type":"render","context":"w","session_dir":"/fixture","surface":"preview","view":"left"}
 {"type":"action","view":"left","action":"files","value":{"id":"src/main.rs"}}

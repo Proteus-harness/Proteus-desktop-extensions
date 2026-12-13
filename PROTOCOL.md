@@ -1,4 +1,4 @@
-# Протокол расширений клиента, версия 4
+# Протокол расширений клиента, версия 1
 
 Манифест `extension.json` и JSON Lines через stdin/stdout. Программа запускается
 в папке пакета. stdout содержит только JSON; диагностика идёт в stderr.
@@ -15,7 +15,7 @@ SDK читает кадры до 16 MiB; входящая очередь уде�
 
 ```json
 {
-  "protocol": 4,
+  "protocol": 1,
   "id": "example",
   "title": "Пример",
   "author": "Proteus Project",
@@ -106,7 +106,7 @@ Tools, которые нужны пакету для создания новог
 
 ## Расширяемые данные и возможности
 
-`protocol: 4` задаёт обязательную форму сообщений. `hello.features` содержит
+`protocol: 1` задаёт обязательную форму сообщений. `hello.features` содержит
 необязательные возможности клиента; среди них — `session.settings.v1`,
 `preferences.visual.v1` и
 `widgets.controls.v1` (`checkbox`, `menu`, `confirm`, `prompt`, многострочный
@@ -150,7 +150,7 @@ effort, чтобы его выбрал провайдер. Новому select �
 
 ## Клиент → процесс
 
-- `hello`: `protocol: 4`, `features`, `workspace`, `server: {origin, token}`. Токен нужен
+- `hello`: `protocol: 1`, `features`, `workspace`, `server: {origin, token}`. Токен нужен
   для HTTP app-server, передаётся только процессу. Не записывайте его в логи.
 - `context`: `context` (непрозрачный ID окна), `workspace`, `session_dir`.
   Объявляет контекст до первой поверхности; документ в отдельном окне
@@ -335,7 +335,7 @@ runtime. Визуальные параметры окна не использу�
 
 ```json
 {"schema_version":1,"projection":"conversation",
- "source":{"harness":"proteus","version":"0.1.0-alpha.2",
+ "source":{"harness":"proteus","version":"0.2.0",
            "session_id":"opaque-session-id","revision":7},
  "conversation":{"revision":7,"messages":[],"model_context":[]}}
 ```
@@ -784,7 +784,7 @@ page/panel/document/badge процессы по-прежнему живут до
 
 ### Подтверждение конкретного Content Render
 
-`surfaces.content.render_ack.v1` — необязательный режим протокола 4. Он отделяет
+`surfaces.content.render_ack.v1` — необязательный режим протокола 1. Он отделяет
 завершение одного запроса от исходника и от публикации его виджетов. Старый
 `source_revision` остаётся проверкой свежести содержимого; он не уникален для
 повторного render после настройки или rehost.
@@ -901,7 +901,7 @@ HTML `foreignObject` и `script` не загружаются. Ошибка nativ
 Поставщик не выбран или вернул ошибку — остаётся выделяемый fallback-текст;
 поставщик доступен — используется его inline SVG с метриками `baseline`/`em_size`.
 Пакет, использующий эти поля, включает соответствующий feature в `required_features`,
-чтобы старый host отклонил пакет при discover. Это аддитивные поля протокола 4; Markdown/TeX не разбираются клиентом. HTML
+чтобы старый host отклонил пакет при discover. Это аддитивные поля протокола 1; Markdown/TeX не разбираются клиентом. HTML
 автора не включает произвольные слоты: Markdown-пакет сохраняет безопасный
 GFM compiler policy и создаёт слоты только из одобренных AST-позиций.
 

@@ -435,8 +435,8 @@ fn segment(
         old.next();
     }
     let node = prose_node(id, source, definitions, math_language)?;
-    let verbatim = node.as_deref().and_then(paragraph_body) == Some(source)
-        && !reads_definitions(source);
+    let verbatim =
+        node.as_deref().and_then(paragraph_body) == Some(source) && !reads_definitions(source);
     Ok(Segment::Prose {
         id,
         source: (!verbatim).then(|| source.to_owned()),
@@ -511,16 +511,31 @@ mod tests {
         let plain = "Простой текст без преобразований. ".repeat(1024);
         let plain = plain.trim_end();
         let root = doc.render(plain, &[]).unwrap();
-        assert!(matches!(doc.segments[0], Segment::Prose { source: None, .. }));
+        assert!(matches!(
+            doc.segments[0],
+            Segment::Prose { source: None, .. }
+        ));
         assert_eq!(doc.segments[0].prose_source(), Some(plain));
         let first = Arc::clone(doc.segments[0].node().unwrap());
         assert_eq!(doc.render(plain, &[]).unwrap(), root);
         assert!(Arc::ptr_eq(&first, doc.segments[0].node().unwrap()));
-        for edited in ["**bold**", "a & b", "[literal]", "two\n\nparagraphs", "a\r\n"] {
+        for edited in [
+            "**bold**",
+            "a & b",
+            "[literal]",
+            "two\n\nparagraphs",
+            "a\r\n",
+        ] {
             let expected = Document::default().render(edited, &[]).unwrap();
             assert_eq!(doc.render(edited, &[]).unwrap(), expected);
             assert_eq!(doc.segments[0].prose_source(), Some(edited));
-            assert!(matches!(doc.segments[0], Segment::Prose { source: Some(_), .. }));
+            assert!(matches!(
+                doc.segments[0],
+                Segment::Prose {
+                    source: Some(_),
+                    ..
+                }
+            ));
         }
     }
 

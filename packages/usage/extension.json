@@ -1,5 +1,5 @@
 {
-  "protocol": 4,
+  "protocol": 1,
   "id": "usage",
   "title": "Объём сессии",
   "description": "Токены, Cache hit и оценка стоимости текущей сессии.",

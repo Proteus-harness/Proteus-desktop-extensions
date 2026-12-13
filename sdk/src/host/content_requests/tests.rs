@@ -46,7 +46,7 @@ impl Extension for Fixture {
 fn hello(host: &mut Host, fixture: &mut Fixture, advertised: bool) {
     host.handle(
         fixture,
-        json!({"type":"hello", "protocol":4,
+        json!({"type":"hello", "protocol":1,
         "features":if advertised { vec![FEATURE] } else { vec![] },
         "workspace":"/fixture", "server":{"origin":"", "token":""}}),
     )

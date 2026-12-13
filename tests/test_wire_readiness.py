@@ -65,7 +65,7 @@ for line in sys.stdin:
     print(json.dumps(reply), flush=True)
 """)
         manifest.write_text(json.dumps({
-            "id": "sample", "protocol": 4, "command": [sys.executable, str(fixture)],
+            "id": "sample", "protocol": 1, "command": [sys.executable, str(fixture)],
             "surfaces": {"preview": {}},
         }))
         reads = []
@@ -83,8 +83,8 @@ for line in sys.stdin:
             messages = wire.exercise(self.packages)
 
         self.assertEqual(messages, [
-            {"type": "fixture_hello", "protocol": 4, "preview": False},
-            {"type": "fixture_hello", "protocol": 4, "preview": True},
+            {"type": "fixture_hello", "protocol": 1, "preview": False},
+            {"type": "fixture_hello", "protocol": 1, "preview": True},
             {"type": "view", "view": "preview", "session_dir": None,
              "root": {"type": "text", "text": "synthetic preview"}},
         ])

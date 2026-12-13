@@ -25,7 +25,7 @@ class TerminalLocalTests(unittest.TestCase):
         fixtures.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="terminal-local-", dir=fixtures) as directory:
             messages = [
-                {"type": "hello", "protocol": 4, "features": MANIFEST["required_features"],
+                {"type": "hello", "protocol": 1, "features": MANIFEST["required_features"],
                  "workspace": "/synthetic/project", "server": {"origin": "", "token": ""}},
                 {"type": "context", "context": "codex-folder", "workspace": "/synthetic/project", "session_dir": None},
                 {"type": "render", "context": "codex-folder", "view": "terminal:1", "surface": "document", "argument": "1", "session_dir": None},

@@ -39,7 +39,7 @@ for line in sys.stdin:
         if failure:
             program += "sys.stderr.write('synthetic failure')\n"
         (package / "extension.json").write_text(json.dumps({
-            "protocol":4, "id":"wire-fixture", "command":[sys.executable, "-c", program], "surfaces":{},
+            "protocol":1, "id":"wire-fixture", "command":[sys.executable, "-c", program], "surfaces":{},
             "required_features":["session.tool_state.v1", "manifest.dependencies.tools.v1"],
         }))
         return package
@@ -67,21 +67,21 @@ for line in sys.stdin:
 
     def test_process_receives_exact_host_hello_when_provided(self):
         features = ["session.tool_state.v1", "host.test-feature", "manifest.dependencies.tools.v1"]
-        supplied = json.dumps({"protocol": 4, "features": features})
+        supplied = json.dumps({"protocol": 1, "features": features})
         with patch.dict(os.environ, {"PROTEUS_TEST_EXTENSION_HELLO": supplied}):
             process = wire.Process(self.package(), "http://fixture.invalid")
             try:
                 response = process.wait(lambda message: message["type"] == "fixture")
-                self.assertEqual(response["hello"]["protocol"], 4)
+                self.assertEqual(response["hello"]["protocol"], 1)
                 self.assertEqual(response["hello"]["features"], features)
             finally:
                 process.close()
 
     def test_inconsistent_host_is_rejected_before_launch(self):
         for host, error in [
-            ({"protocol": 4, "features": []}, "did not advertise"),
-            ({"protocol": 1, "features": []}, "does not match manifest"),
-            ({"protocol": 4, "features": "not-an-array"}, "Invalid PROTEUS_TEST_EXTENSION_HELLO"),
+            ({"protocol": 1, "features": []}, "did not advertise"),
+            ({"protocol": 4, "features": []}, "does not match manifest"),
+            ({"protocol": 1, "features": "not-an-array"}, "Invalid PROTEUS_TEST_EXTENSION_HELLO"),
         ]:
             with self.subTest(host=host), patch.object(wire.subprocess, "Popen") as launch:
                 with patch.dict(os.environ, {"PROTEUS_TEST_EXTENSION_HELLO": json.dumps(host)}):

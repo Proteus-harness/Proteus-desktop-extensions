@@ -262,8 +262,8 @@ fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
     while let Some(((title, provider), choices)) = groups.next() {
-        let collision = previous == Some(title)
-            || groups.peek().is_some_and(|((next, _), _)| *next == title);
+        let collision =
+            previous == Some(title) || groups.peek().is_some_and(|((next, _), _)| *next == title);
         let group = if collision { provider } else { title };
         previous = Some(title);
         for route in choices {

@@ -6,13 +6,19 @@ fn losing_a_model_menu_retires_child_navigation_until_explicitly_reopened() {
     let mut host = fixture("effort:low");
     let saved = host.state.clone();
     let mut child = true;
-    assert_eq!(popup::render_view(&host, &mut child)["transition"], "models");
+    assert_eq!(
+        popup::render_view(&host, &mut child)["transition"],
+        "models"
+    );
     assert!(child);
     host.state = Some(json!({"config": {}}));
     let _ = popup::render_view(&host, &mut child);
     assert!(!child);
     host.state = saved;
-    assert_eq!(popup::render_view(&host, &mut child)["transition"], "summary");
+    assert_eq!(
+        popup::render_view(&host, &mut child)["transition"],
+        "summary"
+    );
     assert!(!child);
 }
 
@@ -188,7 +194,10 @@ fn badge_presence_respects_the_first_effort_select_and_pending_switch() {
         (vec![model], true, true),
     ] {
         let mut host = host(json!({"session_settings": rows}));
-        assert_eq!(settings::has_badge_source(&settings::model_selection(&host)), visible);
+        assert_eq!(
+            settings::has_badge_source(&settings::model_selection(&host)),
+            visible
+        );
         host.set_session("model", Value::Null).unwrap();
         assert_eq!(
             settings::has_badge_source(&settings::model_selection(&host)),
@@ -274,7 +283,12 @@ fn a_visible_stepper_needs_two_ids_and_preserves_the_action_order() {
             host(json!({"session_settings":[select("reasoning_effort","_default",&offers)]}));
         let visible = settings::adjustable_stepper(&host, None).map(|build| {
             (0..build().0.len())
-                .map(|i| settings::effort_choice(&host, &json!(i)).unwrap().as_str().unwrap())
+                .map(|i| {
+                    settings::effort_choice(&host, &json!(i))
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                })
                 .collect::<Vec<_>>()
         });
         assert_eq!(visible, expected);
@@ -311,12 +325,15 @@ fn old_provider_fallback_does_not_shadow_same_named_model() {
 #[test]
 fn pending_foreign_model_does_not_own_bare_legacy_choices() {
     let mut h = fixture("effort:high");
-    h.set_session("model", json!({"provider":"other","model":"astra"})).unwrap();
+    h.set_session("model", json!({"provider":"other","model":"astra"}))
+        .unwrap();
     let root = popup::render(&h, true);
     let row = &root["children"][0]["options"][0];
     assert_eq!(row["selected"], false);
     assert_eq!(row["value"], json!({"provider":"fixture","model":"astra"}));
-    Model::default().action(&mut h, "v", "model", &row["value"]).unwrap();
+    Model::default()
+        .action(&mut h, "v", "model", &row["value"])
+        .unwrap();
     assert_eq!(h.pending_setting("model"), Some(&row["value"]));
 }
 
@@ -330,7 +347,11 @@ fn steps(root: &Value) -> &Value {
 #[test]
 fn preview_choices_are_owned_by_the_view_and_discarded_on_close() {
     fn choose(model: &mut Model, view: &str, name: &str) {
-        model.views.get_mut(view).unwrap().edit_preview("model", &json!(name));
+        model
+            .views
+            .get_mut(view)
+            .unwrap()
+            .edit_preview("model", &json!(name));
     }
 
     fn label(model: &mut Model, view: &str) -> String {
@@ -387,7 +408,8 @@ fn badge_applies_minimum_when_the_provider_has_no_default() {
     );
     assert_eq!(steps(&popup::render(&host, false))["selected"], 0);
 
-    let high = settings::efforts(&host).unique()
+    let high = settings::efforts(&host)
+        .unique()
         .position(|(id, _)| id == "effort:high")
         .unwrap();
     extension
@@ -783,7 +805,9 @@ fn session_notification_does_not_close_another_views_picker() {
     let mut host = fixture("effort:low");
     let mut model = Model::default();
     for view in ["staying", "moving"] {
-        model.action(&mut host, view, "models", &Value::Null).unwrap();
+        model
+            .action(&mut host, view, "models", &Value::Null)
+            .unwrap();
     }
     // SDK closes only the moving view at a real rebind, before forwarding the event.
     model.closed(&mut host, "moving");
@@ -1226,8 +1250,14 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
     assert!(std::ptr::eq(efforts[0].1, &options[1]));
     assert!(std::ptr::eq(efforts[1].1, &options[4]));
     let mut extra = settings::extra_selects(&host).unwrap();
-    assert!(std::ptr::eq(extra.next().unwrap().selected, &raw[1]["control"]["value"]));
-    assert!(std::ptr::eq(extra.next().unwrap().selected, &raw[4]["control"]["value"]));
+    assert!(std::ptr::eq(
+        extra.next().unwrap().selected,
+        &raw[1]["control"]["value"]
+    ));
+    assert!(std::ptr::eq(
+        extra.next().unwrap().selected,
+        &raw[4]["control"]["value"]
+    ));
     assert!(extra.next().is_none());
 }
 

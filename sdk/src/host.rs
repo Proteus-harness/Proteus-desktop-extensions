@@ -782,8 +782,8 @@ impl Host {
                 self.close_context(message.str("context"));
             }
             "hello" => {
-                if message.at("protocol").as_u64() != Some(4) {
-                    bail!("This extension requires protocol 4");
+                if message.at("protocol").as_u64() != Some(1) {
+                    bail!("This extension requires protocol 1");
                 }
                 self.features = message
                     .list("features")

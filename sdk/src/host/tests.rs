@@ -525,8 +525,10 @@ fn a_session_switch_via_render_clears_stale_views_and_prioritizes_the_requester(
     host.set_session("model", json!("old")).unwrap();
     host.sent.borrow_mut().clear();
     host.command_error = Some("old command".into());
-    host.shown
-        .insert("panel".into(), Some(Shown::Owned(ui::text("old fixture view"))));
+    host.shown.insert(
+        "panel".into(),
+        Some(Shown::Owned(ui::text("old fixture view"))),
+    );
     extension.fail = true;
     host.handle(
         &mut extension,
@@ -624,7 +626,7 @@ fn preview_is_sessionless_demand_driven_and_releases_its_retained_source() {
     let mut host = Host::default();
     host.handle(
         &mut extension,
-        json!({"type":"hello","protocol":4,"workspace":"","server":{"origin":"","token":""}}),
+        json!({"type":"hello","protocol":1,"workspace":"","server":{"origin":"","token":""}}),
     )
     .unwrap();
     assert!(host.poll(&extension).is_none());
@@ -1085,7 +1087,7 @@ fn hidden_panel_keeps_its_route_and_sequence_while_other_views_poll() {
     scoped_message(
         &mut host,
         &mut extension,
-        json!({"type":"hello","protocol":4,"server":{"origin":"http://fixture.invalid"}}),
+        json!({"type":"hello","protocol":1,"server":{"origin":"http://fixture.invalid"}}),
     );
     let panel = json!({"type":"render","context":"left","view":"tree","surface":"panel","session_dir":"/s"});
     scoped_message(&mut host, &mut extension, panel.clone());
@@ -1161,7 +1163,7 @@ fn timer_renders_only_ready_polling_sessions_and_freezes_all_their_windows() {
     scoped_message(
         &mut host,
         &mut extension,
-        json!({"type":"hello", "protocol":4, "server":{"origin":"http://fixture.invalid"}}),
+        json!({"type":"hello", "protocol":1, "server":{"origin":"http://fixture.invalid"}}),
     );
     for (view, session, surface) in [
         ("a", "/one", "page"),

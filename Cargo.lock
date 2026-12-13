@@ -28,7 +28,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "extension-context"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
  "serde_json",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "extension-files"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
  "serde_json",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "extension-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
  "serde_json",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "extension-json-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-extension",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "extension-markdown-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "markdown",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "extension-mermaid-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-extension",
@@ -82,21 +82,21 @@ dependencies = [
 
 [[package]]
 name = "extension-mode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
 ]
 
 [[package]]
 name = "extension-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
 ]
 
 [[package]]
 name = "extension-plan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
  "serde_json",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "extension-quota"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
  "serde_json",
@@ -112,14 +112,14 @@ dependencies = [
 
 [[package]]
 name = "extension-terminal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
 ]
 
 [[package]]
 name = "extension-tps"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
  "serde_json",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "extension-usage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-extension",
 ]
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-extension"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "memchr",

@@ -11,7 +11,7 @@ fn real_process_routes_fences_updates_source_and_reopens_a_closed_view() {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    writeln!(input, "{}", json!({"type":"hello","protocol":4,"workspace":"/fixture","features":["surfaces.content.v1","widgets.rich_text.v1","widgets.rich_text.inlines.v1","widgets.content.v1","widgets.code_embedded.v1"]})).unwrap();
+    writeln!(input, "{}", json!({"type":"hello","protocol":1,"workspace":"/fixture","features":["surfaces.content.v1","widgets.rich_text.v1","widgets.rich_text.inlines.v1","widgets.content.v1","widgets.code_embedded.v1"]})).unwrap();
     for (revision, source) in [
         (1, "# Первый\n\n```mermaid\nА-->Б\n```\n"),
         (2, "# Второй\n\n```mermaid\nА-->В\n```\n"),
@@ -131,7 +131,7 @@ fn repeated_prose_still_acknowledges_sdk_refreshes_and_current_revisions() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let source = "# Привет 🦀\r\n\r\n[docs][api]\r\n\r\n[api]: https://example.com";
-    writeln!(input, "{}", json!({"type":"hello","protocol":4,"workspace":"/fixture","features":["surfaces.content.v1","widgets.rich_text.v1","widgets.rich_text.inlines.v1","widgets.content.v1","widgets.code_embedded.v1"]})).unwrap();
+    writeln!(input, "{}", json!({"type":"hello","protocol":1,"workspace":"/fixture","features":["surfaces.content.v1","widgets.rich_text.v1","widgets.rich_text.inlines.v1","widgets.content.v1","widgets.code_embedded.v1"]})).unwrap();
     for revision in [1, 2] {
         writeln!(input, "{}", json!({"type":"render","context":"scope-one","surface":"content","view":"prose","session_dir":"/session-one",
             "content":{"language":"text/markdown","source":source,"source_revision":revision,"context":{"languages":["mermaid"]}}})).unwrap();
@@ -184,7 +184,7 @@ fn real_process_plain_messages_keep_literal_source_and_only_add_url_links() {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    writeln!(input, "{}", json!({"type":"hello","protocol":4,"workspace":"/fixture","features":["surfaces.content.v1","widgets.rich_text.v1","widgets.rich_text.inlines.v1","widgets.content.v1","widgets.code_embedded.v1"]})).unwrap();
+    writeln!(input, "{}", json!({"type":"hello","protocol":1,"workspace":"/fixture","features":["surfaces.content.v1","widgets.rich_text.v1","widgets.rich_text.inlines.v1","widgets.content.v1","widgets.code_embedded.v1"]})).unwrap();
     let source = "  **literal** `code` <img src=x>\n\n[site](https://example.com/a?q=1&b=2)  ";
     writeln!(input, "{}", json!({"type":"render","context":"plain-scope","surface":"content","view":"user-1","session_dir":"/fixture-session","content":{"language":"text/plain","source":source,"source_revision":17,"context":{"languages":["latex"]}}})).unwrap();
     drop(input);

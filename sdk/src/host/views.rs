@@ -162,7 +162,10 @@ mod tests {
         host.views.insert("page".into(), (Surface::Page, None));
         host.show("page", ui::text("keep me"));
         host.failed("page", "failed");
-        assert_eq!(host.sent.borrow().last().unwrap()["root"]["children"][1], ui::text("keep me"));
+        assert_eq!(
+            host.sent.borrow().last().unwrap()["root"]["children"][1],
+            ui::text("keep me")
+        );
     }
 
     #[test]
