@@ -347,7 +347,7 @@ fn remote_operations_and_explicit_refresh_reload_branches_with_an_unchanged_head
 }
 
 #[test]
-fn branch_names_move_strings_and_keep_legacy_blank_rows() {
+fn branch_names_release_the_snapshot_and_keep_legacy_blank_rows() {
     let response = json!({"current":"not the picker sentinel","branches":[
         {"name":"папка/β","upstream":"unused","last_commit_summary":"unused"},
         {"name":"папка/β"},
@@ -358,17 +358,21 @@ fn branch_names_move_strings_and_keep_legacy_blank_rows() {
         ["a"],
         true,
     ]});
-    let first = response["branches"][0]["name"].as_str().unwrap().as_ptr();
+    let first = response["branches"][0].str("name").as_ptr();
+    let names = crate::branch_names(&response);
     let shared = Arc::new(response);
-    let projected = crate::branch_names(Arc::clone(&shared));
+    let source = Arc::downgrade(&shared);
+    let projected = crate::branch_names(&shared);
     assert_eq!(Arc::strong_count(&shared), 1);
     assert_eq!(shared["branches"][0]["upstream"], "unused");
-    let names = crate::branch_names(shared);
+    assert_eq!(shared["branches"][0].str("name").as_ptr(), first);
+    assert_ne!(projected[0].as_ptr(), first);
+    drop(shared);
+    assert!(source.upgrade().is_none());
     assert_eq!(projected, names);
     assert_eq!(names, ["папка/β", "папка/β", "", "", "", "", "", ""]);
-    assert_eq!(names[0].as_ptr(), first);
-    assert!(crate::branch_names(json!({"branches":{}}).into()).is_empty());
-    assert!(crate::branch_names(Value::Null.into()).is_empty());
+    assert!(crate::branch_names(&json!({"branches":{}})).is_empty());
+    assert!(crate::branch_names(&Value::Null).is_empty());
 }
 
 #[test]

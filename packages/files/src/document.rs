@@ -1,7 +1,7 @@
 //! A workspace file or its diff in a document tab.
 
 use proteus_extension::ui::{
-    Node, button, code, content, diff_owned, loading, muted, row, segments, text,
+    Node, button, code, content, diff, loading, muted, row, segments, text,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
@@ -78,22 +78,13 @@ impl Documents {
     }
 }
 
-fn preview_body(mut document: Arc<Value>, path: &str, mode: &str) -> Value {
-    let diff = mode == "diff";
-    // The SDK may still own the reply. Copy only visible text, never
-    // the entire response; take the string when we are the sole owner.
-    let field = if diff { "patch" } else { "text" };
-    let source = match Arc::get_mut(&mut document) {
-        Some(value) => value.get_mut(field).map(Value::take),
-        None => document.get(field).filter(|v| v.is_string()).cloned(),
-    };
-    match source {
-        Some(Value::String(source)) if diff && source.is_empty() => muted("Изменений нет"),
-        Some(Value::String(source)) if diff => {
-            diff_owned("content", source).with("file_in_tab", true)
-        }
-        Some(Value::String(source)) => file_text(source, path, mode),
-        _ => muted(match (diff, document.str("kind")) {
+fn preview_body(document: &Value, path: &str, mode: &str) -> Value {
+    let is_diff = mode == "diff";
+    match document.opt_str(if is_diff { "patch" } else { "text" }) {
+        Some("") if is_diff => muted("Изменений нет"),
+        Some(source) if is_diff => diff("content", source).with("file_in_tab", true),
+        Some(source) => file_text(source, path, mode),
+        None => muted(match (is_diff, document.str("kind")) {
             (_, "binary") => "Двоичный файл",
             (false, "too_large") => "Файл превышает предел предпросмотра",
             (true, "too_large") => "Изменения слишком велики для предпросмотра",
@@ -103,13 +94,12 @@ fn preview_body(mut document: Arc<Value>, path: &str, mode: &str) -> Value {
     }
 }
 
-fn file_text(source: String, path: &str, mode: &str) -> Value {
+fn file_text(source: &str, path: &str, mode: &str) -> Value {
     let language = paths::language(path);
     if language == "markdown" && mode != "source" {
         return content("content", "text/markdown", source);
     }
-    let mut widget = code("content", "", language);
-    widget["text"] = Value::String(String::from(source.into_boxed_str()));
+    let mut widget = code("content", source, language);
     if language == "markdown" {
         // Soft wrapping never changes the underlying source or copied text.
         widget["wrap"] = Value::Bool(true);
@@ -291,16 +281,13 @@ impl Files {
 impl Documents {
     // Revalidation still reads the server. Its one-second SDK cache owns the
     // reply: compare source bytes there before copying a large unchanged file.
-    fn store_reply(&mut self, path: &str, mode: &str, reply: Arc<Value>) -> Arc<Value> {
+    fn store_reply(&mut self, path: &str, mode: &str, reply: &Value) -> Arc<Value> {
         match mode {
             "file" => self.remove(path, "source"),
             "source" => self.remove(path, "file"),
             _ => {}
         }
-        let diff = mode == "diff";
-        if let Some(source) = reply
-            .get(if diff { "patch" } else { "text" })
-            .and_then(Value::as_str)
+        if let Some(source) = reply.opt_str(if mode == "diff" { "patch" } else { "text" })
             && let Some(saved) = self.0.get_mut(mode).and_then(|paths| paths.get_mut(path))
         {
             // Placeholder text is not file content. The body for a given path
@@ -348,7 +335,7 @@ impl Documents {
             }
         {
             let checked = saved.checked;
-            let body = file_text(source.to_owned(), path, mode);
+            let body = file_text(source, path, mode);
             self.remove(path, other);
             // Switching modes must not postpone the next actual revalidation.
             return Ok(self.store_at(path, mode, body, checked));
@@ -362,7 +349,7 @@ impl Documents {
             },
             &[("path", path)],
         )?;
-        Ok(self.store_reply(path, mode, document))
+        Ok(self.store_reply(path, mode, &document))
     }
 }
 
@@ -398,9 +385,12 @@ mod tests {
                 json!({"kind":"too_large"}),
                 json!({field:3}),
             ] {
-                let expected = preview_body(Arc::new(data.clone()), path, mode);
+                let expected = preview_body(&data, path, mode);
                 let reply = Arc::new(data);
-                let got = docs.store_reply(path, mode, Arc::clone(&reply));
+                let got = docs.store_reply(path, mode, &reply);
+                let released = Arc::downgrade(&reply);
+                drop(reply);
+                assert!(released.upgrade().is_none());
                 assert_eq!(*got, expected);
                 if let Some(old) = previous {
                     assert_eq!(Arc::ptr_eq(&old, &got), *old == expected);
@@ -446,9 +436,7 @@ mod tests {
             path,
             mode,
             preview_body(
-                Arc::new(
-                    json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
-                ),
+                &json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
                 path,
                 mode,
             ),
@@ -477,17 +465,17 @@ mod tests {
     #[test]
     fn markdown_uses_the_document_renderer_and_keeps_its_diff_as_a_patch() {
         for path in ["README.md", "docs/manual.MARKDOWN"] {
-            let file = Arc::new(json!({"text": "# Heading", "patch": "+# Heading"}));
-            let preview = preview_body(Arc::clone(&file), path, "file");
+            let file = json!({"text": "# Heading", "patch": "+# Heading"});
+            let preview = preview_body(&file, path, "file");
             assert_eq!(preview["type"], "content");
             assert_eq!(preview["language"], "text/markdown");
             assert_eq!(preview["source"], "# Heading");
-            let source = preview_body(Arc::clone(&file), path, "source");
+            let source = preview_body(&file, path, "source");
             assert_eq!(
                 source,
                 code("content", "# Heading", "markdown").with("wrap", true)
             );
-            let patch = preview_body(file, path, "diff");
+            let patch = preview_body(&file, path, "diff");
             assert_eq!(patch["type"], "diff");
             assert_eq!(patch["file_in_tab"], true);
             assert_eq!(patch["patch"], "+# Heading");
@@ -520,20 +508,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                preview_body(
-                    Arc::new(payload),
-                    "sample.rs",
-                    if diff { "diff" } else { "file" }
-                ),
+                preview_body(&payload, "sample.rs", if diff { "diff" } else { "file" }),
                 muted(expected)
             );
         }
         assert_eq!(
-            preview_body(
-                Arc::new(json!({"kind": "text", "text": ""})),
-                "empty.rs",
-                "file"
-            ),
+            preview_body(&json!({"kind": "text", "text": ""}), "empty.rs", "file"),
             code("content", "", "rust")
         );
     }

@@ -198,31 +198,12 @@ impl BranchSnapshot {
     }
 }
 
-fn branch_names(reply: Arc<Value>) -> Vec<String> {
-    // A cached GET also contains upstream and commit metadata. Copy only the
-    // picker labels; an uncached response can still donate its own strings.
-    let mut reply = match Arc::try_unwrap(reply) {
-        Ok(reply) => reply,
-        Err(shared) => {
-            return shared
-                .list("branches")
-                .iter()
-                .map(|row| row.str("name").to_owned())
-                .collect();
-        }
-    };
-    let Some(Value::Array(branches)) = reply.get_mut("branches").map(Value::take) else {
-        return Vec::new();
-    };
-    let mut names = Vec::with_capacity(branches.len());
-    for mut branch in branches {
-        let name = match branch.get_mut("name").map(Value::take) {
-            Some(Value::String(name)) => name,
-            _ => String::new(),
-        };
-        names.push(name);
-    }
-    names
+fn branch_names(reply: &Value) -> Vec<String> {
+    reply
+        .list("branches")
+        .iter()
+        .map(|row| row.str("name").to_owned())
+        .collect()
 }
 
 /// The settings example owns its sample rows. Grouping, collapsed sections,
@@ -1078,7 +1059,7 @@ impl Git {
             self.branches = Some(BranchSnapshot {
                 current,
                 truncated: reply.bool("truncated"),
-                names: branch_names(reply),
+                names: branch_names(&reply),
                 refresh_at: Instant::now() + POLL,
             });
         }

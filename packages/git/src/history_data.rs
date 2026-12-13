@@ -1,8 +1,5 @@
 //! Decoded Git history pages and records, shared by state and presentation.
 
-use std::borrow::Cow;
-use std::sync::Arc;
-
 use proteus_extension::{Value, ValueExt};
 
 /// Loaded pages of `/workspace/log`.
@@ -49,14 +46,17 @@ pub(super) enum Parents {
 }
 
 impl Parents {
-    fn from_values(parents: Cow<'_, Value>, graph: bool) -> Self {
-        if parents.as_array().is_none_or(Vec::is_empty) {
+    fn from_values(parents: &[Value], graph: bool) -> Self {
+        if parents.is_empty() {
             return Self::Root;
         }
         if !graph {
             return Self::Present;
         }
-        let mut ids = rows(parents).filter_map(text);
+        let mut ids = parents
+            .iter()
+            .filter_map(Value::as_str)
+            .map(Box::<str>::from);
         let Some(first) = ids.next() else {
             return Self::Present;
         };
@@ -94,35 +94,6 @@ pub(super) enum RefKind {
     Other,
 }
 
-// The SDK may still own a cached page. Borrow only until projection; a
-// one-owner page can instead donate the strings in its rows and ref chips.
-fn field<'a>(row: &mut Cow<'a, Value>, key: &str) -> Cow<'a, Value> {
-    match row {
-        Cow::Borrowed(row) => Cow::Borrowed(row.at(key)),
-        Cow::Owned(row) => Cow::Owned(row.get_mut(key).map(Value::take).unwrap_or_default()),
-    }
-}
-
-fn rows(value: Cow<'_, Value>) -> impl Iterator<Item = Cow<'_, Value>> {
-    let (borrowed, owned) = match value {
-        Cow::Borrowed(Value::Array(items)) => (items.as_slice(), Vec::new()),
-        Cow::Owned(Value::Array(items)) => (&[][..], items),
-        _ => (&[][..], Vec::new()),
-    };
-    borrowed
-        .iter()
-        .map(Cow::Borrowed)
-        .chain(owned.into_iter().map(Cow::Owned))
-}
-
-fn text(value: Cow<'_, Value>) -> Option<Box<str>> {
-    match value {
-        Cow::Borrowed(Value::String(text)) => Some(text.as_str().into()),
-        Cow::Owned(Value::String(text)) => Some(text.into_boxed_str()),
-        _ => None,
-    }
-}
-
 /// Only GitHub's numbered noreply form provides a public account identifier.
 /// Ordinary addresses and legacy names stay local. Never derive an image URL
 /// from email text or submit a hash to a lookup service.
@@ -150,36 +121,37 @@ pub(super) fn github_id(email: &str) -> Option<std::num::NonZeroU64> {
 }
 
 impl LogEntry {
-    fn decode(mut entry: Cow<'_, Value>, graph: bool) -> Self {
-        let hash = text(field(&mut entry, "hash")).unwrap_or_default();
-        let short = field(&mut entry, "short");
-        let short = match short.as_str() {
+    fn decode(entry: &Value, graph: bool) -> Self {
+        let hash: Box<str> = entry.str("hash").into();
+        let short = match entry.opt_str("short") {
             Some(label) if hash.starts_with(label) => ShortHash::Prefix(label.len()),
-            _ => ShortHash::Label(text(short).unwrap_or_default()),
+            label => ShortHash::Label(label.unwrap_or_default().into()),
         };
         let github_user_id = github_id(entry.str("email"));
         Self {
             hash,
             short,
             github_user_id,
-            author: text(field(&mut entry, "author")).unwrap_or_default(),
+            author: entry.str("author").into(),
             email: if graph {
-                text(field(&mut entry, "email")).unwrap_or_default()
+                entry.str("email").into()
             } else {
                 Box::default()
             },
-            summary: text(field(&mut entry, "summary")).unwrap_or_default(),
-            parents: Parents::from_values(field(&mut entry, "parents"), graph),
-            refs: rows(field(&mut entry, "refs"))
+            summary: entry.str("summary").into(),
+            parents: Parents::from_values(entry.list("parents"), graph),
+            refs: entry
+                .list("refs")
+                .iter()
                 .filter(|chip| graph || chip.str("kind") == "tag")
-                .map(|mut chip| LogRef {
+                .map(|chip| LogRef {
                     kind: match chip.str("kind") {
                         "head" => RefKind::Head,
                         "branch" => RefKind::Branch,
                         "tag" => RefKind::Tag,
                         _ => RefKind::Other,
                     },
-                    name: text(field(&mut chip, "name")).unwrap_or_default(),
+                    name: chip.str("name").into(),
                 })
                 .collect(),
             time: entry.f64("time"),
@@ -190,7 +162,7 @@ impl LogEntry {
 #[cfg(test)]
 impl From<Value> for LogEntry {
     fn from(entry: Value) -> Self {
-        Self::decode(Cow::Owned(entry), true)
+        Self::decode(&entry, true)
     }
 }
 
@@ -214,26 +186,23 @@ impl LogEntry {
 impl Log {
     #[cfg(test)]
     pub(super) fn from_page(page: Value) -> Self {
-        Self::decode_page(Arc::new(page), true)
+        Self::decode_page(&page, true)
     }
 
     // The branch panel preserves pages and offsets when closed, but never
     // draws lanes, searches email, or shows non-tag ref chips. The graph
     // loads its own all-refs pages, including their full identities.
-    pub(super) fn decode_page(mut page: Arc<Value>, graph: bool) -> Self {
-        let mut page = match Arc::get_mut(&mut page) {
-            Some(owned) => Cow::Owned(owned.take()),
-            None => Cow::Borrowed(page.as_ref()),
-        };
+    pub(super) fn decode_page(page: &Value, graph: bool) -> Self {
         let more = page.bool("has_more");
-        let valid =
-            |oid: &str| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit());
-        let head = match field(&mut page, "head") {
-            Cow::Owned(Value::String(oid)) if valid(&oid) => Some(oid),
-            Cow::Borrowed(Value::String(oid)) if valid(oid) => Some(oid.clone()),
-            _ => None,
-        };
-        let entries = rows(field(&mut page, "entries"))
+        let head = page
+            .opt_str("head")
+            .filter(|oid| {
+                matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .map(str::to_owned);
+        let entries = page
+            .list("entries")
+            .iter()
             .map(|entry| LogEntry::decode(entry, graph))
             .collect();
         Self {
@@ -304,8 +273,8 @@ mod tests {
             let row = json!({"hash":"abc","short":"a","author":"author","email":"find-in-graph",
                 "summary":"original","time":9,"parents":parents,
                 "refs":[{"kind":"head","name":"HEAD"},{"kind":"tag","name":"b"},{"kind":"tag","name":"a"},{"kind":"custom","name":"other"}]});
-            let full = LogEntry::decode(Cow::Owned(row.clone()), true);
-            let branch = LogEntry::decode(Cow::Owned(row), false);
+            let full = LogEntry::decode(&row, true);
+            let branch = LogEntry::decode(&row, false);
             assert_eq!(&*full.email, "find-in-graph");
             assert_eq!(full.refs.len(), 4);
             assert_eq!(full.parents.has_any(), present);
@@ -326,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn short_labels_borrow_only_exact_prefixes_on_shared_and_owned_pages() {
+    fn short_labels_borrow_only_exact_prefixes_in_graph_and_branch() {
         for (label, prefix) in [
             ("abcdef012", true),
             ("ab", true),
@@ -336,10 +305,7 @@ mod tests {
             ("abcdef012λ-extra", false),
         ] {
             let row = json!({"hash":"abcdef012λ", "short":label});
-            for entry in [
-                LogEntry::decode(Cow::Borrowed(&row), true),
-                LogEntry::decode(Cow::Owned(row.clone()), false),
-            ] {
+            for entry in [LogEntry::decode(&row, true), LogEntry::decode(&row, false)] {
                 assert_eq!(entry.short(), label);
                 assert_eq!(entry.hash().as_ptr() == entry.short().as_ptr(), prefix);
             }

@@ -179,7 +179,7 @@ impl Git {
             "/workspace/log",
             &[("limit", &limit), ("skip", &skip), ("all", scope)],
         )?;
-        Ok(Log::decode_page(page, all))
+        Ok(Log::decode_page(&page, all))
     }
 
     /// Load history for the current branch or, with `all`, every ref.
@@ -377,11 +377,11 @@ mod tests {
             ("+@users.noreply.github.com", None),
             ("18446744073709551616+name@users.noreply.github.com", None),
         ] {
-            let page = std::sync::Arc::new(json!({"entries": [{
+            let page = json!({"entries": [{
                 "hash":"a", "author":"Author", "email":email, "summary":"text"
-            }]}));
-            let branch = Log::decode_page(page.clone(), false);
-            let graph = Log::decode_page(page, true);
+            }]});
+            let branch = Log::decode_page(&page, false);
+            let graph = Log::decode_page(&page, true);
             assert!(branch.entries[0].email.is_empty());
             for row in [panel_rows(&branch.entries, 0.), rows(&graph.entries, None)] {
                 assert_eq!(row[0]["github_user_id"].as_u64(), expected);
@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn page_moves_decoded_fields_and_keeps_malformed_rows_and_nested_order() {
+    fn page_releases_the_snapshot_and_keeps_malformed_rows_and_nested_order() {
         let raw = json!({"has_more":true,"entries":[
             {"hash":"1234567890-λ","short":"1234567","author":"A","email":"a@example.invalid",
              "summary":"Fix λ","time":2.5,"parents":[null,"base",false],
@@ -482,29 +482,20 @@ mod tests {
             null,
             {"hash":42,"short":false,"author":{},"email":[],"summary":"","parents":{},"refs":false,"time":"12"}
         ]});
-        let hash = raw["entries"][0]["hash"].as_str().unwrap().as_ptr();
-        let parents = raw["entries"][0]["parents"][1].as_str().unwrap().as_ptr();
-        let ref_name = raw["entries"][0]["refs"][0]["name"]
-            .as_str()
-            .unwrap()
-            .as_ptr();
-        let raw = Arc::new(raw);
-        let shared = Log::decode_page(Arc::clone(&raw), true);
-        assert_eq!(Arc::strong_count(&raw), 1);
-        assert_eq!(raw["entries"][0]["unused"], "drop");
-        let page = Log::decode_page(raw, true);
+        let snapshot = Arc::new(raw.clone());
+        let shared = Log::decode_page(&snapshot, true);
+        assert_eq!(Arc::strong_count(&snapshot), 1);
+        assert_eq!(*snapshot, raw);
+        let weak = Arc::downgrade(&snapshot);
+        drop(snapshot);
+        assert!(weak.upgrade().is_none());
+        let page = Log::decode_page(&raw, true);
         assert_eq!(rows(&shared.entries, None), rows(&page.entries, None));
         assert!(shared.more && page.more);
         assert_eq!(page.entries.len(), 3);
         let first = &page.entries[0];
-        assert_eq!(
-            (
-                first.hash().as_ptr(),
-                first.parents.ids().next().unwrap().as_ptr(),
-                first.refs[0].name.as_ptr()
-            ),
-            (hash, parents, ref_name)
-        );
+        assert_eq!(first.hash(), "1234567890-λ");
+        assert_eq!(first.refs[0].name.as_ref(), "v2");
         assert!(first.parents.has_any());
         assert!(first.parents.ids().eq(["base"]));
         assert_eq!(first.time, Some(2.5));

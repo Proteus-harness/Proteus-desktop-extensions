@@ -12,7 +12,7 @@ use std::{
 use serde_json::Value;
 
 use super::{ApiError, Host};
-use crate::{Result, anyhow};
+use crate::{Result, anyhow, value::EncodedByteBudget};
 
 pub const HTTP_POLL: Duration = Duration::from_millis(40);
 const MAX_IN_FLIGHT: usize = 4;
@@ -34,19 +34,6 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-struct Count(usize);
-
-impl std::io::Write for Count {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -134,9 +121,10 @@ impl ReadTransfer {
     ) -> Result<Option<Self>> {
         Self::start(move || {
             let value = request()?;
-            let mut count = Count(0);
+            // Only Reads::tick knows the remaining shared cache budget.
+            let mut count = EncodedByteBudget::new(0, usize::MAX, "HTTP snapshot size overflow");
             serde_json::to_writer(&mut count, &value)?;
-            Ok((value, count.0))
+            Ok((value, count.bytes()))
         })
     }
 }
