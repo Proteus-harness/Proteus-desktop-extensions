@@ -128,8 +128,6 @@ python3 package.py --bundle dist/extensions --no-build # готовые release-
 python3 package.py --dev                   # бинарники в packages/<id>/bin для запуска из исходников
 python3 package.py --package quota         # собрать только quota и создать dist/quota.zip
 python3 package.py --package quota --dev   # обновить только packages/quota/bin/quota
-python3 package.py --package model --install-for ../Proteus-desktop/build/Proteus-Forge
-python3 package.py --package git --package files --install-for ../Proteus-desktop/build/Proteus-Forge
 cargo test --workspace
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
@@ -144,19 +142,15 @@ ZIP можно установить в разделе «Клиент → Рас�
 пакеты не перезаписываются. Без селектора сохраняется сборка всего набора,
 а `--no-build` упаковывает уже готовые release-бинарники без вызова Cargo.
 
-На Linux `--install-for <portable>` подходит для любого штатного расширения.
-Можно несколько раз указать `--package <id>` с разными ID. Команда сверяет
-протокол и обязательные возможности всех выбранных пакетов по метаданным
-`share/release-sources.json` готовой поставки и готовит все пакеты перед
-установкой. Каждый пакет заменяется атомарно в пользовательском каталоге
-Desktop (`$XDG_CONFIG_HOME/dev.proteus.native/extensions`, по умолчанию
-`~/.config/dev.proteus.native/extensions`). При ошибке записи список уже
-установленных пакетов виден в выводе команды. Сама поставка, Core и
-невыбранные пакеты не меняются. После установки перезапустите Desktop:
-пользовательский пакет перекрывает встроенный во всех запусках с этим
-каталогом конфигурации. Чтобы вернуться к встроенной версии, удалите
-пользовательский пакет через «Клиент → Расширения». Для отдельного тестового
-профиля задайте один и тот же абсолютный `XDG_CONFIG_HOME` установщику и Desktop.
+Для проверки правки штатного расширения соберите его с `--dev` и
+запустите Desktop с `PROTEUS_EXTENSIONS_DIR`, указывающим на полный
+каталог готовых пакетов. Если требуется обновить установленный комплект,
+используйте [сборку компонента extensions](https://github.com/Proteus-harness/Proteus-desktop/blob/main/BUILDING.md#выбор-компонентов).
+
+На Linux `--install-for <portable>` сверяет версию протокола и необходимые
+возможности по `share/release-sources.json`, затем устанавливает выбранные
+пакеты в каталог пользователя. Эта команда не меняет саму поставку.
+Совпадающие идентификаторы остаются за встроенными расширениями.
 
 Относительный `CARGO_TARGET_DIR` считается от корня репозитория расширений.
 Оба ZIP-режима передают файлы потоково через стандартный `ZipFile.write`,
@@ -219,10 +213,8 @@ wire-проверку готовых бинарников в checkout расши
 собирает только Desktop. Подробности и замеры — в
 [BUILDING.md клиента](https://github.com/Proteus-harness/Proteus-desktop/blob/main/BUILDING.md).
 
-Portable читает `share/extensions` рядом с `bin`; `PROTEUS_EXTENSIONS_DIR`
-позволяет указать другой готовый набор. Пользовательская установка в
-`~/.config/dev.proteus.native/extensions/<id>` перекрывает поставляемую с тем
-же id. ZIP ставится в настройках «Клиент → Расширения». Обновление атомарно:
-плохой архив оставляет прежний пакет. Порядок, включение и размещение значков
-при обновлении сохраняются. Удаление пользовательской версии выключает
-восстановленный поставляемый пакет; включить его можно тем же переключателем.
+Desktop читает `share/extensions` рядом с `bin`. Дополнительные пакеты
+из `$XDG_CONFIG_HOME/dev.proteus.native/extensions/<id>` видны, если
+в основном каталоге нет одноимённой папки. По умолчанию `XDG_CONFIG_HOME`
+указывает на `~/.config`. В настройках клиента можно установить ZIP,
+отключить расширение или изменить порядок значков.
