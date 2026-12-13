@@ -160,6 +160,13 @@ impl Listing {
         }
     }
 
+    fn folders(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == Kind::Directory)
+            .map(|entry| entry.path.as_str())
+    }
+
     /// The only child when it is a folder.
     fn single_folder(&self) -> Option<&Entry> {
         match self.entries.as_ref() {
@@ -271,8 +278,7 @@ impl Project {
                 && !parents.contains(path.as_str())
                 && selected_parent != Some(path.as_str())
                 && cached.as_ref().is_some_and(|listing| {
-                    !listing.entries.is_empty()
-                        && listing.entries.iter().all(|e| e.kind != Kind::Directory)
+                    !listing.entries.is_empty() && listing.folders().next().is_none()
                 })
         }) {
             self.stale.remove(&path);
@@ -343,25 +349,13 @@ impl Project {
     }
 
     fn remove_vanished(&mut self, previous: &Listing, current: &Listing) {
-        let previous = previous
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == Kind::Directory);
-        let current = current
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == Kind::Directory);
-        if previous
-            .clone()
-            .map(|entry| &entry.path)
-            .eq(current.clone().map(|entry| &entry.path))
-        {
+        if previous.folders().eq(current.folders()) {
             return;
         }
-        let current: HashSet<_> = current.map(|entry| entry.path.as_str()).collect();
-        for entry in previous.filter(|entry| !current.contains(entry.path.as_str())) {
-            self.forget_listings_below(&entry.path);
-            self.clear_expanded_subtree(&entry.path);
+        let current: HashSet<_> = current.folders().collect();
+        for path in previous.folders().filter(|path| !current.contains(path)) {
+            self.forget_listings_below(path);
+            self.clear_expanded_subtree(path);
         }
     }
 
@@ -456,11 +450,10 @@ impl Project {
     }
 
     fn read_open_children(&mut self, listing: &Listing, load: &mut Loader) {
-        for entry in &listing.entries {
-            if entry.kind != Kind::Directory || !self.expanded.contains(&entry.path) {
+        for path in listing.folders() {
+            if !self.expanded.contains(path) {
                 continue;
             }
-            let path = &entry.path;
             let child = self.listing(path, load);
             if let Some(remaining) = self.opening_chains.get(path).copied()
                 && !self.stale.contains(path)
@@ -584,14 +577,8 @@ impl Project {
         (path, label)
     }
 
-    /// Expands the already displayed chain, finishing an incomplete tail as
-    /// its listings arrive. The row will continue to use the head's identity.
-    pub fn expand(&mut self, path: &str, load: &mut Loader) {
-        // The session folder row never folds, like Zed's worktree root.
-        if path.is_empty() {
-            self.expanded.insert(String::new());
-            return;
-        }
+    // Count all folded edges, including ancestors that were already open.
+    fn open_folded_ancestors(&mut self, path: &str) -> usize {
         let mut depth = 0;
         if let Some(head) = self.heads.get(path) {
             for ancestor in
@@ -601,6 +588,18 @@ impl Project {
                 depth += 1;
             }
         }
+        depth
+    }
+
+    /// Expands the already displayed chain, finishing an incomplete tail as
+    /// its listings arrive. The row will continue to use the head's identity.
+    pub fn expand(&mut self, path: &str, load: &mut Loader) {
+        // The session folder row never folds, like Zed's worktree root.
+        if path.is_empty() {
+            self.expanded.insert(String::new());
+            return;
+        }
+        let depth = self.open_folded_ancestors(path);
         let mut path = path.to_owned();
         // fold can follow CHAIN edges, so the row can contain CHAIN + 1 folders.
         for depth in depth..=CHAIN {
@@ -688,15 +687,8 @@ impl Project {
     }
 
     fn expand_subtree(&mut self, path: &str, load: &mut Loader) {
-        // The row's folded ancestors share its expansion/refresh intent.
-        // Do not list them here or spend the descendant traversal budget.
-        if let Some(head) = self.heads.get(path) {
-            self.expanded.extend(
-                paths::parents(path)
-                    .take_while(|parent| paths::within(parent, head))
-                    .map(str::to_owned),
-            );
-        }
+        // Folded ancestors don't spend the descendant traversal budget.
+        self.open_folded_ancestors(path);
         let mut queue = VecDeque::from([(path.to_owned(), 0)]);
         let mut listed = 0;
         while let Some((folder, depth)) = queue.pop_front() {
@@ -708,11 +700,9 @@ impl Project {
                 let remaining = EXPAND_ALL - listed - queue.len();
                 queue.extend(
                     listing
-                        .entries
-                        .iter()
-                        .filter(|entry| entry.kind == Kind::Directory)
+                        .folders()
                         .take(remaining)
-                        .map(|entry| (entry.path.clone(), depth + 1)),
+                        .map(|path| (path.to_owned(), depth + 1)),
                 );
             }
             self.expanded.insert(folder);
@@ -746,7 +736,12 @@ impl Project {
 
     /// Drops open folders that vanished from a complete listing of their parent.
     fn prune(&mut self) {
-        let listings = &self.listings;
+        let complete = |path: &str| {
+            let (parent, listing) = self.listings.get_key_value(path)?;
+            let listing = listing.as_deref()?;
+            (!listing.truncated && !self.stale.contains(parent))
+                .then_some((parent.as_str(), listing))
+        };
         // On wide, expanded sibling sets, scanning the same complete listing
         // for every open folder becomes quadratic. Only index those parents,
         // and keep borrowed paths for open directories, never the full listing.
@@ -754,12 +749,10 @@ impl Project {
         let mut shared = HashMap::new();
         if self.expanded.len() >= MANY {
             for open in self.expanded.iter().filter(|open| !open.is_empty()) {
-                if let Some((parent, Some(listing))) = listings.get_key_value(paths::parent(open))
-                    && !listing.truncated
-                    && !self.stale.contains(parent.as_str())
+                if let Some((parent, listing)) = complete(paths::parent(open))
                     && listing.entries.len() >= MANY
                 {
-                    shared.entry(parent.as_str()).or_insert((listing, 0usize)).1 += 1;
+                    shared.entry(parent).or_insert((listing, 0usize)).1 += 1;
                 }
             }
             shared.retain(|_, (_, count)| *count >= MANY);
@@ -767,11 +760,10 @@ impl Project {
         let mut listed = HashSet::new();
         for (&parent, &(listing, count)) in &shared {
             let mut remaining = count;
-            for entry in &listing.entries {
-                if entry.kind == Kind::Directory
-                    && self.expanded.contains(&entry.path)
-                    && paths::parent(&entry.path) == parent
-                    && listed.insert(entry.path.as_str())
+            for path in listing.folders() {
+                if self.expanded.contains(path)
+                    && paths::parent(path) == parent
+                    && listed.insert(path)
                 {
                     remaining -= 1;
                     if remaining == 0 {
@@ -786,17 +778,8 @@ impl Project {
                 || if shared.contains_key(parent) {
                     listed.contains(open.as_str())
                 } else {
-                    match listings.get(parent) {
-                        Some(Some(listing))
-                            if !listing.truncated && !self.stale.contains(parent) =>
-                        {
-                            listing
-                                .entries
-                                .iter()
-                                .any(|entry| entry.kind == Kind::Directory && entry.path == *open)
-                        }
-                        _ => true,
-                    }
+                    complete(parent)
+                        .is_none_or(|(_, listing)| listing.folders().any(|path| path == open))
                 }
         });
         self.opening_chains

@@ -91,38 +91,32 @@ pub fn change_rows<'a>(
     collapsed: &std::collections::HashSet<&'static str>,
     selected: Option<&str>,
 ) -> (Vec<Value>, Counts, Option<&'a Value>) {
+    fn checked(staging: Staging) -> Value {
+        match staging {
+            Staging::Staged => true.into(),
+            Staging::Partial => "mixed".into(),
+            Staging::Unstaged => false.into(),
+        }
+    }
+
     let (counts, candidate, sections) =
         model::panel_sections(entries, group, |section| !collapsed.contains(section.key()));
     let mut rows = Vec::new();
     for bucket in sections {
-        let section = bucket.section;
-        let checked = match bucket.checked {
-            Staging::Staged => json!(true),
-            Staging::Partial => json!("mixed"),
-            Staging::Unstaged => json!(false),
-        };
+        let (key, title) = bucket.section.heading();
         rows.push(
-            proteus_extension::ui::tree_header(
-                &format!("section:{}", section.key()),
-                section.title(),
-                bucket.open,
-            )
-            .with("depth", 0)
-            .with("count", bucket.count)
-            .with("checked", checked),
+            proteus_extension::ui::tree_header(&format!("section:{key}"), title, bucket.open)
+                .with("depth", 0)
+                .with("count", bucket.count)
+                .with("checked", checked(bucket.checked)),
         );
+        let row = FileRow::in_section(bucket.section);
         for entry in bucket.items {
             let path = entry.str("path");
             let status = entry.str("status");
             let (icon, tone) = status_icon(status);
-            let row = FileRow::in_section(section);
             let id = row.id(path);
             let staging = model::staging(entry);
-            let checked = match row.staging(|| staging) {
-                Staging::Staged => true.into(),
-                Staging::Partial => "mixed".into(),
-                Staging::Unstaged => false.into(),
-            };
             let parent = model::parent(path);
             let detail = match entry.opt_str("original").filter(|o| !o.is_empty()) {
                 Some(original) => format!("{parent} ← {}", model::name(original))
@@ -143,7 +137,7 @@ pub fn change_rows<'a>(
                 ("icon", icon.into()),
                 ("icon_tone", tone.into()),
                 ("selected", is_selected.into()),
-                ("checked", checked),
+                ("checked", checked(row.staging(|| staging))),
                 ("strike", (status == "deleted").into()),
                 (
                     "menu",
@@ -153,13 +147,7 @@ pub fn change_rows<'a>(
             ];
             let counts =
                 model::line_counts(entry).map(|(added, deleted)| ("stats", stats(added, deleted)));
-            rows.push(Value::Object(
-                fields
-                    .into_iter()
-                    .chain(counts)
-                    .map(|(key, value)| (key.into(), value))
-                    .collect(),
-            ));
+            rows.push(Value::from_iter(fields.into_iter().chain(counts)));
         }
     }
     (rows, counts, candidate)
@@ -174,58 +162,48 @@ fn ask(title: &str, message: &str, ok: &str) -> Value {
 
 /// Zed's panel context menu, opened by the chevron of «Добавить всё».
 fn panel_menu(counts: Counts) -> Vec<Value> {
-    let mut items = vec![
+    fn discard(entry: Value, count: usize, title: &str, message: &str, ok: &str) -> Value {
+        entry
+            .with("danger", true)
+            .with("disabled", count == 0)
+            .with("confirm", ask(title, message, ok))
+    }
+
+    vec![
         item("Stage All", "stage_all")
             .with("icon", "plus")
             .with("disabled", counts.unstaged == 0),
         item("Unstage All", "unstage_all")
             .with("icon", "minus")
             .with("disabled", counts.staged == 0),
-        item("Отменить все изменения", "discard_all")
-            .with("icon", "undo-2")
-            .with("danger", true)
-            .with("disabled", counts.total == 0)
-            .with(
-                "confirm",
-                ask(
-                    "Отменить все изменения?",
-                    "Изменённые файлы вернутся к HEAD, новые будут удалены. Это нельзя отменить.",
-                    "Discard All",
-                ),
-            ),
+        discard(
+            item("Отменить все изменения", "discard_all").with("icon", "undo-2"),
+            counts.total,
+            "Отменить все изменения?",
+            "Изменённые файлы вернутся к HEAD, новые будут удалены. Это нельзя отменить.",
+            "Discard All",
+        ),
         item("Stash All", "stash")
             .with("icon", "archive")
             .with("separated", true)
             .with("disabled", counts.total == 0),
-    ];
-    items.extend([
         item("Stash Staged", "stash_staged").with("disabled", counts.staged == 0),
         item("Stash Pop", "stash_pop").with("icon", "archive-restore"),
-        item("Отменить изменения отслеживаемых", "discard_tracked")
-            .with("separated", true)
-            .with("danger", true)
-            .with("disabled", counts.tracked == 0)
-            .with(
-                "confirm",
-                ask(
-                    "Отменить изменения отслеживаемых файлов?",
-                    "Отслеживаемые файлы вернутся к HEAD. Это нельзя отменить.",
-                    "Отменить",
-                ),
-            ),
-        item("Удалить новые файлы", "trash_untracked")
-            .with("danger", true)
-            .with("disabled", counts.untracked == 0)
-            .with(
-                "confirm",
-                ask(
-                    "Удалить новые файлы?",
-                    "Неотслеживаемые файлы будут удалены. Это нельзя отменить.",
-                    "Удалить",
-                ),
-            ),
-    ]);
-    items
+        discard(
+            item("Отменить изменения отслеживаемых", "discard_tracked").with("separated", true),
+            counts.tracked,
+            "Отменить изменения отслеживаемых файлов?",
+            "Отслеживаемые файлы вернутся к HEAD. Это нельзя отменить.",
+            "Отменить",
+        ),
+        discard(
+            item("Удалить новые файлы", "trash_untracked"),
+            counts.untracked,
+            "Удалить новые файлы?",
+            "Неотслеживаемые файлы будут удалены. Это нельзя отменить.",
+            "Удалить",
+        ),
+    ]
 }
 
 fn view_options(group: Group) -> Value {

@@ -28,25 +28,18 @@ impl SessionContext {
         &self.pending
     }
 
-    fn take(host: &mut Host) -> Self {
+    // Return the displaced session so parking and mounting share one field list.
+    fn mount(self, host: &mut Host) -> Self {
+        use std::mem::replace;
         Self {
-            snapshot_epoch: std::mem::take(&mut host.mounted_snapshot_epoch),
-            state: host.state.take(),
-            entries: std::mem::take(&mut host.entries),
-            entries_epoch: std::mem::take(&mut host.mounted_entries_epoch),
-            awaiting_snapshot: std::mem::take(&mut host.awaiting_snapshot),
-            command_error: host.command_error.take(),
-            pending: std::mem::take(&mut host.pending),
+            snapshot_epoch: replace(&mut host.mounted_snapshot_epoch, self.snapshot_epoch),
+            state: replace(&mut host.state, self.state),
+            entries: replace(&mut host.entries, self.entries),
+            entries_epoch: replace(&mut host.mounted_entries_epoch, self.entries_epoch),
+            awaiting_snapshot: replace(&mut host.awaiting_snapshot, self.awaiting_snapshot),
+            command_error: replace(&mut host.command_error, self.command_error),
+            pending: replace(&mut host.pending, self.pending),
         }
-    }
-    fn mount(self, host: &mut Host) {
-        host.mounted_snapshot_epoch = self.snapshot_epoch;
-        host.state = self.state;
-        host.entries = self.entries;
-        host.mounted_entries_epoch = self.entries_epoch;
-        host.awaiting_snapshot = self.awaiting_snapshot;
-        host.command_error = self.command_error;
-        host.pending = self.pending;
     }
 }
 
@@ -81,16 +74,14 @@ impl Host {
     }
 
     fn mount_session(&mut self, session: Option<String>, target: Option<SessionContext>) -> bool {
-        let had_state = self.state.is_some();
-        let old = SessionContext::take(self);
-        let previous = std::mem::replace(&mut self.session, session);
-        self.sessions.insert(previous, old);
         let fresh = target.is_none();
         let mut target = target.unwrap_or_default();
         if fresh {
-            target.awaiting_snapshot = had_state;
+            target.awaiting_snapshot = self.state.is_some();
         }
-        target.mount(self);
+        let old = target.mount(self);
+        let previous = std::mem::replace(&mut self.session, session);
+        self.sessions.insert(previous, old);
         fresh
     }
 

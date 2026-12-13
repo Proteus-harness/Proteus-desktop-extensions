@@ -23,7 +23,7 @@ SOURCE = ("src", "Cargo.toml", "bin", "__pycache__", "*.pyc", "update-vendor.py"
 
 # These packages opt out of the SDK's HTTP feature. Cargo would turn it
 # back on if they shared the normal extension build.
-HTTP_FREE_PACKAGES = frozenset(("json-render", "markdown-render", "mermaid-render", "terminal"))
+HTTP_FREE_PACKAGES = frozenset(("json-render", "markdown-render", "mermaid-render", "mode", "model", "terminal"))
 
 
 def binaries(build=True, *, isolate_http_free=False):

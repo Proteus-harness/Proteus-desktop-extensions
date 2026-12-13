@@ -284,7 +284,7 @@
       "id": "tps",
       "kind": "client_extension",
       "title": "TPS",
-      "description": "Средняя скорость последнего завершённого запроса модели.",
+      "description": "Текущая и средняя скорость модели в чате, время до первого токена.",
       "category": "panels",
       "version": "0.1.0",
       "path": "packages/tps",

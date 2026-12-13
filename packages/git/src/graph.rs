@@ -3,6 +3,7 @@
 //! and joins children to parents with lines of straight runs and curves; here
 //! the lines are cut into the halves of rows the `lanes` widget draws.
 
+use crate::inline_list::InlineList;
 use std::collections::HashMap;
 
 /// Distinct line colors of the client palette.
@@ -30,8 +31,8 @@ pub struct Segment {
 pub struct Row {
     pub lane: u8,
     pub color: u8,
-    up: Lines<Segment>,
-    down: Lines<Segment>,
+    up: InlineList<Segment>,
+    down: InlineList<Segment>,
 }
 
 impl Row {
@@ -112,47 +113,12 @@ struct LaneSlot {
     last_commit_end: usize,
 }
 
-// Linear history and ordinary two-way merges fit in the row itself.
-// Both half-rows and incoming lanes spill only on the third item.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum Lines<T> {
-    #[default]
-    Empty,
-    One(T),
-    Pair([T; 2]),
-    Many(Vec<T>),
-}
-
-impl<T: Copy> Lines<T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Empty => &[],
-            Self::One(line) => std::slice::from_ref(line),
-            Self::Pair(pair) => pair,
-            Self::Many(lines) => lines,
-        }
-    }
-
-    fn push(&mut self, line: T) {
-        match self {
-            Self::Empty => *self = Self::One(line),
-            Self::One(first) => *self = Self::Pair([*first, line]),
-            Self::Pair([first, second]) => {
-                let mut lines = Vec::with_capacity(4);
-                lines.extend([*first, *second, line]);
-                *self = Self::Many(lines);
-            }
-            Self::Many(lines) => lines.push(line),
-        }
-    }
-}
-
 #[derive(Default)]
 struct Graph<'a> {
     lanes: Vec<LaneSlot>,
     // Every lane strictly before this index is active. The candidate itself may be empty.
     first_candidate: usize,
-    parent_to_lanes: HashMap<&'a str, Lines<usize>>,
+    parent_to_lanes: HashMap<&'a str, InlineList<usize>>,
     next_color: usize,
     rows: Vec<Row>,
 }

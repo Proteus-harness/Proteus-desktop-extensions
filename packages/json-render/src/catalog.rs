@@ -44,10 +44,10 @@ pub(super) fn render(language: &str, source: &str, table_filters: bool) -> Resul
     }
 }
 
-fn object<'a>(value: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>> {
+fn object<'a>(value: &'a mut Value, allowed: &[&str]) -> Result<&'a mut Map<String, Value>> {
     let map = value
-        .as_object()
-        .ok_or_else(|| anyhow!("catalog entry must be an object"))?;
+        .as_object_mut()
+        .context("catalog entry must be an object")?;
     validate_fields(map, allowed)?;
     Ok(map)
 }
@@ -65,11 +65,18 @@ fn string<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("{key} must be a string"))
 }
 
-fn array<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a [Value]> {
-    map.get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
+fn array<'a>(map: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut [Value]> {
+    map.get_mut(key)
+        .and_then(Value::as_array_mut)
+        .map(Vec::as_mut_slice)
         .ok_or_else(|| anyhow!("{key} must be an array"))
+}
+
+fn optional_flag(map: &Map<String, Value>, key: &str) -> Result<()> {
+    if map.get(key).is_some_and(|v| !v.is_boolean()) {
+        bail!("{key} must be a boolean");
+    }
+    Ok(())
 }
 
 fn optional_string(map: &Map<String, Value>, key: &str) -> Result<()> {
@@ -174,11 +181,8 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
             string(map, "text")?;
             choice(map, "size", &["small", "normal", "large"])?;
             tone(map)?;
-            for key in ["single_line", "mono"] {
-                if map.get(key).is_some_and(|v| !v.is_boolean()) {
-                    bail!("{key} must be a boolean");
-                }
-            }
+            optional_flag(map, "single_line")?;
+            optional_flag(map, "mono")?;
         }
         "metric" => {
             validate_fields(map, &["type", "label", "value", "detail", "tone"])?;
@@ -194,22 +198,13 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
         }
         "table" => {
             validate_fields(map, &["type", "columns", "rows", "filterable"])?;
-            if map
-                .get("filterable")
-                .is_some_and(|value| !value.is_boolean())
-            {
-                bail!("filterable must be a boolean");
-            }
+            optional_flag(map, "filterable")?;
             let columns = array(map, "columns")?;
             if columns.iter().any(|v| !v.is_string()) {
                 bail!("table columns must be strings");
             }
             let width = columns.len();
-            let rows = map
-                .get_mut("rows")
-                .and_then(Value::as_array_mut)
-                .context("rows must be an array")?;
-            for row in rows {
+            for row in array(map, "rows")? {
                 let row = row.as_array_mut().context("table row must be an array")?;
                 if row.len() != width || row.iter_mut().any(|cell| !validation.display_string(cell))
                 {
@@ -238,15 +233,8 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
         }
         "tabs" => {
             validate_fields(map, &["type", "tabs"])?;
-            let tabs = map
-                .get_mut("tabs")
-                .and_then(Value::as_array_mut)
-                .context("tabs must be an array")?;
-            for tab in tabs {
-                let tab = tab
-                    .as_object_mut()
-                    .context("catalog entry must be an object")?;
-                validate_fields(tab, &["label", "count", "children"])?;
+            for tab in array(map, "tabs")? {
+                let tab = object(tab, &["label", "count", "children"])?;
                 string(tab, "label")?;
                 if tab
                     .get("count")

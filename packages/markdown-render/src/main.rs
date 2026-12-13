@@ -7,7 +7,7 @@ mod references;
 mod render;
 
 use anyhow::anyhow;
-use proteus_extension::{Extension, Host, Result, Surface, run};
+use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, run};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -45,11 +45,11 @@ impl<'a> RenderLanguages<'a> {
 #[derive(Default)]
 struct Markdown {
     views: HashMap<String, render::Document>,
-    preview: Weak<serde_json::Value>,
+    preview: Weak<Value>,
 }
 
 impl Markdown {
-    fn preview_root(&mut self) -> Result<Arc<serde_json::Value>> {
+    fn preview_root(&mut self) -> Result<Arc<Value>> {
         if let Some(root) = self.preview.upgrade() {
             return Ok(root);
         }
@@ -59,24 +59,6 @@ impl Markdown {
         let root = Arc::new(serde_json::to_value(column)?);
         self.preview = Arc::downgrade(&root);
         Ok(root)
-    }
-
-    fn document_root<'a>(
-        &mut self,
-        view: &str,
-        source: &str,
-        languages: impl Iterator<Item = &'a str> + Clone,
-    ) -> Result<proteus_extension::ui::SharedColumn> {
-        // A streamed update normally targets an existing view. Only a new
-        // document needs an owned ID; keep the existing render/cache state.
-        match self.views.get_mut(view) {
-            Some(document) => document.render_shared(source, languages),
-            None => self
-                .views
-                .entry(view.to_owned())
-                .or_default()
-                .render_shared(source, languages),
-        }
     }
 }
 
@@ -103,14 +85,17 @@ impl Extension for Markdown {
             host.show(view, root);
             return Ok(());
         }
+        // Keep streamed edits on the mounted document; only a new view owns a new ID.
+        let document = match self.views.get_mut(view) {
+            Some(document) => document,
+            None => self.views.entry(view.to_owned()).or_default(),
+        };
         let languages = content
             .context
-            .get("languages")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|value| value.as_str());
-        let root = self.document_root(view, &content.source, languages)?;
+            .list("languages")
+            .iter()
+            .filter_map(Value::as_str);
+        let root = document.render_shared(&content.source, languages)?;
         // The document already owns the reusable segments of this content view.
         host.show_transient_column(view, root);
         Ok(())

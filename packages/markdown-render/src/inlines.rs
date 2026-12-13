@@ -1,7 +1,7 @@
 //! Markdown-rs identifies spans; only the generic inline-content contract is
 //! emitted here. No TeX parsing or unsafe HTML mode is involved.
 use anyhow::anyhow;
-use markdown::mdast::Node;
+use markdown::mdast::{InlineMath, Node};
 use proteus_extension::{Result, Value, json, ui, ui::Node as _};
 use std::{borrow::Cow, collections::HashSet, fmt::Write as _, ops::Range};
 
@@ -21,7 +21,14 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
         let mut options = markdown::ParseOptions::gfm();
         options.constructs.math_text = true;
         let root = markdown::to_mdast(&guarded, &options).map_err(|error| anyhow!("{error}"))?;
-        collect(&root, source, &mut maths);
+        visit_inlines(&root, &mut |node| {
+            if let Node::InlineMath(math) = node
+                && let Some(span) = math_span(math, source)
+            {
+                maths.push(span);
+            }
+            maths.len() < MAX_INLINES
+        });
     }
     if maths.is_empty() {
         return Ok(ui::rich_text(id, compile(source)?));
@@ -93,6 +100,27 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
     Ok(ui::rich_text(id, html).with("inlines", Value::Array(inlines)))
 }
 
+// Both parses must skip image alt text: attributes cannot host inline slots.
+// A visitor returning false stops the entire walk at the inline limit.
+fn visit_inlines(node: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
+    match node {
+        Node::Image(_) | Node::ImageReference(_) => true,
+        Node::Text(_) | Node::InlineMath(_) => visit(node),
+        _ => node
+            .children()
+            .is_none_or(|children| children.iter().all(|child| visit_inlines(child, visit))),
+    }
+}
+
+// Run the same escape check on the whole input and on each parser text span.
+// Only the backslashes immediately preceding a dollar affect its parity.
+fn unescaped_dollars(source: &str) -> impl Iterator<Item = usize> + '_ {
+    source.match_indices('$').filter_map(|(offset, _)| {
+        let slashes = offset - source[..offset].trim_end_matches('\\').len();
+        (slashes % 2 == 0).then_some(offset)
+    })
+}
+
 // Markdown-rs permits whitespace next to math delimiters. Rejecting its first
 // "$100 then $" node afterwards loses the following "$x$" opener. Protect
 // nonmatching delimiters before that parse, with byte-for-byte offsets intact.
@@ -101,15 +129,7 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
 fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     // Escaped/currency-only input needs no buffer. The common single complete
     // formula also needs no context tree: its delimiters bound the whole input.
-    let mut delimiters = source.match_indices('$').filter(|&(offset, _)| {
-        let backslashes = source.as_bytes()[..offset]
-            .iter()
-            .rev()
-            .take_while(|&&byte| byte == b'\\')
-            .count();
-        backslashes % 2 == 0
-    });
-    if delimiters.nth(1).is_none() {
+    if unescaped_dollars(source).nth(1).is_none() {
         return Ok(None);
     }
     if let Some(body) = source.strip_prefix('$').and_then(|s| s.strip_suffix('$')) {
@@ -125,35 +145,44 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
         .map_err(|error| anyhow!("{error}"))?;
     let mut pairs = Vec::new();
     let mut opener = None;
-    collect_text_dollars(&root, source, &mut |offset, can_open, can_close| {
-        if let Some(start) = opener.take() {
-            if can_close && !source[start + 1..offset].contains(['\r', '\n']) {
-                pairs.push(start);
-                pairs.push(offset);
-                return;
+    visit_inlines(&root, &mut |node| {
+        if let Node::Text(text) = node
+            && let Some(pos) = &text.position
+        {
+            let raw = &source[pos.start.offset..pos.end.offset];
+            for index in unescaped_dollars(raw) {
+                let offset = pos.start.offset + index;
+                let before = raw[..index].chars().next_back();
+                let after = raw[index + 1..].chars().next();
+                let single = before != Some('$') && after != Some('$');
+                if let Some(start) = opener.take()
+                    && single
+                    && before.is_some_and(|c| !c.is_whitespace())
+                    && !after.is_some_and(|c| c.is_ascii_digit())
+                    && !source[start + 1..offset].contains(['\r', '\n'])
+                {
+                    pairs.extend([start, offset]);
+                } else if single && after.is_some_and(|c| !c.is_whitespace()) {
+                    // A fresh opener after whitespace supersedes a currency opener.
+                    opener = Some(offset);
+                }
             }
         }
-        // A fresh opener after whitespace supersedes a currency opener. The
-        // actual math syntax, nesting and final spans still belong to mdast.
-        opener = can_open.then_some(offset);
+        true
     });
     drop(root);
-    let bytes = source.as_bytes();
     if pairs.is_empty() {
         return Ok(None);
     }
     let mut rewritten = None;
     let mut accepted = pairs.into_iter().peekable();
-    for (offset, byte) in bytes.iter().enumerate() {
-        if *byte != b'$' {
-            continue;
-        }
+    for (offset, _) in source.match_indices('$') {
         if accepted.peek() == Some(&offset) {
             accepted.next();
         } else {
             // '%' has the same ASCII punctuation class, no Markdown construct
             // of its own, and the same UTF-8 length. It is never user output.
-            rewritten.get_or_insert_with(|| bytes.to_vec())[offset] = b'%';
+            rewritten.get_or_insert_with(|| source.as_bytes().to_vec())[offset] = b'%';
         }
     }
     Ok(Some(match rewritten {
@@ -162,49 +191,6 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
         }
         None => Cow::Borrowed(source),
     }))
-}
-
-fn collect_text_dollars(node: &Node, source: &str, emit: &mut impl FnMut(usize, bool, bool)) {
-    if matches!(node, Node::Image(_) | Node::ImageReference(_)) {
-        return;
-    }
-    if let Node::Text(text) = node {
-        if let Some(position) = &text.position {
-            let start = position.start.offset;
-            let raw = &source[start..position.end.offset];
-            // Long literal spans need no byte-by-byte escape bookkeeping.
-            // Keep the original text for lookbehind/lookahead at both bounds.
-            let mut dollars = raw.match_indices('$');
-            let Some((first, _)) = dollars.next() else {
-                return;
-            };
-            let last = dollars.next_back().map_or(first, |(offset, _)| offset);
-            let from = raw[..first].trim_end_matches('\\').len();
-            let mut backslashes = 0;
-            for offset in from..=last {
-                let byte = raw.as_bytes()[offset];
-                if byte == b'$' && backslashes % 2 == 0 {
-                    let before = raw[..offset].chars().next_back();
-                    let after = raw[offset + 1..].chars().next();
-                    let single = before != Some('$') && after != Some('$');
-                    emit(
-                        start + offset,
-                        single && after.is_some_and(|c| !c.is_whitespace()),
-                        single
-                            && before.is_some_and(|c| !c.is_whitespace())
-                            && !after.is_some_and(|c| c.is_ascii_digit()),
-                    );
-                }
-                backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
-            }
-        }
-        return;
-    }
-    if let Some(children) = node.children() {
-        for child in children {
-            collect_text_dollars(child, source, emit);
-        }
-    }
 }
 
 fn token_prefix(source: &str) -> String {
@@ -231,48 +217,31 @@ fn compile(source: &str) -> Result<String> {
         .map_err(|error| anyhow!("{error}"))
 }
 
-fn collect<'source>(node: &Node, source: &'source str, maths: &mut Vec<Math<'source>>) {
-    // Alt text is an attribute, not a native text run. Code has no children.
-    if matches!(node, Node::Image(_) | Node::ImageReference(_)) {
-        return;
+fn math_span<'a>(math: &InlineMath, source: &'a str) -> Option<Math<'a>> {
+    let position = math.position.as_ref()?;
+    let range = position.start.offset..position.end.offset;
+    // Single-dollar inline syntax only; display blocks are routed separately.
+    // Trim guards avoid swallowing "$100 and $20".
+    let body = source
+        .get(range.clone())?
+        .strip_prefix('$')?
+        .strip_suffix('$')?;
+    if math.value.len() > MAX_SOURCE
+        || body.is_empty()
+        || body.len() > MAX_SOURCE
+        || body.starts_with('$')
+        || body.ends_with('$')
+        || body.starts_with(char::is_whitespace)
+        || body.ends_with(char::is_whitespace)
+        || body.contains(['\r', '\n'])
+        || source[range.end..].starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
     }
-    if let Node::InlineMath(math) = node {
-        if maths.len() >= MAX_INLINES || math.value.len() > MAX_SOURCE {
-            return;
-        }
-        if let Some(position) = &math.position {
-            let range = position.start.offset..position.end.offset;
-            if let Some(raw) = source.get(range.clone()) {
-                // Single-dollar inline syntax only; display blocks are routed
-                // separately. Trim guards avoid swallowing "$100 and $20".
-                let body = raw.strip_prefix('$').and_then(|s| s.strip_suffix('$'));
-                if let Some(body) = body.filter(|body| {
-                    !body.is_empty()
-                        && body.len() <= MAX_SOURCE
-                        && !body.starts_with('$')
-                        && !body.ends_with('$')
-                        && !body.starts_with(char::is_whitespace)
-                        && !body.ends_with(char::is_whitespace)
-                        && !body.contains(['\r', '\n'])
-                        && !source[range.end..].starts_with(|c: char| c.is_ascii_digit())
-                }) {
-                    maths.push(Math {
-                        range,
-                        source: body,
-                    });
-                }
-            }
-        }
-        return;
-    }
-    if let Some(children) = node.children() {
-        for child in children {
-            collect(child, source, maths);
-            if maths.len() >= MAX_INLINES {
-                break;
-            }
-        }
-    }
+    Some(Math {
+        range,
+        source: body,
+    })
 }
 
 fn push_inline_fallback(html: &mut String, slot: &str, source: &str) {

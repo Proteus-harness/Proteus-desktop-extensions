@@ -35,7 +35,8 @@
     "widgets.status.v1",
     "widgets.selection.v1",
     "widgets.search.v1",
-    "surfaces.preview.v1"
+    "surfaces.preview.v1",
+    "surfaces.panel.visibility.v1"
   ],
   "author": "Proteus Project"
 }

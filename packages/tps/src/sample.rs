@@ -38,8 +38,23 @@ pub struct Sample {
 
 impl Sample {
     pub fn rate(&self) -> f64 {
-        self.output as f64 * 1000. / self.elapsed_ms as f64
+        rate(self.output, self.elapsed_ms)
     }
+}
+
+pub(super) fn rate(tokens: u64, elapsed_ms: u64) -> f64 {
+    tokens as f64 * 1000. / elapsed_ms as f64
+}
+
+pub(super) fn completed(request: &Value) -> bool {
+    request.str("origin") == "direct" && request.str("status") == "completed"
+}
+
+pub(super) fn matches_model(row: &Value, selected: Option<&Model>) -> bool {
+    selected.is_none_or(|m| {
+        let model = row.at("model");
+        model.str("provider") == m.provider && model.str("model") == m.name
+    })
 }
 
 /// Pick the latest *finished* ordinary request. Missing usage on that request
@@ -54,7 +69,7 @@ pub fn latest(
         .ok_or("Журнал скорости недоступен для этого чата.")?;
     let mut latest = None;
     for request in requests.iter_mut().rev() {
-        if request.str("origin") != "direct" || request.str("status") != "completed" {
+        if !completed(request) {
             continue;
         }
         let Some(finished_at) = request.at("finished_at_ms").as_i64() else {
@@ -68,13 +83,9 @@ pub fn latest(
         {
             continue;
         }
-        if let Some(selected) = selected {
-            let model = request.at("model");
-            if model.str("provider") != selected.provider || model.str("model") != selected.name {
-                continue;
-            }
+        if matches_model(request, selected) {
+            latest = Some((request, finished_at));
         }
-        latest = Some((request, finished_at));
     }
     let Some((request, finished_at)) = latest else {
         return Ok(None);

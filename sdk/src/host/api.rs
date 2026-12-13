@@ -7,6 +7,25 @@ use serde_json::Value;
 use super::{ApiError, Host, Server};
 use crate::{Result, ValueExt};
 
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) struct Client {
+    agent: ureq::Agent,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self {
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .timeout_global(Some(DEFAULT_TIMEOUT))
+                .build()
+                .into(),
+        }
+    }
+}
+
 impl Host {
     /// GET к API сервера для активной сессии.
     pub fn api(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
@@ -19,14 +38,10 @@ impl Host {
         &self,
         path: &'static str,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
-        let server = self
-            .server
-            .clone()
-            .ok_or_else(|| anyhow!("сервер ещё не подключён"))?;
-        let agent = self.agent.clone();
-        let session = self.session.clone();
+        let (agent, server, session) = self.http_snapshot()?;
         Ok(move || {
-            let text = Self::call_with(&agent, &server, path, &[], None, session.as_deref(), None)?;
+            let url = request_url(&server.origin, path, std::iter::empty(), session.as_deref());
+            let text = Self::send_http(&agent, &server, &url, None, None, false)?;
             Ok(serde_json::from_str(&text)?)
         })
     }
@@ -39,12 +54,7 @@ impl Host {
         timeout: Option<Duration>,
         inspector: bool,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
-        let server = self
-            .server
-            .clone()
-            .ok_or_else(|| anyhow!("сервер ещё не подключён"))?;
-        let agent = self.agent.clone();
-        let session = self.session.clone();
+        let (agent, server, session) = self.http_snapshot()?;
         let path = path.to_owned();
         let query = query
             .iter()
@@ -153,6 +163,17 @@ impl Host {
         Ok(serde_json::from_str(&text)?)
     }
 
+    fn connected_server(&self) -> Result<&Server> {
+        self.server
+            .as_ref()
+            .ok_or_else(|| anyhow!("сервер ещё не подключён"))
+    }
+
+    fn http_snapshot(&self) -> Result<(ureq::Agent, Server, Option<String>)> {
+        let server = self.connected_server()?.clone();
+        Ok((self.http.agent.clone(), server, self.session.clone()))
+    }
+
     fn call(
         &self,
         path: &str,
@@ -161,24 +182,9 @@ impl Host {
         session: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<String> {
-        let server = self
-            .server
-            .as_ref()
-            .ok_or_else(|| anyhow!("сервер ещё не подключён"))?;
-        Self::call_with(&self.agent, server, path, query, body, session, timeout)
-    }
-
-    fn call_with(
-        agent: &ureq::Agent,
-        server: &Server,
-        path: &str,
-        query: &[(&str, &str)],
-        body: Option<Value>,
-        session: Option<&str>,
-        timeout: Option<Duration>,
-    ) -> Result<String> {
+        let server = self.connected_server()?;
         let url = request_url(&server.origin, path, query.iter().copied(), session);
-        Self::send_http(agent, server, &url, body, timeout, false)
+        Self::send_http(&self.http.agent, server, &url, body, timeout, false)
     }
 
     fn send_http(
@@ -190,7 +196,7 @@ impl Host {
         inspector: bool,
     ) -> Result<String> {
         let authorization = format!("Bearer {}", server.token);
-        let timeout = Some(timeout.unwrap_or(Duration::from_secs(15)));
+        let timeout = Some(timeout.unwrap_or(DEFAULT_TIMEOUT));
         // Only the encoded request is needed while Core handles the POST.
         // Release its owned JSON tree before waiting for the response.
         let mut response = match body.map(|value| value.to_string()) {

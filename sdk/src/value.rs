@@ -66,6 +66,33 @@ impl ValueExt for Value {
     }
 }
 
+// Retained widgets and pending settings must not keep caller reservations.
+// Move strings and arrays and rebuild objects in iteration order, including keys.
+pub(crate) fn tight_string(text: String) -> Value {
+    Value::String(text.into_boxed_str().into_string())
+}
+
+pub(crate) fn compact(value: Value) -> Value {
+    match value {
+        Value::String(text) => tight_string(text),
+        Value::Array(items) => {
+            let mut items = items.into_boxed_slice();
+            for item in &mut *items {
+                *item = compact(item.take());
+            }
+            Value::Array(items.into_vec())
+        }
+        Value::Object(fields) => {
+            let mut out = serde_json::Map::with_capacity(fields.len());
+            for (key, value) in fields {
+                out.insert(key.into_boxed_str().into_string(), compact(value));
+            }
+            Value::Object(out)
+        }
+        scalar => scalar,
+    }
+}
+
 // Count encoded bytes without allocating a copy. The callers own the
 // admission thresholds, byte offsets and diagnostics for their domains.
 pub(crate) struct EncodedByteBudget {

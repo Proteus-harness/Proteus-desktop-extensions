@@ -2,42 +2,26 @@
 //! in the client). Optional fields go through [`Node::with`]:
 //! `button("Обновить", "refresh").with("icon", "refresh-cw")`.
 
+use crate::value::{compact, tight_string};
 use serde_json::{Map, Value, json};
 
 pub mod metric_badge;
 
 pub use crate::widget_primitives::{Node, SharedColumn, button, row, text};
 
-// Retained JSON text owns exactly its visible bytes. Let the allocator shrink
-// an existing buffer when needed rather than always copying into a new one.
-fn tight_string(text: String) -> Value {
-    Value::String(text.into_boxed_str().into_string())
-}
-
 // Serde's value serializer copies owned strings. Preserve wire order and keep
 // only a tight string in the retained widget, as the copied value used to do.
-fn with_source(mut node: Value, key: &str, value: impl Into<String>) -> Value {
-    *node.get_mut(key).expect("source field is present") = tight_string(value.into());
-    node
-}
 
 /// Native selectable rich text. HTML is interpreted by the native text widget,
 /// without a browser; Markdown conversion belongs to the extension.
 pub fn rich_text(id: &str, html: impl Into<String>) -> Value {
-    with_source(
-        json!({"type":"rich_text", "id":id, "html":null}),
-        "html",
-        html,
-    )
+    json!({"type":"rich_text", "id":id}).with("html", tight_string(html.into()))
 }
 
 /// Retained child surface routed through enabled content language registrations.
 pub fn content(id: &str, language: &str, source: impl Into<String>) -> Value {
-    with_source(
-        json!({"type":"content", "id":id, "language":language, "source":null}),
-        "source",
-        source,
-    )
+    json!({"type":"content", "id":id, "language":language})
+        .with("source", tight_string(source.into()))
 }
 
 pub fn muted(value: impl ToString) -> Value {
@@ -112,11 +96,10 @@ pub fn setting_reset(action: &str) -> Value {
 
 /// Native self-contained color SVG. Dimensions are logical pixels.
 pub fn svg(source: impl Into<String>, width: f64, height: f64) -> Value {
-    with_source(
-        json!({"type":"svg", "source":null, "width":width, "height":height}),
-        "source",
-        source,
-    )
+    json!({"type":"svg"})
+        .with("source", tight_string(source.into()))
+        .with("width", width)
+        .with("height", height)
 }
 
 pub fn divider() -> Value {
@@ -170,11 +153,7 @@ pub fn badge(label: impl ToString) -> Value {
 }
 
 pub fn metric(label: &str, value: impl ToString) -> Value {
-    with_source(
-        json!({"type": "metric", "label": label, "value": null}),
-        "value",
-        value.to_string(),
-    )
+    json!({"type": "metric", "label": label}).with("value", tight_string(value.to_string()))
 }
 
 pub fn progress(value: f64, max: f64) -> Value {
@@ -219,27 +198,6 @@ pub fn prompt(title: &str) -> Value {
 /// Moves an already-built menu into a compact retained value without
 /// serializing its nested action descriptors and strings again.
 pub fn compact_menu(items: Vec<Value>) -> Value {
-    fn compact(value: Value) -> Value {
-        match value {
-            Value::Object(fields) => {
-                let mut compacted = Map::with_capacity(fields.len());
-                for (key, value) in fields {
-                    compacted.insert(key, compact(value));
-                }
-                Value::Object(compacted)
-            }
-            Value::Array(items) => {
-                let mut items = items.into_boxed_slice();
-                for value in &mut *items {
-                    *value = compact(value.take());
-                }
-                Value::Array(items.into_vec())
-            }
-            Value::String(text) => tight_string(text),
-            other => other,
-        }
-    }
-
     compact(Value::Array(items))
 }
 
@@ -300,11 +258,9 @@ pub fn select(
     selected: &Value,
     action: &str,
 ) -> Value {
-    let options: Vec<Value> = choices
+    let options = choices
         .iter()
-        .map(
-            |(value, label)| json!({"label": label, "value": value, "selected": value == selected}),
-        )
+        .map(|(value, label)| select_option(json!(value), label.clone(), value == selected))
         .collect();
     select_options(id, label, options, action)
 }
@@ -329,12 +285,10 @@ pub fn select_owned(
 }
 
 pub(crate) fn select_option(value: Value, label: String, selected: bool) -> Value {
-    // Match the borrowed builder's map allocation and insertion order.
-    let mut option = Map::new();
-    option.insert("label".to_owned(), Value::String(label));
-    option.insert("value".to_owned(), value);
-    option.insert("selected".to_owned(), Value::Bool(selected));
-    Value::Object(option)
+    json!({})
+        .with("label", label)
+        .with("value", value)
+        .with("selected", selected)
 }
 
 pub(crate) fn select_options(
@@ -355,11 +309,8 @@ pub(crate) fn select_options(
 /// `title` and `back_action` use the native header with compact Search and
 /// an optional Back button; requires `widgets.picker.v3`.
 pub fn picker(id: &str, options: &[(Value, String)], selected: &Value, action: &str) -> Value {
-    let options: Vec<_> = options
-        .iter()
-        .map(|(value, label)| json!({"value":value,"label":label,"selected":value==selected}))
-        .collect();
-    picker_options(id, options, action)
+    let choices = options.iter().map(|(value, label)| (value, label));
+    picker_from(id, choices, selected, action)
 }
 
 /// Build a native picker directly from borrowed choice values and their labels.
@@ -405,11 +356,9 @@ fn picker_option(
     label: impl Into<String>,
     selected: bool,
 ) -> Value {
-    with_source(
-        json!({"value":value,"label":null,"selected":selected}),
-        "label",
-        label,
-    )
+    json!({"value":value})
+        .with("label", tight_string(label.into()))
+        .with("selected", selected)
 }
 
 fn picker_options(id: &str, options: Vec<Value>, action: &str) -> Value {

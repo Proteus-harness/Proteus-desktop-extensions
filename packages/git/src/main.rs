@@ -5,6 +5,7 @@ mod document;
 mod graph;
 mod history;
 mod history_data;
+mod inline_list;
 mod list;
 mod model;
 mod panel;
@@ -23,6 +24,7 @@ use proteus_extension::{
     ApiError, Extension, HTTP_POLL, Host, PendingHttp, Result, Surface, Value, ValueExt, json, run,
 };
 
+use details::GraphHit;
 use history_data::Log;
 use model::{Document, Group};
 
@@ -596,13 +598,14 @@ impl Extension for Git {
             "close_commit_details" => self.commit = None,
             "graph_search" => {
                 self.graph_query.set(value.as_str().unwrap_or(""));
-                self.graph_search();
+                self.select_graph_hit(GraphHit::First);
             }
             "graph_case" => {
                 self.graph_case = !self.graph_case;
-                self.graph_search();
+                self.select_graph_hit(GraphHit::First);
             }
-            "graph_previous" | "graph_next" => self.graph_find(action == "graph_previous"),
+            "graph_previous" => self.select_graph_hit(GraphHit::Previous),
+            "graph_next" => self.select_graph_hit(GraphHit::Next),
             "detail_file" => self.detail_file(host, value.str("id"), value.str("event")),
             "all_commit_files" => {
                 if let Some(argument) = host.argument(view)

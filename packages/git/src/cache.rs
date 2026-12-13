@@ -17,11 +17,26 @@ use proteus_extension::{Value, ValueExt};
 const ENTRIES: usize = 16;
 const BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
 enum Kind {
-    Commit,
-    Summary,
+    Commit(CommitView),
     Diff(String),
+}
+
+impl Kind {
+    // Both projections of a commit occupy one slot. Even an empty diff path is distinct.
+    fn path(&self) -> Option<&str> {
+        match self {
+            Self::Commit(_) => None,
+            Self::Diff(path) => Some(path),
+        }
+    }
+
+    fn projection(&self) -> Option<CommitView> {
+        match self {
+            Self::Commit(view) => Some(*view),
+            Self::Diff(_) => None,
+        }
+    }
 }
 
 /// File and aggregate history replies retain separate metadata and LRU entries.
@@ -48,8 +63,8 @@ struct Entry {
 }
 
 impl Entry {
-    fn has_alias(&self, hash: &str) -> bool {
-        self.aliases.iter().any(|alias| alias.as_ref() == hash)
+    fn matches(&self, hash: &str, path: Option<&str>) -> bool {
+        self.kind.path() == path && self.aliases.iter().any(|alias| alias.as_ref() == hash)
     }
 }
 
@@ -362,29 +377,12 @@ impl HistoryCache {
         }
     }
 
-    fn get(
-        &mut self,
-        hash: &str,
-        matches_kind: impl Fn(&Kind) -> bool,
-    ) -> Option<Arc<HistorySnapshot>> {
-        self.retention
-            .access(|entry| matches_kind(&entry.kind) && entry.has_alias(hash))
-            .map(|entry| Arc::clone(&entry.value))
-    }
-
     pub(crate) fn projected_commit(
         &mut self,
         hash: &str,
     ) -> Option<(CommitView, Arc<HistorySnapshot>)> {
-        let entry = self
-            .retention
-            .access(|e| matches!(e.kind, Kind::Commit | Kind::Summary) && e.has_alias(hash))?;
-        let kind = if entry.kind == Kind::Commit {
-            CommitView::Full
-        } else {
-            CommitView::Inspector
-        };
-        Some((kind, Arc::clone(&entry.value)))
+        let entry = self.retention.access(|entry| entry.matches(hash, None))?;
+        Some((entry.kind.projection()?, Arc::clone(&entry.value)))
     }
 
     #[cfg(test)]
@@ -393,10 +391,9 @@ impl HistoryCache {
     }
 
     pub(crate) fn diff(&mut self, hash: &str, path: &str) -> Option<Arc<HistorySnapshot>> {
-        self.get(
-            hash,
-            |kind| matches!(kind, Kind::Diff(stored) if stored == path),
-        )
+        self.retention
+            .access(|entry| entry.matches(hash, Some(path)))
+            .map(|entry| Arc::clone(&entry.value))
     }
 
     fn weight(&self, kind: &Kind, aliases: &Aliases, raw: &Value) -> Option<usize> {
@@ -404,10 +401,7 @@ impl HistoryCache {
             return None;
         }
         let limit = self.retention.byte_limit;
-        let path = match kind {
-            Kind::Commit | Kind::Summary => 0,
-            Kind::Diff(path) => path.len(),
-        };
+        let path = kind.path().map_or(0, str::len);
         let available = aliases
             .iter()
             .try_fold(limit.checked_sub(path)?, |left, alias| {
@@ -421,7 +415,8 @@ impl HistoryCache {
         // file count, matters: path-specific diffs differ on e.g. renames.
         self.retention.entries.iter().find_map(|saved| {
             let entry = &saved.entry;
-            if std::mem::discriminant(kind) == std::mem::discriminant(&entry.kind)
+            // Reuse across different projections, never directly from diff to diff.
+            if kind.projection() == entry.kind.projection()
                 || !aliases.iter().any(|a| entry.aliases.contains(a))
             {
                 return None;
@@ -459,11 +454,7 @@ impl HistoryCache {
             },
             bytes,
             Some(|old, new| {
-                (old.kind == new.kind
-                    || matches!(
-                        (&old.kind, &new.kind),
-                        (Kind::Summary, Kind::Commit) | (Kind::Commit, Kind::Summary)
-                    ))
+                old.kind.path() == new.kind.path()
                     && new.aliases.iter().any(|alias| old.aliases.contains(alias))
             }),
         );
@@ -493,14 +484,7 @@ impl HistoryCache {
             .copied()
             .map(Box::<str>::from)
             .collect();
-        self.insert(
-            match view {
-                CommitView::Full => Kind::Commit,
-                CommitView::Inspector => Kind::Summary,
-            },
-            aliases,
-            value,
-        )
+        self.insert(Kind::Commit(view), aliases, value)
     }
 
     pub(crate) fn insert_diff(
@@ -514,9 +498,7 @@ impl HistoryCache {
             .entries
             .iter()
             .map(|entry| &entry.entry)
-            .find(|entry| {
-                matches!(entry.kind, Kind::Commit | Kind::Summary) && entry.has_alias(hash)
-            })
+            .find(|entry| entry.matches(hash, None))
             .map(|entry| Rc::clone(&entry.aliases))
             .unwrap_or_else(|| Rc::from([Box::<str>::from(hash)]));
         self.insert(Kind::Diff(path.into()), aliases, value)

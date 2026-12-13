@@ -14,6 +14,7 @@ pub struct Target<'a> {
     pub status: RowStatus,
 }
 
+// Collect menu fields at their final size; the panel retains the whole tree.
 pub fn build(target: &Target) -> Vec<Value> {
     let path = target.path;
     let root = path.is_empty();
@@ -36,10 +37,10 @@ pub fn build(target: &Target) -> Vec<Value> {
     let mut items = Vec::with_capacity(count);
     let separated = || ("separated", true.into());
     let create = |title: &str, action: &str| {
-        let prompt = object([
-            ("title", title.into()),
-            ("ok", "Создать".into()),
-            ("placeholder", "имя или папка/имя".into()),
+        let prompt = Value::from_iter([
+            ("title", title),
+            ("ok", "Создать"),
+            ("placeholder", "имя или папка/имя"),
         ]);
         entry(title, action, folder, [("prompt", prompt)])
     };
@@ -55,7 +56,7 @@ pub fn build(target: &Target) -> Vec<Value> {
     items.push(entry("Копировать относительный путь", "copy", path, []));
     if target.repository {
         if restore {
-            let confirm = object([
+            let confirm = Value::from_iter([
                 (
                     "title",
                     tight_text(format!("Отменить изменения в `{name}`?")),
@@ -91,16 +92,16 @@ pub fn build(target: &Target) -> Vec<Value> {
             items.push(entry("View Diff", "diff", path, []));
         }
     }
-    let rename = object([
+    let rename = Value::from_iter([
         ("title", "Переименовать".into()),
         ("ok", "Переименовать".into()),
         ("value", name.into()),
-        ("stem", (!target.directory).into()),
+        ("stem", Value::Bool(!target.directory)),
     ]);
     let warning = target
         .directory
         .then(|| ("message", "Папка будет удалена со всем содержимым.".into()));
-    let delete = object(
+    let delete = Value::from_iter(
         [
             (
                 "title",
@@ -135,24 +136,13 @@ pub fn build(target: &Target) -> Vec<Value> {
     items
 }
 
-// Each menu stays in the shared panel tree. Collect its fields at their
-// final size so retaining the row needs no second walk of nested actions.
-fn object(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    Value::Object(
-        fields
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect(),
-    )
-}
-
 fn entry(
     label: &str,
     action: &str,
     value: impl Into<Value>,
     options: impl IntoIterator<Item = (&'static str, Value)>,
 ) -> Value {
-    object(
+    Value::from_iter(
         [
             ("label", label.into()),
             ("action", action.into()),

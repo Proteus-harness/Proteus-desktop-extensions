@@ -7,7 +7,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{Host, scopes::SessionContext};
-use crate::{Result, value::EncodedByteBudget};
+use crate::Result;
+use crate::value::{EncodedByteBudget, compact};
 
 type Request = (String, String, Value);
 
@@ -66,33 +67,9 @@ impl PendingSettings {
     }
 }
 
-// The admission budget counts encoded bytes, not spare capacity. Move
-// strings and array elements but don't park arbitrary caller reservations.
-// Rebuild object tables in iteration order, including compacting their keys.
-fn compact(value: Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(text.into_boxed_str().into_string()),
-        Value::Array(mut items) => {
-            for item in &mut items {
-                *item = compact(item.take());
-            }
-            Value::Array(items.into_boxed_slice().into_vec())
-        }
-        Value::Object(fields) => {
-            let mut out = serde_json::Map::with_capacity(fields.len());
-            for (key, value) in fields {
-                out.insert(key.into_boxed_str().into_string(), compact(value));
-            }
-            Value::Object(out)
-        }
-        scalar => scalar,
-    }
-}
-
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "set_session")]
 struct Message<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
     context: Option<&'a str>,
     view: Option<&'a str>,
     id: &'a str,
@@ -129,7 +106,6 @@ impl Host {
         // The same admitted value drives both the optimistic UI and the wire.
         let (id, kind, value) = self.pending.iter().next_back().expect("just queued");
         self.send_ref(&Message {
-            kind: "set_session",
             context: self.current_context.as_deref(),
             view: self.current_view.as_deref(),
             id,

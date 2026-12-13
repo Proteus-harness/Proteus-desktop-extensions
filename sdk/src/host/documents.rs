@@ -21,21 +21,40 @@ enum Command<'a> {
 }
 
 impl Host {
-    pub(super) fn send_document_open(
-        &self,
-        context: Option<&str>,
-        view: Option<&str>,
-        argument: &str,
-        preview: bool,
-        focus: bool,
-    ) {
+    pub fn open_document(&self, argument: &str, preview: bool, focus: bool) {
         self.send_ref(&Command::OpenDocument {
-            context,
-            view,
+            context: self.current_context.as_deref(),
+            view: self.current_view.as_deref(),
             argument,
             preview,
             focus,
         });
+    }
+
+    /// Open a document from a completed operation in its still-mounted source
+    /// view, not the callback currently delivering the result. A moved view
+    /// follows its own window only within the operation's session.
+    pub fn open_document_for(&self, view: &str, argument: &str, preview: bool, focus: bool) {
+        if let Some(context) = self.view_contexts.get(view)
+            && self
+                .contexts
+                .get(context)
+                .is_some_and(|scope| scope.session == self.session)
+        {
+            self.send_ref(&Command::OpenDocument {
+                context: Some(context),
+                view: Some(view),
+                argument,
+                preview,
+                focus,
+            });
+        }
+    }
+
+    /// A single selection replaces the shared preview tab; double click or
+    /// Enter (`open`) retains the document and moves focus into it.
+    pub fn browse_document(&self, argument: &str, event: &str) {
+        self.open_document(argument, event != "open", event == "open");
     }
 
     /// Retarget this package's documents in the addressed session, including

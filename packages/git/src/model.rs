@@ -77,28 +77,22 @@ impl Section {
         Self::Unstaged,
     ];
 
-    pub fn key(self) -> &'static str {
+    pub(super) fn heading(self) -> (&'static str, &'static str) {
         match self {
-            Self::Conflicts => "conflicts",
-            Self::Tracked => "tracked",
-            Self::New => "new",
-            Self::Staged => "staged",
-            Self::Unstaged => "unstaged",
+            Self::Conflicts => ("conflicts", "Conflicts"),
+            Self::Tracked => ("tracked", "Tracked"),
+            Self::New => ("new", "Новые"),
+            Self::Staged => ("staged", "Staged"),
+            Self::Unstaged => ("unstaged", "Unstaged"),
         }
+    }
+
+    pub fn key(self) -> &'static str {
+        self.heading().0
     }
 
     pub fn parse(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|section| section.key() == key)
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Conflicts => "Conflicts",
-            Self::Tracked => "Tracked",
-            Self::New => "Новые",
-            Self::Staged => "Staged",
-            Self::Unstaged => "Unstaged",
-        }
     }
 }
 

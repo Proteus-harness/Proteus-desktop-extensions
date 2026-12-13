@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 #[cfg(test)]
 use crate::ui;
-use crate::widget_primitives::{Node as _, SharedColumn, button, row, text};
+use crate::widget_primitives::SharedColumn;
 use crate::{Extension, Result, Surface, ValueExt};
 
 /// HTTP status with the server's existing user-facing error message.
@@ -92,6 +92,7 @@ fn set_view<T>(entries: &mut HashMap<String, T>, view: &str, value: T) {
 }
 
 /// Состояние, которое клиент присылает процессу, и способы ему ответить.
+#[derive(Default)]
 pub struct Host {
     pub server: Option<Server>,
     pub features: HashSet<String>,
@@ -126,7 +127,7 @@ pub struct Host {
     pending: PendingSettings,
     counter: u64,
     #[cfg(feature = "http-api")]
-    agent: ureq::Agent,
+    http: api::Client,
     #[cfg(feature = "http-api")]
     deferred_http: bool,
     #[cfg(feature = "http-api")]
@@ -141,60 +142,6 @@ pub struct Host {
     view_contexts: HashMap<String, String>,
     #[cfg(test)]
     sent: std::cell::RefCell<Vec<Value>>,
-}
-
-impl Default for Host {
-    fn default() -> Self {
-        #[cfg(feature = "http-api")]
-        let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build()
-            .into();
-        Self {
-            server: None,
-            features: HashSet::new(),
-            workspace: None,
-            session: None,
-            state: None,
-            awaiting_snapshot: false,
-            entries: Vec::new(),
-            session_event_epoch: 0,
-            mounted_entries_epoch: 0,
-            session_snapshot_epoch: 0,
-            mounted_snapshot_epoch: 0,
-            project_session_state: None,
-            session_state_render_key: None,
-            active_document: None,
-            command_error: None,
-            views: BTreeMap::new(),
-            hidden_panels: HashSet::new(),
-            poll_render: false,
-            shown: HashMap::new(),
-            content: HashMap::new(),
-            content_requests: content_requests::ContentRequests::default(),
-            sequences: HashMap::new(),
-            pending: PendingSettings::default(),
-            counter: 0,
-            #[cfg(feature = "http-api")]
-            agent,
-            #[cfg(feature = "http-api")]
-            deferred_http: false,
-            #[cfg(feature = "http-api")]
-            http_reads: Default::default(),
-            current_context: None,
-            current_view: None,
-            inside_render: false,
-            empty_preferences: crate::Preferences::default(),
-            visual_action: false,
-            contexts: HashMap::new(),
-            sessions: HashMap::new(),
-            view_contexts: HashMap::new(),
-            #[cfg(test)]
-            sent: Default::default(),
-        }
-    }
 }
 
 fn write_frame(out: impl std::io::Write, message: &impl Serialize) {
@@ -485,9 +432,8 @@ impl Host {
         }
 
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "badge")]
         struct Badge<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             view: &'a str,
             session_dir: Option<&'a str>,
             hidden: bool,
@@ -497,7 +443,6 @@ impl Host {
             face: Option<Value>,
         }
         self.send_ref(&Badge {
-            kind: "badge",
             view,
             session_dir: self.session.as_deref(),
             hidden,
@@ -555,12 +500,7 @@ impl Host {
 
     /// Show a fill view without copying its immutable children from a cache.
     pub fn show_shared_fill(&mut self, view: &str, children: Vec<Arc<Value>>) {
-        self.show_root(
-            view,
-            Shown::Fill(Fill::new(children)),
-            None,
-            Some(json!({})),
-        );
+        self.show_root(view, Shown::Fill(Fill { children }), None, Some(json!({})));
     }
 
     /// Вид уже показан с открытия поверхности; новая поверхность — повод перечитать данные.
@@ -619,36 +559,6 @@ impl Host {
         Ok(())
     }
 
-    pub fn open_document(&self, argument: &str, preview: bool, focus: bool) {
-        self.send_document_open(
-            self.current_context.as_deref(),
-            self.current_view.as_deref(),
-            argument,
-            preview,
-            focus,
-        );
-    }
-
-    /// Open a document from a completed operation in its still-mounted source
-    /// view, not the callback currently delivering the result. A moved view
-    /// follows its own window only within the operation's session.
-    pub fn open_document_for(&self, view: &str, argument: &str, preview: bool, focus: bool) {
-        if let Some(context) = self.view_contexts.get(view)
-            && self
-                .contexts
-                .get(context)
-                .is_some_and(|scope| scope.session == self.session)
-        {
-            self.send_document_open(Some(context), Some(view), argument, preview, focus);
-        }
-    }
-
-    /// A single selection replaces the shared preview tab; double click or
-    /// Enter (`open`) retains the document and moves focus into it.
-    pub fn browse_document(&self, argument: &str, event: &str) {
-        self.open_document(argument, event != "open", event == "open");
-    }
-
     pub fn close_popup(&self) {
         self.send(json!({"type": "close_popup", "context": self.current_context}));
     }
@@ -668,15 +578,11 @@ impl Host {
 
     pub fn clipboard(&self, text: &str) {
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "clipboard")]
         struct Clipboard<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             text: &'a str,
         }
-        self.send_ref(&Clipboard {
-            kind: "clipboard",
-            text,
-        });
+        self.send_ref(&Clipboard { text });
     }
 
     fn select_settings(&self) -> impl Iterator<Item = (&Value, &Value)> {
@@ -733,19 +639,6 @@ impl Host {
     /// Собственная копия значения, когда оно должно пережить чтение Host.
     pub fn setting_value(&self, id: &str) -> Option<Value> {
         self.setting_value_ref(id).cloned()
-    }
-
-    fn failed(&self, view: &str, error: &str) {
-        if self.surface(view) == Some(Surface::Content) {
-            self.send_content_error(view, error);
-            return;
-        }
-        // Прежний вид остаётся под ошибкой, его элементы работают дальше.
-        let notice = row(vec![
-            text(error).with("tone", "danger"),
-            button("Повторить", "refresh").with("icon", "refresh-cw"),
-        ]);
-        self.send_failure(view, &notice);
     }
 
     /// The routed view also exists during actions and close. Only a render

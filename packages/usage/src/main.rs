@@ -194,10 +194,17 @@ mod tests {
         ]})
     }
 
+    fn cached_totals(text: &str) -> Result<Option<report::Totals>> {
+        let mut cache = SummaryCache::default();
+        cache.update(&text.parse()?);
+        Ok(cache.totals)
+    }
+
     #[test]
-    fn streaming_totals_match_legacy_shapes_and_reject_incomplete_history() {
+    fn cached_totals_accept_legacy_shapes_and_reject_incomplete_history() {
+        assert!(cached_totals("null").unwrap().is_none());
+        let empty = render_summary(Some(&report::Totals::default()));
         for text in [
-            "null",
             "[]",
             r#"[[{"usage":{"input_tokens":4}}]]"#,
             "true",
@@ -206,18 +213,20 @@ mod tests {
             r#"{"requests":null}"#,
             r#"{"requests":[null,false,{},{"usage":null}]}"#,
             r#"{"requests":[{"usage":{"input_tokens":6}}],"requests":[]}"#,
-            r#"{"requests":[{"usage":{"output_tokens":12}},{"usage":{"input_tokens":-1}}],"extra":true}"#,
-            &telemetry_fixture().to_string(),
         ] {
-            let saved: Value = serde_json::from_str(text).unwrap();
-            let expected = (!saved.is_null()).then(|| report::summarize(saved.list("requests")));
-            let decoded = report::decode_snapshot(text).unwrap();
-            assert_eq!(expected.is_some(), decoded.is_some());
-            assert_eq!(
-                render_summary(expected.as_ref()),
-                render_summary(decoded.as_ref())
-            );
+            let totals = cached_totals(text).unwrap().unwrap();
+            assert_eq!(render_summary(Some(&totals)), empty, "{text}");
         }
+        let partial = cached_totals(
+            r#"{"requests":[{"usage":{"output_tokens":12}},{"usage":{"input_tokens":-1}}],"extra":true}"#,
+        ).unwrap().unwrap();
+        assert_eq!((partial.input, partial.output), (None, Some(12)));
+        assert!(partial.cost.is_none() && partial.cache_hit_percent().is_none());
+        let fixture = cached_totals(&telemetry_fixture().to_string()).unwrap();
+        assert_eq!(
+            render_summary(fixture.as_ref()),
+            render_summary(Some(&report::Totals::example()))
+        );
         for invalid in [
             "{",
             r#"{"requests":[{}, "#,
@@ -225,7 +234,29 @@ mod tests {
             r#"{"other":1e999}"#,
             r#"{"other":"\!","requests":[]}"#,
         ] {
-            assert!(report::decode_snapshot(invalid).is_err());
+            assert!(cached_totals(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn usage_rows_validate_extra_fields_and_use_last_matching_key() {
+        let text = r#"{"requests":[null,42,-5,0.1,false,"old",[],
+            [{"usage":{"input_tokens":99}}],
+            {"usage":{"input_tokens":10},"model":null,"extra":{"usage":{}},
+             "us\u0061ge":{"input_tokens":5,"output_tokens":0},
+             "model":{"model":"gpt-6-astra"},
+             "metadata":{"usage":{"input_tokens":99},"x":[{"model":null}]}}]}"#;
+        let totals = cached_totals(text).unwrap().unwrap();
+        assert_eq!((totals.input, totals.output), (Some(5), Some(0)));
+        assert_eq!(totals.cost.map(report::money).as_deref(), Some("$0.00005"));
+        for invalid in [
+            r#"{"requests":[{"other":1e999}]}"#,
+            r#"{"requests":[{"other":"\ud800"}]}"#,
+            r#"{"requests":[[{"other":1e999}]]}"#,
+            r#"{"requests":[{"extra":[{"usage":[{"ignored":1e999}]}]}]}"#,
+            r#"{"requests":[{"extra":{"model":{"\ud800":true}}}]}"#,
+        ] {
+            assert!(cached_totals(invalid).is_err());
         }
     }
 

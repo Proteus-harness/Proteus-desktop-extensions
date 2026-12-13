@@ -434,8 +434,7 @@ impl Files {
         // The settings sample has a fixed layout. Reading the session Project
         // here would reuse its cached workspace listings and expansion state.
         let rows = PREVIEW_ROWS.map(|row @ (path, ..)| {
-            let fields = Self::row_fields(row, path, None, selected, Self::absolute(None, path));
-            Value::Object(fields.collect())
+            Self::row_fields(row, path, None, selected, Self::absolute(None, path)).collect()
         });
         Self::tree("files-preview", rows.into())
     }
@@ -478,12 +477,10 @@ impl Files {
         selected: Option<&str>,
     ) -> Value {
         let path = line.path();
-        let expanded = line.kind.expanded();
-        let directory = expanded.is_some();
         let absolute = Self::absolute(cwd, path);
         let items = menu::build(&menu::Target {
             path,
-            directory,
+            directory: line.kind.expanded().is_some(),
             absolute: &absolute,
             repository,
             status,
@@ -497,11 +494,7 @@ impl Files {
         );
         // Include the live menu in the initial size; appending it grows
         // every retained row after the display fields have been collected.
-        Value::Object(
-            fields
-                .chain([("menu".into(), Value::Array(items))])
-                .collect(),
-        )
+        Value::from_iter(fields.chain([("menu", Value::Array(items))]))
     }
 
     // Workspace actions belong to the live tree, not the selectable settings sample.
@@ -511,7 +504,7 @@ impl Files {
         change_tone: Option<&str>,
         selected: Option<&str>,
         hint: String,
-    ) -> impl Iterator<Item = (String, Value)> {
+    ) -> impl Iterator<Item = (&'static str, Value)> {
         let expanded = kind.expanded();
         let selected = expanded.is_none() && selected == Some(path);
         let icon = match expanded {
@@ -527,15 +520,15 @@ impl Files {
         // The row owns its compact display strings.
         let id = if id.is_empty() { ROOT } else { id };
         [
-            ("id".into(), id.into()),
-            ("label".into(), label.into()),
-            ("depth".into(), depth.into()),
-            ("expanded".into(), expanded.map_or(Value::Null, Value::Bool)),
-            ("tone".into(), tone.into()),
-            ("selected".into(), selected.into()),
-            ("icon".into(), icon.into()),
-            ("icon_tone".into(), icon_tone.into()),
-            ("hint".into(), tight_text(hint)),
+            ("id", id.into()),
+            ("label", label.into()),
+            ("depth", depth.into()),
+            ("expanded", expanded.map_or(Value::Null, Value::Bool)),
+            ("tone", tone.into()),
+            ("selected", selected.into()),
+            ("icon", icon.into()),
+            ("icon_tone", icon_tone.into()),
+            ("hint", tight_text(hint)),
         ]
         .into_iter()
     }

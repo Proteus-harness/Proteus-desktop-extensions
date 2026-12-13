@@ -1,5 +1,6 @@
 //! Widget primitives shared by the host and UI facade.
 
+use crate::value::tight_string;
 use serde_json::{Value, json};
 
 /// Adds optional fields to a node.
@@ -26,10 +27,7 @@ impl Node for Value {
 }
 
 pub fn text(value: impl ToString) -> Value {
-    // The formatted text already owns its bytes. Keep the retained string as
-    // tight as the old serialized copy, even for a custom ToString.
-    let text = value.to_string().into_boxed_str().into_string();
-    json!({"type": "text"}).with("text", text)
+    json!({"type": "text"}).with("text", tight_string(value.to_string()))
 }
 
 /// Stack whose immutable widgets are shared with an extension's render cache.

@@ -25,12 +25,12 @@ fn unavailable_details(message: &str) -> Value {
     ])
 }
 
-fn show_badge(host: &mut Host, view: &str, title: Option<String>) {
+fn show_badge(host: &Host, view: &str, title: Option<&str>, lines: Vec<String>) {
     if let Some(title) = title {
         host.badge(
             view,
-            &title,
-            Vec::new(),
+            title,
+            lines,
             Some(proteus_extension::json!({
                 "type":"text", "icon":true, "text":title, "tone":"muted"
             })),
@@ -61,85 +61,55 @@ impl Extension for Plan {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        if surface == Surface::Preview {
+        // Only mounted badges and popups consume a plan. Rebinding a view
+        // to a demo or settings page must release its old shared lookup.
+        if !matches!(surface, Surface::Badge | Surface::Popup) {
             self.always.release(view);
-            // The host opens this only on demand. It owns no retained data and
-            // never reads entries, session state, preferences, or the server.
-            host.show(view, presentation::details(presentation::DEMO));
+            let root = match surface {
+                Surface::Preview => presentation::details(presentation::DEMO),
+                Surface::Page => settings::page(settings::visibility(host.preferences())),
+                _ => ui::stack(Vec::new()),
+            };
+            host.show(view, root);
             return Ok(());
         }
-        if matches!(surface, Surface::Badge | Surface::Popup) {
-            self.compact_inputs(
-                host.mounted_snapshot_epoch(),
-                host.mounted_entries_epoch(),
-                &mut host.entries,
-            );
-        }
-        let visibility = settings::visibility(host.preferences());
-        let always = self.always.for_view(
-            view,
-            visibility == Visibility::Always && matches!(surface, Surface::Badge | Surface::Popup),
-        );
-        match surface {
-            Surface::Page => {
-                host.show(view, settings::page(visibility));
-            }
-            Surface::Badge | Surface::Popup => {
-                let Some(always) = always else {
-                    let running = host
-                        .state
-                        .as_ref()
-                        .is_some_and(|state| !state.at("execution").at("active").is_null());
-                    let turn =
-                        self.current
-                            .find(&host.entries, host.mounted_entries_epoch(), running);
-                    if surface == Surface::Badge {
-                        show_badge(host, view, turn.summary());
-                    } else {
-                        let root =
-                            self.current_popup
-                                .root(host.mounted_entries_epoch(), running, || {
-                                    turn.snapshot().map_or_else(
-                                        || ui::stack(Vec::new()),
-                                        |plan| presentation::details(plan.steps),
-                                    )
-                                });
-                        host.show_shared_root(view, root);
-                    }
-                    return Ok(());
-                };
-                let plan = match always.always(host) {
-                    Ok(snapshot) => snapshot,
-                    Err(message) => {
-                        if surface == Surface::Badge {
-                            host.badge(
-                                view,
-                                UNAVAILABLE,
-                                vec![message.to_owned()],
-                                Some(proteus_extension::json!({
-                                    "type":"text", "icon":true, "text":UNAVAILABLE, "tone":"muted"
-                                })),
-                            );
-                        } else {
-                            host.show(view, unavailable_details(message));
-                        }
-                        return Ok(());
-                    }
-                };
-                match surface {
-                    Surface::Badge => show_badge(host, view, plan.map(|plan| plan.summary())),
-                    _ => {
-                        if let Some(plan) = plan {
-                            let root =
-                                plan.popup_root(|snapshot| presentation::details(&snapshot.steps));
-                            host.show_shared_root(view, root);
-                        } else {
-                            host.show(view, ui::stack(Vec::new()));
-                        }
-                    }
+
+        let entries = host.mounted_entries_epoch();
+        self.compact_inputs(host.mounted_snapshot_epoch(), entries, &mut host.entries);
+        let always = settings::visibility(host.preferences()) == Visibility::Always;
+        if let Some(cache) = self.always.for_view(view, always) {
+            match (surface, cache.always(host)) {
+                (Surface::Badge, Ok(plan)) => {
+                    let title = plan.map(|plan| plan.summary());
+                    show_badge(host, view, title.as_deref(), Vec::new());
                 }
+                (Surface::Badge, Err(message)) => {
+                    show_badge(host, view, Some(UNAVAILABLE), vec![message.to_owned()]);
+                }
+                (_, Ok(Some(plan))) => {
+                    let root = plan.popup_root(|snapshot| presentation::details(&snapshot.steps));
+                    host.show_shared_root(view, root);
+                }
+                (_, Ok(None)) => host.show(view, ui::stack(Vec::new())),
+                (_, Err(message)) => host.show(view, unavailable_details(message)),
             }
-            _ => host.show(view, ui::stack(Vec::new())),
+        } else {
+            let running = host
+                .state
+                .as_ref()
+                .is_some_and(|state| !state.at("execution").at("active").is_null());
+            let turn = self.current.find(&host.entries, entries, running);
+            if surface == Surface::Badge {
+                show_badge(host, view, turn.summary().as_deref(), Vec::new());
+            } else {
+                let root = self.current_popup.root(entries, running, || {
+                    turn.snapshot().map_or_else(
+                        || ui::stack(Vec::new()),
+                        |plan| presentation::details(plan.steps),
+                    )
+                });
+                host.show_shared_root(view, root);
+            }
         }
         Ok(())
     }

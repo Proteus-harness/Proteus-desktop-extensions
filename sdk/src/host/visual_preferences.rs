@@ -204,9 +204,8 @@ impl Host {
             return;
         };
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "set_visual_preferences")]
         struct Message<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             context: &'a str,
             view: &'a str,
             id: &'a str,
@@ -216,7 +215,6 @@ impl Host {
         let mut values = Projection::new(&state.preferences);
         values.apply(&write.key, write.value.as_ref());
         let message = Message {
-            kind: "set_visual_preferences",
             context,
             view: &write.view,
             id: &write.id,

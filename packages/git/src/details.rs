@@ -2,6 +2,7 @@
 //! Graph document and its selection inspector. Native controls own columns,
 //! disclosures, tree navigation, scrolling and document preview behavior.
 use crate::history_data::{self, LogEntry};
+use crate::inline_list::InlineList;
 use crate::model::line_counts;
 use crate::widgets::{danger, icon_button, status_icon};
 use crate::{Git, history};
@@ -11,14 +12,8 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-
-// Most leaf groups contain only one file. Keep that reference inline.
-enum FileGroup<'a> {
-    One(&'a Value),
-    Many(Vec<&'a Value>),
-}
 
 fn files_in<'a>(
     files: impl IntoIterator<Item = &'a Value>,
@@ -31,7 +26,7 @@ fn files_in<'a>(
 ) {
     // A diff can remove a file and add descendants under the same name
     // (or the reverse). File and directory occupy distinct row identities.
-    let mut groups = BTreeMap::<(&str, bool), FileGroup<'_>>::new();
+    let mut groups = BTreeMap::<(&str, bool), InlineList<&Value>>::new();
     for file in files {
         let Some(relative) = file.str("path").strip_prefix(prefix) else {
             continue;
@@ -40,28 +35,10 @@ fn files_in<'a>(
             Some((directory, _)) => (directory, true),
             None => (relative, false),
         };
-        match groups.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(FileGroup::One(file));
-            }
-            Entry::Occupied(mut entry) => {
-                let group = entry.get_mut();
-                match group {
-                    FileGroup::One(first) => {
-                        let mut files = Vec::with_capacity(4);
-                        files.extend([*first, file]);
-                        *group = FileGroup::Many(files);
-                    }
-                    FileGroup::Many(files) => files.push(file),
-                }
-            }
-        }
+        groups.entry(key).or_default().push(file);
     }
     for ((name, directory), group) in groups {
-        let items = match &group {
-            FileGroup::One(file) => std::slice::from_ref(file),
-            FileGroup::Many(files) => files.as_slice(),
-        };
+        let items = group.as_slice();
         if directory {
             // Reserve the descendant separator in the same path buffer.
             let mut path = String::with_capacity(prefix.len() + name.len() + 1);
@@ -165,6 +142,12 @@ impl GraphQuery {
             })
             .map(LogEntry::hash)
     }
+}
+
+pub(super) enum GraphHit {
+    First,
+    Previous,
+    Next,
 }
 
 impl Git {
@@ -354,36 +337,21 @@ impl Git {
 
     /// A changed query starts a new result set. Advancing belongs only to
     /// the explicit previous/next actions, as in Zed's GitGraph::search.
-    pub(crate) fn graph_search(&mut self) {
-        let entries = self
-            .graph
-            .as_ref()
-            .map(|g| g.entries.as_slice())
-            .unwrap_or(&[]);
-        let first = self
-            .graph_query
-            .matches(entries, self.graph_case)
-            .next()
-            .map(str::to_owned);
-        if let Some(first) = first {
-            self.commit = Some(first);
-        }
-    }
-
-    pub(crate) fn graph_find(&mut self, previous: bool) {
-        let entries = self
-            .graph
-            .as_ref()
-            .map(|g| g.entries.as_slice())
-            .unwrap_or(&[]);
-        let next = adjacent_match(
-            self.graph_query.matches(entries, self.graph_case),
-            self.commit.as_deref(),
-            previous,
-        )
-        .map(str::to_owned);
-        if let Some(next) = next {
-            self.commit = Some(next);
+    pub(super) fn select_graph_hit(&mut self, hit: GraphHit) {
+        let Some(log) = &self.graph else {
+            return;
+        };
+        let mut matches = self.graph_query.matches(&log.entries, self.graph_case);
+        let current = self.commit.as_deref();
+        let target = match hit {
+            GraphHit::First => matches.next(),
+            GraphHit::Previous => adjacent_match(matches, current, true),
+            GraphHit::Next => adjacent_match(matches, current, false),
+        };
+        if let Some(hash) = target
+            && Some(hash) != current
+        {
+            self.commit = Some(hash.to_owned());
         }
     }
 }

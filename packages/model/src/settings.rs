@@ -85,54 +85,39 @@ pub(super) enum ModelMenu<'a, I> {
     Legacy(LegacyMenu<'a>),
 }
 
-/// A legacy menu binds one snapshot's bare choices to their provider scope.
-/// Older snapshots without a confirmed provider retain catalog-based labels.
+/// A bare choice belongs only to the confirmed provider. A label inferred
+/// from the catalog can never become a route owner.
 pub(super) struct LegacyMenu<'a> {
-    scope: LegacyScope<'a>,
+    owner: Option<&'a str>,
+    selection: &'a ModelSelection<'a>,
     options: &'a [Value],
-}
-
-enum LegacyScope<'a> {
-    Provider {
-        id: &'a str,
-        input: &'a ModelInput<'a>,
-    },
-    // Compatibility for snapshots which do not declare the confirmed provider.
-    Catalog(&'a [Value]),
 }
 
 pub(super) fn model_menu<'a>(
     selection: &'a ModelSelection<'a>,
 ) -> Option<ModelMenu<'a, impl Iterator<Item = (&'a str, ModelRoute<'a>)>>> {
-    let host = selection.host;
-    if let Some(routes) = grouped_routes(host, selection.current.as_ref()) {
+    if let Some(routes) = grouped_routes(selection.host, selection.current.as_ref()) {
         return Some(ModelMenu::Grouped(routes));
     }
     let options = selection.legacy_options()?;
-    (!options.is_empty()).then(|| {
-        let config = config(host);
-        let scope = config
-            .at("model")
-            .opt_str("provider")
-            .filter(|id| !id.is_empty())
-            .map(|id| LegacyScope::Provider {
-                id,
-                input: &selection.input,
-            })
-            .unwrap_or_else(|| LegacyScope::Catalog(config.list("model_options")));
-        ModelMenu::Legacy(LegacyMenu { scope, options })
-    })
+    if options.is_empty() {
+        return None;
+    }
+    let owner = config(selection.host)
+        .at("model")
+        .opt_str("provider")
+        .filter(|id| !id.is_empty());
+    Some(ModelMenu::Legacy(LegacyMenu {
+        owner,
+        selection,
+        options,
+    }))
 }
 
 impl<'a> LegacyMenu<'a> {
-    /// Bare choices may be rebound only by this menu's confirmed provider;
-    /// a provider inferred solely for display from the catalog is not an owner.
     pub(super) fn switching_routes(&self) -> Option<impl Fn(&Value) -> (Value, bool) + use<'a>> {
-        let LegacyScope::Provider {
-            id: owner,
-            input: ModelInput::Pending(pending),
-        } = self.scope
-        else {
+        let owner = self.owner?;
+        let ModelInput::Pending(pending) = self.selection.input else {
             return None;
         };
         let target = pending.opt_str("provider").filter(|id| !id.is_empty())?;
@@ -143,36 +128,31 @@ impl<'a> LegacyMenu<'a> {
                     Some(name) => proteus_extension::json!({"provider":owner,"model":name}),
                     None => value.clone(),
                 };
-                let selected = &route == *pending;
+                let selected = &route == pending;
                 (route, selected)
             }
         })
     }
 
-    /// Return the owning provider or, for old snapshots, catalog-qualified labels.
     pub(super) fn choices(
         self,
     ) -> (
         Option<&'a str>,
         impl Iterator<Item = (&'a Value, std::borrow::Cow<'a, str>)>,
     ) {
-        let Self { scope, options } = self;
-        let (common, providers) = match scope {
-            LegacyScope::Provider { id, .. } => (Some(id), HashMap::new()),
-            LegacyScope::Catalog(catalog) => {
-                let common = catalog
-                    .first()
-                    .map(|item| item.str("provider"))
-                    .filter(|first| catalog.iter().all(|item| item.str("provider") == *first));
-                // In a mixed catalog only advertised choices need provider prefixes.
-                let providers = if common.is_none() {
-                    first_providers(catalog, options)
-                } else {
-                    HashMap::new()
-                };
-                (common, providers)
+        let options = self.options;
+        let mut common = self.owner;
+        let mut providers = HashMap::new();
+        if common.is_none() {
+            let catalog = model_catalog(self.selection.host);
+            common = catalog
+                .first()
+                .map(|item| item.str("provider"))
+                .filter(|first| catalog.iter().all(|item| item.str("provider") == *first));
+            if common.is_none() {
+                providers = first_providers(catalog, options);
             }
-        };
+        }
         let choices = options.iter().map(move |option| {
             let value = option.at("value");
             let name = option.str("name");
@@ -236,8 +216,12 @@ mod legacy_choice_tests {
         assert_eq!(labels[&options[0]["value"]], Some(""));
         assert_eq!(labels[&options[1]["value"]], Some("B"));
         assert_eq!(labels[&options[3]["value"]], None);
+        let mut host = Host::default();
+        host.state = Some(json!({"config":{"model_options":catalog}}));
+        let selection = model_selection(&host);
         let (common, choices) = LegacyMenu {
-            scope: LegacyScope::Catalog(catalog.as_array().unwrap()),
+            owner: None,
+            selection: &selection,
             options: options.as_array().unwrap(),
         }
         .choices();

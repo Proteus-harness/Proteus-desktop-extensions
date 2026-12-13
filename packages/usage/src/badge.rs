@@ -12,9 +12,8 @@ const LENGTHS: [(&str, &str); 2] = [
 ];
 const LABEL_STYLES: [(&str, &str); 2] = [("named", "С подписями"), ("bare", "Только числа")];
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 pub(super) enum Mode {
-    #[default]
     Title,
     Icon,
     Cache,
@@ -39,25 +38,7 @@ impl Mode {
         {
             return mode;
         }
-        Self::default()
-    }
-
-    fn select(self) -> Value {
-        let (_, id, label) = MODES
-            .into_iter()
-            .find(|(mode, _, _)| *mode == self)
-            .unwrap_or(MODES[0]);
-        setting_row(
-            "badge-display",
-            "В строке чата",
-            select_owned(
-                DISPLAY,
-                label,
-                MODES.map(|(_, id, label)| (json!(id), label.to_owned())),
-                &json!(id),
-                DISPLAY,
-            ),
-        )
+        MODES[0].0
     }
 
     pub(super) fn needs_usage(self) -> bool {
@@ -107,26 +88,26 @@ fn enabled(preferences: &Preferences, key: &str, choices: [(&str, &str); 2]) -> 
     preferences.get(key).and_then(Value::as_str) == Some(choices[1].0)
 }
 
-fn choice(preferences: &Preferences, key: &str, label: &str, choices: [(&str, &str); 2]) -> Value {
-    let (id, selected) = choices[usize::from(enabled(preferences, key, choices))];
-    setting_row(
-        key,
-        label,
-        select_owned(
-            key,
-            selected,
-            choices.map(|(id, label)| (json!(id), label.into())),
-            &json!(id),
-            key,
-        ),
-    )
-}
-
 pub fn settings(preferences: &Preferences) -> Value {
+    // The first option is the default for all three controls.
+    let row = |row_id: &str, key: &str, title: &str, choices: &[(&str, &str)]| {
+        let selected = preferences.get(key).and_then(Value::as_str);
+        let &(value, label) = choices
+            .iter()
+            .find(|(id, _)| Some(*id) == selected)
+            .unwrap_or(&choices[0]);
+        let options = choices.iter().map(|&(id, label)| (json!(id), label.into()));
+        setting_row(
+            row_id,
+            title,
+            select_owned(key, label, options, &json!(value), key),
+        )
+    };
+    let modes = MODES.map(|(_, id, label)| (id, label));
     stack(vec![
-        Mode::read(preferences).select(),
-        choice(preferences, LENGTH, "Длина чисел", LENGTHS),
-        choice(preferences, LABELS, "Все показатели", LABEL_STYLES),
+        row("badge-display", DISPLAY, "В строке чата", &modes),
+        row(LENGTH, LENGTH, "Длина чисел", &LENGTHS),
+        row(LABELS, LABELS, "Все показатели", &LABEL_STYLES),
     ])
 }
 

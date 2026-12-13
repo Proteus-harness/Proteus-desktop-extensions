@@ -194,17 +194,13 @@ fn steps(style: StepStyle, options: Vec<Value>, selected: Option<usize>) -> Valu
     // A legacy renderer requires an index; this fallback is presentation only.
     let selected = selected.or_else(|| (!style.state).then_some(0));
     // Move final option labels into the widget rather than serializing them again.
-    Value::Object(
-        [
-            ("type".into(), "steps".into()),
-            ("id".into(), "reasoning".into()),
-            ("options".into(), Value::Array(options)),
-            ("selected".into(), selected.into()),
-            ("action".into(), "effort".into()),
-        ]
-        .into_iter()
-        .collect(),
-    )
+    Value::from_iter([
+        ("type", "steps".into()),
+        ("id", "reasoning".into()),
+        ("options", Value::Array(options)),
+        ("selected", selected.into()),
+        ("action", "effort".into()),
+    ])
     .maybe(
         "empty_label",
         style.empty_label.then_some("Effort не выбран"),
@@ -221,15 +217,11 @@ fn switching_legacy_picker<'a>(
         choices
             .map(|(value, label)| {
                 let (route, selected) = route(value);
-                Value::Object(
-                    [
-                        ("label".into(), label.into_owned().into()),
-                        ("selected".into(), selected.into()),
-                        ("value".into(), route),
-                    ]
-                    .into_iter()
-                    .collect(),
-                )
+                Value::from_iter([
+                    ("label", Value::String(label.into_owned())),
+                    ("selected", selected.into()),
+                    ("value", route),
+                ])
             })
             .collect(),
     )
@@ -275,24 +267,13 @@ fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -
         let group = if collision { provider } else { title };
         previous = Some(title);
         for route in choices {
-            let value = Value::Object(
-                [
-                    ("provider".into(), provider.into()),
-                    ("model".into(), route.name.into()),
-                ]
-                .into_iter()
-                .collect(),
-            );
-            options.push(Value::Object(
-                [
-                    ("group".into(), group.into()),
-                    ("label".into(), route.label().into()),
-                    ("value".into(), value),
-                    ("selected".into(), route.selected.into()),
-                ]
-                .into_iter()
-                .collect(),
-            ));
+            let value = Value::from_iter([("provider", provider), ("model", route.name)]);
+            options.push(Value::from_iter([
+                ("group", group.into()),
+                ("label", route.label().into()),
+                ("value", value),
+                ("selected", route.selected.into()),
+            ]));
         }
     }
     model_picker(options).with("title", "Model")

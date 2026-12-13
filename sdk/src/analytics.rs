@@ -222,15 +222,10 @@ impl Analytics {
 
     /// Select of saved sessions; sends action `session`.
     pub fn session_picker(&mut self, host: &Host) -> Result<Value> {
-        let sessions = self.fetch_for(host, SESSION_ROSTER, &[], SessionScope::Global)?;
-        let selected = self
-            .selected_session(host)
-            .map(Value::from)
-            .unwrap_or(Value::Null);
-        Ok(session_select(
-            sessions.as_array().map(Vec::as_slice).unwrap_or(&[]),
-            &selected,
-        ))
+        let roster = self.fetch_for(host, SESSION_ROSTER, &[], SessionScope::Global)?;
+        let sessions = roster.as_array().map(Vec::as_slice).unwrap_or_default();
+        let selected = Value::from(self.selected_session(host));
+        Ok(session_select(sessions, &selected))
     }
 
     /// Handles `session` and `refresh`; returns true when the inspected session changed.
@@ -260,16 +255,15 @@ impl Analytics {
 
 fn session_label(session: &Value) -> String {
     let count = session.i64("message_count").unwrap_or(0);
-    if let Some(preview) = session_preview(session) {
-        return format!("{preview} · {count} сообщ.");
-    }
-    let label = session
-        .opt_str("workspace_path")
-        .and_then(|path| std::path::Path::new(path).file_name()?.to_str())
-        .unwrap_or("Сессия без превью");
+    let preview = session_preview(session);
+    let title = preview.or_else(|| {
+        let path = std::path::Path::new(session.opt_str("workspace_path")?);
+        path.file_name()?.to_str()
+    });
+    let label = title.unwrap_or("Сессия без превью");
     // The roster can return neither a preview nor a count for a chat whose
     // history has not been read. That does not mean the chat is new or empty.
-    if count > 0 {
+    if preview.is_some() || count > 0 {
         format!("{label} · {count} сообщ.")
     } else {
         label.to_owned()
@@ -284,18 +278,17 @@ fn session_select(sessions: &[Value], selected: &Value) -> Value {
         .map(|(index, session)| {
             let value = session.at("session_dir");
             let selected = value == selected;
-            if selected && picked.is_none() {
-                picked = Some(index);
+            if selected {
+                picked.get_or_insert(index);
             }
             ui::select_option(value.clone(), session_label(session), selected)
         })
         .collect();
     distinguish_session_labels(&mut options);
-    let title = picked.map_or_else(
-        || "Сохранённая сессия".to_owned(),
-        |index| options[index].str("label").to_owned(),
-    );
-    ui::select_options("session", title, options, "session")
+    let title = picked
+        .map(|index| options[index].str("label"))
+        .unwrap_or("Сохранённая сессия");
+    ui::select_options("session", title.to_owned(), options, "session")
 }
 
 fn distinguish_session_labels(options: &mut [Value]) {
@@ -305,13 +298,10 @@ fn distinguish_session_labels(options: &mut [Value]) {
         return;
     }
     let mut counts = HashMap::<&str, usize>::with_capacity(options.len());
-    let mut repeated = false;
     for option in options.iter() {
-        let count = counts.entry(option.str("label")).or_default();
-        *count += 1;
-        repeated |= *count == 2;
+        *counts.entry(option.str("label")).or_default() += 1;
     }
-    if !repeated {
+    if counts.len() == options.len() {
         return;
     }
     // Keep ordinals at the visible start of a truncated label. Reserve

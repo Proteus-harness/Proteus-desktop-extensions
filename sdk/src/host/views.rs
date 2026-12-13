@@ -1,12 +1,12 @@
 //! Borrowed wire envelopes for owned roots and immutable shared widget trees.
 use std::sync::Arc;
 
-use serde::{Serialize, Serializer, ser::SerializeSeq};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::{Host, set_view};
 use crate::Extension;
-use crate::widget_primitives::SharedColumn;
+use crate::widget_primitives::{Node as _, SharedColumn, button, row, text};
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -20,9 +20,8 @@ pub(super) enum Shown {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "view")]
 struct View<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
     session_dir: Option<&'a str>,
     view: &'a str,
     root: &'a Shown,
@@ -37,47 +36,19 @@ struct View<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "view")]
 struct Failure<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
     session_dir: Option<&'a str>,
     view: &'a str,
     sequence: u64,
     keys: Value,
-    root: Fill<ErrorChildren<'a>>,
+    root: Fill<&'a [&'a Shown]>,
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "fill")]
 pub(super) struct Fill<T> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    children: T,
-}
-
-impl<T> Fill<T> {
-    pub(super) fn new(children: T) -> Self {
-        Self {
-            kind: "fill",
-            children,
-        }
-    }
-}
-
-struct ErrorChildren<'a> {
-    notice: &'a Value,
-    previous: Option<&'a Shown>,
-}
-
-impl Serialize for ErrorChildren<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut children =
-            serializer.serialize_seq(Some(1 + usize::from(self.previous.is_some())))?;
-        children.serialize_element(self.notice)?;
-        if let Some(previous) = self.previous {
-            children.serialize_element(previous)?;
-        }
-        children.end()
-    }
+    pub(super) children: T,
 }
 
 impl Host {
@@ -117,7 +88,6 @@ impl Host {
     ) {
         self.record_content_output(view, false);
         self.send_ref(&View {
-            kind: "view",
             session_dir: self.session.as_deref(),
             view,
             root: &root,
@@ -141,17 +111,26 @@ impl Host {
         set_view(&mut self.shown, view, fallback);
     }
 
-    pub(super) fn send_failure(&self, view: &str, notice: &Value) {
+    pub(super) fn failed(&self, view: &str, error: &str) {
+        if self.surface(view) == Some(crate::Surface::Content) {
+            self.send_content_error(view, error);
+            return;
+        }
+        // Прежний вид остаётся под ошибкой, его элементы работают дальше.
+        let notice = Shown::Owned(row(vec![
+            text(error).with("tone", "danger"),
+            button("Повторить", "refresh").with("icon", "refresh-cw"),
+        ]));
+        let children: &[&Shown] = match self.shown.get(view).and_then(Option::as_ref) {
+            Some(previous) => &[&notice, previous],
+            None => &[&notice],
+        };
         self.send_ref(&Failure {
-            kind: "view",
             session_dir: self.session.as_deref(),
             view,
             sequence: self.sequence(view),
             keys: serde_json::json!({}),
-            root: Fill::new(ErrorChildren {
-                notice,
-                previous: self.shown.get(view).and_then(Option::as_ref),
-            }),
+            root: Fill { children },
         });
     }
 }

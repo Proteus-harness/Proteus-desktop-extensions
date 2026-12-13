@@ -1,5 +1,5 @@
 //! Numeric session telemetry. Never keep a transcript or a usage ledger here.
-use crate::{Model, Value, ValueExt, decimal};
+use crate::{Model, Value, ValueExt, decimal, sample};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Rates {
@@ -8,14 +8,10 @@ pub(super) struct Rates {
     pub average: Option<f64>,
 }
 
-fn matches(model: &Value, selected: Option<&Model>) -> bool {
-    selected.is_none_or(|m| model.str("provider") == m.provider && model.str("model") == m.name)
-}
-
 impl Rates {
     pub fn read(state: &Value, selected: Option<&Model>, running: bool) -> Self {
         let metrics = state.at("generation_metrics");
-        if !matches(metrics.at("model"), selected) {
+        if !sample::matches_model(metrics, selected) {
             return Self::default();
         }
         let live = metrics
@@ -46,51 +42,31 @@ pub(super) fn duration(ms: f64) -> String {
 /// None retries on a later popup render; Some(None) caches an empty result.
 /// The SDK parsed and bounded this snapshot on its worker. Borrow its rows.
 pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<Option<f64>> {
-    if snapshot.is_null() {
-        return None;
-    }
-    let mut total = Total::default();
-    for row in snapshot.list("requests") {
-        total.add(row, selected);
-    }
-    Some(total.rate())
-}
-
-/// Weight by elapsed time. Keep u128 sums until both have been checked.
-#[derive(Default)]
-struct Total {
-    tokens: u128,
-    elapsed: u128,
-}
-
-impl Total {
-    fn add(&mut self, request: &Value, selected: Option<&Model>) {
-        if request.str("origin") != "direct"
-            || request.str("status") != "completed"
-            || !matches(request.at("model"), selected)
-        {
-            return;
+    (!snapshot.is_null()).then(|| {
+        let mut tokens = 0_u64;
+        let mut elapsed = 0_u64;
+        for row in snapshot.list("requests") {
+            if !sample::completed(row) || !sample::matches_model(row, selected) {
+                continue;
+            }
+            let Some(output) = row.at("usage").at("output_tokens").as_u64() else {
+                continue;
+            };
+            // The ledger accepts numeric timestamps; latest still requires integers.
+            let Some(duration) = row
+                .i64("finished_at_ms")
+                .zip(row.i64("started_at_ms"))
+                .and_then(|(end, start)| end.checked_sub(start))
+                .filter(|ms| *ms > 0)
+            else {
+                continue;
+            };
+            // Both sums only grow. An overflow already rules out a usable mean.
+            tokens = tokens.checked_add(output)?;
+            elapsed = elapsed.checked_add(duration as u64)?;
         }
-        let Some(output) = request.at("usage").at("output_tokens").as_u64() else {
-            return;
-        };
-        let Some(duration) = request
-            .i64("finished_at_ms")
-            .zip(request.i64("started_at_ms"))
-            .and_then(|(end, start)| end.checked_sub(start))
-            .filter(|ms| *ms > 0)
-        else {
-            return;
-        };
-        self.tokens += u128::from(output);
-        self.elapsed += duration as u128;
-    }
-
-    fn rate(self) -> Option<f64> {
-        let tokens = u64::try_from(self.tokens).ok()?;
-        let elapsed = u64::try_from(self.elapsed).ok()?;
-        (elapsed > 0).then(|| tokens as f64 * 1000. / elapsed as f64)
-    }
+        (elapsed > 0).then(|| sample::rate(tokens, elapsed))
+    })
 }
 
 #[cfg(test)]

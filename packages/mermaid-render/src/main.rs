@@ -12,7 +12,6 @@ const WORKER_IDLE: Duration = Duration::from_secs(45);
 
 use anyhow::{anyhow, ensure};
 use proteus_extension::{Extension, Host, Result, Surface, Value, run};
-use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 struct Mermaid {
     shared: Rc<RefCell<Pool>>,
@@ -153,18 +152,10 @@ const SAMPLE: &str = "flowchart LR\n    A[Запрос] --> B{Проверка}\
 // Both the worker and the cache use the same compact JSON line. Serialize
 // borrowed fields directly rather than first copying them into a JSON tree.
 fn render_request(source: &str, theme: Option<&Value>) -> serde_json::Result<String> {
+    #[derive(serde::Serialize)]
     struct Request<'a> {
         source: &'a str,
         theme: Option<&'a Value>,
-    }
-
-    impl Serialize for Request<'_> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            let mut request = serializer.serialize_struct("Request", 2)?;
-            request.serialize_field("source", self.source)?;
-            request.serialize_field("theme", &self.theme)?;
-            request.end()
-        }
     }
 
     serde_json::to_string(&Request { source, theme })

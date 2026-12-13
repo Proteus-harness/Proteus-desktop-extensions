@@ -65,8 +65,7 @@ impl Extension for Context {
         }
         match surface {
             Surface::Preview => {
-                let body =
-                    view::Report::read(preview_snapshot()).root(host.has_feature(OPTIONAL_LEGEND));
+                let body = view::root(preview_snapshot(), host.has_feature(OPTIONAL_LEGEND));
                 let root = badge_preview_with(host, body, || {
                     usage_face(
                         host,
@@ -228,8 +227,10 @@ impl PopupRead {
             Ok(snapshot) => {
                 // Once projected, this session's views only need the root.
                 host.invalidate_http_reads();
-                let report = view::Report::read(Arc::unwrap_or_clone(snapshot));
-                let root = Arc::new(report.root(host.has_feature(OPTIONAL_LEGEND)));
+                let root = Arc::new(view::root(
+                    Arc::unwrap_or_clone(snapshot),
+                    host.has_feature(OPTIONAL_LEGEND),
+                ));
                 self.ready = Some(Arc::clone(&root));
                 self.retry = None;
                 root
