@@ -2,6 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::Arc;
 
+use anyhow::Result;
 use serde_json::Value;
 
 const MAX_ENTRIES: usize = 8;
@@ -40,40 +41,42 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub fn get(&mut self, key: &str, view: &str) -> Option<Arc<Value>> {
+    pub(super) fn resolve(
+        &mut self,
+        key: String,
+        view: &str,
+        render: impl FnOnce(String) -> Result<(String, Arc<Value>)>,
+    ) -> Result<Arc<Value>> {
         let hit = self
             .entries
             .iter()
             .position(|entry| entry.key.as_ref() == key)
             .and_then(|position| self.entries.remove(position));
-        let Some(mut entry) = hit else {
-            self.closed(view);
-            return None;
-        };
-        if !entry.owners.contains(view) {
-            // A view owns at most one entry. Only a rebind can release
-            // another root; a repeated render needs just the LRU promotion.
-            self.closed(view);
-            entry.owners.insert(view.to_owned());
+        if let Some(mut entry) = hit {
+            if !entry.owners.contains(view) {
+                self.closed(view);
+                entry.owners.insert(view.to_owned());
+            }
+            let root = Arc::clone(&entry.root);
+            self.entries.push_back(entry);
+            return Ok(root);
         }
-        let root = Arc::clone(&entry.root);
-        self.entries.push_back(entry);
-        Some(root)
-    }
 
-    pub fn insert(&mut self, key: String, view: &str, root: Arc<Value>) {
+        // Release the previous root before rendering. The exclusive borrow
+        // keeps this view detached until the new root is published.
         self.closed(view);
+        let (key, root) = render(key)?;
         let mut counter = ByteCounter(key.len());
         if serde_json::to_writer(&mut counter, root.as_ref()).is_err() || counter.0 > MAX_BYTES {
             self.uncached.insert(view.to_owned());
-            return;
+            return Ok(root);
         }
         let bytes = counter.0;
         self.entries.push_back(Entry {
             // The worker returns a growable JSON line. Keep only the exact
             // UTF-8 bytes charged to this immutable cache key.
             key: key.into_boxed_str(),
-            root,
+            root: Arc::clone(&root),
             owners: HashSet::from([view.to_owned()]),
             bytes,
         });
@@ -86,6 +89,7 @@ impl Cache {
             retained_bytes -= evicted.bytes;
             self.uncached.extend(evicted.owners);
         }
+        Ok(root)
     }
 
     pub fn has_views(&self) -> bool {
@@ -100,6 +104,18 @@ impl Cache {
             entry.owners.remove(view);
             !entry.owners.is_empty()
         });
+    }
+}
+
+#[cfg(test)]
+impl Cache {
+    pub(super) fn insert(&mut self, key: String, view: &str, root: Arc<Value>) {
+        self.resolve(key, view, |key| Ok((key, root))).unwrap();
+    }
+
+    pub(super) fn get(&mut self, key: &str, view: &str) -> Option<Arc<Value>> {
+        self.resolve(key.to_owned(), view, |_| anyhow::bail!("test cache miss"))
+            .ok()
     }
 }
 

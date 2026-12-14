@@ -125,11 +125,11 @@ impl Host {
 
     /// Resolve the view's owner without copying an already active window ID.
     pub(super) fn activate_view_context(&mut self, view: &str) -> bool {
-        let Some(context) = self.view_contexts.get(view) else {
+        let Some(route) = self.routes.get(view) else {
             return false;
         };
-        if self.current_context.as_ref() != Some(context) {
-            self.switch_context(context.clone());
+        if self.current_context.as_ref() != Some(&route.context) {
+            self.switch_context(route.context.clone());
         }
         true
     }
@@ -188,9 +188,9 @@ impl Host {
     }
 
     pub(super) fn view_session_key(&self, view: &str) -> &Option<String> {
-        self.view_contexts
+        self.routes
             .get(view)
-            .and_then(|context| self.contexts.get(context))
+            .and_then(|route| self.contexts.get(&route.context))
             .map_or(&self.session, |scope| &scope.session)
     }
 
@@ -209,7 +209,7 @@ impl Host {
     }
 
     pub(super) fn close_context(&mut self, context: &str) {
-        if self.view_contexts.values().any(|id| id == context) {
+        if self.routes.values().any(|route| route.context == context) {
             return;
         }
         self.contexts.remove(context);

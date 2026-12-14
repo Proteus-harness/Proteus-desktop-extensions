@@ -49,30 +49,25 @@ impl Host {
         Ok(())
     }
 
-    fn addressed_render(&self, view: &str) -> Option<&Request> {
-        self.content_requests
+    pub(super) fn content_render_enabled(&self, view: &str) -> bool {
+        self.content_requests.enabled && self.surface(view) == Some(Surface::Content)
+    }
+
+    pub(super) fn record_content_output(&self, view: &str, failed: bool) -> ContentRender<'_> {
+        let request = self
+            .content_requests
             .active
             .as_ref()
-            .filter(|request| self.rendering_view() == Some(view) && request.view == view)
-    }
-
-    pub(super) fn content_render_metadata(&self, view: &str) -> Option<ContentRender<'_>> {
-        (self.content_requests.enabled && self.surface(view) == Some(Surface::Content)).then(|| {
-            ContentRender {
-                request_id: self
-                    .addressed_render(view)
-                    .map(|request| request.id.as_str()),
-            }
-        })
-    }
-
-    pub(super) fn record_content_output(&self, view: &str, failed: bool) {
-        if let Some(request) = self.addressed_render(view) {
+            .filter(|request| self.rendering_view() == Some(view) && request.view == view);
+        if let Some(request) = request {
             if failed {
                 request.failed.store(true, Ordering::Relaxed);
             } else {
                 request.shown.store(true, Ordering::Relaxed);
             }
+        }
+        ContentRender {
+            request_id: request.map(|request| request.id.as_str()),
         }
     }
 
@@ -160,10 +155,9 @@ impl Host {
             #[serde(skip_serializing_if = "Option::is_none")]
             content_render: Option<ContentRender<'a>>,
         }
-        let content_render = self.content_render_metadata(view);
-        if content_render.is_some() {
-            self.record_content_output(view, true);
-        }
+        let content_render = self
+            .content_render_enabled(view)
+            .then(|| self.record_content_output(view, true));
         self.send_ref(&ContentError {
             content_render,
             error,

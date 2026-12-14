@@ -27,11 +27,16 @@ struct Quota {
     // The SDK owns the session. An active session can have a null model.
     active_config: Option<Rc<Value>>,
     response: Option<std::result::Result<Rc<Value>, String>>,
-    deadline: Option<Instant>,
-    freshness: Option<recent::Freshness>,
+    expiry: Option<Expiry>,
     stale: bool,
     request: Option<Refresh>,
     expedite_next_poll: Cell<bool>,
+}
+
+// A reusable reading owns its deadline even when it was too large to share.
+enum Expiry {
+    Local(Instant),
+    Reusable(recent::Freshness),
 }
 
 // A cache publication belongs to an admitted fetch, never to a retry
@@ -92,7 +97,7 @@ impl Extension for Quota {
         if self.request.is_some() {
             return Some(fetch::POLL);
         }
-        let left = self.deadline.map_or(Duration::ZERO, |deadline| {
+        let left = self.deadline().map_or(Duration::ZERO, |deadline| {
             deadline.saturating_duration_since(Instant::now())
         });
         Some(left.max(fetch::POLL))
@@ -102,10 +107,7 @@ impl Extension for Quota {
         if let Some(request) = &self.request {
             return request.pending.begin_poll();
         }
-        self.stale
-            || self
-                .deadline
-                .is_none_or(|deadline| Instant::now() >= deadline)
+        self.due()
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
@@ -189,10 +191,8 @@ impl Extension for Quota {
             // Desktop announces the snapshot before its open event.
             let current = quota_config(host.state.as_ref().unwrap_or(&Value::Null));
             if self.active_config.as_deref() == Some(current)
-                && self
-                    .freshness
-                    .as_ref()
-                    .is_some_and(|freshness| freshness.is_current(host))
+                && let Some(Expiry::Reusable(freshness)) = &self.expiry
+                && freshness.is_current(host)
             {
                 return;
             }
@@ -228,16 +228,26 @@ impl Extension for Quota {
 
 impl Quota {
     fn restore(&mut self, host: &Host, config: &Value) -> bool {
-        let Some((key, snapshot, freshness)) = recent::lookup(host, config) else {
+        let Some(reading) = recent::lookup(host, config) else {
             return false;
         };
         // A fresh reading already owns the full source key. Other windows
         // can share it without cloning the model and the config file list.
-        self.active_config = Some(key);
-        self.response = Some(Ok(snapshot));
-        self.deadline = Some(freshness.deadline);
-        self.freshness = Some(freshness);
+        self.active_config = Some(reading.config);
+        self.response = Some(Ok(reading.snapshot));
+        self.expiry = Some(Expiry::Reusable(reading.freshness));
         true
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        Some(match self.expiry.as_ref()? {
+            Expiry::Local(at) => *at,
+            Expiry::Reusable(reading) => reading.deadline,
+        })
+    }
+
+    fn due(&self) -> bool {
+        self.stale || self.deadline().is_none_or(|at| Instant::now() >= at)
     }
 
     fn refresh(&mut self, host: &Host) {
@@ -255,13 +265,9 @@ impl Quota {
             };
             self.finish(result);
         }
-        let due = self.stale
-            || self
-                .deadline
-                .is_none_or(|deadline| Instant::now() >= deadline);
-        if due && host.session.is_some() && host.server.is_some() {
-            // Invalidate the previous reading even if this attempt must wait.
-            self.freshness = None;
+        if self.due() && host.session.is_some() && host.server.is_some() {
+            // Preserve the local deadline but revoke reuse, even if this attempt must wait.
+            self.expiry = self.deadline().map(Expiry::Local);
             let share = self
                 .active_config
                 .as_ref()
@@ -273,7 +279,7 @@ impl Quota {
                 Ok(None) => {
                     // Request slots are shared by all live views in the process.
                     // Recheck the current model when a bounded slot opens.
-                    self.deadline = Some(Instant::now() + fetch::POLL);
+                    self.expiry = Some(Expiry::Local(Instant::now() + fetch::POLL));
                 }
                 Err(error) => self.finish(fetch::Reply::new(Err(error))),
             }
@@ -283,20 +289,13 @@ impl Quota {
     fn finish(&mut self, reply: fetch::Reply) {
         let share = self.request.take().and_then(|request| request.share);
         let fetch::Reply { received, result } = reply;
-        let deadline = received + REFRESH;
+        let until = received + REFRESH;
         let result = result.map(Rc::new).map_err(|error| error.to_string());
-        self.freshness = match (share, &self.active_config, &result) {
-            (Some(request), Some(config), Ok(snapshot)) => {
-                request.publish(config, snapshot, deadline)
-            }
-            _ => None,
-        };
+        let freshness = share.and_then(|request| {
+            request.publish(self.active_config.as_ref()?, result.as_ref().ok()?, until)
+        });
+        self.expiry = Some(freshness.map_or(Expiry::Local(until), Expiry::Reusable));
         self.response = Some(result);
-        self.deadline = Some(
-            self.freshness
-                .as_ref()
-                .map_or(deadline, |value| value.deadline),
-        );
     }
 
     fn can_retry(&self) -> bool {
@@ -407,7 +406,7 @@ fn showing_an_old_reply_does_not_restart_its_freshness_window() {
     let mut quota = Quota::default();
     for result in [Ok(Value::Null), Err(proteus_extension::anyhow!("fixture"))] {
         quota.finish(fetch::Reply { received, result });
-        assert_eq!(quota.deadline, Some(received + REFRESH));
+        assert_eq!(quota.deadline(), Some(received + REFRESH));
         assert!(quota.poll_ready());
     }
 }

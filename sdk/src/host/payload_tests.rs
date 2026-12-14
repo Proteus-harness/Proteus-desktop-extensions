@@ -391,7 +391,10 @@ fn snapshot_switch_callbacks_see_old_then_empty_then_new_projection() {
 fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
     let mut host = Host::default();
     host.session = Some("/fixture/🦀".into());
-    host.sequences.insert("figure".into(), 17);
+    // Exercise output before the first surface; do not fake a mounted page.
+    host.bind_view("figure", "fixture".into(), false);
+    host.routes.get_mut("figure").unwrap().sequence = 17;
+    assert_eq!(host.surface("figure"), None);
     host.content.insert(
         "figure".into(),
         Content {

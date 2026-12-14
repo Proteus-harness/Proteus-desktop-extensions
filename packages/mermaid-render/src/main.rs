@@ -61,7 +61,13 @@ impl Extension for Mermaid {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        self.shared.borrow_mut().render(host, view, surface)
+        let mut pool = self.shared.borrow_mut();
+        let root = Self::request_key(host, view, surface)
+            .and_then(|key| pool.root(view, key))
+            .inspect_err(|_| pool.closed(view))?;
+        // Content falls back to source; Preview keeps its previous root on failure.
+        host.show_transient_root(view, root);
+        Ok(())
     }
 
     fn closed(&mut self, _host: &mut Host, view: &str) {
@@ -69,73 +75,47 @@ impl Extension for Mermaid {
     }
 }
 
-impl Pool {
-    fn render(&mut self, host: &mut Host, view: &str, surface: Surface) -> Result {
-        let root = match self.root(host, view, surface) {
-            Ok(root) => root,
-            Err(error) => {
-                // The host falls back to the source; this view has no diagram to retain.
-                self.closed(view);
-                return Err(error);
-            }
-        };
-        // Only the bounded cache should keep a sent Content SVG alive.
-        // Preview still requires the SDK's previous-root error fallback.
-        host.show_transient_root(view, root);
-        Ok(())
-    }
-
-    fn root(&mut self, host: &Host, view: &str, surface: Surface) -> Result<Arc<Value>> {
+impl Mermaid {
+    fn request_key(host: &Host, view: &str, surface: Surface) -> Result<String> {
         ensure!(
             matches!(surface, Surface::Content | Surface::Preview),
             "Mermaid requires a content surface"
         );
-        let (source, theme) = if surface == Surface::Preview {
-            (
-                SAMPLE,
-                host.content(view)
-                    .and_then(|content| content.context.get("theme")),
-            )
+        let content = host.content(view);
+        let source = if surface == Surface::Preview {
+            SAMPLE
         } else {
-            let content = host
-                .content(view)
-                .ok_or_else(|| anyhow!("content source is missing"))?;
+            let content = content.ok_or_else(|| anyhow!("content source is missing"))?;
             ensure!(
                 content.language == "mermaid",
                 "unsupported Mermaid language"
             );
-            (content.source.as_str(), content.context.get("theme"))
+            content.source.as_str()
         };
         ensure!(
             source.len() <= 50_000,
             "Mermaid source exceeds 50,000 bytes"
         );
+        let theme = content.and_then(|content| content.context.get("theme"));
         let key = render_request(source, theme)?;
         ensure!(key.len() <= 512 * 1024, "Mermaid request is too large");
-        if let Some(root) = self.cache.get(&key, view) {
-            return Ok(root);
-        }
-        if self.worker.is_none() {
-            // The public extension launcher sets cwd to the package directory.
-            self.worker = Some((
-                worker::Worker::start(Path::new("worker.mjs"))?,
-                Instant::now(),
-            ));
-        }
-        let (worker, last_job) = self.worker.as_mut().unwrap();
-        let (key, root) = match worker.render(key) {
-            Ok(rendered) => {
-                *last_job = Instant::now();
-                rendered
-            }
-            Err(error) => {
-                self.worker.take();
-                return Err(error);
-            }
-        };
-        let root = Arc::new(root);
-        self.cache.insert(key, view, Arc::clone(&root));
-        Ok(root)
+        Ok(key)
+    }
+}
+
+impl Pool {
+    fn root(&mut self, view: &str, key: String) -> Result<Arc<Value>> {
+        self.cache.resolve(key, view, |key| {
+            // On error the local worker drops here. Only a successful
+            // render starts its next idle period.
+            let mut worker = match self.worker.take() {
+                Some((worker, _)) => worker,
+                None => worker::Worker::start(Path::new("worker.mjs"))?,
+            };
+            let (key, root) = worker.render(key)?;
+            self.worker = Some((worker, Instant::now()));
+            Ok((key, Arc::new(root)))
+        })
     }
 
     fn closed(&mut self, view: &str) {

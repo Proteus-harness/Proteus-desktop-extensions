@@ -5,7 +5,7 @@ use performance::Rates;
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{
-    Node, badge_preview_with, metric_badge, note, select_owned, setting_row, stack, text,
+    Node, badge_preview_with, metric_badge, muted, note, select_owned, setting_row, stack, text,
 };
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
 use sample::{Model, Sample, decimal};
@@ -61,11 +61,14 @@ impl Precision {
         )
     }
 
-    fn rate(self, sample: Option<&Sample>) -> String {
-        self.speed(sample.map(Sample::rate))
+    fn rate(self, sample: Option<&Sample>, live: Option<f64>) -> String {
+        match live {
+            Some(rate) => self.speed("≈", Some(rate)),
+            None => self.speed("", sample.map(Sample::rate)),
+        }
     }
 
-    fn speed(self, rate: Option<f64>) -> String {
+    fn speed(self, prefix: &str, rate: Option<f64>) -> String {
         let number = match rate {
             Some(rate) => match self {
                 Self::Whole => match rate {
@@ -76,7 +79,7 @@ impl Precision {
             },
             None => "—".into(),
         };
-        format!("{number} TPS")
+        format!("{prefix}{number} TPS")
     }
 }
 
@@ -193,7 +196,8 @@ impl Extension for Tps {
                     ttft: Some(640.),
                 },
             );
-            let root = badge_preview_with(host, body, || badge_face(Some(&sample), precision));
+            let root =
+                badge_preview_with(host, body, || muted(precision.rate(Some(&sample), None)));
             host.show(view, root);
             return Ok(());
         }
@@ -301,10 +305,7 @@ impl Extension for Tps {
                 view,
                 tooltip,
                 vec![],
-                Some(match rates.live {
-                     Some(live) => json!({"type":"text","text":format!("≈{}",precision.speed(Some(live))),"tone":"muted"}),
-                     None => badge_face(sample, precision),
-                }),
+                Some(muted(precision.rate(sample, rates.live))),
                 hidden,
             );
         }
@@ -453,20 +454,18 @@ mod scope_tests {
     }
 }
 
-fn badge_face(sample: Option<&Sample>, precision: Precision) -> Value {
-    json!({"type":"text", "text":precision.rate(sample), "tone":"muted"})
-}
-
 #[cfg(test)]
 fn popup(reading: Reading<'_>, precision: Precision) -> Value {
     metrics_popup(reading, precision, Rates::default())
 }
 
 fn metrics_popup(reading: Reading<'_>, precision: Precision, rates: Rates) -> Value {
-    let label = match rates.live {
-        Some(rate) => format!("Сейчас ≈{}", precision.speed(Some(rate))),
-        None => format!("Последний · {}", precision.rate(reading.ok())),
+    let title = if rates.live.is_some() {
+        "Сейчас"
+    } else {
+        "Последний ·"
     };
+    let label = format!("{title} {}", precision.rate(reading.ok(), rates.live));
     let mut children = vec![text(label).with("size", "small")];
     if let Ok(sample) = reading {
         children.push(note(sample.model.label()));
@@ -481,9 +480,7 @@ fn metrics_popup(reading: Reading<'_>, precision: Precision, rates: Rates) -> Va
         children.push(note(reason));
     }
     if let Some(avg) = rates.average {
-        children.push(
-            text(format!("В среднем · {}", precision.speed(Some(avg)))).with("size", "small"),
-        );
+        children.push(text(precision.speed("В среднем · ", Some(avg))).with("size", "small"));
     }
     if let Some(ttft) = rates.ttft {
         children.push(note(format!(
@@ -533,7 +530,7 @@ mod presentation_tests {
             assert_eq!(root["children"][1]["text"], expected);
             assert_eq!(
                 root["children"][0]["text"],
-                format!("Последний · {}", Precision::Whole.rate(Some(&sample)))
+                format!("Последний · {}", Precision::Whole.rate(Some(&sample), None))
             );
         }
     }
@@ -542,12 +539,13 @@ mod presentation_tests {
     fn rate_defaults_to_a_rounded_integer_but_can_show_one_decimal() {
         let mut sample = preview();
         sample.output = 243;
-        assert_eq!(Precision::default().rate(Some(&sample)), "49 TPS");
-        assert_eq!(Precision::Decimal.rate(Some(&sample)), "48,6 TPS");
+        assert_eq!(Precision::default().rate(Some(&sample), None), "49 TPS");
+        assert_eq!(Precision::Decimal.rate(Some(&sample), None), "48,6 TPS");
         sample.output = 1;
-        assert_eq!(Precision::Whole.rate(Some(&sample)), "<1 TPS");
+        assert_eq!(Precision::Whole.rate(Some(&sample), None), "<1 TPS");
         sample.output = 0;
-        assert_eq!(Precision::Whole.rate(Some(&sample)), "0 TPS");
-        assert_eq!(Precision::Whole.rate(None), "— TPS");
+        assert_eq!(Precision::Whole.rate(Some(&sample), None), "0 TPS");
+        assert_eq!(Precision::Whole.rate(None, None), "— TPS");
+        assert_eq!(Precision::Whole.rate(Some(&sample), Some(0.25)), "≈<1 TPS");
     }
 }

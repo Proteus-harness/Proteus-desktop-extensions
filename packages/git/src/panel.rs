@@ -9,7 +9,7 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
-use crate::model::{self, Counts, FileRow, Group, Remote, Staging};
+use crate::model::{self, Counts, FileRow, Group, Staging};
 use crate::widgets::{danger, stage_action, status_icon};
 use crate::{Git, branch_name, history};
 
@@ -221,7 +221,41 @@ fn view_options(group: Group) -> Value {
 }
 
 fn remote_button(changes: &Value) -> Value {
-    let (label, icon, action, hint) = Remote::of(changes).button();
+    let count = |key| changes.i64(key).unwrap_or(0).max(0);
+    let (label, icon, action, hint) =
+        match (changes.str("upstream"), count("ahead"), count("behind")) {
+            ("", ..) => (
+                "Publish".into(),
+                "cloud-upload",
+                "publish",
+                "Опубликовать ветку на удалённом сервере",
+            ),
+            (_, 0, 0) => (
+                "Fetch".into(),
+                "refresh-cw",
+                "fetch",
+                "Получить изменения с удалённого сервера",
+            ),
+            (_, ahead, 0) => (
+                format!("{ahead} Push"),
+                "arrow-up",
+                "push",
+                "Отправить коммиты на удалённый сервер",
+            ),
+            (_, ahead, behind) => {
+                let label = if ahead > 0 {
+                    format!("{behind} ↑{ahead} Pull")
+                } else {
+                    format!("{behind} Pull")
+                };
+                (
+                    label,
+                    "arrow-down",
+                    "pull",
+                    "Подтянуть изменения с удалённого сервера",
+                )
+            }
+        };
     let force = ask(
         "Force Push?",
         "Коммиты на удалённом сервере, которых нет локально, будут потеряны.",
@@ -337,17 +371,19 @@ impl Git {
         if !changes.bool("repository") {
             return fill(vec![empty("Нет git-репозитория")]);
         }
-        let entries = changes.list("entries");
         let (rows, counts, candidate) = change_rows(
-            entries,
+            changes.list("entries"),
             self.group,
             &self.collapsed,
             self.selected_rows.get(view).map(String::as_str),
         );
-        let mut changes_tab = self.changes_tab(&changes, entries.is_empty(), counts, rows);
+        let mut changes_tab = self.changes_tab(&changes, counts, rows);
         changes_tab.extend(self.error.as_ref().map(danger));
         changes_tab.push(self.footer(host, &changes));
-        changes_tab.push(self.commit_editor(&changes, counts, model::suggestion(candidate)));
+        let head = changes.at("head");
+        let short = head.opt_str("short").filter(|short| !short.is_empty());
+        let suggestion = model::suggestion(candidate);
+        changes_tab.push(self.commit_editor(short.is_some(), counts, suggestion));
         // If History is selected, its first page can also answer whether HEAD
         // has a parent. The hidden tab stays lazy and keeps the one-row lookup.
         let history_tab = if self.history_panels.contains(view) {
@@ -355,18 +391,15 @@ impl Git {
         } else {
             vec![proteus_extension::ui::loading("Загрузка истории…")]
         };
-        changes_tab.extend(self.last_commit(host, &changes));
-        panel_tabs(entries.len(), changes_tab, history_tab)
+        if let Some(short) = short {
+            changes_tab.push(self.last_commit(host, short, head.str("summary")));
+        }
+        panel_tabs(counts.total, changes_tab, history_tab)
     }
 
-    fn changes_tab(
-        &self,
-        changes: &Value,
-        empty_entries: bool,
-        counts: Counts,
-        rows: Vec<Value>,
-    ) -> Vec<Value> {
-        let stages = counts.total == 0 || counts.unstaged > 0;
+    fn changes_tab(&self, changes: &Value, counts: Counts, rows: Vec<Value>) -> Vec<Value> {
+        let clean = counts.total == 0;
+        let stages = clean || counts.unstaged > 0;
         let (label, action) = if stages {
             ("Stage All", "stage_all")
         } else {
@@ -378,16 +411,17 @@ impl Git {
         );
         // Leave enough room for the split button even in a narrow sidebar.
         // Exact counts remain available on hover and in the full document.
-        let hint = if added > 0 || deleted > 0 {
+        let show_stats = added > 0 || deleted > 0;
+        let hint = if show_stats {
             format!("Все изменения · +{added} −{deleted}")
         } else {
             "Все изменения".to_owned()
         };
         let mut header = vec![
             crate::widgets::icon_button("file-diff", "diff_all", Value::Null, &hint)
-                .with("disabled", counts.total == 0),
+                .with("disabled", clean),
         ];
-        if added > 0 || deleted > 0 {
+        if show_stats {
             let compact = |n: i64| proteus_extension::tokens(Some(n as f64));
             header.push(
                 note(format!("+{} −{}", compact(added), compact(deleted)))
@@ -397,10 +431,10 @@ impl Git {
         header.extend([
             spacer(),
             view_options(self.group),
-            split_button(label, action, panel_menu(counts)).with("disabled", counts.total == 0),
+            split_button(label, action, panel_menu(counts)).with("disabled", clean),
         ]);
         let mut children = vec![bar(header).with("border", false)];
-        if empty_entries {
+        if clean {
             children.push(empty("Нет изменений для коммита"));
             return children;
         }
@@ -417,13 +451,13 @@ impl Git {
 
     /// Zed's history tab: placeholders while there is nothing to list.
     fn history_tab(&mut self, host: &Host, changes: &Value) -> Vec<Value> {
-        if let Err(error) = self.ensure_history(host, false) {
-            if error.is::<proteus_extension::HttpPending>() {
+        let log = match self.log.load(host) {
+            Ok(log) => log,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => {
                 return vec![proteus_extension::ui::loading("Загрузка истории…")];
             }
-            return vec![empty("Не удалось загрузить историю коммитов")];
-        }
-        let log = self.log.as_ref().expect("branch history was loaded");
+            Err(_) => return vec![empty("Не удалось загрузить историю коммитов")],
+        };
         if log.entries.is_empty() {
             return vec![empty("Коммитов пока нет")];
         }
@@ -464,23 +498,18 @@ impl Git {
     }
 
     /// Zed's commit editor and the commit footer under it.
-    fn commit_editor(&self, changes: &Value, counts: Counts, suggestion: Option<String>) -> Value {
+    fn commit_editor(&self, has_head: bool, counts: Counts, suggestion: Option<String>) -> Value {
         let mut state =
             model::commit_button(counts, self.amend, &self.message, suggestion.as_deref());
-        if let Some(reason) = self.draft.wait() {
+        let wait = self.draft.wait();
+        if let Some(reason) = wait {
             state.message = Err(reason);
         }
-        let placeholder = self
-            .draft
-            .wait()
+        let placeholder = wait
             .or(suggestion.as_deref())
             .unwrap_or("Введите сообщение коммита");
         let mut options = Vec::new();
-        if changes
-            .at("head")
-            .opt_str("short")
-            .is_some_and(|short| !short.is_empty())
-        {
+        if has_head {
             options.push(item("Amend Commit", "amend").with("checked", self.amend));
         }
         options.extend([
@@ -527,10 +556,7 @@ impl Git {
     }
 
     /// Zed's `render_previous_commit`.
-    fn last_commit(&mut self, host: &Host, changes: &Value) -> Option<Value> {
-        let head = changes.at("head");
-        let short = head.opt_str("short").filter(|short| !short.is_empty())?;
-        let summary = head.str("summary");
+    fn last_commit(&mut self, host: &Host, short: &str, summary: &str) -> Value {
         let mut items = vec![
             button(
                 if summary.is_empty() { short } else { summary },
@@ -555,13 +581,30 @@ impl Git {
                 .with("icon", "git-graph")
                 .with("hint", "Открыть граф коммитов"),
         );
-        Some(bar(items))
+        bar(items)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_button_follows_the_upstream() {
+        for (upstream, ahead, behind, label, action) in [
+            (None, 3, 0, "Publish", "publish"),
+            (Some(""), 2, 1, "Publish", "publish"),
+            (Some("origin/main"), 0, 0, "Fetch", "fetch"),
+            (Some("origin/main"), 2, 0, "2 Push", "push"),
+            (Some("origin/main"), -1, 2, "2 Pull", "pull"),
+            (Some("origin/main"), 1, 4, "4 ↑1 Pull", "pull"),
+        ] {
+            let button = remote_button(&json!({
+                "upstream": upstream, "ahead": ahead, "behind": behind
+            }));
+            assert_eq!((button.str("label"), button.str("action")), (label, action));
+        }
+    }
 
     #[test]
     fn panel_tabs_moves_both_prebuilt_trees_in_exact_wire_order() {

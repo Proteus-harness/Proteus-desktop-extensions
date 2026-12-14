@@ -24,10 +24,11 @@ struct Cache {
     readings: VecDeque<Reading>,
 }
 
-struct Reading {
-    config: Rc<Value>,
-    snapshot: Rc<Value>,
-    freshness: Freshness,
+#[derive(Clone)]
+pub(super) struct Reading {
+    pub(super) config: Rc<Value>,
+    pub(super) snapshot: Rc<Value>,
+    pub(super) freshness: Freshness,
 }
 
 impl Reading {
@@ -83,7 +84,7 @@ pub(super) fn invalidate() {
     });
 }
 
-pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Rc<Value>, Freshness)> {
+pub(super) fn lookup(host: &Host, config: &Value) -> Option<Reading> {
     let server = host.server.as_ref()?;
     CACHE.with_borrow_mut(|cache| {
         let now = Instant::now();
@@ -95,13 +96,8 @@ pub(super) fn lookup(host: &Host, config: &Value) -> Option<(Rc<Value>, Rc<Value
             .iter()
             .position(|reading| reading.matches(&server.origin, config))?;
         let reading = cache.readings.remove(index)?;
-        let found = (
-            reading.config.clone(),
-            reading.snapshot.clone(),
-            reading.freshness.clone(),
-        );
-        cache.readings.push_front(reading);
-        Some(found)
+        cache.readings.push_front(reading.clone());
+        Some(reading)
     })
 }
 
@@ -255,11 +251,11 @@ mod tests {
             .publish(&config, &snapshot, original)
             .unwrap();
         let other_window = (*config).clone();
-        let (key, shared, deadline) = lookup(&host, &other_window).unwrap();
-        assert!(Rc::ptr_eq(&key, &config));
-        assert!(Rc::ptr_eq(&shared, &snapshot));
+        let reading = lookup(&host, &other_window).unwrap();
+        assert!(Rc::ptr_eq(&reading.config, &config));
+        assert!(Rc::ptr_eq(&reading.snapshot, &snapshot));
         assert_eq!(
-            deadline.deadline, original,
+            reading.freshness.deadline, original,
             "reuse must not extend the original TTL"
         );
         for (key, value) in [

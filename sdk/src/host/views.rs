@@ -8,14 +8,19 @@ use super::{Host, set_view};
 use crate::Extension;
 use crate::widget_primitives::{Node as _, SharedColumn, button, row, text};
 
+// Content errors fall back to source; only a renderer relying on a
+// shared publication needs the SDK to keep that root alive after delivery.
+pub(super) enum OnContent {
+    Retain,
+    Release,
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(super) enum Shown {
     Owned(Value),
     Shared(Arc<Value>),
-    TransientRoot(Arc<Value>),
     Column(SharedColumn),
-    TransientColumn(SharedColumn),
     Fill(Fill<Vec<Arc<Value>>>),
 }
 
@@ -83,10 +88,12 @@ impl Host {
         &mut self,
         view: &str,
         root: Shown,
+        on_content: OnContent,
         title: Option<&str>,
         keys: Option<Value>,
     ) {
-        self.record_content_output(view, false);
+        // Typed roots always count as delivered; only Content gets ACK metadata.
+        let delivery = self.record_content_output(view, false);
         self.send_ref(&View {
             session_dir: self.session.as_deref(),
             view,
@@ -96,19 +103,12 @@ impl Host {
             source_revision: self
                 .content(view)
                 .and_then(|content| content.source_revision),
-            content_render: self.content_render_metadata(view),
+            content_render: self.content_render_enabled(view).then_some(delivery),
             keys,
         });
-        let fallback = match (&root, self.surface(view)) {
-            // Content errors return the source. A shared publication may back
-            // a weak cache unless its renderer explicitly opts out.
-            (
-                Shown::Owned(_) | Shown::TransientRoot(_) | Shown::TransientColumn(_),
-                Some(crate::Surface::Content),
-            ) => None,
-            _ => Some(root),
-        };
-        set_view(&mut self.shown, view, fallback);
+        let keep = matches!(on_content, OnContent::Retain)
+            || self.surface(view) != Some(crate::Surface::Content);
+        set_view(&mut self.shown, view, keep.then_some(root));
     }
 
     pub(super) fn failed(&self, view: &str, error: &str) {

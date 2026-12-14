@@ -1,6 +1,6 @@
 // Адаптировано из Zed: crates/git_ui/src/git_panel.rs
 //! What the panel knows about `/workspace/changes`: sections, counts, the
-//! commit message suggestion and the state of the commit and remote buttons.
+//! commit message suggestion and the state of the commit button.
 
 use proteus_extension::{Value, ValueExt};
 
@@ -34,6 +34,10 @@ impl<'a> Document<'a> {
             GRAPH => Self::Graph,
             path => Self::Diff(path),
         }
+    }
+
+    pub(super) fn reads_worktree(&self) -> bool {
+        matches!(self, Self::Changes | Self::Diff(_))
     }
 
     pub fn commit_argument(short: &str) -> String {
@@ -471,69 +475,6 @@ pub fn commit_button<'a>(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Remote {
-    Publish,
-    Fetch,
-    Push(u64),
-    Pull { ahead: u64, behind: u64 },
-}
-
-impl Remote {
-    pub fn of(changes: &Value) -> Self {
-        let (ahead, behind) = (
-            changes.i64("ahead").unwrap_or(0).max(0) as u64,
-            changes.i64("behind").unwrap_or(0).max(0) as u64,
-        );
-        if changes.opt_str("upstream").is_none_or(str::is_empty) {
-            Self::Publish
-        } else if behind > 0 {
-            Self::Pull { ahead, behind }
-        } else if ahead > 0 {
-            Self::Push(ahead)
-        } else {
-            Self::Fetch
-        }
-    }
-
-    /// Label, icon, action and hint of the main part of the button.
-    pub fn button(&self) -> (String, &'static str, &'static str, &'static str) {
-        match *self {
-            Self::Publish => (
-                "Publish".into(),
-                "cloud-upload",
-                "publish",
-                "Опубликовать ветку на удалённом сервере",
-            ),
-            Self::Fetch => (
-                "Fetch".into(),
-                "refresh-cw",
-                "fetch",
-                "Получить изменения с удалённого сервера",
-            ),
-            Self::Push(ahead) => (
-                format!("{ahead} Push"),
-                "arrow-up",
-                "push",
-                "Отправить коммиты на удалённый сервер",
-            ),
-            Self::Pull { ahead, behind } => {
-                let label = if ahead > 0 {
-                    format!("{behind} ↑{ahead} Pull")
-                } else {
-                    format!("{behind} Pull")
-                };
-                (
-                    label,
-                    "arrow-down",
-                    "pull",
-                    "Подтянуть изменения с удалённого сервера",
-                )
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,16 +744,5 @@ mod tests {
         assert_eq!(commit_button(empty, true, "Fix", None).message.err(), None);
         let staged = Counts::scan(&[entry("a", "modified", Some("modified"), None)]).0;
         assert_eq!(commit_button(staged, false, "Fix", None).label, "Commit");
-    }
-
-    #[test]
-    fn remote_button_follows_the_upstream() {
-        let state = |upstream: Option<&str>, ahead: u64, behind: u64| {
-            Remote::of(&json!({"upstream": upstream, "ahead": ahead, "behind": behind}))
-        };
-        assert_eq!(state(None, 3, 0), Remote::Publish);
-        assert_eq!(state(Some("origin/main"), 0, 0), Remote::Fetch);
-        assert_eq!(state(Some("origin/main"), 2, 0).button().0, "2 Push");
-        assert_eq!(state(Some("origin/main"), 1, 4).button().0, "4 ↑1 Pull");
     }
 }

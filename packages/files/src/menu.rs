@@ -1,38 +1,26 @@
 // Адаптировано из Zed: crates/project_panel/src/project_panel.rs (deploy_context_menu)
 //! Context menu of a project entry in Zed's order.
 
-use crate::{git::RowStatus, paths, tight_text};
+use crate::{git::RowStatus, paths, tight_text, tree::Line};
 use proteus_extension::Value;
 
-/// What the menu of one row may offer.
-pub struct Target<'a> {
-    pub path: &'a str,
-    pub directory: bool,
-    /// Absolute path, or the relative one when the session folder is unknown.
-    pub absolute: &'a str,
-    pub repository: bool,
-    pub status: RowStatus,
-}
-
+// Use the actual entry path, not the row ID of a folded ancestor.
 // Collect menu fields at their final size; the panel retains the whole tree.
-pub fn build(target: &Target) -> Vec<Value> {
-    let path = target.path;
+pub fn build(line: &Line, absolute: &str, repository: bool, status: RowStatus) -> Vec<Value> {
+    let path = line.path();
+    let directory = line.kind.expanded().is_some();
     let root = path.is_empty();
     let name = paths::name(path);
-    let folder = if target.directory {
-        path
-    } else {
-        paths::parent(path)
-    };
-    let restore = target.repository && !target.directory && target.status.restorable();
-    let diff = target.repository && !target.directory && target.status.changed();
+    let folder = if directory { path } else { paths::parent(path) };
+    let restore = repository && !directory && status.restorable();
+    let diff = repository && !directory && status.changed();
     let count = if root {
         4
     } else {
-        6 + 2 * usize::from(target.repository)
+        6 + 2 * usize::from(repository)
             + usize::from(restore)
             + usize::from(diff)
-            + 2 * usize::from(target.directory)
+            + 2 * usize::from(directory)
     };
     let mut items = Vec::with_capacity(count);
     let separated = || ("separated", true.into());
@@ -47,14 +35,14 @@ pub fn build(target: &Target) -> Vec<Value> {
     items.extend([
         create("Новый файл", "new-file"),
         create("Новая папка", "new-folder"),
-        entry("Копировать путь", "copy", target.absolute, [separated()]),
+        entry("Копировать путь", "copy", absolute, [separated()]),
     ]);
     if root {
         items.push(entry("Свернуть всё", "collapse-all", path, [separated()]));
         return items;
     }
     items.push(entry("Копировать относительный путь", "copy", path, []));
-    if target.repository {
+    if repository {
         if restore {
             let confirm = Value::from_iter([
                 (
@@ -96,11 +84,9 @@ pub fn build(target: &Target) -> Vec<Value> {
         ("title", "Переименовать".into()),
         ("ok", "Переименовать".into()),
         ("value", name.into()),
-        ("stem", Value::Bool(!target.directory)),
+        ("stem", Value::Bool(!directory)),
     ]);
-    let warning = target
-        .directory
-        .then(|| ("message", "Папка будет удалена со всем содержимым.".into()));
+    let warning = directory.then(|| ("message", "Папка будет удалена со всем содержимым.".into()));
     let delete = Value::from_iter(
         [
             (
@@ -127,7 +113,7 @@ pub fn build(target: &Target) -> Vec<Value> {
             [("danger", true.into()), ("confirm", delete)],
         ),
     ]);
-    if target.directory {
+    if directory {
         items.extend([
             entry("Развернуть всё", "expand-all", path, [separated()]),
             entry("Свернуть всё", "collapse-all", path, []),
@@ -156,6 +142,7 @@ fn entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::LineKind;
     use proteus_extension::{ValueExt, json};
 
     fn labels(items: &[Value]) -> Vec<String> {
@@ -168,19 +155,15 @@ mod tests {
             .collect()
     }
 
-    fn target(path: &str, directory: bool) -> Target<'_> {
-        Target {
-            path,
-            directory,
-            absolute: "/w/x",
-            repository: true,
-            status: RowStatus::Changed(Some(crate::git::Status::Modified)),
-        }
+    const MODIFIED: RowStatus = RowStatus::Changed(Some(crate::git::Status::Modified));
+
+    fn line(path: &str, kind: LineKind) -> Line {
+        Line::labelled(path.to_owned(), "alias".into(), 0, kind)
     }
 
     #[test]
     fn a_changed_file_gets_git_entries_in_zed_order() {
-        let items = build(&target("src/a.rs", false));
+        let items = build(&line("src/a.rs", LineKind::File), "/w/x", true, MODIFIED);
         assert_eq!(
             labels(&items),
             [
@@ -211,9 +194,8 @@ mod tests {
 
     #[test]
     fn folders_and_the_root_get_their_own_entries() {
-        let mut folder = target("src", true);
-        folder.repository = false;
-        let items = build(&folder);
+        let folder = line("src", LineKind::Folder(false));
+        let items = build(&folder, "/w/x", false, MODIFIED);
         assert_eq!(
             labels(&items),
             [
@@ -231,7 +213,7 @@ mod tests {
         assert!(!items[4]["prompt"].bool("stem"));
         assert!(items[5]["confirm"].get("message").is_some());
 
-        let root = build(&target("", true));
+        let root = build(&line("", LineKind::Folder(true)), "/w/x", true, MODIFIED);
         assert_eq!(
             labels(&root),
             [
@@ -245,9 +227,8 @@ mod tests {
 
     #[test]
     fn unchanged_files_offer_only_ignore_entries() {
-        let mut file = target("a.rs", false);
-        file.status = RowStatus::Clean;
-        let items = build(&file);
+        let file = line("a.rs", LineKind::File);
+        let items = build(&file, "/w/x", true, RowStatus::Clean);
         let actions: Vec<&str> = items.iter().map(|item| item.str("action")).collect();
         assert_eq!(
             actions,

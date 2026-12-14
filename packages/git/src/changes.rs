@@ -17,7 +17,8 @@ const INCOMPLETE: &str = "Список изменений неполный.";
 
 struct Part {
     diff: Rc<WorkingDiff>,
-    cost: usize,
+    // Budget after this prefix. Truncation restores it without a recount.
+    remaining: usize,
 }
 
 /// Only the displayed page owns patches. Back history is a list of offsets,
@@ -28,7 +29,6 @@ pub(super) struct Page {
     back: Vec<usize>,
     next: Option<usize>,
     parts: Vec<Part>,
-    bytes: usize,
     limited: bool,
     published_prefix: Option<usize>,
 }
@@ -63,7 +63,6 @@ impl Page {
     pub(super) fn refresh(&mut self) {
         self.published_prefix = None;
         self.parts.clear();
-        self.bytes = 0;
         self.limited = false;
         self.next = None;
     }
@@ -85,7 +84,6 @@ impl Page {
             .count();
         if matched < self.parts.len() || self.limited {
             self.parts.truncate(matched);
-            self.bytes = self.parts.iter().map(|part| part.cost).sum();
             self.limited = false;
             self.next = None;
         }
@@ -93,6 +91,10 @@ impl Page {
 
     fn boundary(&self, total: usize) -> usize {
         (self.start + FILES).min(total)
+    }
+
+    fn remaining(&self) -> usize {
+        self.parts.last().map_or(BYTES, |part| part.remaining)
     }
 
     fn load(
@@ -120,23 +122,16 @@ impl Page {
                     WorkingDiff::shared(json!({"path":entry.str("path"),"kind":"unavailable"}))
                 }
             };
-            let remaining = BYTES - self.bytes;
-            let cost = remaining
-                .checked_sub(32)
-                .and_then(|left| encoded_bytes(&diff_info(diff.data(), Some(entry)), left))
-                .map(|metadata| metadata + 32)
-                .and_then(|base| {
-                    diff.encoded_patch_bytes(remaining - base)
-                        .map(|text| text + base)
-                });
-            let Some(cost) = cost else {
+            let Some(remaining) = self.remaining().checked_sub(32).and_then(|left| {
+                let left = left - encoded_bytes(&diff_info(diff.data(), Some(entry)), left)?;
+                Some(left - diff.encoded_patch_bytes(left)?)
+            }) else {
                 // A single patch can exceed the escaped wire budget. Leave
                 // an explicit note and preserve access to the following files.
                 self.limited = true;
                 break;
             };
-            self.parts.push(Part { diff, cost });
-            self.bytes += cost;
+            self.parts.push(Part { diff, remaining });
         }
         let end = self.start + self.parts.len().max(1);
         self.next = (end < entries.len()).then_some(end);
@@ -199,7 +194,7 @@ impl Page {
         if !ready {
             // File headers are useful before the text arrives. The same IDs
             // and paths survive subsequent redraws, including folded cards.
-            let mut left = BYTES - self.bytes;
+            let mut left = self.remaining();
             for entry in &entries[self.start + self.parts.len()..self.boundary(entries.len())] {
                 let info = json!({"path":entry.str("path"),"status":entry.str("status"),"message":"Загрузка…"});
                 let Some(cost) = left
@@ -428,7 +423,7 @@ mod tests {
                 page.navigate(&next);
                 page.navigate(&next);
                 assert_eq!(page.start, end);
-                assert!(page.parts.is_empty() && page.bytes == 0);
+                assert!(page.parts.is_empty() && page.remaining() == BYTES);
             }
         }
         page.navigate(&json!([80, 40]));
@@ -448,7 +443,7 @@ mod tests {
         let end = page.next.unwrap();
         assert!(page.limited && (1..5).contains(&end));
         assert_eq!(page.parts.len(), end);
-        assert!(page.bytes <= BYTES);
+        assert!(page.remaining() < big.len());
         page.navigate(&json!([0, end]));
         assert!(page.load(&entries, patch));
         assert_eq!(
@@ -474,6 +469,9 @@ mod tests {
         files[1]["revision"] = json!("r2");
         git.update(json!({"entries":files}));
         assert_eq!(git.change_pages["doc"].parts.len(), 1);
+        let mut prefix = Page::default();
+        assert!(prefix.load(&files[..1], patch));
+        assert_eq!(git.change_pages["doc"].remaining(), prefix.remaining());
         git.closed(&mut Host::default(), "doc");
         assert!(!git.change_pages.contains_key("doc"));
         assert_eq!(git.change_pages["other"].parts.len(), 1);

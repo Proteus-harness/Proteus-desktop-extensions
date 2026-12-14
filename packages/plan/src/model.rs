@@ -75,23 +75,28 @@ pub(super) fn compact_plan_inputs(entries: &mut [Value]) {
     }
 }
 
-fn parsed_args(tool: &Value) -> Cow<'_, Value> {
-    let args = tool.at(args_key(tool));
+// Borrow resident rows; detach the compact API payload before decoding.
+fn parsed_args(tool: Cow<'_, Value>) -> Cow<'_, Value> {
+    let key = args_key(&tool);
+    let args = match tool {
+        Cow::Borrowed(tool) => Cow::Borrowed(tool.at(key)),
+        Cow::Owned(mut tool) => Cow::Owned(tool.get_mut(key).map(Value::take).unwrap_or_default()),
+    };
     match args.as_str() {
         Some(encoded) => Cow::Owned(serde_json::from_str(encoded).unwrap_or_default()),
-        None => Cow::Borrowed(args),
+        None => args,
     }
 }
 
-fn borrowed_steps(args: &Value) -> impl Iterator<Item = Step<'_>> {
-    borrowed_rows(args.list("plan"))
-}
-
-fn borrowed_rows(rows: &[Value]) -> impl Iterator<Item = Step<'_>> {
-    rows.iter().filter_map(|step| {
+fn borrowed_steps(rows: &[Value], completed: bool) -> impl Iterator<Item = Step<'_>> {
+    rows.iter().filter_map(move |step| {
         Some(Step {
             text: Cow::Borrowed(step.opt_str("step")?),
-            status: Status::parse(step.opt_str("status")?),
+            status: if completed {
+                Status::Completed
+            } else {
+                Status::parse(step.opt_str("status")?)
+            },
         })
     })
 }
@@ -105,9 +110,9 @@ fn summary(done: usize, total: usize) -> String {
 }
 
 impl<'a> Snapshot<'a> {
-    pub fn from_tool(tool: &'a Value) -> Self {
+    pub fn from_tool(tool: Cow<'a, Value>) -> Self {
         match parsed_args(tool) {
-            Cow::Borrowed(args) => Self::from_steps(borrowed_steps(args)),
+            Cow::Borrowed(args) => Self::from_steps(borrowed_steps(args.list("plan"), false)),
             Cow::Owned(args) => Self::from_owned_args(args),
         }
     }
@@ -151,20 +156,6 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-impl Snapshot<'static> {
-    /// The compact API response is owned here; its text can become the cache.
-    pub fn from_tool_owned(mut tool: Value) -> Self {
-        let key = args_key(&tool);
-        let args = tool.get_mut(key).map(Value::take).unwrap_or_default();
-        drop(tool);
-        let args = match args {
-            Value::String(encoded) => serde_json::from_str(&encoded).unwrap_or_default(),
-            other => other,
-        };
-        Self::from_owned_args(args)
-    }
-}
-
 fn plan_update(tool: &Value, allow_running: bool) -> bool {
     tool.str("name") == "update_plan"
         && match tool.str("status") {
@@ -191,8 +182,8 @@ pub(super) struct CurrentTool {
     positions: [OnceCell<Option<Selected>>; 2],
 }
 
-// Counts belong to the selected row, not a view. Only a badge asks for them;
-// never retain parsed arguments or a second copy of the step labels.
+// Whichever surface renders first supplies progress for this revision and policy.
+// Never retain parsed arguments or a second copy of the step labels.
 struct Selected {
     index: usize,
     counts: OnceCell<(usize, usize)>,
@@ -241,8 +232,13 @@ impl CurrentTool {
 
 impl<'a> CurrentTurn<'a, '_> {
     pub(super) fn snapshot(self) -> Option<Snapshot<'a>> {
-        let tool = self.entries.get(self.selected?.index)?.at("tool");
-        if !self.running
+        let selected = self.selected?;
+        let tool = self.entries.get(selected.index)?.at("tool");
+        if let Some(&(done, total)) = selected.counts.get() {
+            return visible(done, total, self.running)
+                .then(|| Snapshot::from_tool(Cow::Borrowed(tool)));
+        }
+        let plan = if !self.running
             && let Some(rows) = tool.at(args_key(tool)).at("plan").as_array()
         {
             // An all-completed plan is hidden once the turn settles.
@@ -250,16 +246,11 @@ impl<'a> CurrentTurn<'a, '_> {
                 .iter()
                 .rposition(|row| row.opt_str("status") != Some("completed"))?;
             let (mixed, finished) = rows.split_at(last + 1);
-            let suffix = finished.iter().filter_map(|row| {
-                Some(Step {
-                    text: Cow::Borrowed(row.opt_str("step")?),
-                    status: Status::Completed,
-                })
-            });
-            let plan = Snapshot::from_steps(borrowed_rows(mixed).chain(suffix));
-            return visible(plan.done, plan.steps.len(), false).then_some(plan);
-        }
-        let plan = Snapshot::from_tool(tool);
+            Snapshot::from_steps(borrowed_steps(mixed, false).chain(borrowed_steps(finished, true)))
+        } else {
+            Snapshot::from_tool(Cow::Borrowed(tool))
+        };
+        let _ = selected.counts.set((plan.done, plan.steps.len()));
         visible(plan.done, plan.steps.len(), self.running).then_some(plan)
     }
 
@@ -267,8 +258,8 @@ impl<'a> CurrentTurn<'a, '_> {
         let selected = self.selected?;
         let tool = self.entries.get(selected.index)?.at("tool");
         let &(done, total) = selected.counts.get_or_init(|| {
-            let args = parsed_args(tool);
-            borrowed_steps(&args).fold((0, 0), |(done, total), step| {
+            let args = parsed_args(Cow::Borrowed(tool));
+            borrowed_steps(args.list("plan"), false).fold((0, 0), |(done, total), step| {
                 (
                     done + usize::from(step.status == Status::Completed),
                     total + 1,

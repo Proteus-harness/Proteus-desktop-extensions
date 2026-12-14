@@ -15,13 +15,6 @@ const SESSION_ROSTER: &str = "/sessions";
 type Query = Box<[(Box<str>, Box<str>)]>;
 type Key = (String, Option<String>, Query);
 
-#[derive(Clone, Copy)]
-enum SessionScope {
-    Global,
-    Active,
-    Selected,
-}
-
 struct Cached {
     key: Key,
     fetched: Instant,
@@ -35,7 +28,13 @@ pub struct Analytics {
     pub chosen: Option<String>,
     /// How long a fetched answer stays fresh; `None` keeps it until refresh.
     pub ttl: Option<Duration>,
-    cached: VecDeque<Cached>,
+    cache: Cache,
+}
+
+// Requests arrive with their final session key. This cache never has to
+// decide which chat a page follows, including the unscoped session roster.
+struct Cache {
+    entries: VecDeque<Cached>,
     bytes: usize,
     entry_limit: usize,
     byte_limit: usize,
@@ -46,28 +45,17 @@ impl Analytics {
         Self {
             chosen: None,
             ttl,
-            cached: VecDeque::new(),
-            bytes: 0,
-            entry_limit: ENTRIES,
-            byte_limit: BYTES,
+            cache: Cache {
+                entries: VecDeque::new(),
+                bytes: 0,
+                entry_limit: ENTRIES,
+                byte_limit: BYTES,
+            },
         }
     }
 
     pub fn selected_session(&self, host: &Host) -> Option<String> {
-        self.session_for(host, SessionScope::Selected)
-            .map(str::to_owned)
-    }
-
-    fn session_for<'a>(&'a self, host: &'a Host, scope: SessionScope) -> Option<&'a str> {
-        match scope {
-            SessionScope::Global => None,
-            SessionScope::Active => host.session.as_deref(),
-            SessionScope::Selected => self
-                .chosen
-                .as_deref()
-                .filter(|chosen| !chosen.is_empty())
-                .or(host.session.as_deref()),
-        }
+        selected_session_ref(self.chosen.as_deref(), host).map(str::to_owned)
     }
 
     /// Cached GET; `active` reads the active chat instead of the chosen session.
@@ -91,29 +79,79 @@ impl Analytics {
         query: &[(&str, &str)],
         active: bool,
     ) -> Result<Arc<Value>> {
-        let scope = if active {
-            SessionScope::Active
+        let session = if active {
+            host.session.as_deref()
         } else {
-            SessionScope::Selected
+            selected_session_ref(self.chosen.as_deref(), host)
         };
-        self.fetch_for(host, path, query, scope)
+        self.cache.fetch(host, path, query, session, self.ttl)
     }
 
-    fn fetch_for(
+    /// Drops cached answers of one path, e.g. after `run_settled`.
+    pub fn forget(&mut self, path: &str) {
+        self.cache.retain_cached(|key| key.0 != path);
+    }
+
+    pub fn clear(&mut self) {
+        self.cache.entries.clear();
+        self.cache.bytes = 0;
+    }
+
+    /// Select of saved sessions; sends action `session`.
+    pub fn session_picker(&mut self, host: &Host) -> Result<Value> {
+        let roster = self
+            .cache
+            .fetch(host, SESSION_ROSTER, &[], None, self.ttl)?;
+        let sessions = roster.as_array().map(Vec::as_slice).unwrap_or_default();
+        let selected = Value::from(self.selected_session(host));
+        Ok(session_select(sessions, &selected))
+    }
+
+    /// Handles `session` and `refresh`; returns true when the inspected session changed.
+    pub fn action(&mut self, action: &str, value: &Value) -> bool {
+        match action {
+            "session" => {
+                self.chosen = value.as_str().map(str::to_owned);
+                if self.ttl.is_some() {
+                    // Core's global roster does not change when the picker
+                    // selects a different report. Keep only its existing TTL.
+                    self.cache.retain_cached(|(path, session, query)| {
+                        path == SESSION_ROSTER && session.is_none() && query.is_empty()
+                    });
+                } else {
+                    self.clear();
+                }
+                true
+            }
+            "refresh" => {
+                self.clear();
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+fn selected_session_ref<'a>(chosen: Option<&'a str>, host: &'a Host) -> Option<&'a str> {
+    chosen
+        .filter(|id| !id.is_empty())
+        .or(host.session.as_deref())
+}
+
+impl Cache {
+    fn fetch(
         &mut self,
         host: &Host,
         path: &str,
         query: &[(&str, &str)],
-        scope: SessionScope,
+        session: Option<&str>,
+        ttl: Option<Duration>,
     ) -> Result<Arc<Value>> {
-        let index = self.cache_index(path, self.session_for(host, scope), query);
-        if let Some(value) = index.and_then(|index| self.touch_cached(index)) {
+        if let Some(value) = self.lookup(path, session, query, ttl) {
             return Ok(value);
         }
 
-        // The lookup may reorder or expire an entry, but never changes the
-        // selected session. Own a key only when there is an answer to retain.
-        let session = self.session_for(host, scope);
+        // Own a key only when there is an answer to retain.
         let value = host.api_for(path, query, session)?;
         let key = (
             path.to_owned(),
@@ -126,15 +164,16 @@ impl Analytics {
         Ok(self.remember(key, value))
     }
 
-    fn cache_index(
-        &self,
+    fn lookup(
+        &mut self,
         path: &str,
         session: Option<&str>,
         query: &[(&str, &str)],
-    ) -> Option<usize> {
+        ttl: Option<Duration>,
+    ) -> Option<Arc<Value>> {
         // Probe the most recent key first for repeated renders. Keep forward
         // traversal for other keys so a cold hit costs at most one extra probe.
-        let recent = self.cached.len().checked_sub(1)?;
+        let recent = self.entries.len().checked_sub(1)?;
         let matches = |entry: &Cached| {
             let (key_path, key_session, key_query) = &entry.key;
             key_path.as_str() == path
@@ -147,30 +186,21 @@ impl Analytics {
                         key.as_ref() == name && value.as_ref() == expected
                     })
         };
-        if matches(&self.cached[recent]) {
-            Some(recent)
+        let index = if matches(&self.entries[recent]) {
+            recent
         } else {
-            self.cached.iter().take(recent).position(matches)
-        }
-    }
-
-    #[cfg(test)]
-    fn cached_value(&mut self, key: &Key) -> Option<Arc<Value>> {
-        let index = self.cached.iter().position(|entry| entry.key == *key)?;
-        self.touch_cached(index)
-    }
-
-    fn touch_cached(&mut self, index: usize) -> Option<Arc<Value>> {
-        let entry = self.cached.get(index)?;
-        if self.ttl.is_some_and(|ttl| entry.fetched.elapsed() >= ttl) {
+            self.entries.iter().take(recent).position(matches)?
+        };
+        let entry = &self.entries[index];
+        if ttl.is_some_and(|ttl| entry.fetched.elapsed() >= ttl) {
             self.bytes -= entry.bytes;
-            self.cached.remove(index);
+            self.entries.remove(index);
             return None;
         }
         let value = Arc::clone(&entry.value);
-        if index + 1 != self.cached.len() {
-            let entry = self.cached.remove(index)?;
-            self.cached.push_back(entry);
+        if index + 1 != self.entries.len() {
+            let entry = self.entries.remove(index)?;
+            self.entries.push_back(entry);
         }
         Some(value)
     }
@@ -185,12 +215,12 @@ impl Analytics {
         if self.entry_limit == 0 {
             return value;
         }
-        while self.cached.len() >= self.entry_limit || bytes > self.byte_limit - self.bytes {
-            let removed = self.cached.pop_front().expect("occupied cache budget");
+        while self.entries.len() >= self.entry_limit || bytes > self.byte_limit - self.bytes {
+            let removed = self.entries.pop_front().expect("occupied cache budget");
             self.bytes -= removed.bytes;
         }
         self.bytes += bytes;
-        self.cached.push_back(Cached {
+        self.entries.push_back(Cached {
             key,
             fetched: Instant::now(),
             value: Arc::clone(&value),
@@ -199,13 +229,8 @@ impl Analytics {
         value
     }
 
-    /// Drops cached answers of one path, e.g. after `run_settled`.
-    pub fn forget(&mut self, path: &str) {
-        self.retain_cached(|key| key.0 != path);
-    }
-
     fn retain_cached(&mut self, retain: impl Fn(&Key) -> bool) {
-        self.cached.retain(|entry| {
+        self.entries.retain(|entry| {
             if retain(&entry.key) {
                 true
             } else {
@@ -213,43 +238,6 @@ impl Analytics {
                 false
             }
         });
-    }
-
-    pub fn clear(&mut self) {
-        self.cached.clear();
-        self.bytes = 0;
-    }
-
-    /// Select of saved sessions; sends action `session`.
-    pub fn session_picker(&mut self, host: &Host) -> Result<Value> {
-        let roster = self.fetch_for(host, SESSION_ROSTER, &[], SessionScope::Global)?;
-        let sessions = roster.as_array().map(Vec::as_slice).unwrap_or_default();
-        let selected = Value::from(self.selected_session(host));
-        Ok(session_select(sessions, &selected))
-    }
-
-    /// Handles `session` and `refresh`; returns true when the inspected session changed.
-    pub fn action(&mut self, action: &str, value: &Value) -> bool {
-        match action {
-            "session" => {
-                self.chosen = value.as_str().map(str::to_owned);
-                if self.ttl.is_some() {
-                    // Core's global roster does not change when the picker
-                    // selects a different report. Keep only its existing TTL.
-                    self.retain_cached(|(path, session, query)| {
-                        path == SESSION_ROSTER && session.is_none() && query.is_empty()
-                    });
-                } else {
-                    self.clear();
-                }
-                true
-            }
-            "refresh" => {
-                self.clear();
-                false
-            }
-            _ => false,
-        }
     }
 }
 

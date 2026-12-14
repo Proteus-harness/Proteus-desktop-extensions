@@ -171,44 +171,60 @@ pub fn panel_contents(entries: &[LogEntry], changes: &Value, now: f64) -> Vec<Va
     children
 }
 
-impl Git {
-    fn fetch_log(host: &Host, all: bool, skip: usize) -> Result<Log> {
+/// Branch and graph own their offsets and pending requests independently.
+#[derive(Default)]
+pub(super) struct Pages<const ALL: bool> {
+    pub(super) loaded: Option<Log>,
+    pub(super) pending: bool,
+}
+
+impl<const ALL: bool> Pages<ALL> {
+    fn fetch_log(host: &Host, skip: usize) -> Result<Log> {
         let (limit, skip) = (PAGE.to_string(), skip.to_string());
-        let scope = if all { "true" } else { "false" };
+        let scope = if ALL { "true" } else { "false" };
         let page = host.deferred_shared_api(
             "/workspace/log",
             &[("limit", &limit), ("skip", &skip), ("all", scope)],
         )?;
-        Ok(Log::decode_page(&page, all))
+        Ok(Log::decode_page(&page, ALL))
     }
 
-    /// Load history for the current branch or, with `all`, every ref.
-    pub fn ensure_history(&mut self, host: &Host, all: bool) -> Result<()> {
-        let slot = if all { &mut self.graph } else { &mut self.log };
-        if slot.is_none() {
-            *slot = Some(Self::fetch_log(host, all, 0)?);
-        }
-        Ok(())
+    pub(super) fn load(&mut self, host: &Host) -> Result<&mut Log> {
+        Ok(match &mut self.loaded {
+            Some(log) => log,
+            slot => slot.insert(Self::fetch_log(host, 0)?),
+        })
     }
 
-    pub fn more(&mut self, host: &Host, all: bool) -> Result {
-        self.ensure_history(host, all)?;
-        let slot = if all { &mut self.graph } else { &mut self.log };
-        let log = slot.as_ref().expect("history was loaded");
+    pub(super) fn more(&mut self, host: &Host) -> Result {
+        let log = self.load(host)?;
         // A second click may arrive after the last page removed the button.
         // An exhausted graph has no next offset, just like branch history.
-        if !log.more || (!all && !log.can_page_branch()) {
+        if !log.more || (!ALL && !log.can_page_branch()) {
             return Ok(());
         }
-        let page = Self::fetch_log(host, all, log.entries.len())?;
-        if all {
-            slot.as_mut().expect("history was loaded").append_page(page);
+        let page = Self::fetch_log(host, log.entries.len())?;
+        if ALL {
+            log.append_page(page);
         } else {
-            Log::append_branch_page(slot, page);
+            Log::append_branch_page(&mut self.loaded, page);
         }
         Ok(())
     }
 
+    pub(super) fn request(&mut self, host: &Host, notice: &mut Option<String>) {
+        self.pending = match self.more(host) {
+            Ok(()) => false,
+            Err(error) if error.is::<proteus_extension::HttpPending>() => true,
+            Err(error) => {
+                *notice = Some(error.to_string());
+                false
+            }
+        };
+    }
+}
+
+impl Git {
     /// HEAD has a parent: «Отменить коммит» has a commit to return to.
     pub fn head_has_parent(&mut self, host: &Host, short: &str) -> bool {
         if let Some((known, parent)) = &self.head_parent
@@ -216,7 +232,7 @@ impl Git {
         {
             return *parent;
         }
-        let parent = match self.log.as_ref().and_then(|log| log.entries.first()) {
+        let parent = match self.log.loaded.as_ref().and_then(|log| log.entries.first()) {
             Some(entry) if entry.short() == short => entry.parents.has_any(),
             _ => {
                 let reply = host
@@ -318,7 +334,7 @@ impl Git {
     }
 
     pub fn short_of<'a>(&'a self, hash: &'a str) -> &'a str {
-        let logs = [self.log.as_ref(), self.graph.as_ref()];
+        let logs = [self.log.loaded.as_ref(), self.graph.loaded.as_ref()];
         logs.into_iter()
             .flatten()
             .flat_map(|log| &log.entries)
@@ -340,15 +356,13 @@ mod tests {
 
     #[test]
     fn commit_argument_keeps_cached_short_and_seven_character_fallback() {
-        let git = Git {
-            log: Some(Log::from_page(json!({
-                "entries": [{"hash": "abcdef012345", "short": "AbCd"}],
-            }))),
-            graph: Some(Log::from_page(json!({
-                "entries": [{"hash": "abcdef012345", "short": "ffff"}],
-            }))),
-            ..Git::default()
-        };
+        let mut git = Git::default();
+        git.log.loaded = Some(Log::from_page(json!({
+            "entries": [{"hash": "abcdef012345", "short": "AbCd"}],
+        })));
+        git.graph.loaded = Some(Log::from_page(json!({
+            "entries": [{"hash": "abcdef012345", "short": "ffff"}],
+        })));
         assert_eq!(git.commit_argument("abcdef012345"), "Коммит AbCd");
         assert_eq!(git.commit_argument("0123456789"), "Коммит 0123456");
     }
@@ -511,12 +525,10 @@ mod tests {
         assert!(invalid.parents.has_any() && invalid.parents.ids().next().is_none());
         let merge = LogEntry::from(json!({"parents":["a",null,"","a","b"]}));
         assert!(merge.parents.has_any() && merge.parents.ids().eq(["a", "", "a", "b"]));
-        let mut git = Git {
-            log: Some(Log::from_page(
-                json!({"entries":[{"short":"broken", "parents":[false]}]}),
-            )),
-            ..Git::default()
-        };
+        let mut git = Git::default();
+        git.log.loaded = Some(Log::from_page(
+            json!({"entries":[{"short":"broken", "parents":[false]}]}),
+        ));
         assert!(git.head_has_parent(&Host::default(), "broken"));
         let graph = rows(&page.entries, None);
         assert_eq!(

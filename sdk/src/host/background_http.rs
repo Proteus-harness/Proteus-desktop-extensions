@@ -159,7 +159,6 @@ pub(super) struct Reads {
     requests: HashMap<ReadKey, ReadEntry>,
     retry: Option<Wake>,
     first_expiry: Option<Instant>,
-    pub(super) unscoped_completion: bool,
     waiting_views: BTreeMap<String, Vec<Wake>>,
 }
 
@@ -209,15 +208,6 @@ impl Reads {
         self.waiting_views.remove(view);
     }
 
-    pub(super) fn ready_views(&mut self) -> Vec<String> {
-        self.waiting_views
-            .extract_if(.., |_, reads| {
-                reads.iter().any(|wake| wake.ready.load(Ordering::Relaxed))
-            })
-            .map(|(view, _)| view)
-            .collect()
-    }
-
     pub(super) fn pending(&self) -> bool {
         self.retry.is_some()
             || self
@@ -226,7 +216,10 @@ impl Reads {
                 .any(|entry| matches!(entry, ReadEntry::Pending(..)))
     }
 
-    pub(super) fn tick(&mut self, live: impl Fn(Option<&str>, Option<&str>) -> bool) -> bool {
+    pub(super) fn tick(
+        &mut self,
+        live: impl Fn(Option<&str>, Option<&str>) -> bool,
+    ) -> Option<(Vec<String>, bool)> {
         let now = Instant::now();
         let mut retained_bytes = 0;
         self.requests.retain(|key, entry| {
@@ -238,12 +231,13 @@ impl Reads {
             }
             true
         });
-        self.unscoped_completion = false;
-        let mut updated = false;
-        if let Some(wake) = self.retry.take() {
-            self.unscoped_completion |= wake.without_view.load(Ordering::Relaxed);
+        let mut include_poll = None;
+        let mut complete = |wake: &Wake| {
+            *include_poll.get_or_insert(false) |= wake.without_view.load(Ordering::Relaxed);
             wake.ready.store(true, Ordering::Relaxed);
-            updated = true;
+        };
+        if let Some(wake) = self.retry.take() {
+            complete(&wake);
         }
         for entry in self.requests.values_mut() {
             let ReadEntry::Pending(pending, wake) = entry else {
@@ -252,8 +246,7 @@ impl Reads {
             let Some(result) = pending.try_result() else {
                 continue;
             };
-            self.unscoped_completion |= wake.without_view.load(Ordering::Relaxed);
-            wake.ready.store(true, Ordering::Relaxed);
+            complete(wake);
             let deadline = now + Duration::from_secs(1);
             // Fixed TTL and monotonically assigned deadlines: no new completion
             // expires earlier. Invalidation may leave one harmless early wake.
@@ -271,9 +264,16 @@ impl Reads {
                 bytes,
                 result,
             };
-            updated = true;
         }
-        updated
+        let include_poll = include_poll?;
+        let waiters = self
+            .waiting_views
+            .extract_if(.., |_, reads| {
+                reads.iter().any(|wake| wake.ready.load(Ordering::Relaxed))
+            })
+            .map(|(view, _)| view)
+            .collect();
+        Some((waiters, include_poll))
     }
 
     fn read(
@@ -520,7 +520,8 @@ mod tests {
         );
         assert!(!reads.requests.contains_key(&key("first")));
         assert!(reads.requests.contains_key(&key("second")));
-        assert!(reads.ready_views().is_empty() && !reads.unscoped_completion);
+        assert!(reads.waiting_views.is_empty());
+        assert!(reads.tick(|_, _| true).is_none());
         drop(sender);
         assert_eq!(
             reads.receive(&inbox, None),
@@ -543,12 +544,17 @@ mod tests {
         reads
             .waiting_views
             .insert("rebound".into(), vec![other.clone()]);
-        assert!(reads.ready_views().is_empty());
-        shared.ready.store(true, Ordering::Relaxed);
-        assert_eq!(reads.ready_views(), ["first", "second"]);
-        assert!(reads.ready_views().is_empty());
-        other.ready.store(true, Ordering::Relaxed);
-        assert_eq!(reads.ready_views(), ["rebound"]);
+        assert!(reads.tick(|_, _| true).is_none());
+        reads.retry = Some(shared);
+        let (views, poll) = reads.tick(|_, _| true).unwrap();
+        assert_eq!(views, ["first", "second"]);
+        assert!(!poll);
+        assert!(reads.tick(|_, _| true).is_none());
+        other.without_view.store(true, Ordering::Relaxed);
+        reads.retry = Some(other);
+        let (views, poll) = reads.tick(|_, _| true).unwrap();
+        assert_eq!(views, ["rebound"]);
+        assert!(poll);
     }
 
     #[test]
@@ -586,7 +592,7 @@ mod tests {
         };
         let settle = || {
             let deadline = Instant::now() + Duration::from_secs(3);
-            while !host.http_reads.borrow_mut().tick(|_, _| true) {
+            while host.http_reads.borrow_mut().tick(|_, _| true).is_none() {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -635,19 +641,23 @@ mod tests {
         started.recv_timeout(Duration::from_secs(2)).unwrap();
 
         host.session = Some("new".into());
-        host.http_reads
-            .get_mut()
-            .tick(|session, _| session == Some("new"));
+        assert!(
+            host.http_reads
+                .get_mut()
+                .tick(|session, _| session == Some("new"))
+                .is_none()
+        );
         assert!(
             host.deferred_api("/example", &[])
                 .unwrap_err()
                 .is::<HttpPending>()
         );
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !host
+        while host
             .http_reads
             .get_mut()
             .tick(|session, _| session == Some("new"))
+            .is_none()
         {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::*;
 use model::{Snapshot, Status};
 use proteus_extension::json;
@@ -66,7 +68,14 @@ fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
     let mut selection = model::CurrentTool::default();
     let turn = selection.find(entries, 0, running);
     let popup = turn.snapshot();
-    assert_eq!(turn.summary(), popup.as_ref().map(Snapshot::summary));
+    // Start a second selection with the badge so the two readers do not
+    // prove each other right by reusing the same cached progress.
+    let mut other = model::CurrentTool::default();
+    let badge = other.find(entries, 0, running);
+    let summary = badge.summary();
+    assert_eq!(summary, popup.as_ref().map(Snapshot::summary));
+    assert_eq!(turn.summary(), summary);
+    assert_eq!(badge.snapshot(), popup);
     popup
 }
 
@@ -143,25 +152,23 @@ fn effective_arguments_and_encoded_arguments_share_the_parser() {
 
 #[test]
 fn immediate_plan_borrows_typed_step_text_but_decoded_and_cached_plans_own_it() {
-    use std::borrow::Cow;
-
     let tool = json!({"args":{"plan":[{"step":"previous","status":"pending"}]},
                       "effective_args":{"plan":[{"step":"новый шаг","status":"in_progress"}]}});
-    let projected = Snapshot::from_tool(&tool);
+    let projected = Snapshot::from_tool(Cow::Borrowed(&tool));
     let source = tool["effective_args"]["plan"][0]["step"].as_str().unwrap();
     assert!(matches!(&projected.steps[0].text, Cow::Borrowed(text) if std::ptr::eq(*text, source)));
 
     let source_ptr = source.as_ptr();
-    let retained = Snapshot::from_tool_owned(tool);
+    let retained = Snapshot::from_tool(Cow::Owned(tool));
     assert!(matches!(&retained.steps[0].text,
         Cow::Owned(text) if text == "новый шаг" && text.as_ptr() == source_ptr));
 
     let encoded = json!({"args":{"plan":[{"step":"previous","status":"pending"}]},
                          "effective_args":r#"{"plan":[{"step":"строка","status":"completed"}]}"#});
-    let decoded = Snapshot::from_tool(&encoded);
+    let decoded = Snapshot::from_tool(Cow::Borrowed(&encoded));
     assert!(matches!(&decoded.steps[0].text, Cow::Owned(text) if text == "строка"));
     assert_eq!(decoded.done, 1);
-    let retained = Snapshot::from_tool_owned(encoded.clone());
+    let retained = Snapshot::from_tool(Cow::Owned(encoded.clone()));
     assert_eq!(retained, decoded);
 }
 
@@ -363,7 +370,7 @@ fn blank_step_text_keeps_a_labeled_row_without_changing_progress() {
         {"step":"  named step  ","status":"pending"}
     ]}))];
     let turn = current(&entries, true).unwrap();
-    let latest = Snapshot::from_tool_owned(entries[0]["tool"].clone());
+    let latest = Snapshot::from_tool(Cow::Owned(entries[0]["tool"].clone()));
     assert_eq!(turn.summary(), "План 1/3");
     assert_eq!(turn, latest);
     assert_eq!(latest.steps[0].text, "");
@@ -402,7 +409,7 @@ fn projected_completed_rows_keep_typed_status_and_duplicates_in_order() {
         null
     ]});
     let mut tool = json!({"name":"update_plan","status":"done","args":args,"effective_args":null});
-    let original = Snapshot::from_tool(&tool);
+    let original = Snapshot::from_tool(Cow::Borrowed(&tool));
     assert_eq!(original.done, 3);
     assert_eq!(original.summary(), "План 3/7");
     let rows: Vec<_> = original
@@ -425,7 +432,7 @@ fn projected_completed_rows_keep_typed_status_and_duplicates_in_order() {
 
     let mut edited = tool.clone();
     edited["effective_args"] = json!(tool["args"].to_string());
-    assert_eq!(Snapshot::from_tool(&edited), original);
+    assert_eq!(Snapshot::from_tool(Cow::Borrowed(&edited)), original);
 
     tool["effective_args"] = json!({"plan":[
         {"step":"","status":"completed"},

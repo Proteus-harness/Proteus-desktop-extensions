@@ -25,7 +25,7 @@ use proteus_extension::{
 };
 
 use details::GraphHit;
-use history_data::Log;
+use history::Pages;
 use model::{Document, Group};
 
 const POLL: Duration = Duration::from_secs(5);
@@ -43,8 +43,8 @@ pub struct Git {
     /// Branch picker has a separate freshness window from the working-tree snapshot.
     branches: Option<BranchSnapshot>,
     /// History of the current branch and, for the graph document, of every ref.
-    log: Option<Log>,
-    graph: Option<Log>,
+    log: Pages<false>,
+    graph: Pages<true>,
     graph_revision: Option<String>,
     graph_deadline: Option<Instant>,
     legacy_graph_poll: bool,
@@ -70,9 +70,6 @@ pub struct Git {
     no_verify: bool,
     error: Option<String>,
     mutation: Option<(PendingHttp, Mutation)>,
-    // Branch history and the graph have independent next pages.
-    pending_log_page: bool,
-    pending_graph_page: bool,
     /// Revision-invalidated working diffs with a separate 16-entry/8 MiB LRU.
     diffs: cache::WorkingCache,
     change_pages: HashMap<String, changes::Page>,
@@ -82,7 +79,6 @@ pub struct Git {
     commit_files: HashMap<String, String>,
     detail_folders: HashSet<String>,
     graph_query: details::GraphQuery,
-    graph_case: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -273,12 +269,12 @@ impl Extension for Git {
         if surface != Surface::Panel {
             self.selected_rows.remove(view);
         }
-        if surface != Surface::Document
-            || !matches!(Document::parse(argument.unwrap_or("")), Document::Changes)
-        {
+        let document =
+            (surface == Surface::Document).then(|| Document::parse(argument.unwrap_or_default()));
+        if document != Some(Document::Changes) {
             self.change_pages.remove(view);
         }
-        if surface != Surface::Document {
+        if document.is_none() {
             self.diffs.release_reader(view);
         }
         if surface == Surface::Preview {
@@ -326,40 +322,32 @@ impl Extension for Git {
             host.show(view, root);
             return Ok(());
         }
-        match surface {
-            Surface::Panel => {
+        let Some(document) = document else {
+            if surface == Surface::Panel {
                 self.refresh(host)?;
                 self.continue_amend(host);
                 let root = self.panel(host, view);
                 host.show(view, root);
             }
-            Surface::Document => {
-                let document = Document::parse(argument.unwrap_or(""));
-                if matches!(document, Document::Changes | Document::Diff(_)) {
-                    self.diffs.read_from(view);
-                } else {
-                    self.diffs.release_reader(view);
-                }
-                match &document {
-                    Document::Commit(_) => {}
-                    Document::Graph => self.refresh_graph(host)?,
-                    Document::Changes | Document::Diff(_) => self.refresh(host)?,
-                }
-                let title = match &document {
-                    Document::Commit(hash) => format!("Commit {hash}"),
-                    Document::Graph => "Commit Graph".into(),
-                    Document::Changes => "Working Tree".into(),
-                    Document::Diff(path) => format!("{} · Diff", model::name(path)),
-                };
-                let root = self.document(host, view, &document)?;
-                host.show_with_title(view, root, &title);
+            return Ok(());
+        };
+        if document.reads_worktree() {
+            self.diffs.read_from(view);
+            self.refresh(host)?;
+        } else {
+            self.diffs.release_reader(view);
+            if document == Document::Graph {
+                self.refresh_graph(host)?;
             }
-            Surface::Badge
-            | Surface::Popup
-            | Surface::Page
-            | Surface::Content
-            | Surface::Preview => {}
         }
+        let title = match &document {
+            Document::Commit(hash) => format!("Commit {hash}"),
+            Document::Graph => "Commit Graph".into(),
+            Document::Changes => "Working Tree".into(),
+            Document::Diff(path) => format!("{} · Diff", model::name(path)),
+        };
+        let root = self.document(host, view, &document)?;
+        host.show_with_title(view, root, &title);
         Ok(())
     }
 
@@ -550,9 +538,8 @@ impl Extension for Git {
                     host.open_document(&self.commit_argument(hash), action != "keep_commit", true);
                 }
             }
-            "more" | "graph_more" => {
-                self.request_history_page(host, action == "graph_more");
-            }
+            "more" => self.log.request(host, &mut self.error),
+            "graph_more" => self.graph.request(host, &mut self.error),
             "refresh" => {
                 self.invalidate_status_read(host);
                 self.invalidate_refs();
@@ -582,7 +569,7 @@ impl Extension for Git {
                 self.select_graph_hit(GraphHit::First);
             }
             "graph_case" => {
-                self.graph_case = !self.graph_case;
+                self.graph_query.toggle_case();
                 self.select_graph_hit(GraphHit::First);
             }
             "graph_previous" => self.select_graph_hit(GraphHit::Previous),
@@ -669,27 +656,11 @@ impl Git {
     }
 
     fn continue_history(&mut self, host: &Host) {
-        if self.pending_log_page {
-            self.request_history_page(host, false);
+        if self.log.pending {
+            self.log.request(host, &mut self.error);
         }
-        if self.pending_graph_page {
-            self.request_history_page(host, true);
-        }
-    }
-
-    fn request_history_page(&mut self, host: &Host, all: bool) {
-        let pending = match self.more(host, all) {
-            Ok(()) => false,
-            Err(error) if error.is::<proteus_extension::HttpPending>() => true,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                false
-            }
-        };
-        if all {
-            self.pending_graph_page = pending;
-        } else {
-            self.pending_log_page = pending;
+        if self.graph.pending {
+            self.graph.request(host, &mut self.error);
         }
     }
 
@@ -709,10 +680,7 @@ impl Git {
         if self.legacy_graph_poll
             || host.has_session_view(|surface, argument| match surface {
                 Surface::Panel => true,
-                Surface::Document => matches!(
-                    Document::parse(argument.unwrap_or("")),
-                    Document::Changes | Document::Diff(_)
-                ),
+                Surface::Document => Document::parse(argument.unwrap_or_default()).reads_worktree(),
                 _ => false,
             })
         {
@@ -746,7 +714,7 @@ impl Git {
 
     fn observe_graph_refs(&mut self, revision: Option<&str>) {
         if self.graph_revision.as_deref() != revision {
-            self.graph = None;
+            self.graph.loaded = None;
             self.graph_revision = revision.map(str::to_owned);
         }
         self.graph_deadline = Some(Instant::now() + POLL);
@@ -798,12 +766,12 @@ impl Git {
             } else {
                 None
             };
-            self.log = None;
+            self.log.loaded = None;
             self.branches = picker;
             // Older full replies cannot use the shared token; retain their
             // existing branch/HEAD invalidation rule.
             if current_refs.2.as_str().is_none() {
-                self.graph = None;
+                self.graph.loaded = None;
             }
             self.has_detailed_snapshot = true;
         }
@@ -827,11 +795,9 @@ impl Git {
 
     fn invalidate_refs(&mut self) {
         self.branches = None;
-        self.log = None;
-        self.graph = None;
+        self.log = Pages::default();
+        self.graph = Pages::default();
         self.graph_deadline = None;
-        self.pending_log_page = false;
-        self.pending_graph_page = false;
     }
 
     fn submit(

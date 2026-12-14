@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 use proteus_extension::json;
 
@@ -13,7 +15,7 @@ fn workspace(folders: &[(&str, &[(&str, bool)])]) -> HashMap<String, Listing> {
                     json!({"name": name, "path": path, "kind": if *directory { "directory" } else { "file" }})
                 })
                 .collect();
-            (folder.to_string(), Listing::parse(json!({"entries": entries})))
+            (folder.to_string(), Listing::parse(&json!({"entries": entries})))
         })
         .collect()
 }
@@ -317,7 +319,7 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
                 ("leaf", "file")
             };
             Ok(Listing::parse(
-                json!({"entries":[{"name":name,"kind":kind,"path":paths::join(parent, name).unwrap()}]}),
+                &json!({"entries":[{"name":name,"kind":kind,"path":paths::join(parent, name).unwrap()}]}),
             ))
         };
         let mut project = Project::default();
@@ -328,7 +330,7 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
         // Up to CHAIN listings are already cached; don't eagerly load the
         // terminal one. A failed old listing there should be retried on render.
         if length > CHAIN {
-            project.listings.insert(path.clone(), None);
+            project.listings.insert(path.clone(), Failed);
         }
         project.expand(path, &mut |_| {
             panic!("expand should not list beyond the folded row")
@@ -495,14 +497,14 @@ fn only_complete_parent_absence_prunes_unknown_descendants() {
     project.expanded.extend(["a".into(), "a/b".into()]);
     project
         .listings
-        .insert(String::new(), Some(Rc::new(folders[""].clone())));
-    project.listings.insert("a".into(), None);
+        .insert(String::new(), Fresh(Rc::new(folders[""].clone())));
+    project.listings.insert("a".into(), Failed);
     project.prune();
     assert!(project.is_expanded("a/b") && project.exists("a/b"));
 
     project.listings.insert(
         "a".into(),
-        Some(Rc::new(Listing {
+        Fresh(Rc::new(Listing {
             workspace_path: None,
             entries: Box::default(),
             truncated: true,
@@ -513,7 +515,7 @@ fn only_complete_parent_absence_prunes_unknown_descendants() {
 
     project
         .listings
-        .insert("a".into(), Some(Rc::new(Listing::default())));
+        .insert("a".into(), Fresh(Rc::new(Listing::default())));
     project.prune();
     assert!(!project.is_expanded("a/b") && !project.exists("a/b"));
     assert!(project.is_expanded("a") && project.exists("a"));
@@ -628,7 +630,7 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
         .unwrap();
     assert_eq!(rows, warm);
 
-    let old = Rc::downgrade(project.listings["a/β"].as_ref().unwrap());
+    let old = Rc::downgrade(project.listings["a/β"].body().unwrap());
     project.invalidate(false);
     assert!(
         old.upgrade().is_some(),
@@ -670,7 +672,7 @@ fn open_branches_keep_their_rows_and_types_while_each_replacement_is_pending() {
                 json!({"name": name, "path": format!("{folder}/{name}"), "kind": "file"})
             })
             .collect::<Vec<_>>();
-        data.insert(folder.into(), Listing::parse(json!({"entries": entries})));
+        data.insert(folder.into(), Listing::parse(&json!({"entries": entries})));
     }
     let mut project = Project::default();
     project.expanded.extend(["a".into(), "b".into()]);
@@ -802,7 +804,7 @@ fn an_open_branch_reads_before_earlier_unopened_siblings() {
         })
         .chain([json!({"name":"opened","path":"opened","kind":"directory"})])
         .collect::<Vec<_>>();
-    let root = Listing::parse(json!({"entries": root}));
+    let root = Listing::parse(&json!({"entries": root}));
     let mut reads = Vec::new();
     let mut project = Project::default();
     project.reveal("opened/file");
@@ -839,7 +841,7 @@ fn a_confirmed_removal_drops_cached_descendants_and_their_open_state() {
     assert_eq!(rows.len(), 1);
     assert!(project.listings.keys().all(String::is_empty));
     assert_eq!(project.expanded, HashSet::from([String::new()]));
-    assert!(project.stale.is_empty());
+    assert!(!project.listings.values().any(|row| matches!(row, Stale(_))));
 }
 
 #[test]
@@ -860,8 +862,11 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
         "truncated": true
     });
     let reply = Arc::new(source);
-    let listed = Listing::parse(Arc::clone(&reply));
+    let released = Arc::downgrade(&reply);
+    let listed = Listing::parse(&reply);
     assert_eq!(Arc::strong_count(&reply), 1);
+    drop(reply);
+    assert!(released.upgrade().is_none());
     assert!(listed.truncated);
     assert_eq!(
         listed
@@ -906,7 +911,7 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
             (entry.path.as_str(), entry.name())
         );
     }
-    let malformed = Listing::parse(json!({
+    let malformed = Listing::parse(&json!({
         "entries":false,"workspace_path":"/fixture/project","truncated":true
     }));
     assert!(malformed.entries.is_empty());
@@ -918,7 +923,7 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
 }
 
 #[test]
-fn listing_reuses_owned_root_and_alias_allocations() {
+fn listing_keeps_only_its_own_root_and_alias_strings() {
     let source: Value = serde_json::from_str(
         r#"{"workspace_path":"/fixture/проект","entries":[
             {"name":"Редактор","path":"src/editor.rs","kind":"file"},
@@ -928,12 +933,14 @@ fn listing_reuses_owned_root_and_alias_allocations() {
     .unwrap();
     let root = source["workspace_path"].as_str().unwrap().as_ptr();
     let alias = source["entries"][0]["name"].as_str().unwrap().as_ptr();
-    let listed = Listing::parse(source);
+    let listed = Listing::parse(&source);
     assert_eq!(listed.workspace_path.as_deref(), Some("/fixture/проект"));
     assert_eq!(listed.entries[0].name(), "Редактор");
     assert_eq!(listed.entries[1].name(), "README");
-    assert_eq!(listed.workspace_path.as_deref().unwrap().as_ptr(), root);
-    assert_eq!(listed.entries[0].name().as_ptr(), alias);
+    assert_ne!(listed.workspace_path.as_deref().unwrap().as_ptr(), root);
+    assert_ne!(listed.entries[0].name().as_ptr(), alias);
+    let path = listed.workspace_path.as_ref().unwrap();
+    assert_eq!(path.capacity(), path.len());
     assert_eq!(
         listed.entries[1].name().as_ptr(),
         listed.entries[1].path.as_ptr()
@@ -941,7 +948,7 @@ fn listing_reuses_owned_root_and_alias_allocations() {
 }
 
 #[test]
-fn listing_moves_only_tight_raw_paths_and_preserves_defaults() {
+fn listing_keeps_tight_independent_paths_and_preserves_defaults() {
     let raw = r#"{"entries":[{"name":"same","path":"ordinary/имя","kind":"file"},
                            {"name":"alias","path":"././dir/имя","kind":"directory"},
                            {"name":"wide","path":"replace","kind":"file"},
@@ -953,9 +960,9 @@ fn listing_moves_only_tight_raw_paths_and_preserves_defaults() {
     wide.push_str("dir/loose");
     source["entries"][2]["path"] = Value::String(wide);
     let ordinary = source["entries"][0]["path"].as_str().unwrap().as_ptr();
-    let listed = Listing::parse(source);
+    let listed = Listing::parse(&source);
     assert!(listed.truncated);
-    assert_eq!(listed.entries[0].path.as_ptr(), ordinary);
+    assert_ne!(listed.entries[0].path.as_ptr(), ordinary);
     assert_eq!(
         listed
             .entries
@@ -970,7 +977,7 @@ fn listing_moves_only_tight_raw_paths_and_preserves_defaults() {
             .iter()
             .all(|e| e.path.capacity() == e.path.len())
     );
-    assert!(Listing::parse(json!({"entries":17})).entries.is_empty());
+    assert!(Listing::parse(&json!({"entries":17})).entries.is_empty());
 }
 
 #[test]
@@ -1055,7 +1062,7 @@ fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
     let mut load = |path: &str| {
         assert!(path.is_empty());
         reads.set(reads.get() + 1);
-        Ok(Listing::parse(json!({
+        Ok(Listing::parse(&json!({
             "workspace_path": "/fixture/same-root",
             "entries": [{"path":"файл.rs","name":"файл.rs","kind":"file"}],
         })))
@@ -1114,7 +1121,7 @@ fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
         }
         p.listings.insert(
             parent.into(),
-            Some(Rc::new(Listing {
+            Fresh(Rc::new(Listing {
                 entries: entries.into_boxed_slice(),
                 truncated: parent == "partial",
                 workspace_path: None,
@@ -1150,7 +1157,7 @@ fn collapsing_only_cancels_overlapping_deferred_expansions() {
             let mut reads = Vec::new();
             project.continue_expansion(&mut |folder| {
                 reads.push(folder.to_owned());
-                Ok(Listing::parse(json!({"entries":[]})))
+                Ok(Listing::parse(&json!({"entries":[]})))
             });
             if matches!(cut, "src2" | "other") {
                 assert_eq!(reads, ["src/dir"]);
@@ -1172,7 +1179,7 @@ fn parking_collapsed_file_listings_keeps_fold_shape_until_the_user_opens_the_fol
     let rows = project
         .lines("fixture", &mut |p| Ok(data[p].clone()))
         .unwrap();
-    let cached = Rc::downgrade(project.listings["src"].as_ref().unwrap());
+    let cached = Rc::downgrade(project.listings["src"].body().unwrap());
     project.expanding_subtree = Some("src".into());
     project.release_idle_listings(None);
     assert!(cached.upgrade().is_some());
@@ -1197,5 +1204,5 @@ fn parking_collapsed_file_listings_keeps_fold_shape_until_the_user_opens_the_fol
     project.collapse("src");
     project.release_idle_listings(None);
     project.invalidate(true);
-    assert!(project.folded_stops.is_empty());
+    assert!(!project.listings.values().any(|row| matches!(row, Parked)));
 }

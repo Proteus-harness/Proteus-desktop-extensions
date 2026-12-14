@@ -71,7 +71,8 @@ pub(super) fn parse<'a>(
     } else {
         Vec::new()
     };
-    let markdown::mdast::Node::Root(root) = root else {
+    use markdown::mdast::Node;
+    let Node::Root(root) = root else {
         return Parsed::default();
     };
     let prose_at_start = check_prose_start
@@ -79,7 +80,7 @@ pub(super) fn parse<'a>(
             .children
             .first()
             .filter(|node| is_prose(node))
-            .and_then(markdown::mdast::Node::position)
+            .and_then(Node::position)
             .is_some_and(|position| !text[..position.start.offset].contains(['\r', '\n']));
     let prose_breaks = if split_prose && text.len() >= PROSE_SECTION_BYTES {
         root.children
@@ -92,27 +93,21 @@ pub(super) fn parse<'a>(
     let blocks = root
         .children
         .into_iter()
-        .filter_map(|node| match node {
-            markdown::mdast::Node::Code(code) => Some((
-                code.position,
-                Some(code.lang.unwrap_or_default()),
-                code.value,
-            )),
-            markdown::mdast::Node::Math(math) => Some((math.position, None, math.value)),
-            _ => None,
-        })
+        // Reserve the ordinal before skipping an incomplete display formula.
+        .filter(|node| matches!(node, Node::Code(_) | Node::Math(_)))
         .enumerate()
-        .filter_map(|(ordinal, (position, code_language, value))| {
-            let position = position?;
+        .filter_map(|(ordinal, node)| {
+            let position = node.position()?;
             let range = position.start.offset..position.end.offset;
             let raw = text.get(range.clone())?;
             let closed = closed_source(raw).map(|source| &raw[source]);
-            let (language, body) = if let Some(mut language) = code_language {
+            let (language, body) = if let Node::Code(code) = node {
+                let mut language = code.lang.unwrap_or_default();
                 language.make_ascii_lowercase();
                 let body = match closed {
                     Some(source) if languages.can_embed(&language) => Body::Child(source),
                     Some(source) => Body::ClosedCode(source),
-                    None => Body::ParserCode(value),
+                    None => Body::ParserCode(code.value),
                 };
                 (language, body)
             } else {

@@ -230,7 +230,7 @@ fn authoritative_absence_is_cached_but_not_ready_retries_only_on_an_input_event(
     assert_eq!(error, NOT_READY);
     assert!(matches!(
         cache.attempt.as_ref().unwrap().outcome,
-        Outcome::NotReady
+        Err(Cow::Borrowed(NOT_READY))
     ));
     assert!(cache.lookup(key(&host), 1, pending).is_err());
     assert_eq!(calls.get(), 1);
@@ -331,7 +331,7 @@ fn mounted_popups_share_one_root_and_only_the_current_attempt() {
     assert_eq!(builds.get(), 1);
 
     drop((older_view, reopened));
-    let weak_root = &plan.popup_root;
+    let weak_root = &plan.popup.root;
     assert!(weak_root.upgrade().is_none());
     let old_attempt = plan.popup_root(render);
     assert_eq!(builds.get(), 2);
@@ -383,4 +383,25 @@ fn rejected_updates_release_only_the_tool_and_keep_previous_plans_and_boundaries
         assert_eq!(host.entries[2]["tool"], draft);
         assert_eq!(host.entries[3]["tool"], Value::Null);
     }
+}
+
+#[test]
+fn current_popups_share_only_mounted_roots_for_the_same_projection() {
+    use proteus_extension::ui;
+
+    let mut cache = MountedPopup::<(u64, bool)>::default();
+    let first = cache.root((1, true), || ui::text("running"));
+    let sibling = cache.root((1, true), || unreachable!());
+    assert!(Arc::ptr_eq(&first, &sibling));
+    let later = cache.root((1, false), || ui::text("settled"));
+    assert!(!Arc::ptr_eq(&first, &later));
+    let fresh = cache.root((2, false), || ui::text("next entry"));
+    assert_ne!(later, fresh);
+    let last = Arc::downgrade(&fresh);
+    drop(fresh);
+    assert!(last.upgrade().is_none());
+    assert_eq!(
+        cache.root((2, false), || ui::text("rebuilt")).as_ref(),
+        &ui::text("rebuilt")
+    );
 }

@@ -35,14 +35,14 @@ impl Host {
     /// view, not the callback currently delivering the result. A moved view
     /// follows its own window only within the operation's session.
     pub fn open_document_for(&self, view: &str, argument: &str, preview: bool, focus: bool) {
-        if let Some(context) = self.view_contexts.get(view)
+        if let Some(route) = self.routes.get(view)
             && self
                 .contexts
-                .get(context)
+                .get(&route.context)
                 .is_some_and(|scope| scope.session == self.session)
         {
             self.send_ref(&Command::OpenDocument {
-                context: Some(context),
+                context: Some(&route.context),
                 view: Some(view),
                 argument,
                 preview,
@@ -79,9 +79,9 @@ impl Host {
                 continue;
             }
             let session = self
-                .view_contexts
+                .routes
                 .get(view)
-                .and_then(|context| self.contexts.get(context))
+                .and_then(|route| self.contexts.get(&route.context))
                 .and_then(|scope| scope.session.as_deref());
             if session == self.session.as_deref() {
                 *argument = Some(Arc::clone(
@@ -126,12 +126,12 @@ mod tests {
                     ..Scope::default()
                 },
             );
-            host.view_contexts.insert(context.into(), context.into());
+            host.bind_view(context, context.into(), false);
             host.views.insert(
                 context.into(),
                 (Surface::Document, Some(Arc::new("old".into()))),
             );
-            host.sequences.insert(context.into(), 17);
+            host.routes.get_mut(context).unwrap().sequence = 17;
             host.show(context, ui::text("old"));
         }
         host.retarget_document("old", "new").unwrap();
@@ -171,8 +171,7 @@ mod tests {
                     ..Scope::default()
                 },
             );
-            host.view_contexts
-                .insert(format!("{context}.panel"), context.into());
+            host.bind_view(&format!("{context}.panel"), context.into(), false);
         }
         host.open_document_for("closed", "first.rs", false, true);
         host.open_document_for("unrelated.panel", "first.rs", false, true);

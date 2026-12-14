@@ -37,26 +37,23 @@ pub fn ring(host: &Host, percent: f64, tone: &str) -> Value {
     }
 }
 
+fn control<T: Copy + Into<Value>>(
+    key: &str,
+    choices: &[(T, &str)],
+    (id, label): (T, &str),
+) -> Value {
+    let options = choices.iter().map(|&(id, label)| (id.into(), label.into()));
+    select_owned(key, label, options, &id.into(), key)
+}
+
 pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
+    const HIDDEN: (bool, &str) = (true, "Скрывать");
+    const SHOWN: (bool, &str) = (false, "Показывать");
     let hide = hide_when_empty(host, default_hide);
-    let choices = [
-        (json!(true), "Скрывать".into()),
-        (json!(false), "Показывать".into()),
-    ];
     let visibility = setting_row(
         "badge-visibility",
         "При отсутствии данных",
-        select_owned(
-            HIDE,
-            if hide {
-                "Скрывать"
-            } else {
-                "Показывать"
-            },
-            choices,
-            &json!(hide),
-            HIDE,
-        ),
+        control(HIDE, &[HIDDEN, SHOWN], if hide { HIDDEN } else { SHOWN }),
     )
     .maybe(
         "reset",
@@ -64,21 +61,20 @@ pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
     );
     let mut rows = vec![visibility];
     if configurable_ring {
-        let (selected, label) = host
+        let selected = host
             .preferences()
             .get(DISPLAY)
             .and_then(known_format)
             .unwrap_or(FORMATS[0]);
-        let choices = FORMATS.map(|(id, label)| (json!(id), label.to_owned()));
         rows.push(
             setting_row(
                 "badge-display",
                 "Вид индикатора",
-                select_owned(DISPLAY, label, choices, &json!(selected), DISPLAY),
+                control(DISPLAY, &FORMATS, selected),
             )
             .maybe(
                 "reset",
-                (selected != FORMATS[0].0).then(|| setting_reset("reset_ring_display")),
+                (selected.0 != FORMATS[0].0).then(|| setting_reset("reset_ring_display")),
             ),
         );
     }

@@ -1,8 +1,6 @@
 //! A workspace file or its diff in a document tab.
 
-use proteus_extension::ui::{
-    Node, button, code, content, diff, loading, muted, row, segments, text,
-};
+use proteus_extension::ui::{Node, button, code, content, diff, loading, muted, row, text};
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::{Files, paths};
@@ -136,41 +134,33 @@ enum Toolbar {
     },
 }
 
-struct Document {
-    body: Arc<Value>,
-    toolbar: Toolbar,
-}
-
-impl Document {
-    fn into_children(self, path: &str) -> Vec<Arc<Value>> {
+impl Toolbar {
+    fn with_body(self, path: &str, body: Arc<Value>) -> Vec<Arc<Value>> {
         // The tab already names the document. No header is needed without
         // an action, including for regular source files in a clean tree.
-        let header = match self.toolbar {
-            Toolbar::Plain => return vec![self.body],
-            Toolbar::Markdown { selected, changes } => {
-                let mut modes = vec![
-                    (json!([path, "file"]), String::from("Просмотр")),
-                    (json!([path, "source"]), String::from("Исходник")),
-                ];
-                if changes {
-                    modes.push((json!([path, "diff"]), String::from("Изменения")));
-                }
-                segments("document-mode", &modes, &json!([path, selected]))
-            }
-            Toolbar::Changes | Toolbar::Back => {
-                let (label, next) = if self.toolbar == Toolbar::Changes {
-                    ("Изменения", "diff")
-                } else {
-                    ("К файлу", "file")
-                };
-                row(vec![
-                    button(label, "document-mode")
-                        .with("value", json!([path, next]))
-                        .with("variant", "ghost"),
-                ])
-            }
+        let switch = |label: &str, mode: &str| {
+            button(label, "document-mode")
+                .with("value", json!([path, mode]))
+                .with("variant", "ghost")
         };
-        vec![Arc::new(header), self.body]
+        let buttons = match self {
+            Toolbar::Plain => return vec![body],
+            Toolbar::Markdown { selected, changes } => {
+                // Every tab addresses this same path. Compare just the mode
+                // and construct each [path, mode] once in its final button.
+                let tab = |label, mode| switch(label, mode).with("selected", selected == mode);
+                let preview = tab("Просмотр", "file");
+                let source = tab("Исходник", "source");
+                if changes {
+                    vec![preview, source, tab("Изменения", "diff")]
+                } else {
+                    vec![preview, source]
+                }
+            }
+            Toolbar::Changes => vec![switch("Изменения", "diff")],
+            Toolbar::Back => vec![switch("К файлу", "file")],
+        };
+        vec![Arc::new(row(buttons)), body]
     }
 }
 
@@ -205,26 +195,12 @@ impl Files {
         }
     }
 
-    pub(super) fn show_document(&mut self, host: &mut Host, view: &str, path: &str) {
-        let Some(document) = self.document(host, view, path) else {
-            return;
-        };
-        if let Some(owner) = self.document_views.get_mut(view) {
-            // A cache hit can avoid resending a large body only to this already
-            // mounted view and only when its toolbar did not change. Explicit
-            // renders/actions still acknowledge their input.
-            if host.is_poll_render()
-                && host.is_shown(view)
-                && owner.shows(&document.body, document.toolbar)
-            {
-                return;
-            }
-            owner.shown = Some((Arc::downgrade(&document.body), document.toolbar));
-        }
-        host.show_shared_fill(view, document.into_children(path));
-    }
-
-    fn document(&mut self, host: &Host, view: &str, path: &str) -> Option<Document> {
+    pub(super) fn document_children(
+        &mut self,
+        host: &Host,
+        view: &str,
+        path: &str,
+    ) -> Option<Vec<Arc<Value>>> {
         // A plain preview needs the change list for its toolbar even if the
         // tree is closed. A diff already has its own endpoint and a back button.
         let diff = self.modes.get(path).is_some_and(|mode| mode == "diff");
@@ -253,6 +229,7 @@ impl Files {
                 Toolbar::Plain
             }
         };
+        let owner = self.document_views.get_mut(view);
         let body = match self.documents.body(host, path, mode) {
             Ok(body) => body,
             Err(error) if error.is::<proteus_extension::HttpPending>() => {
@@ -261,7 +238,7 @@ impl Files {
                 if host.is_poll_render()
                     && host.is_shown(view)
                     && let Some(saved) = self.documents.get(path, mode)
-                    && self.document_views.get(view).is_some_and(|owner| {
+                    && owner.as_ref().is_some_and(|owner| {
                         owner.path == path && owner.shows(&saved.body, toolbar_for(&saved.body))
                     })
                 {
@@ -274,7 +251,15 @@ impl Files {
             Err(error) => Arc::new(text(error).with("tone", "danger")),
         };
         let toolbar = toolbar_for(&body);
-        Some(Document { body, toolbar })
+        if let Some(owner) = owner {
+            // Only suppress an unchanged poll for this mounted view. Explicit
+            // renders/actions still acknowledge their input.
+            if host.is_poll_render() && host.is_shown(view) && owner.shows(&body, toolbar) {
+                return None;
+            }
+            owner.shown = Some((Arc::downgrade(&body), toolbar));
+        }
+        Some(toolbar.with_body(path, body))
     }
 }
 
@@ -522,7 +507,7 @@ mod tests {
     fn toolbar_offers_only_available_actions_and_can_return_from_a_diff() {
         let mut files = Files::default();
         files.deadline = Some(Instant::now() + crate::POLL);
-        files.git = crate::git::Git::parse(json!({
+        files.git = crate::git::Git::parse(&json!({
             "repository": true,
             "entries": [{"path": "dirty.md", "status": "modified"}],
         }));
@@ -530,12 +515,11 @@ mod tests {
         seed(&mut files, "dirty.md", "file");
         seed(&mut files, "dirty.md", "diff");
         let mut host = host();
-        files.track_document_view("fixture-view", Some("dirty.md"));
+        files.track_document_view("fixture-view", Some("clean.md"));
 
         let clean = files
-            .document(&host, "fixture-view", "clean.md")
-            .unwrap()
-            .into_children("clean.md");
+            .document_children(&host, "fixture-view", "clean.md")
+            .unwrap();
         let labels = |header: &Value| {
             header["children"]
                 .as_array()
@@ -547,10 +531,10 @@ mod tests {
         assert_eq!(labels(&clean[0]), ["Просмотр", "Исходник"]);
         assert!(clean[0]["children"][0].bool("selected"));
         let checked = files.documents.get("dirty.md", "file").unwrap().checked;
+        files.track_document_view("fixture-view", Some("dirty.md"));
         let mut shown = files
-            .document(&host, "fixture-view", "dirty.md")
-            .unwrap()
-            .into_children("dirty.md");
+            .document_children(&host, "fixture-view", "dirty.md")
+            .unwrap();
         for (at, expected) in [(1, "code"), (2, "diff"), (1, "code"), (0, "content")] {
             assert_eq!(labels(&shown[0]), ["Просмотр", "Исходник", "Изменения"]);
             files
@@ -562,9 +546,8 @@ mod tests {
                 )
                 .unwrap();
             shown = files
-                .document(&host, "fixture-view", "dirty.md")
-                .unwrap()
-                .into_children("dirty.md");
+                .document_children(&host, "fixture-view", "dirty.md")
+                .unwrap();
             assert!(shown[0]["children"][at].bool("selected"));
             assert_eq!(shown[1]["type"], expected);
             if at == 1 {
@@ -579,10 +562,10 @@ mod tests {
         assert!(!contains(&files, "dirty.md", "source"));
         assert_eq!(shown[1]["source"], "file: dirty.md");
         seed(&mut files, "sample.rs", "file");
+        files.track_document_view("fixture-view", Some("sample.rs"));
         let plain = files
-            .document(&host, "fixture-view", "sample.rs")
-            .unwrap()
-            .into_children("sample.rs");
+            .document_children(&host, "fixture-view", "sample.rs")
+            .unwrap();
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0]["type"], "code");
     }
@@ -597,14 +580,15 @@ mod tests {
         files.modes.insert("dirty.rs".into(), "diff".into());
 
         let view = files
-            .document(&host, "fixture-view", "dirty.rs")
-            .unwrap()
-            .into_children("dirty.rs");
+            .document_children(&host, "fixture-view", "dirty.rs")
+            .unwrap();
         assert_eq!(view[0]["children"][0]["label"], "К файлу");
         assert!(files.deadline.is_none() && files.stale);
 
         files.modes.remove("dirty.rs");
-        files.document(&host, "fixture-view", "dirty.rs").unwrap();
+        files
+            .document_children(&host, "fixture-view", "dirty.rs")
+            .unwrap();
         assert!(files.deadline.is_some() && !files.stale);
     }
 

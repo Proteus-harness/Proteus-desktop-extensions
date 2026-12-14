@@ -59,7 +59,7 @@ impl Host {
             .current_view
             .clone()
             .ok_or_else(|| anyhow!("visual preferences require an addressed view"))?;
-        if self.view_contexts.get(&view) != Some(&context) {
+        if self.routes.get(&view).map(|route| &route.context) != Some(&context) {
             bail!("visual preference view no longer belongs to this context");
         }
         if self
@@ -195,7 +195,7 @@ impl Host {
         };
         let state = &mut scope.visual;
         while state.pending.front().is_some_and(|write| {
-            self.view_contexts.get(&write.view).map(String::as_str) != Some(context)
+            self.routes.get(&write.view).map(|r| r.context.as_str()) != Some(context)
         }) {
             state.pending.pop_front();
         }
@@ -245,7 +245,7 @@ impl Host {
         first: Option<&str>,
     ) {
         self.render_matching_views(extension, first, |host, view| {
-            host.view_contexts.get(view).map(String::as_str) == Some(context)
+            host.routes.get(view).map(|route| route.context.as_str()) == Some(context)
         });
     }
 }

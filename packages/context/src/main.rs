@@ -31,8 +31,12 @@ struct PopupRead {
     origin: Option<String>,
     usage: String,
     use_compact_route: bool,
-    ready: Option<Arc<Value>>,
-    retry: Option<(Instant, Arc<Value>)>,
+    cached: Option<PopupRoot>,
+}
+
+struct PopupRoot {
+    root: Arc<Value>,
+    retry_at: Option<Instant>,
 }
 
 impl Extension for Context {
@@ -156,11 +160,7 @@ fn preview_snapshot() -> Value {
 
 impl Context {
     fn retry_at(&self) -> Option<Instant> {
-        self.read
-            .as_ref()?
-            .retry
-            .as_ref()
-            .map(|(deadline, _)| *deadline)
+        self.read.as_ref()?.cached.as_ref()?.retry_at
     }
 
     fn invalidate(&mut self, host: &Host, manual: bool) {
@@ -193,19 +193,19 @@ impl Context {
         {
             host.invalidate_http_reads();
             // A new hint must not erase the retry interval of the same server.
-            let retry = self
+            let cached = self
                 .read
                 .take()
                 .filter(|read| read.origin.as_ref() == origin)
-                .and_then(|read| read.retry);
+                .and_then(|read| read.cached)
+                .filter(|cached| cached.retry_at.is_some());
             self.read = Some(PopupRead {
                 origin: origin.cloned(),
                 usage: usage.map(ToString::to_string).unwrap_or_default(),
                 use_compact_route: usage
                     .and_then(|hint| hint.f64("used"))
                     .is_some_and(|used| used >= 0.),
-                ready: None,
-                retry,
+                cached,
             });
         }
         self.read.as_mut().unwrap().root(host)
@@ -214,42 +214,39 @@ impl Context {
 
 impl PopupRead {
     fn root(&mut self, host: &Host) -> Arc<Value> {
-        if let Some(root) = &self.ready {
-            return Arc::clone(root);
-        }
-        if let Some((until, root)) = &self.retry
-            && Instant::now() < *until
+        if let Some(cached) = &self.cached
+            && cached.retry_at.is_none_or(|at| Instant::now() < at)
         {
-            return Arc::clone(root);
+            return Arc::clone(&cached.root);
         }
 
-        match self.snapshot(host) {
+        let cached = match self.snapshot(host) {
             Ok(snapshot) => {
                 // Once projected, this session's views only need the root.
                 host.invalidate_http_reads();
-                let root = Arc::new(view::root(
-                    Arc::unwrap_or_clone(snapshot),
-                    host.has_feature(OPTIONAL_LEGEND),
-                ));
-                self.ready = Some(Arc::clone(&root));
-                self.retry = None;
-                root
+                PopupRoot {
+                    root: Arc::new(view::root(
+                        Arc::unwrap_or_clone(snapshot),
+                        host.has_feature(OPTIONAL_LEGEND),
+                    )),
+                    retry_at: None,
+                }
             }
             Err(error) if error.is::<HttpPending>() => {
-                self.retry = None;
+                self.cached = None;
                 static LOADING: LazyLock<Arc<Value>> =
                     LazyLock::new(|| Arc::new(loading("Загрузка контекста…")));
-                Arc::clone(&LOADING)
+                return Arc::clone(&LOADING);
             }
-            Err(error) => {
-                let root = Arc::new(row(vec![
+            Err(error) => PopupRoot {
+                root: Arc::new(row(vec![
                     muted(format!("Не удалось получить контекст: {error}")),
                     button("Повторить", "refresh").with("icon", "refresh-cw"),
-                ]));
-                self.retry = Some((Instant::now() + RETRY_DELAY, Arc::clone(&root)));
-                root
-            }
-        }
+                ])),
+                retry_at: Some(Instant::now() + RETRY_DELAY),
+            },
+        };
+        Arc::clone(&self.cached.insert(cached).root)
     }
 
     /// The hint picks a route. The actual report always comes from Core.

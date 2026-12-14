@@ -82,28 +82,25 @@ impl Extension for Usage {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // A view ID can be rebound without closing. Only popup and metric
         // badges own a usage poll; settings, demos and title/icon badges do not.
-        if surface == Surface::Badge {
-            let mode = badge::Mode::read(host.preferences());
-            let totals = if mode.needs_usage() {
-                self.totals(host, view)
-            } else {
-                self.release_view(host, view);
-                None
-            };
+        let badge = (surface == Surface::Badge).then(|| badge::Mode::read(host.preferences()));
+        // A missing snapshot and an empty ledger look alike, but the cache
+        // still distinguishes them: only the latter replaces confirmed data.
+        let empty = report::Totals::default();
+        let totals = if surface == Surface::Popup || badge.is_some_and(badge::Mode::needs_usage) {
+            self.totals(host, view).unwrap_or(&empty)
+        } else {
+            self.release_view(host, view);
+            &empty
+        };
+        if let Some(mode) = badge {
             let face = mode.face(host.preferences(), totals);
             host.badge(view, TITLE, vec![], Some(face));
             return Ok(());
         }
-        if surface != Surface::Popup {
-            self.release_view(host, view);
-        }
         match surface {
-            Surface::Preview => host.show(view, render_summary(Some(&report::Totals::example()))),
+            Surface::Preview => host.show(view, render_summary(&report::Totals::example())),
             Surface::Page => host.show(view, badge::settings(host.preferences())),
-            Surface::Popup => {
-                let summary = render_summary(self.totals(host, view));
-                host.show(view, summary);
-            }
+            Surface::Popup => host.show(view, render_summary(totals)),
             _ => {}
         }
         Ok(())
@@ -158,21 +155,21 @@ impl SummaryCache {
     }
 }
 
-fn render_summary(totals: Option<&report::Totals>) -> Value {
+fn render_summary(totals: &report::Totals) -> Value {
     let metric =
         |label: &str, value: String| text(format!("{label} {value}")).with("size", "small");
     let mut metrics = vec![
-        metric("Вход", exact(totals.and_then(|totals| totals.input))),
-        metric("Выход", exact(totals.and_then(|totals| totals.output))),
+        metric("Вход", exact(totals.input)),
+        metric("Выход", exact(totals.output)),
         metric(
             "Cache hit",
             totals
-                .and_then(report::Totals::cache_hit_percent)
+                .cache_hit_percent()
                 .map(|n| format!("{n} %"))
                 .unwrap_or_else(|| "—".into()),
         ),
     ];
-    if let Some(cost) = totals.and_then(|totals| totals.cost) {
+    if let Some(cost) = totals.cost {
         metrics.push(metric("Стоимость", format!("≈ {}", report::money(cost))));
     }
     row(metrics).with("gap", "medium")
@@ -203,7 +200,7 @@ mod tests {
     #[test]
     fn cached_totals_accept_legacy_shapes_and_reject_incomplete_history() {
         assert!(cached_totals("null").unwrap().is_none());
-        let empty = render_summary(Some(&report::Totals::default()));
+        let empty = render_summary(&report::Totals::default());
         for text in [
             "[]",
             r#"[[{"usage":{"input_tokens":4}}]]"#,
@@ -215,7 +212,7 @@ mod tests {
             r#"{"requests":[{"usage":{"input_tokens":6}}],"requests":[]}"#,
         ] {
             let totals = cached_totals(text).unwrap().unwrap();
-            assert_eq!(render_summary(Some(&totals)), empty, "{text}");
+            assert_eq!(render_summary(&totals), empty, "{text}");
         }
         let partial = cached_totals(
             r#"{"requests":[{"usage":{"output_tokens":12}},{"usage":{"input_tokens":-1}}],"extra":true}"#,
@@ -224,8 +221,8 @@ mod tests {
         assert!(partial.cost.is_none() && partial.cache_hit_percent().is_none());
         let fixture = cached_totals(&telemetry_fixture().to_string()).unwrap();
         assert_eq!(
-            render_summary(fixture.as_ref()),
-            render_summary(Some(&report::Totals::example()))
+            render_summary(&fixture.unwrap()),
+            render_summary(&report::Totals::example())
         );
         for invalid in [
             "{",
@@ -261,7 +258,7 @@ mod tests {
     }
 
     fn summary(snapshot: &Value) -> Value {
-        render_summary(Some(&report::summarize(snapshot.list("requests"))))
+        render_summary(&report::summarize(snapshot.list("requests")))
     }
 
     #[test]
@@ -286,7 +283,7 @@ mod tests {
 
     #[test]
     fn preview_shows_only_chat_totals_with_cache_and_estimated_cost() {
-        let body = render_summary(Some(&report::Totals::example()));
+        let body = render_summary(&report::Totals::example());
         let metrics = body.list("children");
         assert_eq!(
             metrics

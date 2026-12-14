@@ -336,37 +336,25 @@ fn find_efforts<'a>(rows: &'a [Value], provider: &str, name: &str) -> Option<Cat
         .map(CatalogEfforts)
 }
 
-pub struct EffortPreview<'a> {
-    pub labels: Vec<&'a str>,
-    pub selected: Option<usize>,
-}
-
 impl<'a> CatalogEfforts<'a> {
     /// Only a choice between distinct advertised efforts needs a preview.
-    pub fn preview(&self) -> Option<EffortPreview<'a>> {
+    pub fn preview(&self) -> Option<(Vec<Value>, Option<usize>)> {
         let mut names = self
             .0
             .list("reasoning_efforts")
             .iter()
-            .filter_map(Value::as_str)
-            .filter(|name| !name.is_empty());
+            .filter_map(|label| Some((label.as_str()?, label)))
+            .filter(|(name, _)| !name.is_empty());
         let first = names.next()?;
-        let second = names.by_ref().find(|&name| name != first)?;
-        let mut seen = BTreeSet::from([first, second]);
+        let second = names.by_ref().find(|(name, _)| *name != first.0)?;
+        let mut seen = BTreeSet::from([first.0, second.0]);
         let default = self.default();
-        let mut selected = None;
-        let labels = [first, second]
-            .into_iter()
-            .chain(names.filter(|name| seen.insert(*name)))
-            .enumerate()
-            .map(|(i, name)| {
-                if Some(name) == default {
-                    selected = Some(i);
-                }
-                name
-            })
-            .collect();
-        Some(EffortPreview { labels, selected })
+        Some(step_labels(
+            [first, second]
+                .into_iter()
+                .chain(names.filter(move |(name, _)| seen.insert(*name))),
+            |name| Some(name) == default,
+        ))
     }
 
     pub fn default(&self) -> Option<&'a str> {
@@ -637,6 +625,22 @@ fn displayed_effort<'a>(
     }
 }
 
+// Match IDs, not labels. Copy the labels only after the deduplication set drops.
+fn step_labels<'a>(
+    choices: impl Iterator<Item = (&'a str, &'a Value)>,
+    selected: impl Fn(&str) -> bool,
+) -> (Vec<Value>, Option<usize>) {
+    let mut labels = Vec::new();
+    let mut index = None;
+    for (id, label) in choices {
+        if index.is_none() && selected(id) {
+            index = Some(labels.len());
+        }
+        labels.push(label);
+    }
+    (labels.into_iter().cloned().collect(), index)
+}
+
 /// Only two distinct actions make a visible stepper. Preserve the full sequence
 /// (including the first two) in exactly the order used by action indices.
 pub(super) fn adjustable_stepper<'a>(
@@ -652,30 +656,21 @@ pub(super) fn adjustable_stepper<'a>(
     Some(move || {
         let value = displayed_effort(host, model, || control.get("value"));
         let source = current_effort(host, model, value);
-        let mut index = None;
-        // Keep only references until the iterator drops its set of seen IDs.
-        let labels: Vec<_> = head
+        let labels = head
             .into_iter()
             .chain(choices)
-            .enumerate()
-            .map(|(position, (id, option))| {
-                if index.is_none()
-                    && source.as_ref().is_some_and(|source| match source {
-                        EffortSource::Session(chosen) => id == *chosen,
-                        EffortSource::Provider(name) => id.strip_prefix("effort:") == Some(*name),
-                    })
-                {
-                    index = Some(position);
-                }
-                option.at("name")
-            })
-            .collect();
+            .map(|(id, option)| (id, option.at("name")));
+        let (labels, index) = step_labels(labels, |id| match &source {
+            Some(EffortSource::Session(chosen)) => id == *chosen,
+            Some(EffortSource::Provider(name)) => id.strip_prefix("effort:") == Some(*name),
+            None => false,
+        });
         let selection = match index {
             Some(index) => EffortSelection::Selected(index),
             None if value.and_then(Value::as_str) == Some(DEFAULT) => EffortSelection::ByProvider,
             None => EffortSelection::Unselected,
         };
-        (labels.into_iter().cloned().collect(), selection)
+        (labels, selection)
     })
 }
 

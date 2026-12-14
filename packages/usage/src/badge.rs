@@ -45,7 +45,7 @@ impl Mode {
         !matches!(self, Self::Title | Self::Icon)
     }
 
-    pub(super) fn face(self, preferences: &Preferences, totals: Option<&Totals>) -> Value {
+    pub(super) fn face(self, preferences: &Preferences, totals: &Totals) -> Value {
         let token_format = || -> fn(Option<i64>) -> String {
             if enabled(preferences, LENGTH, LENGTHS) {
                 exact
@@ -54,31 +54,26 @@ impl Mode {
             }
         };
         let count = |n| token_format()(Some(n));
-        let cache = || {
-            totals
-                .and_then(Totals::cache_hit_percent)
-                .map(|n| format!("{n}%"))
-        };
+        let cache = || totals.cache_hit_percent().map(|n| format!("{n}%"));
         // None selects the ordinary title face; a missing count is not zero.
         let text = match self {
             Self::Title => None,
             Self::Icon => return json!({"type":"icon", "tone":"muted"}),
             Self::Cache => cache(),
-            Self::Input => totals.and_then(|t| t.input).map(count),
-            Self::Output => totals.and_then(|t| t.output).map(count),
-            Self::All => totals
-                .filter(|t| t.input.is_some() || t.output.is_some())
-                .map(|t| {
-                    let cache = cache().unwrap_or_else(|| "—".into());
-                    let tokens = token_format();
-                    let input = tokens(t.input);
-                    let output = tokens(t.output);
-                    if enabled(preferences, LABELS, LABEL_STYLES) {
-                        format!("{cache} · {input} · {output}")
-                    } else {
-                        format!("Cache hit {cache} · Вх {input} · Вых {output}")
-                    }
-                }),
+            Self::Input => totals.input.map(count),
+            Self::Output => totals.output.map(count),
+            Self::All if totals.input.is_none() && totals.output.is_none() => None,
+            Self::All => {
+                let cache = cache().unwrap_or_else(|| "—".into());
+                let tokens = token_format();
+                let input = tokens(totals.input);
+                let output = tokens(totals.output);
+                Some(if enabled(preferences, LABELS, LABEL_STYLES) {
+                    format!("{cache} · {input} · {output}")
+                } else {
+                    format!("Cache hit {cache} · Вх {input} · Вых {output}")
+                })
+            }
         };
         json!({"type":"text", "text":text.as_deref().unwrap_or("Объём"), "icon":text.is_none(), "tone":"muted"})
     }
@@ -172,7 +167,7 @@ mod tests {
         let totals = crate::report::summarize(&[json!({"usage":{
             "input_tokens":23_000_000, "cached_input_tokens":1,
         }})]);
-        let face = Mode::All.face(&Preferences::default(), Some(&totals));
+        let face = Mode::All.face(&Preferences::default(), &totals);
         assert_eq!(face["text"], "Cache hit <0,1% · Вх 23m · Вых —");
         assert_eq!(face["icon"], false);
         let preferences = Preferences::from_values(
@@ -185,7 +180,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            Mode::All.face(&preferences, Some(&totals))["text"],
+            Mode::All.face(&preferences, &totals)["text"],
             "<0,1% · 23\u{202f}000\u{202f}000 · —"
         );
     }

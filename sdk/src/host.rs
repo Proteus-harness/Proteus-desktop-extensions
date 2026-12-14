@@ -41,6 +41,7 @@ mod views;
 mod visual_preferences;
 use scopes::{Scope, SessionContext};
 use session_settings::PendingSettings;
+use views::OnContent::{Release, Retain};
 use views::{Fill, Shown};
 
 /// Адрес и токен HTTP API сервера из `hello`.
@@ -91,6 +92,13 @@ fn set_view<T>(entries: &mut HashMap<String, T>, view: &str, value: T) {
     }
 }
 
+// A route survives a rehost or a new surface. Only close ends its action sequence.
+struct ViewRoute {
+    context: String,
+    sequence: u64,
+    hidden: bool,
+}
+
 /// Состояние, которое клиент присылает процессу, и способы ему ответить.
 #[derive(Default)]
 pub struct Host {
@@ -116,14 +124,12 @@ pub struct Host {
     // A render borrows its original argument even if the callback retargets
     // the document. Share that snapshot rather than copying it per redraw.
     views: BTreeMap<String, (Surface, Option<Arc<String>>)>,
-    hidden_panels: HashSet<String>,
     poll_render: bool,
     // None marks delivered owned Content: this route reports content_error
     // instead of replaying a previous widget. Shared roots still have an owner.
     shown: HashMap<String, Option<Shown>>,
     content: HashMap<String, Content>,
     content_requests: content_requests::ContentRequests,
-    sequences: HashMap<String, u64>,
     pending: PendingSettings,
     counter: u64,
     #[cfg(feature = "http-api")]
@@ -139,7 +145,7 @@ pub struct Host {
     visual_action: bool,
     contexts: HashMap<String, Scope>,
     sessions: HashMap<Option<String>, SessionContext>,
-    view_contexts: HashMap<String, String>,
+    routes: HashMap<String, ViewRoute>,
     #[cfg(test)]
     sent: std::cell::RefCell<Vec<Value>>,
 }
@@ -230,14 +236,12 @@ impl Host {
     fn poll_views(&self) -> impl Iterator<Item = &String> {
         self.views
             .iter()
-            .filter(|(view, (surface, _))| {
-                *surface != Surface::Preview && !self.hidden_panels.contains(*view)
-            })
+            .filter(|(view, (surface, _))| *surface != Surface::Preview && !self.hidden(view))
             .map(|(view, _)| view)
     }
 
     #[cfg(feature = "http-api")]
-    fn tick_http_reads(&self) -> bool {
+    fn tick_http_reads(&self) -> Option<(Vec<String>, bool)> {
         // Most windows share one chat. Keep it inline, including a live
         // session-less view (Some(None)), and index only other chats.
         let mut sessions = self.poll_views().map(|view| self.view_session(view));
@@ -339,13 +343,12 @@ impl Host {
         // Public raw output predates show*. Preserve its &self API and legacy
         // wire, while assigning modern causality from the active callback.
         // Caller-supplied tokens cannot label another request or view.
-        let failed = message.str("type") == "content_error";
-        if self.content_requests.enabled
-            && (failed || message.str("type") == "view")
+        let kind = message.str("type");
+        if matches!(kind, "view" | "content_error")
             && let Some(view) = message.opt_str("view")
-            && let Some(render) = self.content_render_metadata(view)
+            && self.content_render_enabled(view)
         {
-            self.record_content_output(view, failed);
+            let render = self.record_content_output(view, kind == "content_error");
             message["content_render"] =
                 serde_json::to_value(render).expect("content render metadata");
         }
@@ -464,11 +467,11 @@ impl Host {
 
     /// Set a document's visible caption without changing its stable argument.
     pub fn show_with_title(&mut self, view: &str, root: Value, title: &str) {
-        self.show_root(view, Shown::Owned(root), Some(title), None);
+        self.show_root(view, Shown::Owned(root), Release, Some(title), None);
     }
 
     pub fn show_with_keys(&mut self, view: &str, root: Value, keys: Value) {
-        self.show_root(view, Shown::Owned(root), None, Some(keys));
+        self.show_root(view, Shown::Owned(root), Release, None, Some(keys));
     }
 
     /// Show one immutable root shared with a render cache or another view.
@@ -479,28 +482,29 @@ impl Host {
     /// On Content, release this root after delivery. The renderer must own
     /// any roots it wants to reuse. Other surfaces retain their error fallback.
     pub fn show_transient_root(&mut self, view: &str, root: Arc<Value>) {
-        self.show_root(view, Shown::TransientRoot(root), None, Some(json!({})));
+        self.show_root(view, Shown::Shared(root), Release, None, Some(json!({})));
     }
 
     /// Show an immutable root with this view's own key bindings.
     pub fn show_shared_root_with_keys(&mut self, view: &str, root: Arc<Value>, keys: Value) {
-        self.show_root(view, Shown::Shared(root), None, Some(keys));
+        self.show_root(view, Shown::Shared(root), Retain, None, Some(keys));
     }
 
     /// Show an immutable column, retaining its children until replacement or close.
     pub fn show_shared_column(&mut self, view: &str, root: SharedColumn) {
-        self.show_root(view, Shown::Column(root), None, Some(json!({})));
+        self.show_root(view, Shown::Column(root), Retain, None, Some(json!({})));
     }
 
     /// On Content, release this column after delivery. The renderer must own
     /// any children it wants to reuse. Other surfaces retain their error fallback.
     pub fn show_transient_column(&mut self, view: &str, root: SharedColumn) {
-        self.show_root(view, Shown::TransientColumn(root), None, Some(json!({})));
+        self.show_root(view, Shown::Column(root), Release, None, Some(json!({})));
     }
 
     /// Show a fill view without copying its immutable children from a cache.
     pub fn show_shared_fill(&mut self, view: &str, children: Vec<Arc<Value>>) {
-        self.show_root(view, Shown::Fill(Fill { children }), None, Some(json!({})));
+        let root = Shown::Fill(Fill { children });
+        self.show_root(view, root, Retain, None, Some(json!({})));
     }
 
     /// Вид уже показан с открытия поверхности; новая поверхность — повод перечитать данные.
@@ -520,7 +524,7 @@ impl Host {
     /// Whether a visible surface in the active session matches this predicate.
     pub fn has_session_view(&self, matches: impl Fn(Surface, Option<&str>) -> bool) -> bool {
         self.views.iter().any(|(view, (surface, argument))| {
-            !self.hidden_panels.contains(view)
+            !self.hidden(view)
                 && self.view_session(view) == self.session.as_deref()
                 && matches(*surface, argument.as_deref().map(String::as_str))
         })
@@ -531,7 +535,11 @@ impl Host {
     }
 
     fn sequence(&self, view: &str) -> u64 {
-        self.sequences.get(view).copied().unwrap_or(0)
+        self.routes.get(view).map_or(0, |route| route.sequence)
+    }
+
+    fn hidden(&self, view: &str) -> bool {
+        self.routes.get(view).is_some_and(|route| route.hidden)
     }
 
     pub fn has_feature(&self, feature: &str) -> bool {
@@ -565,9 +573,9 @@ impl Host {
 
     pub fn close_popup_for(&self, view: &str) {
         if self.surface(view) == Some(Surface::Popup)
-            && let Some(context) = self.view_contexts.get(view)
+            && let Some(route) = self.routes.get(view)
         {
-            self.send(json!({"type": "close_popup", "context": context}));
+            self.send(json!({"type": "close_popup", "context": route.context}));
         }
     }
 
@@ -652,7 +660,7 @@ impl Host {
     fn render_view(&mut self, extension: &mut dyn Extension, view: &str) {
         #[cfg(feature = "http-api")]
         self.http_reads.get_mut().forget_view(view);
-        if self.hidden_panels.contains(view) {
+        if self.hidden(view) {
             return;
         }
         let Some((surface, argument)) = self.views.get(view).cloned() else {
@@ -698,9 +706,9 @@ impl Host {
             return false;
         }
         let closing: Vec<_> = self
-            .view_contexts
+            .routes
             .iter()
-            .filter(|(_, context)| Some(*context) == self.current_context.as_ref())
+            .filter(|(_, route)| Some(&route.context) == self.current_context.as_ref())
             .map(|(view, _)| view.clone())
             .collect();
         for view in closing {
@@ -714,8 +722,9 @@ impl Host {
         {
             context.session = self.session.clone();
         }
-        self.shown
-            .retain(|view, _| self.view_contexts.get(view) != self.current_context.as_ref());
+        self.shown.retain(|view, _| {
+            self.routes.get(view).map(|route| &route.context) != self.current_context.as_ref()
+        });
         if fresh {
             extension.session_changed(self);
         }
@@ -775,7 +784,7 @@ impl Host {
                     // to the session whose close callback just ran.
                     self.shown.remove(view);
                 }
-                self.bind_view_context(view, context);
+                self.bind_view(view, context, self.hidden(view));
                 self.render_view(extension, view);
             }
             "close_context" => {
@@ -925,12 +934,8 @@ impl Host {
                     self.views
                         .insert(view.to_owned(), (surface, argument.map(Arc::new)));
                 }
-                if surface == Surface::Panel && message.bool("hidden") {
-                    self.hidden_panels.insert(view.to_owned());
-                } else {
-                    self.hidden_panels.remove(view);
-                }
-                self.bind_view_context(view, context);
+                let hidden = surface == Surface::Panel && message.bool("hidden");
+                self.bind_view(view, context, hidden);
                 if changed_session {
                     self.render_all_from(extension, Some(view));
                 } else {
@@ -941,12 +946,10 @@ impl Host {
                 let view = message.str("view");
                 self.close_callback(extension, view);
                 self.views.remove(view);
-                self.hidden_panels.remove(view);
                 self.content.remove(view);
                 self.shown.remove(view);
-                self.sequences.remove(view);
-                if let Some(context) = self.view_contexts.remove(view) {
-                    self.forget_visual_view(&context, view);
+                if let Some(route) = self.routes.remove(view) {
+                    self.forget_visual_view(&route.context, view);
                 }
             }
             "event" => {
@@ -969,8 +972,9 @@ impl Host {
                 let view = take_text(&mut message, "view").unwrap_or_default();
                 self.current_view = Some(view.clone());
                 self.visual_action = false;
-                let sequence = message.at("sequence").as_u64().unwrap_or(0);
-                set_view(&mut self.sequences, &view, sequence);
+                if let Some(route) = self.routes.get_mut(&view) {
+                    route.sequence = message.at("sequence").as_u64().unwrap_or(0);
+                }
                 let result = guard(|| {
                     extension.action(self, &view, message.str("action"), message.at("value"))
                 });
@@ -998,16 +1002,20 @@ impl Host {
 
     // Both render and rehost can move a view. Publish its new route before
     // pruning writes from the previous window: that may dispatch the next one.
-    fn bind_view_context(&mut self, view: &str, context: String) {
-        match self.view_contexts.get_mut(view) {
-            Some(current) if *current != context => {
-                let old = std::mem::replace(current, context);
+    fn bind_view(&mut self, view: &str, context: String, hidden: bool) {
+        if let Some(route) = self.routes.get_mut(view) {
+            route.hidden = hidden;
+            if route.context != context {
+                let old = std::mem::replace(&mut route.context, context);
                 self.forget_visual_view(&old, view);
             }
-            Some(_) => {}
-            None => {
-                self.view_contexts.insert(view.to_owned(), context);
-            }
+        } else {
+            let route = ViewRoute {
+                context,
+                hidden,
+                sequence: 0,
+            };
+            self.routes.insert(view.to_owned(), route);
         }
     }
 
@@ -1058,10 +1066,9 @@ pub fn run<E: Extension + Default>(extension: E) {
     let mut poll_deadline: Option<Instant> = None;
     loop {
         #[cfg(feature = "http-api")]
-        if host.http_reads.get_mut().pending() && host.tick_http_reads() {
-            let reads = host.http_reads.get_mut();
-            let unscoped = reads.unscoped_completion;
-            let waiters = reads.ready_views();
+        if host.http_reads.get_mut().pending()
+            && let Some((waiters, unscoped)) = host.tick_http_reads()
+        {
             host.render_ready(&mut extension, waiters, unscoped);
         }
         let mut poll = host.poll(&extension);

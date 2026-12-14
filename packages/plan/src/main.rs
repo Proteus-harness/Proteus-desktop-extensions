@@ -10,7 +10,7 @@ use settings::Visibility;
 
 #[derive(Default)]
 struct Plan {
-    current_popup: presentation::CurrentPopup,
+    current_popup: cache::MountedPopup<(u64, bool)>,
     current: model::CurrentTool,
     always: cache::Cache,
     compacted_entries: Option<(u64, u64)>,
@@ -102,7 +102,7 @@ impl Extension for Plan {
             if surface == Surface::Badge {
                 show_badge(host, view, turn.summary().as_deref(), Vec::new());
             } else {
-                let root = self.current_popup.root(entries, running, || {
+                let root = self.current_popup.root((entries, running), || {
                     turn.snapshot().map_or_else(
                         || ui::stack(Vec::new()),
                         |plan| presentation::details(plan.steps),
@@ -112,13 +112,6 @@ impl Extension for Plan {
             }
         }
         Ok(())
-    }
-
-    fn session_changed(&mut self, _: &mut Host) {
-        self.compacted_entries = None;
-        self.current = model::CurrentTool::default();
-        self.current_popup = presentation::CurrentPopup::default();
-        self.always.clear();
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {

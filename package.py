@@ -5,6 +5,7 @@ Rust packages are built with cargo; their manifest runs `bin/<name>`, which
 `--dev` also places into the source tree for local runs and tests.
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -201,13 +202,14 @@ def built_binaries(packages, command):
     return outputs
 
 
-def atomic_copy(binary, destination):
-    """Publish a complete file on the same filesystem; leave the old file on error."""
+@contextmanager
+def _staged_file(destination):
+    """Replace a file only after writing and any validation finish."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     os.close(descriptor)
     try:
-        shutil.copy2(binary, temporary)
+        yield temporary
         os.replace(temporary, destination)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -217,7 +219,8 @@ def selected_develop(package, binary):
     destination = package / "bin" / package.name
     if destination.parent.is_symlink():
         raise SystemExit(f"{package.name}: bin must not be a symlink")
-    atomic_copy(binary, destination)
+    with _staged_file(destination) as temporary:
+        shutil.copy2(binary, temporary)
 
 
 def selected_archive(package, binary, output):
@@ -334,11 +337,8 @@ def selected_install(artifacts, root, desktop):
 
 def publish_archive(package, output):
     """Publish a validated ZIP on the destination filesystem, in either mode."""
-    output.mkdir(parents=True, exist_ok=True)
     archive = output / (package.name + ".zip")
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{archive.name}.", dir=output)
-    os.close(descriptor)
-    try:
+    with _staged_file(archive) as temporary:
         with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
             for path in sorted(package.rglob("*")):
                 if path.is_file():
@@ -346,9 +346,6 @@ def publish_archive(package, output):
         with zipfile.ZipFile(temporary) as zipped:
             if zipped.testzip() is not None:
                 raise SystemExit(f"{package.name}: failed ZIP validation")
-        os.replace(temporary, archive)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
     print(archive)
 
 

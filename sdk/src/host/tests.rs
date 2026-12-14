@@ -473,7 +473,7 @@ fn retained() -> (Host, Ordered) {
         ("popup", Surface::Popup),
     ] {
         host.views.insert(view.into(), (surface, None));
-        host.view_contexts.insert(view.into(), "fixture".into());
+        host.bind_view(view, "fixture".into(), false);
     }
     host.current_context = Some("fixture".into());
     host.contexts.insert(
@@ -568,7 +568,7 @@ fn snapshots_and_events_still_refresh_all_open_surfaces() {
 #[test]
 fn closing_a_surface_resets_its_action_sequence_before_reopening() {
     let (mut host, mut extension) = retained();
-    host.sequences.insert("panel".into(), 25);
+    host.routes.get_mut("panel").unwrap().sequence = 25;
     host.handle(&mut extension, json!({"type":"close", "view":"panel"}))
         .unwrap();
     host.handle(
@@ -1052,7 +1052,7 @@ fn retained_render_fanout_preserves_scope_and_freezes_membership_before_callback
     }
     for (view, context) in [("e", "e"), ("d", "a"), ("c", "b"), ("b", "b"), ("a", "a")] {
         host.views.insert(view.into(), (Surface::Page, None));
-        host.view_contexts.insert(view.into(), context.into());
+        host.bind_view(view, context.into(), false);
     }
 
     host.activate_context("a");

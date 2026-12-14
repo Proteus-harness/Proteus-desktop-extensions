@@ -3,29 +3,24 @@
 
 use proteus_extension::{file_name_icon, file_suffix_icon};
 
-/// Whole file names override the suffix, with exact casing.
-fn stem_icon(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Containerfile" | "Dockerfile" | ".dockerignore" => "container",
-        "Makefile" | "GNUmakefile" | "justfile" | "Justfile" | "Procfile" | ".bashrc"
-        | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".zshenv" => "file-terminal",
-        "Cargo.lock" | "package-lock.json" | "yarn.lock" | "poetry.lock" | "uv.lock"
-        | "pnpm-lock.yaml" | "Gemfile.lock" | "bun.lockb" => "file-lock",
-        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitkeep" | ".editorconfig"
-        | ".prettierrc" | ".eslintrc" => "file-cog",
-        "LICENSE" | "LICENCE" | "COPYING" | "README" | "AUTHORS" | "CHANGELOG" => "file-text",
-        _ => return None,
-    })
-}
-
 /// Icon of a file or a symlink by its name and extension.
 pub fn file(path: &str, symlink: bool) -> &'static str {
     if symlink {
         return "file-symlink";
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    if let Some(icon) = stem_icon(name) {
-        return icon;
+    // Only project overrides precede suffixes. In particular, these two
+    // lockfiles must win over JSON/YAML; other locks use the suffix catalog.
+    match name {
+        "Containerfile" | "Dockerfile" | ".dockerignore" => return "container",
+        "GNUmakefile" | "Justfile" | "Procfile" | ".bashrc" | ".zshrc" | ".profile"
+        | ".bash_profile" | ".zprofile" | ".zshenv" => return "file-terminal",
+        "package-lock.json" | "pnpm-lock.yaml" => return "file-lock",
+        ".prettierrc" | ".eslintrc" => return "file-cog",
+        "LICENSE" | "LICENCE" | "COPYING" | "README" | "AUTHORS" | "CHANGELOG" => {
+            return "file-text";
+        }
+        _ => {}
     }
     let Some((stem, ext)) = name.rsplit_once('.').filter(|(_, ext)| !ext.is_empty()) else {
         return file_name_icon(name).unwrap_or("file");
@@ -116,6 +111,12 @@ mod tests {
     fn project_icons_compose_the_sdk_catalog_with_project_name_rules() {
         for (path, sdk, project) in [
             ("src/hello.RS", "file-code", "file-code"),
+            ("justfile", "file-terminal", "file-terminal"),
+            ("package-lock.json", "file-lock", "file-lock"),
+            ("Package-lock.json", "file-braces", "file-braces"),
+            ("pnpm-lock.yaml", "file-cog", "file-lock"),
+            ("bun.lockb", "file", "file-lock"),
+            (".editorconfig", "file", "file-cog"),
             (".git.rs", "file-cog", "file-code"),
             (".env.json", "file-cog", "file-braces"),
             (".rs", "file", "file-code"),

@@ -36,6 +36,7 @@ pub fn render(host: &Host, mut models_open: bool) -> Value {
     render_view(host, &mut models_open)
 }
 
+#[cfg(test)]
 pub fn render_view(host: &Host, models_open: &mut bool) -> Value {
     render_selected(
         &settings::model_selection(host),
@@ -60,15 +61,13 @@ pub(super) fn render_selected(
     let can_choose_model = menu.is_some();
     let error = settings::catalog_error(host);
     // A pending switch owns a read-only preview, never the old model's controls.
-    let controls = (!pending).then(|| {
-        (
-            settings::adjustable_stepper(host, selected),
-            std::cell::LazyCell::new(|| settings::extra_selects(host)),
-        )
-    });
-    let has_summary = controls
-        .as_ref()
-        .is_none_or(|(efforts, extra)| efforts.is_some() || extra.is_some());
+    let efforts = if pending {
+        None
+    } else {
+        settings::adjustable_stepper(host, selected)
+    };
+    let mut extra = std::cell::LazyCell::new(|| settings::extra_selects(host));
+    let has_summary = pending || efforts.is_some() || extra.is_some();
     // A child picker belongs to this summary. A snapshot that removes
     // either page also retires the request, including for Escape/back.
     *models_open &= has_summary && can_choose_model;
@@ -135,16 +134,15 @@ pub(super) fn render_selected(
     }];
     let mut rows = vec![row(header)];
     rows.extend(catalog_notice);
-    let Some((efforts, mut extra)) = controls else {
+    if pending {
         if style.state
-            && let Some(preview) =
+            && let Some((labels, index)) =
                 selected.and_then(|model| settings::catalog_efforts(host, model)?.preview())
         {
-            let options = preview.labels.into_iter().map(Value::from).collect();
-            rows.push(steps(style, options, preview.selected).with("disabled", true));
+            rows.push(steps(style, labels, index).with("disabled", true));
         }
         return Page::Summary.frame(layout, rows);
-    };
+    }
     if let Some(build) = efforts {
         let (labels, selection) = build();
         let shown = match selection {

@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/editor/src/items.rs (entry_git_aware_label_color)
 //! Git status of project entries and the label colour it gives them.
 
-use std::{borrow::Cow, cell::OnceCell, collections::HashMap, sync::Arc};
+use std::{cell::OnceCell, collections::HashMap};
 
 use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
@@ -84,7 +84,7 @@ impl Git {
     pub fn poll(host: &Host, legacy: &mut bool) -> Result<Self> {
         if !*legacy {
             match host.deferred_shared_api("/workspace/changes/paths", &[]) {
-                Ok(changes) => return Ok(Self::parse(changes)),
+                Ok(changes) => return Ok(Self::parse(&changes)),
                 Err(error)
                     if error.downcast_ref::<ApiError>().is_some_and(|error| {
                         error.status == 404 && error.message == "unknown app-server HTTP endpoint"
@@ -96,54 +96,33 @@ impl Git {
             }
         }
         host.deferred_shared_api("/workspace/changes", &[])
-            .map(Self::parse)
+            .map(|changes| Self::parse(&changes))
     }
 
-    pub fn parse(changes: impl Into<Arc<Value>>) -> Self {
-        let changes = changes.into();
+    pub fn parse(changes: &Value) -> Self {
         let mut git = Self {
             repository: changes.bool("repository"),
             ..Self::default()
         };
-        match Arc::try_unwrap(changes) {
-            // The SDK may keep a read snapshot. Copy the retained keys only,
-            // not the whole JSON reply (including any legacy metadata).
-            Err(shared) => {
-                for entry in shared.list("entries") {
-                    git.record(entry.str("path").into(), entry.str("status"));
-                }
+        for entry in changes.list("entries") {
+            let path = entry.str("path");
+            if path.is_empty() || path.starts_with("../") {
+                continue;
             }
-            Ok(mut owned) => {
-                let Some(Value::Array(entries)) = owned.get_mut("entries").map(Value::take) else {
-                    return git;
-                };
-                drop(owned);
-                for mut entry in entries {
-                    if let Some(Value::String(path)) = entry.get_mut("path").map(Value::take) {
-                        git.record(path.into(), entry.str("status"));
-                    }
-                }
-            }
+            let status = Status::parse(entry.str("status"));
+            // The last row owns file actions, but folder color uses every row.
+            git.files
+                .entry(path.into())
+                .and_modify(|file| {
+                    file.latest = status;
+                    file.strongest = file.strongest.max(status);
+                })
+                .or_insert(FileStatus {
+                    latest: status,
+                    strongest: status,
+                });
         }
         git
-    }
-
-    fn record(&mut self, path: Cow<'_, str>, raw: &str) {
-        if path.is_empty() || path.starts_with("../") {
-            return;
-        }
-        let status = Status::parse(raw);
-        // The last row owns file actions, but folder color uses every row.
-        self.files
-            .entry(path.into())
-            .and_modify(|file| {
-                file.latest = status;
-                file.strongest = file.strongest.max(status);
-            })
-            .or_insert(FileStatus {
-                latest: status,
-                strongest: status,
-            });
     }
 
     fn folder_colors(&self) -> &HashMap<Box<str>, Status> {
@@ -201,6 +180,8 @@ impl Git {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use proteus_extension::json;
 
@@ -211,7 +192,7 @@ mod tests {
 
     #[test]
     fn folders_take_the_strongest_status_below() {
-        let git = Git::parse(json!({"repository": true, "entries": [
+        let git = Git::parse(&json!({"repository": true, "entries": [
             {"path": "src/a/x.py", "status": "untracked"},
             {"path": "src/b.rs", "status": "modified"},
             {"path": "lib/gone.c", "status": "deleted"},
@@ -272,7 +253,7 @@ mod tests {
                     json!({"path": path, "status": raw})
                 })
                 .collect();
-            let git = Git::parse(json!({"repository": true, "entries": entries}));
+            let git = Git::parse(&json!({"repository": true, "entries": entries}));
             assert_eq!(git.files.len(), expected_files.len(), "offset {offset}");
             for (path, raw) in expected_files {
                 assert_eq!(
@@ -300,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn decoded_git_paths_reuse_exact_buffers_and_accept_spare_capacity() {
+    fn decoded_git_paths_are_independent_of_tight_and_spare_buffers() {
         let exact = String::from("folder/файл.rs");
         assert_eq!(exact.capacity(), exact.len());
         let exact_ptr = exact.as_ptr();
@@ -313,9 +294,10 @@ mod tests {
         response["entries"][0]["path"] = Value::String(exact);
         response["entries"][1]["path"] = Value::String(spare);
 
-        let git = Git::parse(response);
+        let git = Git::parse(&response);
         let (owned, status) = git.files.get_key_value("folder/файл.rs").unwrap();
-        assert_eq!(owned.as_ptr(), exact_ptr);
+        assert_ne!(owned.as_ptr(), exact_ptr);
+        drop(response);
         assert_eq!(status.latest, Some(Status::Modified));
         let status = git.files.get("folder/other.rs").unwrap();
         assert_eq!(status.latest, Some(Status::Deleted));
@@ -323,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_and_owned_status_have_the_same_projection_without_pinning_the_reply() {
+    fn cached_status_preserves_last_actions_and_strongest_folders_without_pinning_the_reply() {
         let reply = Arc::new(json!({"repository": true, "entries": [
             {"path":"src/файл.rs","status":"conflict"},
             {"path":"src/файл.rs","status":"unknown"},
@@ -332,19 +314,29 @@ mod tests {
             {"path":"../outside","status":"modified"},
             {"path":7}, {}, null
         ]}));
-        let cached = Git::parse(Arc::clone(&reply));
+        let weak = Arc::downgrade(&reply);
+        let cached = Git::parse(&reply);
         assert_eq!(Arc::strong_count(&reply), 1);
-        let owned = Git::parse(reply);
+        drop(reply);
+        assert!(weak.upgrade().is_none());
         assert!(cached.repository);
         assert_eq!(cached.files.len(), 3);
-        for path in ["src/файл.rs", "src/a.rs", "src/b.rs", "../outside", ""] {
+        for (path, expected) in [
+            ("src/файл.rs", (None, true, false)),
+            ("src/a.rs", (Some(Status::Deleted), true, true)),
+            ("src/b.rs", (None, true, false)),
+            ("../outside", (None, false, false)),
+            ("", (None, false, false)),
+        ] {
+            assert_eq!(observed(&cached, path, false), expected);
+        }
+        assert_eq!(cached.folder_colors().len(), 2);
+        for path in ["src", ""] {
             assert_eq!(
-                observed(&cached, path, false),
-                observed(&owned, path, false)
+                observed(&cached, path, true),
+                (Some(Status::Conflict), false, false)
             );
         }
-        assert_eq!(cached.folder_colors(), owned.folder_colors());
-        assert_eq!(observed(&cached, "src", true).0, Some(Status::Conflict));
     }
 
     #[test]
@@ -359,7 +351,7 @@ mod tests {
 
     #[test]
     fn changed_membership_survives_unknown_status_and_folder_rollup_sees_all_rows() {
-        let git = Git::parse(json!({"repository":true,"entries":[
+        let git = Git::parse(&json!({"repository":true,"entries":[
             {"path":"edir/a","status":"conflict"},
             {"path":"edir/a","status":"unknown"},
             {"path":"edir/b","status":"ignored"},

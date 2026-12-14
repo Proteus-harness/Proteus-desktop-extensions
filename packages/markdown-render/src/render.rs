@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use std::vec::IntoIter;
 
-use super::{RenderLanguages, fences};
+use super::{RenderLanguages, fences, inlines};
 use proteus_extension::{Result, Value, json, ui, ui::Node as _};
 
 const MAX_PROSE_SECTIONS: usize = 128;
@@ -96,30 +96,35 @@ fn reads_definitions(source: &str) -> bool {
 }
 
 impl Definitions<'_> {
-    fn len(&self) -> usize {
-        self.prefix.len() + self.tail.len()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &str> {
-        self.prefix
-            .iter()
-            .map(String::as_str)
-            .chain(self.tail.iter().map(|item| item.source.as_str()))
-    }
-
     fn for_prose<'a>(&'a mut self, source: &'a str) -> &'a str {
-        // The table emits no HTML and preserves first-definition-wins across
-        // separate segments. Build it only if a segment might use references.
-        if self.len() == 0 || !reads_definitions(source) {
+        if (self.prefix.is_empty() && self.tail.is_empty()) || !reads_definitions(source) {
             return source;
         }
         if self.header_len == 0 {
-            self.resolved = resolved_prose(self, source);
-            self.header_len = self.resolved.len() - source.len();
+            // One newline per definition plus a blank line before the prose.
+            // Keep source order: the first definition of a label wins.
+            let lines = self
+                .prefix
+                .iter()
+                .chain(self.tail.iter().map(|item| &item.source));
+            let capacity = lines
+                .clone()
+                .try_fold(source.len(), |len, line| {
+                    len.checked_add(line.len())?.checked_add(1)
+                })
+                .and_then(|len| len.checked_add(1))
+                .expect("resolved Markdown length overflow");
+            self.resolved.reserve_exact(capacity);
+            for line in lines {
+                self.resolved.push_str(line);
+                self.resolved.push('\n');
+            }
+            self.resolved.push('\n');
+            self.header_len = self.resolved.len();
         } else {
             self.resolved.truncate(self.header_len);
-            self.resolved.push_str(source);
         }
+        self.resolved.push_str(source);
         &self.resolved
     }
 }
@@ -249,7 +254,8 @@ impl Document {
                 } = piece
                     && reads_definitions(source)
                 {
-                    *node = prose_node(*id, source, &mut definitions, policy.math)?;
+                    let prose = definitions.for_prose(source);
+                    *node = inlines::render(&id.widget_id(), prose, policy.math)?;
                 }
             }
         }
@@ -434,7 +440,8 @@ fn segment(
         }
         old.next();
     }
-    let node = prose_node(id, source, definitions, math_language)?;
+    let prose = definitions.for_prose(source);
+    let node = inlines::render(&id.widget_id(), prose, math_language)?;
     let verbatim =
         node.as_deref().and_then(paragraph_body) == Some(source) && !reads_definitions(source);
     Ok(Segment::Prose {
@@ -442,49 +449,6 @@ fn segment(
         source: (!verbatim).then(|| source.to_owned()),
         node,
     })
-}
-
-fn prose_node(
-    id: ProseId,
-    source: &str,
-    definitions: &mut Definitions<'_>,
-    math_language: Option<&str>,
-) -> Result<Option<Arc<Value>>> {
-    let node = super::inlines::render(
-        &id.widget_id(),
-        definitions.for_prose(source),
-        math_language,
-    )?;
-    let invisible = node["type"] == "rich_text"
-        && node["html"]
-            .as_str()
-            .is_some_and(|html| html.trim().is_empty());
-    Ok((!invisible).then(|| Arc::new(node)))
-}
-
-fn resolved_prose(definitions: &Definitions<'_>, source: &str) -> String {
-    let capacity = source
-        .len()
-        .checked_add(2)
-        .and_then(|len| len.checked_add(definitions.len().saturating_sub(1)))
-        .and_then(|len| {
-            definitions
-                .iter()
-                .try_fold(len, |len, definition| len.checked_add(definition.len()))
-        })
-        .expect("resolved Markdown length overflow");
-    let mut resolved = String::with_capacity(capacity);
-    let mut iter = definitions.iter();
-    if let Some(first) = iter.next() {
-        resolved.push_str(first);
-        for definition in iter {
-            resolved.push('\n');
-            resolved.push_str(definition);
-        }
-    }
-    resolved.push_str("\n\n");
-    resolved.push_str(source);
-    resolved
 }
 
 #[cfg(test)]

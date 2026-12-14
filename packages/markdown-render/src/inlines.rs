@@ -3,17 +3,22 @@
 use anyhow::anyhow;
 use markdown::mdast::{InlineMath, Node};
 use proteus_extension::{Result, Value, json, ui, ui::Node as _};
-use std::{borrow::Cow, collections::HashSet, fmt::Write as _, ops::Range};
+use std::{borrow::Cow, collections::HashSet, fmt::Write as _, ops::Range, sync::Arc};
 
 const MAX_INLINES: usize = 256;
 const MAX_SOURCE: usize = 32 * 1024;
 
-struct Math<'source> {
+struct Math {
     range: Range<usize>,
-    source: &'source str,
+    slot: Option<Box<str>>,
 }
 
-pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<Value> {
+pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<Option<Arc<Value>>> {
+    // Keep the source segment, but never build a widget for invisible prose.
+    // An empty slots array is distinct from not enabling inline rendering.
+    let visible = |html: String, slots: Option<Value>| {
+        (!html.trim().is_empty()).then(|| Arc::new(ui::rich_text(id, html).maybe("inlines", slots)))
+    };
     let mut maths = Vec::new();
     if language.is_some()
         && let Some(guarded) = guarded_source(source)?
@@ -31,7 +36,7 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
         });
     }
     if maths.is_empty() {
-        return Ok(ui::rich_text(id, compile(source)?));
+        return Ok(visible(compile(source)?, None));
     }
     // Plain tokens are introduced only at parser-approved text positions. They
     // cannot collide with authored text, cannot become attributes (image alt
@@ -55,7 +60,7 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
     // slots instead of assuming all parser nodes survive in source order.
     let mut output = String::new();
     let mut cursor = 0;
-    let mut inlines = Vec::new();
+    let mut slot_count = 0;
     for (start, _) in html.match_indices(&prefix) {
         let index_start = start + prefix.len();
         let Some(length) = html[index_start..].find(':') else {
@@ -64,28 +69,20 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
         let Ok(index) = html[index_start..index_start + length].parse::<usize>() else {
             continue;
         };
-        let Some(math) = maths.get(index) else {
+        let Some(math) = maths.get_mut(index) else {
             continue;
         };
         // Unreferenced footnotes may yield no slots at all. In that case keep
         // the compiled HTML and the empty wire array without a slot buffer.
         if cursor == 0 {
             output.reserve_exact(html.len());
-            inlines = vec![Value::Null; maths.len()];
         }
-        let inline = &mut inlines[index];
-        if inline.is_null() {
-            let slot = format!("inline-{index}");
-            *inline = json!({"id":slot,"language":language.unwrap(),"source":math.source});
-        }
+        let slot = math.slot.get_or_insert_with(|| {
+            slot_count += 1;
+            format!("inline-{index}").into_boxed_str()
+        });
         output.push_str(&html[cursor..start]);
-        // Write into the final HTML rather than retaining a separate escaped
-        // string for every formula, including ones hidden by footnotes.
-        push_inline_fallback(
-            &mut output,
-            inline["id"].as_str().unwrap(),
-            &source[math.range.clone()],
-        );
+        push_inline_fallback(&mut output, slot, &source[math.range.clone()]);
         cursor = index_start + length + 1;
     }
     let html = if cursor != 0 {
@@ -95,9 +92,20 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<V
     } else {
         html.into_string()
     };
-    // IDs were assigned in source order even when HTML emitted them out of order.
-    inlines.retain(|inline| !inline.is_null());
-    Ok(ui::rich_text(id, html).with("inlines", Value::Array(inlines)))
+    // The parser validated single-dollar ranges in source order. Only visible
+    // slots need a wire object, regardless of the order of HTML footnotes.
+    let mut inlines = Vec::with_capacity(slot_count);
+    for Math { range, slot } in maths {
+        if let Some(slot) = slot {
+            inlines.push(
+                json!({})
+                    .with("id", String::from(slot))
+                    .with("language", language.unwrap())
+                    .with("source", &source[range.start + 1..range.end - 1]),
+            );
+        }
+    }
+    Ok(visible(html, Some(Value::Array(inlines))))
 }
 
 // Both parses must skip image alt text: attributes cannot host inline slots.
@@ -217,7 +225,7 @@ fn compile(source: &str) -> Result<String> {
         .map_err(|error| anyhow!("{error}"))
 }
 
-fn math_span<'a>(math: &InlineMath, source: &'a str) -> Option<Math<'a>> {
+fn math_span(math: &InlineMath, source: &str) -> Option<Math> {
     let position = math.position.as_ref()?;
     let range = position.start.offset..position.end.offset;
     // Single-dollar inline syntax only; display blocks are routed separately.
@@ -238,10 +246,7 @@ fn math_span<'a>(math: &InlineMath, source: &'a str) -> Option<Math<'a>> {
     {
         return None;
     }
-    Some(Math {
-        range,
-        source: body,
-    })
+    Some(Math { range, slot: None })
 }
 
 fn push_inline_fallback(html: &mut String, slot: &str, source: &str) {
@@ -270,8 +275,8 @@ fn push_inline_fallback(html: &mut String, slot: &str, source: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn math(source: &str) -> Value {
-        render("prose-0", source, Some("latex")).unwrap()
+    fn math(source: &str) -> Arc<Value> {
+        render("prose-0", source, Some("latex")).unwrap().unwrap()
     }
 
     #[test]
@@ -364,10 +369,10 @@ mod tests {
 
     #[test]
     fn disabled_provider_and_tex_registration_keep_generic_policy() {
-        let fallback = render("a", "Энергия $E=mc^2$", None).unwrap();
+        let fallback = render("a", "Энергия $E=mc^2$", None).unwrap().unwrap();
         assert_eq!(fallback["html"], "<p>Энергия $E=mc^2$</p>");
         assert!(fallback.get("inlines").is_none());
-        let tex = render("a", "$x$", Some("tex")).unwrap();
+        let tex = render("a", "$x$", Some("tex")).unwrap().unwrap();
         assert_eq!(tex["inlines"][0]["language"], "tex");
     }
 
@@ -418,6 +423,8 @@ mod tests {
 
     #[test]
     fn only_unreferenced_math_keeps_compiled_html_without_visible_slots() {
+        let hidden = render("a", "[^unused]: Hidden $z$", Some("latex")).unwrap();
+        assert!(hidden.is_none());
         let root = math("[^unused]: Hidden $z$\n\nBody paragraph.");
         let html = root["html"].as_str().unwrap();
         assert!(html.contains("<p>Body paragraph.</p>"), "{html}");
@@ -470,7 +477,7 @@ mod tests {
 mod link_regressions {
     #[test]
     fn gfm_links_keep_exact_destinations_and_code_stays_literal() {
-        let node = super::render("links", "https://example.com/a?q=1&b=2 and [**label**](https://example.org/path) and `https://code.example` and [file](/tmp/fixture.rs:12)", None).unwrap();
+        let node = super::render("links", "https://example.com/a?q=1&b=2 and [**label**](https://example.org/path) and `https://code.example` and [file](/tmp/fixture.rs:12)", None).unwrap().unwrap();
         let html = node["html"].as_str().unwrap();
         assert!(html.contains("<a href=\"https://example.com/a?q=1&amp;b=2\">"));
         assert!(html.contains("<a href=\"https://example.org/path\"><strong>label</strong></a>"));

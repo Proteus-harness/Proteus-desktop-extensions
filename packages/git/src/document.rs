@@ -20,11 +20,8 @@ pub(super) fn diff_info(data: &Value, entry: Option<&Value>) -> Value {
            "message": message})
 }
 
-fn patch_view(id: &str, data: &Value, entry: Option<&Value>) -> Value {
-    single_patch(id, data.str("patch"), diff_info(data, entry))
-}
-
-fn single_patch(id: &str, patch: &str, file: Value) -> Value {
+fn single_patch(id: &str, patch: &str, data: &Value, entry: Option<&Value>) -> Value {
+    let file = diff_info(data, entry);
     diff(id, patch).with("files", Value::Array(vec![file]))
 }
 
@@ -35,18 +32,20 @@ impl Git {
         view: &str,
         document: &Document<'_>,
     ) -> proteus_extension::Result<Value> {
-        let mut children = Vec::new();
-        children.extend(self.error.as_ref().map(danger));
+        let notice = self.error.as_ref().map(danger);
         let body = match document {
             Document::Diff(path) => self.diff_document(host, path),
             Document::Changes => self.changes_document(host, view),
             Document::Commit(hash) => self.commit_document(host, hash),
             Document::Graph => self.graph_document(host),
         };
-        match body {
-            Ok(body) => children.extend(body),
+        let mut children = match body {
+            Ok(children) => children,
             Err(error) if error.is::<proteus_extension::HttpPending>() => return Err(error),
-            Err(error) => children.push(danger(error)),
+            Err(error) => return Ok(fill(notice.into_iter().chain([danger(error)]).collect())),
+        };
+        if let Some(notice) = notice {
+            children.insert(0, notice);
         }
         Ok(fill(children))
     }
@@ -84,9 +83,10 @@ impl Git {
             );
         }
         header.push(icon_button("copy", "copy", path, "Копировать путь"));
+        let data = diff.data();
         Ok(vec![
             row(header),
-            patch_view("diff", diff.data(), entry).with("file_in_tab", true),
+            single_patch("diff", data.str("patch"), data, entry).with("file_in_tab", true),
         ])
     }
 
@@ -155,10 +155,8 @@ impl Git {
             Some((path, diff)) => single_patch(
                 "commit-patch",
                 diff.patch(),
-                diff_info(
-                    &diff.fields,
-                    files.iter().find(|file| file.str("path") == path),
-                ),
+                &diff.fields,
+                files.iter().find(|file| file.str("path") == path),
             ),
             None => diff("commit-patch", snapshot.patch()).with("files", files.iter().map(|file| {
                 let message = if truncated {

@@ -1,6 +1,7 @@
-//! One authoritative compact lookup, owned only by the current session.
+//! Session-local popup roots and one authoritative compact lookup.
 //! No polling, raw tool retention, transcript copy, or history traversal.
 
+use std::borrow::Cow;
 use std::collections::{HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -109,25 +110,39 @@ fn input_key(host: &Host, previous: Option<&Attempt>) -> (Key, u64) {
     (key, entries_epoch)
 }
 
-enum Outcome {
-    Ready(Option<CachedPlan>),
-    NotReady,
-    Failed(String),
-}
-
 struct Attempt {
     key: Key,
     entries_epoch: u64,
     event_epoch: u64,
-    outcome: Outcome,
+    outcome: std::result::Result<Option<CachedPlan>, Cow<'static, str>>,
+}
+
+/// Only mounted views keep the tree alive. The current turn is keyed by
+/// (entries epoch, running); a saved plan is already scoped to one attempt.
+#[derive(Debug, Default)]
+pub(super) struct MountedPopup<K> {
+    key: K,
+    root: Weak<Value>,
+}
+
+impl<K: PartialEq> MountedPopup<K> {
+    pub(super) fn root(&mut self, key: K, build: impl FnOnce() -> Value) -> Arc<Value> {
+        if self.key == key
+            && let Some(root) = self.root.upgrade()
+        {
+            return root;
+        }
+        let root = Arc::new(build());
+        self.key = key;
+        self.root = Arc::downgrade(&root);
+        root
+    }
 }
 
 #[derive(Debug)]
 pub(super) struct CachedPlan {
     snapshot: Snapshot<'static>,
-    // Only a successful nonempty plan can supply a popup root.
-    // Mounted views keep it alive; a badge alone does not.
-    popup_root: Weak<Value>,
+    popup: MountedPopup<()>,
 }
 
 #[derive(Default)]
@@ -161,11 +176,7 @@ impl Cache {
 
     /// A delayed second click must not discard a plan the first retry recovered.
     pub fn retry(&mut self) {
-        if self.attempt.as_ref().is_some_and(|attempt| {
-            matches!(attempt.outcome, Outcome::NotReady | Outcome::Failed(_))
-        }) {
-            self.clear();
-        }
+        self.attempt.take_if(|attempt| attempt.outcome.is_err());
     }
 
     pub fn always(&mut self, host: &Host) -> Lookup<'_> {
@@ -191,9 +202,7 @@ impl Cache {
         load: impl FnOnce() -> Result<Option<Value>>,
     ) -> Lookup<'_> {
         let reuse = self.attempt.as_ref().is_some_and(|attempt| {
-            attempt.key == key
-                && (matches!(attempt.outcome, Outcome::Ready(_))
-                    || attempt.event_epoch == event_epoch)
+            attempt.key == key && (attempt.outcome.is_ok() || attempt.event_epoch == event_epoch)
         });
         if !reuse {
             // Discard the previous projection before making a new read.
@@ -202,13 +211,13 @@ impl Cache {
                 Ok(Some(tool)) if !accepted_plan_update(&tool) => {
                     // An older server may have indexed an unfinished update.
                     // Its reply cannot supply the previous successful plan.
-                    Outcome::Failed("Сохранённое обновление плана не подтверждено.".into())
+                    Err("Сохранённое обновление плана не подтверждено.".into())
                 }
-                Ok(tool) => Outcome::Ready(tool.and_then(|tool| {
-                    let plan = Snapshot::from_tool_owned(tool);
+                Ok(tool) => Ok(tool.and_then(|tool| {
+                    let plan = Snapshot::from_tool(Cow::Owned(tool));
                     (!plan.steps.is_empty()).then(|| CachedPlan {
                         snapshot: plan,
-                        popup_root: Weak::new(),
+                        popup: MountedPopup::default(),
                     })
                 })),
                 Err(error)
@@ -216,11 +225,11 @@ impl Cache {
                         .downcast_ref::<ApiError>()
                         .is_some_and(|error| error.status == 409) =>
                 {
-                    Outcome::NotReady
+                    Err(Cow::Borrowed(NOT_READY))
                 }
-                Err(error) => {
-                    Outcome::Failed(format!("Не удалось прочитать последний план: {error:#}"))
-                }
+                Err(error) => Err(Cow::Owned(format!(
+                    "Не удалось прочитать последний план: {error:#}"
+                ))),
             };
             self.attempt = Some(Attempt {
                 key,
@@ -229,7 +238,7 @@ impl Cache {
                 outcome,
             });
         } else if let Some(attempt) = self.attempt.as_mut() {
-            // For Ready, reuse may cross an irrelevant input. Mark the
+            // A successful lookup may cross an irrelevant input. Mark the
             // projection checked for the other views of this event.
             attempt.event_epoch = event_epoch;
             attempt.entries_epoch = entries_epoch;
@@ -238,16 +247,13 @@ impl Cache {
     }
 
     fn cached_result(&mut self) -> Lookup<'_> {
-        match &mut self
-            .attempt
+        self.attempt
             .as_mut()
             .expect("lookup stored an attempt")
             .outcome
-        {
-            Outcome::Ready(plan) => Ok(plan.as_mut()),
-            Outcome::NotReady => Err(NOT_READY),
-            Outcome::Failed(message) => Err(message),
-        }
+            .as_mut()
+            .map(Option::as_mut)
+            .map_err(|message| -> &str { message })
     }
 }
 
@@ -260,12 +266,7 @@ impl CachedPlan {
         &mut self,
         render: impl FnOnce(&Snapshot<'static>) -> Value,
     ) -> Arc<Value> {
-        if let Some(root) = self.popup_root.upgrade() {
-            return root;
-        }
-        let root = Arc::new(render(&self.snapshot));
-        self.popup_root = Arc::downgrade(&root);
-        root
+        self.popup.root((), || render(&self.snapshot))
     }
 }
 

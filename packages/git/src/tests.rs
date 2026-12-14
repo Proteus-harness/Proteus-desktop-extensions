@@ -254,16 +254,15 @@ fn button<'a>(all: &'a [Value], action: &str) -> &'a Value {
 #[test]
 fn completing_one_history_page_preserves_the_other_request() {
     let mut fake = Fake::new();
-    for all in [false, true] {
-        fake.git.ensure_history(&fake.host, all).unwrap();
-    }
+    fake.git.log.load(&fake.host).unwrap();
+    fake.git.graph.load(&fake.host).unwrap();
     // A graph click arrived while the branch page was awaiting its HTTP reply.
-    fake.git.pending_log_page = true;
+    fake.git.log.pending = true;
     fake.act("graph_more", Value::Null);
-    assert!(fake.git.pending_log_page);
-    assert_eq!(fake.git.graph.as_ref().unwrap().entries.len(), 2);
+    assert!(fake.git.log.pending);
+    assert_eq!(fake.git.graph.loaded.as_ref().unwrap().entries.len(), 2);
     fake.git.continue_history(&fake.host);
-    assert_eq!(fake.git.log.as_ref().unwrap().entries.len(), 2);
+    assert_eq!(fake.git.log.loaded.as_ref().unwrap().entries.len(), 2);
     let reads = log_reads(&fake);
     fake.git.continue_history(&fake.host);
     assert_eq!(log_reads(&fake), reads, "both requests have settled");
@@ -272,14 +271,14 @@ fn completing_one_history_page_preserves_the_other_request() {
 #[test]
 fn late_graph_more_does_not_probe_beyond_the_final_page() {
     let mut fake = Fake::new();
-    fake.git.ensure_history(&fake.host, true).unwrap();
+    fake.git.graph.load(&fake.host).unwrap();
     let reads = log_reads(&fake);
     fake.responses.lock().unwrap().insert(
         "/workspace/log".into(),
         json!({"has_more":false,"entries":[{"hash":"older","summary":"last"}]}),
     );
     fake.act("graph_more", Value::Null);
-    let graph = fake.git.graph.as_ref().unwrap();
+    let graph = fake.git.graph.loaded.as_ref().unwrap();
     assert_eq!(graph.entries.len(), 2);
     assert!(!graph.more);
     assert_eq!(log_reads(&fake), reads + 1);
@@ -288,17 +287,19 @@ fn late_graph_more_does_not_probe_beyond_the_final_page() {
     fake.act("graph_more", Value::Null);
     assert_eq!(log_reads(&fake), reads + 1);
     assert!(fake.git.error.is_none());
-    assert_eq!(fake.git.graph.as_ref().unwrap().entries.len(), 2);
+    assert_eq!(fake.git.graph.loaded.as_ref().unwrap().entries.len(), 2);
 }
 
 #[test]
 fn pagination_preserves_the_owned_history_on_success_and_error() {
     let mut fake = Fake::new();
-    fake.git.ensure_history(&fake.host, false).unwrap();
-    let summary = fake.git.log.as_ref().unwrap().entries[0].summary().as_ptr();
+    fake.git.log.load(&fake.host).unwrap();
+    let summary = fake.git.log.loaded.as_ref().unwrap().entries[0]
+        .summary()
+        .as_ptr();
     fake.fail.store(true, Ordering::SeqCst);
-    assert!(fake.git.more(&fake.host, false).is_err());
-    let log = fake.git.log.as_ref().unwrap();
+    assert!(fake.git.log.more(&fake.host).is_err());
+    let log = fake.git.log.loaded.as_ref().unwrap();
     assert!(log.more);
     assert_eq!(log.entries.len(), 1);
     assert_eq!(log.entries[0].summary().as_ptr(), summary);
@@ -308,13 +309,13 @@ fn pagination_preserves_the_owned_history_on_success_and_error() {
         "/workspace/log".into(),
         json!({"head":"abc1234000000000000000000000000000000000","has_more":false,"entries":[{"hash":"older","summary":"старый"}]}),
     );
-    fake.git.more(&fake.host, false).unwrap();
-    let log = fake.git.log.as_ref().unwrap();
+    fake.git.log.more(&fake.host).unwrap();
+    let log = fake.git.log.loaded.as_ref().unwrap();
     assert!(!log.more);
     assert_eq!(log.entries.len(), 2);
     assert_eq!(log.entries[1].summary(), "старый");
     assert_eq!(log.entries[0].summary().as_ptr(), summary);
-    assert!(fake.git.graph.is_none());
+    assert!(fake.git.graph.loaded.is_none());
 }
 
 #[test]
@@ -323,15 +324,15 @@ fn remote_operations_and_explicit_refresh_reload_branches_with_an_unchanged_head
         let mut fake = Fake::new();
         let original = &fake.git.branch_snapshot(&fake.host).unwrap().names;
         assert_eq!(original.len(), 2);
-        fake.git.log = Some(Log::default());
-        fake.git.graph = Some(Log::default());
+        fake.git.log.loaded = Some(Log::default());
+        fake.git.graph.loaded = Some(Log::default());
         fake.responses.lock().unwrap().insert(
             "/workspace/branches".into(),
             json!({"branches":[{"name":"main"},{"name":"topic"},{"name":"origin/new"}]}),
         );
         fake.act(action, Value::Null);
-        assert!(fake.git.log.is_none());
-        assert!(fake.git.graph.is_none());
+        assert!(fake.git.log.loaded.is_none());
+        assert!(fake.git.graph.loaded.is_none());
         let next = &fake.git.branch_snapshot(&fake.host).unwrap().names;
         assert_eq!(next.len(), 3, "{action}");
         assert_eq!(
@@ -518,15 +519,23 @@ fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
 fn external_ref_changes_invalidate_catalog_and_decorations_without_a_head_change() {
     let mut fake = Fake::new();
     fake.git.branch_snapshot(&fake.host).unwrap();
-    fake.git.log = Some(Log::default());
-    fake.git.graph = Some(Log::default());
+    fake.git.log.loaded = Some(Log::default());
+    fake.git.graph.loaded = Some(Log::default());
     // An ordinary status poll with unchanged refs preserves paginated history.
     fake.git.update(changes());
-    assert!(fake.git.branches.is_some() && fake.git.log.is_some() && fake.git.graph.is_some());
+    assert!(
+        fake.git.branches.is_some()
+            && fake.git.log.loaded.is_some()
+            && fake.git.graph.loaded.is_some()
+    );
     let mut next = changes();
     next["refs_revision"] = json!("refs-2");
     fake.git.update(next);
-    assert!(fake.git.branches.is_none() && fake.git.log.is_none() && fake.git.graph.is_none());
+    assert!(
+        fake.git.branches.is_none()
+            && fake.git.log.loaded.is_none()
+            && fake.git.graph.loaded.is_none()
+    );
 }
 
 #[test]
@@ -1105,7 +1114,7 @@ fn server_errors_are_shown() {
 #[test]
 fn a_changed_graph_query_starts_at_first_match_and_navigation_wraps() {
     let mut fake = Fake::new();
-    fake.git.graph = Some(Log::from_page(json!({
+    fake.git.graph.loaded = Some(Log::from_page(json!({
         "entries": [
             json!({"hash":"a", "summary":"Fix parser"}),
             json!({"hash":"b", "summary":"Fix picker"}),
@@ -1376,7 +1385,7 @@ fn addressed_tab_actions_keep_shared_history_lazy() {
     for view in ["a", "b"] {
         render_panel_view(&mut fake, view);
     }
-    assert!(fake.git.log.is_none());
+    assert!(fake.git.log.loaded.is_none());
     assert_eq!(log_reads(&fake), 0);
     select_panel_tab(&mut fake, "a", json!(1));
     assert!(find(panel_history(&render_panel_view(&mut fake, "a")), "list").is_some());
@@ -1402,7 +1411,7 @@ fn selected_history_reuses_the_new_head_row_for_undo() {
     let mut fake = Fake::new();
     let root = fake.git.panel(&fake.host, "panel");
     assert!(find(panel_history(&root), "list").is_none());
-    assert!(fake.git.log.is_none());
+    assert!(fake.git.log.loaded.is_none());
     assert_eq!(
         log_reads(&fake),
         1,
@@ -1452,7 +1461,7 @@ fn closing_a_panel_discards_only_its_selection_not_shared_data() {
     fake.git.closed(&mut fake.host, "a");
     assert!(!fake.git.history_panels.contains("a"));
     assert!(fake.git.history_panels.contains("b"));
-    assert!(fake.git.log.is_some());
+    assert!(fake.git.log.loaded.is_some());
     let reopened = fake.git.panel(&fake.host, "a");
     assert_eq!(
         panel_history(&reopened)["children"][0]["text"],
@@ -1552,14 +1561,14 @@ fn non_history_action_values_remain_inactive_for_only_the_addressed_view() {
 #[test]
 fn compact_log_preserves_head_parent_presence_and_short_lookup_order() {
     let mut fake = Fake::new();
-    fake.git.log = Some(Log::from_page(json!({
+    fake.git.log.loaded = Some(Log::from_page(json!({
         "entries": [
             json!({"hash":"duplicate","short":"head","parents":[null]}),
             json!({"hash":"duplicate","short":"later"}),
         ],
         "has_more": true
     })));
-    fake.git.graph = Some(Log::from_page(json!({
+    fake.git.graph.loaded = Some(Log::from_page(json!({
         "entries": [json!({"hash":"duplicate","short":"graph"})],
         "has_more": false
     })));

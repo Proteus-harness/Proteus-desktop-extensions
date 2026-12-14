@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use proteus_extension::{Result, Value, ValueExt};
 
@@ -95,48 +94,17 @@ pub struct Listing {
     pub truncated: bool,
 }
 
-fn take_text<'a>(value: &mut Cow<'a, Value>, key: &str) -> Option<Cow<'a, str>> {
-    match value {
-        Cow::Borrowed(row) => row.opt_str(key).map(Cow::Borrowed),
-        Cow::Owned(row) => match row.get_mut(key).map(Value::take) {
-            Some(Value::String(text)) => Some(Cow::Owned(text)),
-            _ => None,
-        },
-    }
-}
-
 impl Listing {
-    pub fn parse(reply: impl Into<Arc<Value>>) -> Self {
-        // Borrow the SDK snapshot for this projection only. Standalone reads
-        // can still move their original strings and drop each row as we go.
-        match Arc::try_unwrap(reply.into()) {
-            Err(root) => Self::from_rows(
-                Cow::Borrowed(&root),
-                root.list("entries").iter().map(Cow::Borrowed),
-            ),
-            Ok(mut root) => {
-                let rows = match root.get_mut("entries").map(Value::take) {
-                    Some(Value::Array(rows)) => rows,
-                    _ => Vec::new(),
-                };
-                Self::from_rows(Cow::Owned(root), rows.into_iter().map(Cow::Owned))
-            }
-        }
-    }
-
-    fn from_rows<'a>(
-        mut root: Cow<'a, Value>,
-        entries: impl ExactSizeIterator<Item = Cow<'a, Value>>,
-    ) -> Self {
-        let workspace_path = take_text(&mut root, "workspace_path")
+    pub fn parse(root: &Value) -> Self {
+        let workspace_path = root
+            .opt_str("workspace_path")
             .filter(|path| !path.is_empty())
-            .map(|path| path.into_owned().into_boxed_str().into_string());
-        let truncated = root.bool("truncated");
-        drop(root);
+            .map(|path| Box::<str>::from(path).into_string());
+        let entries = root.list("entries");
         let mut visible = Vec::with_capacity(entries.len());
-        for mut entry in entries {
-            let name = take_text(&mut entry, "name").unwrap_or_default();
-            if EXCLUDED.contains(&name.as_ref()) {
+        for entry in entries {
+            let name = entry.str("name");
+            if EXCLUDED.contains(&name) {
                 continue;
             }
             let kind = match entry.str("kind") {
@@ -145,18 +113,13 @@ impl Listing {
                 "symlink" => Kind::Symlink,
                 _ => Kind::Other,
             };
-            let path = match take_text(&mut entry, "path").unwrap_or_default() {
-                Cow::Owned(path) if path.capacity() == path.len() && !path.starts_with("./") => {
-                    path
-                }
-                path => path.trim_start_matches("./").to_owned(),
-            };
-            visible.push(Entry::new(name, path, kind));
+            let path = entry.str("path").trim_start_matches("./").to_owned();
+            visible.push(Entry::new(Cow::Borrowed(name), path, kind));
         }
         Self {
             entries: visible.into_boxed_slice(),
             workspace_path,
-            truncated,
+            truncated: root.bool("truncated"),
         }
     }
 
@@ -231,14 +194,27 @@ impl LineKind {
 
 pub type Loader<'a> = dyn FnMut(&str) -> Result<Listing> + 'a;
 
+// Each directory has one cache slot. Only a fresh reply can prove absence.
+enum ListingState {
+    Fresh(Rc<Listing>),
+    Stale(Rc<Listing>), // Visible until the refresh settles.
+    Failed,             // Retry on invalidation or explicit expansion.
+    Parked,             // Collapsed file-only folder: no rows, no need to fold.
+}
+
+use ListingState::{Failed, Fresh, Parked, Stale};
+
+impl ListingState {
+    fn body(&self) -> Option<&Rc<Listing>> {
+        match self {
+            Fresh(listing) | Stale(listing) => Some(listing),
+            Failed | Parked => None,
+        }
+    }
+}
+
 pub struct Project {
-    /// Listings until refresh; `None` memoizes a failed attempt, not absence.
-    listings: HashMap<String, Option<Rc<Listing>>>,
-    /// Keep the displayed listing only while its replacement is pending.
-    stale: HashSet<String>,
-    /// A parked, collapsed directory known not to be a single-folder chain.
-    /// Its children are only needed if the user actually expands it.
-    folded_stops: HashSet<String>,
+    listings: HashMap<String, ListingState>,
     pub expanded: HashSet<String>,
     // A delayed recursive expansion belongs to this tree and its target subtree.
     expanding_subtree: Option<String>,
@@ -252,8 +228,6 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             listings: HashMap::new(),
-            stale: HashSet::new(),
-            folded_stops: HashSet::new(),
             expanded: HashSet::from([String::new()]),
             expanding_subtree: None,
             opening_chains: HashMap::new(),
@@ -272,78 +246,75 @@ impl Project {
         // the negative answer; reopening the panel alone need not fetch it.
         let selected_parent = selected.map(paths::parent);
         let parents: HashSet<_> = self.expanded.iter().map(|p| paths::parent(p)).collect();
-        for (path, _) in self.listings.extract_if(|path, cached| {
-            !path.is_empty()
+        for (path, cached) in &mut self.listings {
+            if !path.is_empty()
                 && !self.expanded.contains(path)
                 && !parents.contains(path.as_str())
                 && selected_parent != Some(path.as_str())
-                && cached.as_ref().is_some_and(|listing| {
+                && cached.body().is_some_and(|listing| {
                     !listing.entries.is_empty() && listing.folders().next().is_none()
                 })
-        }) {
-            self.stale.remove(&path);
-            self.folded_stops.insert(path);
+            {
+                *cached = Parked;
+            }
         }
     }
 
     /// A partial refresh rechecks expanded folders. Cached rows remain usable
     /// until the request settles. Expire failed readings so they can retry.
     pub fn invalidate(&mut self, full: bool) {
-        if full {
-            self.folded_stops.clear();
-        } else {
-            let expanded = &self.expanded;
-            self.folded_stops.retain(|path| !expanded.contains(path));
-        }
-        self.listings.retain(|path, listing| {
-            if listing.is_none() {
-                return false;
+        self.listings.retain(|path, state| match state {
+            Failed => false,
+            Parked => !full && !self.expanded.contains(path),
+            Fresh(body) if full || path.is_empty() || self.expanded.contains(path) => {
+                *state = Stale(Rc::clone(body));
+                true
             }
-            if full || path.is_empty() || self.expanded.contains(path) {
-                self.stale.insert(path.clone());
-            }
-            true
+            _ => true,
         });
     }
 
     /// A completed local write knows the previous listing may be wrong.
     pub(super) fn clear_listings(&mut self) {
         self.listings.clear();
-        self.folded_stops.clear();
-        self.stale.clear();
     }
 
-    fn listing(&mut self, path: &str, load: &mut Loader) -> Option<Rc<Listing>> {
-        if let Some(cached) = self.listings.get(path)
-            && !self.stale.contains(path)
-        {
-            return cached.clone();
+    fn settled(&self, path: &str) -> bool {
+        matches!(self.listings.get(path), Some(Fresh(_) | Failed))
+    }
+
+    // The flag reports a pending read, even when an old listing remains visible.
+    fn listing(&mut self, path: &str, load: &mut Loader) -> (Option<Rc<Listing>>, bool) {
+        match self.listings.get(path) {
+            Some(Fresh(listing)) => (Some(Rc::clone(listing)), false),
+            Some(Failed) => (None, false),
+            _ => {
+                let (body, pending) = self.read_listing(path, load);
+                (body.ok(), pending)
+            }
         }
-        self.read_listing(path, load).ok()
     }
 
-    fn read_listing(&mut self, path: &str, load: &mut Loader) -> Result<Rc<Listing>> {
+    fn read_listing(&mut self, path: &str, load: &mut Loader) -> (Result<Rc<Listing>>, bool) {
         match load(path) {
             Ok(listing) => {
                 if !listing.truncated
-                    && let Some(previous) = self.listings.get(path).and_then(Clone::clone)
+                    && let Some(previous) = self.cached(path).cloned()
                 {
                     self.remove_vanished(&previous, &listing);
                 }
-                self.stale.remove(path);
-                self.folded_stops.remove(path);
                 let listing = Rc::new(listing);
                 self.listings
-                    .insert(path.to_owned(), Some(Rc::clone(&listing)));
-                Ok(listing)
+                    .insert(path.to_owned(), Fresh(Rc::clone(&listing)));
+                (Ok(listing), false)
             }
             Err(error) if error.is::<proteus_extension::HttpPending>() => {
-                self.listings.get(path).and_then(Clone::clone).ok_or(error)
+                (self.cached(path).cloned().ok_or(error), true)
             }
             Err(error) => {
                 self.forget_listings_below(path);
-                self.listings.insert(path.to_owned(), None);
-                Err(error)
+                self.listings.insert(path.to_owned(), Failed);
+                (Err(error), false)
             }
         }
     }
@@ -362,13 +333,10 @@ impl Project {
     fn forget_listings_below(&mut self, path: &str) {
         self.listings
             .retain(|cached, _| !paths::within(cached, path));
-        self.folded_stops
-            .retain(|cached| !paths::within(cached, path));
-        self.stale.retain(|cached| !paths::within(cached, path));
     }
 
-    fn cached(&self, path: &str) -> Option<&Listing> {
-        self.listings.get(path).and_then(Option::as_deref)
+    fn cached(&self, path: &str) -> Option<&Rc<Listing>> {
+        self.listings.get(path)?.body()
     }
 
     /// Kind of a listed entry; the session folder is a directory.
@@ -397,9 +365,9 @@ impl Project {
         load: &mut Loader,
         mut emit: impl FnMut(Line),
     ) -> Result<bool> {
-        let root = match self.listings.get("").and_then(Option::as_ref) {
-            Some(root) if !self.stale.contains("") => Rc::clone(root),
-            _ => self.read_listing("", load)?,
+        let root = match self.listings.get("") {
+            Some(Fresh(root)) => Rc::clone(root),
+            _ => self.read_listing("", load).0?,
         };
         let label = root_label(root.workspace_path.as_deref());
         let open = self.expanded.contains("");
@@ -427,12 +395,8 @@ impl Project {
                 }
                 result
             };
-            if !self.stale.is_empty()
-                || !self.opening_chains.is_empty()
-                || self
-                    .expanded
-                    .iter()
-                    .any(|path| !self.listings.contains_key(path))
+            if !self.opening_chains.is_empty()
+                || self.expanded.iter().any(|path| !self.settled(path))
             {
                 self.read_open_children(&root, &mut load);
             }
@@ -454,19 +418,15 @@ impl Project {
             if !self.expanded.contains(path) {
                 continue;
             }
-            let child = self.listing(path, load);
-            if let Some(remaining) = self.opening_chains.get(path).copied()
-                && !self.stale.contains(path)
-                && self.listings.contains_key(path)
+            let (child, pending) = self.listing(path, load);
+            if !pending
+                && let Some(remaining) = self.opening_chains.remove(path)
+                && remaining > 0
+                && let Some(target) = child.as_ref().and_then(|child| child.single_folder())
             {
-                self.opening_chains.remove(path);
-                if remaining > 0
-                    && let Some(target) = child.as_ref().and_then(|child| child.single_folder())
-                {
-                    self.expanded.insert(target.path.clone());
-                    self.opening_chains
-                        .insert(target.path.clone(), remaining - 1);
-                }
+                self.expanded.insert(target.path.clone());
+                self.opening_chains
+                    .insert(target.path.clone(), remaining - 1);
             }
             if let Some(child) = child {
                 self.read_open_children(&child, load);
@@ -513,7 +473,7 @@ impl Project {
             let open = self.expanded.contains(&path);
             // Retain the child before moving the same path into its row.
             let child = if open {
-                self.listing(&path, load)
+                self.listing(&path, load).0
             } else {
                 None
             };
@@ -545,18 +505,16 @@ impl Project {
         // for a chain, and retain it only if the final path cannot supply it.
         let mut label: Cow<'_, str> = Cow::Borrowed(entry.name());
         for _ in 0..CHAIN {
-            if self.folded_stops.contains(&path) && !self.expanded.contains(&path) {
-                break;
-            }
             let listing = match self.listings.get(&path) {
-                Some(cached) if !self.stale.contains(&path) => cached.clone(),
-                cached => {
-                    if !self.expanded.contains(&path) && *budget == 0 {
-                        cached.cloned().flatten()
-                    } else {
-                        *budget = budget.saturating_sub(1);
-                        self.listing(&path, load)
-                    }
+                Some(Fresh(listing)) => Some(Rc::clone(listing)),
+                Some(Failed) => break,
+                Some(Parked) if !self.expanded.contains(&path) => break,
+                cached if *budget == 0 && !self.expanded.contains(&path) => {
+                    cached.and_then(ListingState::body).cloned()
+                }
+                _ => {
+                    *budget = budget.saturating_sub(1);
+                    self.read_listing(&path, load).0.ok()
                 }
             };
             let Some(child) = listing.as_deref().and_then(Listing::single_folder) else {
@@ -605,14 +563,14 @@ impl Project {
         for depth in depth..=CHAIN {
             self.expanded.insert(path.clone());
             // A folder that failed to list before gets another try.
-            if self.listings.get(&path).is_some_and(Option::is_none) {
+            if matches!(self.listings.get(&path), Some(Failed)) {
                 self.listings.remove(&path);
             }
             if depth == CHAIN {
                 break; // Mark the last folder open without listing one extra level.
             }
-            let listing = self.listing(&path, load);
-            if !self.listings.contains_key(&path) || self.stale.contains(&path) {
+            let (listing, pending) = self.listing(&path, load);
+            if pending {
                 self.opening_chains.insert(path, CHAIN - depth);
                 break;
             }
@@ -664,36 +622,15 @@ impl Project {
             return;
         };
         let mut pending = false;
-        self.expand_subtree(&path, &mut |folder| {
-            let result = load(folder);
-            pending |= result
-                .as_ref()
-                .is_err_and(|error| error.is::<proteus_extension::HttpPending>());
-            result
-        });
-        if pending {
-            self.expanding_subtree = Some(path);
-        }
-    }
-
-    fn stop_overlapping_expansion(&mut self, path: &str) {
-        if self
-            .expanding_subtree
-            .as_deref()
-            .is_some_and(|target| paths::within(target, path) || paths::within(path, target))
-        {
-            self.expanding_subtree = None;
-        }
-    }
-
-    fn expand_subtree(&mut self, path: &str, load: &mut Loader) {
         // Folded ancestors don't spend the descendant traversal budget.
-        self.open_folded_ancestors(path);
-        let mut queue = VecDeque::from([(path.to_owned(), 0)]);
+        self.open_folded_ancestors(&path);
+        let mut queue = VecDeque::from([(path.clone(), 0)]);
         let mut listed = 0;
         while let Some((folder, depth)) = queue.pop_front() {
             listed += 1;
-            if let Some(listing) = self.listing(&folder, load)
+            let (listing, waiting) = self.listing(&folder, load);
+            pending |= waiting;
+            if let Some(listing) = listing
                 && depth < CHAIN
             {
                 // Already queued folders have priority over these children.
@@ -706,6 +643,19 @@ impl Project {
                 );
             }
             self.expanded.insert(folder);
+        }
+        if pending {
+            self.expanding_subtree = Some(path);
+        }
+    }
+
+    fn stop_overlapping_expansion(&mut self, path: &str) {
+        if self
+            .expanding_subtree
+            .as_deref()
+            .is_some_and(|target| paths::within(target, path) || paths::within(path, target))
+        {
+            self.expanding_subtree = None;
         }
     }
 
@@ -737,10 +687,10 @@ impl Project {
     /// Drops open folders that vanished from a complete listing of their parent.
     fn prune(&mut self) {
         let complete = |path: &str| {
-            let (parent, listing) = self.listings.get_key_value(path)?;
-            let listing = listing.as_deref()?;
-            (!listing.truncated && !self.stale.contains(parent))
-                .then_some((parent.as_str(), listing))
+            let (parent, Fresh(listing)) = self.listings.get_key_value(path)? else {
+                return None;
+            };
+            (!listing.truncated).then_some((parent.as_str(), listing.as_ref()))
         };
         // On wide, expanded sibling sets, scanning the same complete listing
         // for every open folder becomes quadratic. Only index those parents,
@@ -789,9 +739,8 @@ impl Project {
     /// Whether `path` is still listed (or its parent is unknown).
     pub fn exists(&self, path: &str) -> bool {
         path.is_empty()
-            || self.stale.contains(paths::parent(path))
             || match self.listings.get(paths::parent(path)) {
-                Some(Some(listing)) if !listing.truncated => {
+                Some(Fresh(listing)) if !listing.truncated => {
                     listing.entries.iter().any(|entry| entry.path == path)
                 }
                 _ => true,

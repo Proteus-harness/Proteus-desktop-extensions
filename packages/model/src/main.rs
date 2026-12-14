@@ -58,6 +58,7 @@ impl Model {
         self.views.entry(id.to_owned()).or_default()
     }
 
+    #[cfg(test)]
     fn models_open(&self, id: &str) -> bool {
         self.views.get(id).is_some_and(|view| view.models_open)
     }
@@ -160,51 +161,43 @@ impl Extension for Model {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        // A render may rebind a live view ID without a close. Demo configuration
-        // and the real selector must never inherit each other's navigation.
-        if surface != Surface::Preview
-            && (surface != Surface::Popup
-                || self
-                    .views
-                    .get(view)
-                    .is_some_and(|state| state.preview.is_some()))
-        {
+        if !matches!(surface, Surface::Preview | Surface::Popup) {
             self.views.remove(view);
-        }
-        match surface {
-            Surface::Preview => {
-                let grouped = host.has_feature(GROUPED_PICKER);
-                let (sample, models_open) = self.view(view).preview(grouped);
-                let selection = settings::model_selection(sample);
-                let body = popup::render_selected(
-                    &selection,
-                    models_open,
-                    popup::StepStyle::from_host(host),
-                );
-                let root = badge_preview_with(host, body, || {
-                    let selected = selection.current.as_ref();
-                    let effort = selection.badge_effort();
-                    let text = badge_label(selected.map(|model| model.name), effort);
-                    badge_face(text, false)
-                });
-                host.show(view, root);
-            }
-            Surface::Badge => {
+            if surface == Surface::Badge {
                 self.apply_fallback_effort(host, view)?;
                 let (face, lines, hidden) = badge(host);
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
-            Surface::Popup => {
-                let was_open = self.models_open(view);
-                let mut child = was_open;
-                let root = popup::render_view(host, &mut child);
-                if was_open && !child {
-                    self.close_models(view);
-                }
-                host.show(view, root);
-            }
-            _ => {}
+            return Ok(());
         }
+
+        // A live home page needs no stored entry. A view ID may switch from
+        // demo to live without a close: retire its sample and navigation first.
+        let demo = surface == Surface::Preview;
+        let mut home = false;
+        let (source, models_open) = if demo {
+            self.view(view).preview(host.has_feature(GROUPED_PICKER))
+        } else {
+            let open = self.views.get_mut(view).map_or(&mut home, |state| {
+                if state.preview.take().is_some() {
+                    state.models_open = false;
+                }
+                &mut state.models_open
+            });
+            (&*host, open)
+        };
+        let selection = settings::model_selection(source);
+        let mut root =
+            popup::render_selected(&selection, models_open, popup::StepStyle::from_host(host));
+        if demo {
+            root = badge_preview_with(host, root, || {
+                let name = selection.current.as_ref().map(|model| model.name);
+                badge_face(badge_label(name, selection.badge_effort()), false)
+            });
+        } else if !*models_open {
+            self.views.remove(view);
+        }
+        host.show(view, root);
         Ok(())
     }
 

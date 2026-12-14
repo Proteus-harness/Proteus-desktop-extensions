@@ -175,13 +175,14 @@ impl Extension for Files {
                         return Err(error);
                     }
                 };
-                if let Some(inputs) = self.panel_snapshot(view, inputs, host.is_poll_render()) {
-                    let root = self.share_panel(view, inputs);
+                if let Some(root) = self.panel_root(view, inputs, host.is_poll_render()) {
                     host.show_shared_root_with_keys(view, root, json!({"escape": "escape"}));
                 }
             }
             Surface::Document => {
-                self.show_document(host, view, argument.unwrap_or(""));
+                if let Some(children) = self.document_children(host, view, argument.unwrap_or("")) {
+                    host.show_shared_fill(view, children);
+                }
             }
             _ => {}
         }
@@ -336,46 +337,43 @@ impl Files {
         })
     }
 
-    fn panel_snapshot(
-        &self,
+    fn panel_root(
+        &mut self,
         view: &str,
         mut inputs: PanelInputs,
         poll: bool,
-    ) -> Option<Rc<PanelSnapshot>> {
-        let previous = self.panel_inputs.get(view);
-        if let Some(previous) = previous
-            && previous.inputs == inputs
-        {
-            return (!poll).then(|| Rc::clone(previous));
+    ) -> Option<Arc<Value>> {
+        let mounted = self.panel_inputs.get_mut(view);
+        let previous = mounted.as_deref();
+        let same = previous.filter(|seen| seen.inputs == inputs);
+        if poll && same.is_some() {
+            return None;
         }
-        Some(
-            self.last_panel_inputs
-                .upgrade()
-                // A pointer-identical snapshot just failed the comparison above.
-                .filter(|last| previous.is_none_or(|seen| !Rc::ptr_eq(seen, last)))
-                .filter(|last| last.inputs == inputs)
-                .unwrap_or_else(|| {
-                    // Only a new snapshot keeps these rows. Equal polls and
-                    // sibling views must not resize a temporary comparison.
-                    inputs.rows.shrink_to_fit();
-                    Rc::new(PanelSnapshot {
-                        inputs,
-                        root: RefCell::default(),
-                    })
-                }),
-        )
-    }
-
-    fn share_panel(&mut self, view: &str, inputs: Rc<PanelSnapshot>) -> Arc<Value> {
-        let root = inputs.root();
-        self.last_panel_inputs = Rc::downgrade(&inputs);
-        // Refreshing a mounted panel replaces its inputs, not its view ID.
-        if let Some(previous) = self.panel_inputs.get_mut(view) {
-            *previous = inputs;
+        let snapshot = same
+            .cloned()
+            .or_else(|| {
+                self.last_panel_inputs
+                    .upgrade()
+                    // Don't compare a mounted snapshot twice.
+                    .filter(|last| previous.is_none_or(|seen| !Rc::ptr_eq(seen, last)))
+                    .filter(|last| last.inputs == inputs)
+            })
+            .unwrap_or_else(|| {
+                // Only a new snapshot keeps these rows.
+                inputs.rows.shrink_to_fit();
+                Rc::new(PanelSnapshot {
+                    inputs,
+                    root: RefCell::default(),
+                })
+            });
+        let root = snapshot.root();
+        self.last_panel_inputs = Rc::downgrade(&snapshot);
+        if let Some(slot) = mounted {
+            *slot = snapshot;
         } else {
-            self.panel_inputs.insert(view.to_owned(), inputs);
+            self.panel_inputs.insert(view.to_owned(), snapshot);
         }
-        root
+        Some(root)
     }
 
     fn panel(inputs: &PanelInputs) -> Value {
@@ -478,13 +476,7 @@ impl Files {
     ) -> Value {
         let path = line.path();
         let absolute = Self::absolute(cwd, path);
-        let items = menu::build(&menu::Target {
-            path,
-            directory: line.kind.expanded().is_some(),
-            absolute: &absolute,
-            repository,
-            status,
-        });
+        let items = menu::build(line, &absolute, repository, status);
         let fields = Self::row_fields(
             (path, line.label(), line.depth, line.kind),
             line.id(),
@@ -565,7 +557,7 @@ impl Files {
 fn workspace_listing(host: &Host) -> impl FnMut(&str) -> Result<tree::Listing> + '_ {
     |path| {
         host.deferred_shared_api("/workspace/list", &[("path", path)])
-            .map(tree::Listing::parse)
+            .map(|reply| tree::Listing::parse(&reply))
     }
 }
 
@@ -631,7 +623,7 @@ mod tests {
                     |_| "Проект".into(),
                     &mut |path| {
                         assert!(path.is_empty(), "the fixture lists the root only");
-                        Ok(tree::Listing::parse(snapshot.clone()))
+                        Ok(tree::Listing::parse(&snapshot))
                     },
                     |line| rows.push((line, git::RowStatus::Clean)),
                 )
@@ -669,7 +661,7 @@ mod tests {
                     |_| "root".into(),
                     &mut |_| {
                         *reads += 1;
-                        Ok(tree::Listing::parse(json!({"entries": [
+                        Ok(tree::Listing::parse(&json!({"entries": [
                             {"name": file, "path": file, "kind": "file"}
                         ]})))
                     },
@@ -681,7 +673,7 @@ mod tests {
         let now = Instant::now();
         let mut files = Files::default();
         let mut reads = 0;
-        files.refresh_with(now, |_| Ok(Git::parse(json!({"repository": true}))));
+        files.refresh_with(now, |_| Ok(Git::parse(&json!({"repository": true}))));
         assert_eq!(rows(&mut files, "old", &mut reads), ["", "old"]);
 
         files.changed();
@@ -720,9 +712,8 @@ mod tests {
             selected: Option<&str>,
             poll: bool,
         ) -> Option<(Rc<PanelSnapshot>, Arc<Value>)> {
-            let snapshot = files.panel_snapshot(view, inputs(selected), poll)?;
-            let root = files.share_panel(view, Rc::clone(&snapshot));
-            Some((snapshot, root))
+            let root = files.panel_root(view, inputs(selected), poll)?;
+            Some((Rc::clone(&files.panel_inputs[view]), root))
         }
 
         let mut files = Files::default();
@@ -768,7 +759,7 @@ mod tests {
         files.selected = Some("README.md".into());
         files.project.expanded.insert("src".into());
         let mut load = |path: &str| {
-            Ok(tree::Listing::parse(match path {
+            Ok(tree::Listing::parse(&match path {
                 "" => json!({"entries": [
                     {"name":"README.md","path":"README.md","kind":"file"},
                     {"name":"src","path":"src","kind":"directory"}
@@ -803,7 +794,7 @@ mod tests {
     #[test]
     fn poll_comparison_only_tracks_git_status_used_by_rows() {
         let git = |status| {
-            Git::parse(json!({"repository": true, "entries": [
+            Git::parse(&json!({"repository": true, "entries": [
                 {"path": "folder/a.rs", "status": status},
             ]}))
         };
@@ -826,7 +817,7 @@ mod tests {
     fn rows_keep_labels_neutral_and_show_status_on_icons() {
         let mut files = Files {
             cwd: Some("/w/proj".to_owned()),
-            git: Git::parse(json!({"repository": true, "entries": [
+            git: Git::parse(&json!({"repository": true, "entries": [
                 {"path": "src/main.rs", "status": "modified"},
                 {"path": "docs/new.md", "status": "untracked"},
             ]})),

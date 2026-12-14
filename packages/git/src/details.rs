@@ -79,26 +79,23 @@ fn files_in<'a>(
 pub(super) struct GraphQuery {
     text: String,
     folded: OnceCell<Option<String>>,
-}
-
-impl From<&str> for GraphQuery {
-    fn from(text: &str) -> Self {
-        Self {
-            text: text.to_owned(),
-            folded: OnceCell::new(),
-        }
-    }
+    case_sensitive: bool,
 }
 
 impl GraphQuery {
     pub(super) fn set(&mut self, text: &str) {
         if self.text != text {
-            *self = Self::from(text);
+            self.text = text.to_owned();
+            self.folded = OnceCell::new();
         }
     }
 
-    fn needle(&self, case: bool) -> &str {
-        if case {
+    pub(super) fn toggle_case(&mut self) {
+        self.case_sensitive = !self.case_sensitive;
+    }
+
+    fn needle(&self) -> &str {
+        if self.case_sensitive {
             return &self.text;
         }
         self.folded
@@ -110,10 +107,10 @@ impl GraphQuery {
             .unwrap_or(&self.text)
     }
 
-    fn matches<'a>(&'a self, entries: &'a [LogEntry], case: bool) -> impl Iterator<Item = &'a str> {
-        let query = self.needle(case);
+    fn matches<'a>(&'a self, entries: &'a [LogEntry]) -> impl Iterator<Item = &'a str> {
+        let query = self.needle();
         // Only a literal space can cross the separator between commit fields.
-        let separate_fields = case && !query.contains(' ');
+        let separate_fields = self.case_sensitive && !query.contains(' ');
         // Other searches keep full-text Unicode casing and cross-field matches.
         // One scratch buffer serves all commits examined by this search.
         let mut text = String::new();
@@ -130,7 +127,7 @@ impl GraphQuery {
                 text.clear();
                 write!(text, "{hash} {} {} {}", e.summary(), e.author, e.email)
                     .expect("writing to a String");
-                if !case {
+                if !self.case_sensitive {
                     if !text.is_ascii() {
                         // Unicode lowercasing can change length and depends on
                         // context (e.g. final sigma). Keep the whole-string rule.
@@ -152,13 +149,12 @@ pub(super) enum GraphHit {
 
 impl Git {
     pub(crate) fn graph_document(&mut self, host: &Host) -> Result<Vec<Value>> {
-        self.ensure_history(host, true)?;
-        let log = self.graph.as_ref().expect("graph history was loaded");
+        let log = self.graph.load(host)?;
         if log.entries.is_empty() {
             return Ok(vec![empty("Коммитов нет")]);
         }
         let (count, current) = match_position(
-            self.graph_query.matches(&log.entries, self.graph_case),
+            self.graph_query.matches(&log.entries),
             self.commit.as_deref(),
         );
         let mut left = vec![bar(vec![
@@ -171,7 +167,7 @@ impl Git {
             spacer(),
             button("Aa", "graph_case")
                 .with("variant", "ghost")
-                .with("selected", self.graph_case)
+                .with("selected", self.graph_query.case_sensitive)
                 .with("hint", "Учитывать регистр"),
             icon_button(
                 "chevron-left",
@@ -338,17 +334,11 @@ impl Git {
     /// A changed query starts a new result set. Advancing belongs only to
     /// the explicit previous/next actions, as in Zed's GitGraph::search.
     pub(super) fn select_graph_hit(&mut self, hit: GraphHit) {
-        let Some(log) = &self.graph else {
+        let Some(log) = &self.graph.loaded else {
             return;
         };
-        let mut matches = self.graph_query.matches(&log.entries, self.graph_case);
         let current = self.commit.as_deref();
-        let target = match hit {
-            GraphHit::First => matches.next(),
-            GraphHit::Previous => adjacent_match(matches, current, true),
-            GraphHit::Next => adjacent_match(matches, current, false),
-        };
-        if let Some(hash) = target
+        if let Some(hash) = hit.pick(self.graph_query.matches(&log.entries), current)
             && Some(hash) != current
         {
             self.commit = Some(hash.to_owned());
@@ -371,31 +361,28 @@ fn match_position<'a>(
     (count, current)
 }
 
-fn adjacent_match<'a>(
-    mut matches: impl Iterator<Item = &'a str>,
-    selected: Option<&str>,
-    previous: bool,
-) -> Option<&'a str> {
-    let first = matches.next()?;
-    if previous {
-        // Before the first occurrence, or the last hit when wrapping or absent.
-        let wrap = Some(first) == selected;
-        let mut target = first;
-        for hash in matches {
-            if !wrap && Some(hash) == selected {
-                break;
+impl GraphHit {
+    fn pick<'a>(
+        &self,
+        mut matches: impl Iterator<Item = &'a str>,
+        selected: Option<&str>,
+    ) -> Option<&'a str> {
+        let first = matches.next()?;
+        let current = |hash| Some(hash) == selected;
+        let adjacent = match self {
+            Self::Previous => {
+                // Stop before the first occurrence. From the first hit, wrap to the last.
+                let wrap = current(first);
+                matches.take_while(|&hash| wrap || !current(hash)).last()
             }
-            target = hash;
-        }
-        Some(target)
-    } else {
-        let is_current = |hash| Some(hash) == selected;
-        let found = selected.is_some() && (is_current(first) || matches.by_ref().any(is_current));
-        Some(if found {
-            matches.next().unwrap_or(first)
-        } else {
-            first
-        })
+            Self::Next
+                if selected.is_some() && (current(first) || matches.by_ref().any(current)) =>
+            {
+                matches.next()
+            }
+            Self::First | Self::Next => None,
+        };
+        Some(adjacent.unwrap_or(first))
     }
 }
 
@@ -553,17 +540,12 @@ mod tests {
             (false, "unindexed-ref", vec![]),
             (false, "", vec![]),
         ] {
-            let git = Git {
-                graph_case,
-                graph_query: graph_query.into(),
-                ..Git::default()
-            };
-            assert_eq!(
-                git.graph_query
-                    .matches(&entries, git.graph_case)
-                    .collect::<Vec<_>>(),
-                expected
-            );
+            let mut query = GraphQuery::default();
+            query.set(graph_query);
+            if graph_case {
+                query.toggle_case();
+            }
+            assert_eq!(query.matches(&entries).collect::<Vec<_>>(), expected);
         }
     }
 
@@ -576,55 +558,43 @@ mod tests {
             json!({"hash":"d", "summary":"Fix", "author":"BOB"}),
         ]
         .map(LogEntry::from);
-        let mut git = Git {
-            graph_query: "FIX ALICE".into(),
-            ..Git::default()
-        };
-        assert_eq!(
-            git.graph_query
-                .matches(&entries, git.graph_case)
-                .collect::<Vec<_>>(),
-            ["a", "b", "c"]
-        );
-        git.graph_case = true;
-        assert_eq!(
-            git.graph_query
-                .matches(&entries, git.graph_case)
-                .collect::<Vec<_>>(),
-            ["c"]
-        );
+        let mut query = GraphQuery::default();
+        query.set("FIX ALICE");
+        assert_eq!(query.matches(&entries).collect::<Vec<_>>(), ["a", "b", "c"]);
+        query.toggle_case();
+        assert_eq!(query.matches(&entries).collect::<Vec<_>>(), ["c"]);
+        query.set("Fix ALICE");
+        assert_eq!(query.matches(&entries).collect::<Vec<_>>(), ["a", "b"]);
     }
 
     #[test]
     fn graph_match_navigation_uses_first_duplicate_and_keeps_wrap() {
         let hits = ["one", "two", "one", "", "last"];
         let p = |selected| match_position(hits.into_iter(), selected);
-        let n = |selected, previous| adjacent_match(hits.into_iter(), selected, previous);
+        use GraphHit::{First, Next, Previous};
+        let n = |selected, hit: GraphHit| hit.pick(hits.into_iter(), selected);
         assert_eq!(p(Some("one")), (5, 1));
         assert_eq!(p(Some("")), (5, 4));
         assert_eq!(p(Some("missing")), (5, 0));
         assert_eq!(p(None), (5, 0));
-        assert_eq!(n(Some("one"), false), Some("two"));
-        assert_eq!(n(Some("one"), true), Some("last"));
-        assert_eq!(n(Some("two"), true), Some("one"));
-        assert_eq!(n(Some(""), false), Some("last"));
-        assert_eq!(n(Some("last"), false), Some("one"));
-        assert_eq!(n(Some("missing"), true), Some("last"));
-        assert_eq!(n(Some("missing"), false), Some("one"));
-        assert_eq!(n(None, true), Some("last"));
-        assert_eq!(n(None, false), Some("one"));
+        assert_eq!(n(Some("one"), Next), Some("two"));
+        assert_eq!(n(Some("one"), Previous), Some("last"));
+        assert_eq!(n(Some("two"), Previous), Some("one"));
+        assert_eq!(n(Some(""), Next), Some("last"));
+        assert_eq!(n(Some("last"), Next), Some("one"));
+        assert_eq!(n(Some("missing"), Previous), Some("last"));
+        assert_eq!(n(Some("missing"), Next), Some("one"));
+        assert_eq!(n(None, Previous), Some("last"));
+        assert_eq!(n(None, Next), Some("one"));
+        assert_eq!(Next.pick(["d", "d", "f"].into_iter(), Some("d")), Some("d"));
         assert_eq!(
-            adjacent_match(["d", "d", "f"].into_iter(), Some("d"), false),
+            Previous.pick(["d", "a", "d"].into_iter(), Some("d")),
             Some("d")
         );
-        assert_eq!(
-            adjacent_match(["d", "a", "d"].into_iter(), Some("d"), true),
-            Some("d")
-        );
-        assert_eq!(n(Some(""), true), Some("one"));
-        for dir in [true, false] {
-            assert_eq!(adjacent_match([].into_iter(), None, dir), None);
-            assert_eq!(adjacent_match(["x"].into_iter(), Some("x"), dir), Some("x"));
+        assert_eq!(n(Some(""), Previous), Some("one"));
+        for dir in [First, Previous, Next] {
+            assert_eq!(dir.pick([].into_iter(), None), None);
+            assert_eq!(dir.pick(["x"].into_iter(), Some("x")), Some("x"));
         }
     }
 
@@ -682,15 +652,21 @@ mod tests {
 
 #[test]
 fn normalized_graph_query_is_owned_by_the_current_spelling() {
-    let mut q = GraphQuery::from("ΟDΟΣ İ");
-    assert_eq!(q.needle(true), "ΟDΟΣ İ");
-    assert!(q.folded.get().is_none());
-    assert_eq!(q.needle(false), "οdος i\u{307}");
-    let first = q.needle(false).as_ptr();
+    let mut q = GraphQuery::default();
     q.set("ΟDΟΣ İ");
-    assert_eq!(first, q.needle(false).as_ptr());
+    q.toggle_case();
+    assert_eq!(q.needle(), "ΟDΟΣ İ");
+    assert!(q.folded.get().is_none());
+    q.toggle_case();
+    assert_eq!(q.needle(), "οdος i\u{307}");
+    let first = q.needle().as_ptr();
+    q.toggle_case();
+    assert_eq!(q.needle(), "ΟDΟΣ İ");
+    q.toggle_case();
+    q.set("ΟDΟΣ İ");
+    assert_eq!(first, q.needle().as_ptr());
     q.set("different");
     assert!(q.folded.get().is_none());
-    assert_eq!(q.needle(false).as_ptr(), q.text.as_ptr());
+    assert_eq!(q.needle().as_ptr(), q.text.as_ptr());
     assert_eq!(q.folded.get(), Some(&None));
 }
