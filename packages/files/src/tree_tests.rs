@@ -37,6 +37,37 @@ fn shown(lines: &[Line]) -> Vec<(String, usize, Option<bool>)> {
 }
 
 #[test]
+fn folded_folder_keeps_deleted_sibling_color_after_expansion() {
+    let folders = workspace(&[
+        ("", &[("src", true)]),
+        ("src", &[("lib", true)]),
+        ("src/lib", &[("new.rs", false)]),
+    ]);
+    let git = crate::Git::parse(&json!({"repository": true, "entries": [
+        {"path": "src/gone.rs", "status": "deleted"},
+        {"path": "src/lib/new.rs", "status": "untracked"},
+    ]}));
+    let mut project = Project::default();
+    for open in [false, true] {
+        if open {
+            project.expand("src/lib", &mut loader(&folders));
+        }
+        let rows = project.lines("p", &mut loader(&folders)).unwrap();
+        let row = &rows[1];
+        assert_eq!(row.path(), "src/lib");
+        assert_eq!(row.kind, LineKind::Folder(open));
+        assert_eq!(
+            git.first_folder(row.id()).color(),
+            Some(crate::git::Status::Deleted)
+        );
+        assert_eq!(
+            crate::Files::row_status(&git, row).color(),
+            Some(crate::git::Status::Deleted)
+        );
+    }
+}
+
+#[test]
 fn folded_expand_all_refreshes_intermediate_folders_when_the_shape_changes() {
     for full in [false, true] {
         let before = workspace(&[

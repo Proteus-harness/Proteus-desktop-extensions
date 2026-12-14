@@ -87,6 +87,7 @@ struct PanelInputs {
     error: Option<String>,
     repository: bool,
     truncated: bool,
+    git_truncated: bool,
     // Compare inexpensive panel state before walking the entire row list.
     rows: Vec<(Line, git::RowStatus)>,
 }
@@ -305,7 +306,7 @@ impl Files {
             |line| {
                 // Defer one tint until we know whether to index all ancestors.
                 let status = if first_folder.is_none()
-                    && line.kind == LineKind::Folder(false)
+                    && matches!(line.kind, LineKind::Folder(_))
                     && !line.path().is_empty()
                 {
                     first_folder = Some(rows.len());
@@ -318,7 +319,7 @@ impl Files {
         )?;
         if let Some(index) = first_folder {
             let (line, status) = &mut rows[index];
-            *status = git.first_folder(line.path());
+            *status = git.first_folder(line.id());
         }
         if self
             .selected
@@ -334,6 +335,7 @@ impl Files {
             error: self.error.clone(),
             repository: self.git.repository,
             truncated,
+            git_truncated: self.git.truncated,
         })
     }
 
@@ -384,6 +386,11 @@ impl Files {
         if inputs.truncated {
             children.push(muted(
                 "Часть папок показана не полностью: слишком много файлов.",
+            ));
+        }
+        if inputs.git_truncated {
+            children.push(muted(
+                "Часть изменений Git не подсвечена из-за ограничения размера списка.",
             ));
         }
         if !inputs.truncated
@@ -458,12 +465,12 @@ impl Files {
 
     fn row_status(git: &Git, line: &Line) -> git::RowStatus {
         let directory = matches!(line.kind, LineKind::Folder(_));
-        // Open folders and the root use fixed tones, and folder menus do not
-        // expose file diff/restore actions. Only a collapsed folder needs tint.
-        if directory && (line.kind == LineKind::Folder(true) || line.path().is_empty()) {
+        // A folded row represents the outer directory, including deleted siblings
+        // that no longer appear in the visible chain. Keep the project root neutral.
+        if directory && line.path().is_empty() {
             git::RowStatus::Clean
         } else {
-            git.row(line.path(), directory)
+            git.row(line.id(), directory)
         }
     }
 
@@ -504,7 +511,7 @@ impl Files {
             None => icons::file(path, kind == LineKind::Symlink),
         };
         let (tone, icon_tone) = match expanded {
-            Some(true) => ("default", "default"),
+            Some(true) => ("default", change_tone.unwrap_or("default")),
             Some(false) if path.is_empty() => ("muted", "muted"),
             Some(false) => ("muted", change_tone.unwrap_or("muted")),
             None => ("default", change_tone.unwrap_or("default")),
@@ -636,6 +643,7 @@ mod tests {
                 error: None,
                 repository: false,
                 truncated,
+                git_truncated: false,
             });
             let children = root.list("children");
             let (tree, notices) = children.split_last().unwrap();
@@ -703,6 +711,7 @@ mod tests {
                 repository: true,
                 selected: selected.map(str::to_owned),
                 truncated: false,
+                git_truncated: false,
             }
         }
 
@@ -804,13 +813,13 @@ mod tests {
             let line = line(path, path, LineKind::Folder(open));
             Files::row_status(git, &line)
         };
-        for (path, open) in [("", true), ("", false), ("folder", true)] {
-            assert_eq!(status(&modified, path, open), status(&deleted, path, open));
+        for open in [true, false] {
+            assert_eq!(status(&modified, "", open), status(&deleted, "", open));
+            assert_ne!(
+                status(&modified, "folder", open),
+                status(&deleted, "folder", open)
+            );
         }
-        assert_ne!(
-            status(&modified, "folder", false),
-            status(&deleted, "folder", false),
-        );
     }
 
     #[test]
@@ -862,7 +871,7 @@ mod tests {
             assert!(!changed.bool("selected"));
             assert_eq!(
                 (changed.str("tone"), changed.str("icon_tone")),
-                (tone, if expanded { "default" } else { "success" })
+                (tone, "success")
             );
         }
 

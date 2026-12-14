@@ -74,6 +74,7 @@ struct FileStatus {
 #[derive(Default)]
 pub struct Git {
     pub repository: bool,
+    pub truncated: bool,
     /// A changed path remains present even when its server status has no color.
     files: HashMap<Box<str>, FileStatus>,
     /// Derived only when a directory is displayed; `""` is the session folder.
@@ -102,6 +103,7 @@ impl Git {
     pub fn parse(changes: &Value) -> Self {
         let mut git = Self {
             repository: changes.bool("repository"),
+            truncated: changes.bool("truncated"),
             ..Self::default()
         };
         for entry in changes.list("entries") {
@@ -148,7 +150,7 @@ impl Git {
     }
 
     pub(super) fn first_folder(&self, path: &str) -> RowStatus {
-        // A second collapsed folder (or an earlier render) has already
+        // A second visible folder (or an earlier render) has already
         // paid for the index. Otherwise answer just the one visible query.
         if self.folders.get().is_some() {
             return self.row(path, true);
