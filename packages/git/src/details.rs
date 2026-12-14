@@ -23,7 +23,7 @@ fn files_in<'a>(
     closed: &std::collections::HashSet<String>,
     picked: Option<&str>,
     rows: &mut Vec<Value>,
-) {
+) -> (usize, u64, u64) {
     // A diff can remove a file and add descendants under the same name
     // (or the reverse). File and directory occupy distinct row identities.
     let mut groups = BTreeMap::<(&str, bool), InlineList<&Value>>::new();
@@ -37,6 +37,7 @@ fn files_in<'a>(
         };
         groups.entry(key).or_default().push(file);
     }
+    let (mut counted, mut added, mut deleted) = (0, 0, 0);
     for ((name, directory), group) in groups {
         let items = group.as_slice();
         if directory {
@@ -50,7 +51,7 @@ fn files_in<'a>(
             path.push('/');
             rows.push(json!({"id":path,"label":name,"depth":depth,"expanded":expanded}));
             if expanded {
-                files_in(
+                let (n, a, d) = files_in(
                     items.iter().copied(),
                     &path,
                     depth + 1,
@@ -59,18 +60,35 @@ fn files_in<'a>(
                     picked,
                     rows,
                 );
+                counted += n;
+                added += a;
+                deleted += d;
+                continue;
             }
-        } else if let Some(file) = items.first() {
+        }
+        // Every reported file contributes once, even in a collapsed folder
+        // or behind an earlier row with the same path. Only that first row draws.
+        for (index, file) in items.iter().enumerate() {
+            let lines = line_counts(file);
+            if let Some((a, d)) = lines {
+                counted += 1;
+                added += a;
+                deleted += d;
+            }
+            if directory || index != 0 {
+                continue;
+            }
             let leaf_path = file.str("path");
             let status = file.str("status");
             let (icon, tone) = status_icon(status);
             let mut entry = json!({"id":leaf_path,"label":name,"depth":depth,"icon":icon,"icon_tone":tone,"selected":picked == Some(leaf_path),"strike":status=="deleted","hint":leaf_path});
-            if let Some((a, d)) = line_counts(file) {
+            if let Some((a, d)) = lines {
                 entry["stats"] = stats(a, d);
             }
             rows.push(entry);
         }
     }
+    (counted, added, deleted)
 }
 
 /// Keep the spelling typed into the search box. Only a case-insensitive
@@ -219,7 +237,7 @@ impl Git {
         let files = commit.list("files");
         let mut rows = Vec::new();
         let short = self.short_of(hash);
-        files_in(
+        let (counted, added, deleted) = files_in(
             files,
             "",
             0,
@@ -232,12 +250,6 @@ impl Git {
         // also omits line counts for e.g. binaries, even in a complete list.
         let partial = commit.bool("files_truncated");
         let count = files.len();
-        let (counted, added, deleted) = files
-            .iter()
-            .filter_map(line_counts)
-            .fold((0, 0, 0), |(counted, added, deleted), (a, d)| {
-                (counted + 1, added + a, deleted + d)
-            });
         let mut totals = vec![
             note(if partial {
                 format!("Показано файлов: {count} (список неполный)")
@@ -421,6 +433,28 @@ mod tests {
         assert_eq!(rows[1]["expanded"], true);
         assert_eq!(rows[2]["strike"], true);
         assert_eq!(rows[4]["selected"], true);
+    }
+
+    #[test]
+    fn collapsed_and_duplicate_files_count_even_without_their_own_row() {
+        let files = [
+            json!({"path":"a", "added":0, "deleted":2}),
+            json!({"path":"a", "added":8, "deleted":4}),
+            json!({"path":"src/x", "added":3, "deleted":1}),
+            json!({"path":"src/y", "added":7}),
+        ];
+        for closed in [
+            Default::default(),
+            std::collections::HashSet::from(["c:src".into()]),
+        ] {
+            let mut rows = Vec::new();
+            assert_eq!(
+                files_in(&files, "", 0, "c", &closed, None, &mut rows),
+                (3, 11, 7)
+            );
+            assert_eq!(rows[0]["stats"], stats(0, 2));
+            assert_eq!(rows.len(), if closed.is_empty() { 4 } else { 2 });
+        }
     }
 
     #[test]
