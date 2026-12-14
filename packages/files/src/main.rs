@@ -511,9 +511,16 @@ impl Files {
             None => icons::file(path, kind == LineKind::Symlink),
         };
         let (tone, icon_tone) = match expanded {
-            Some(true) => ("default", change_tone.unwrap_or("default")),
+            Some(true) if path.is_empty() => ("default", "default"),
+            Some(true) => (
+                "default",
+                change_tone.unwrap_or_else(|| icons::folder_tone(id)),
+            ),
             Some(false) if path.is_empty() => ("muted", "muted"),
-            Some(false) => ("muted", change_tone.unwrap_or("muted")),
+            Some(false) => (
+                "muted",
+                change_tone.unwrap_or_else(|| icons::folder_tone(id)),
+            ),
             None => ("default", change_tone.unwrap_or("default")),
         };
         // The row owns its compact display strings.
@@ -865,7 +872,10 @@ mod tests {
         );
         for (expanded, tone) in [(false, "muted"), (true, "default")] {
             let clean = files.row(line("assets", "assets", LineKind::Folder(expanded)));
-            assert_eq!((clean.str("tone"), clean.str("icon_tone")), (tone, tone));
+            assert_eq!(
+                (clean.str("tone"), clean.str("icon_tone")),
+                (tone, crate::icons::folder_tone("assets"))
+            );
             files.selected = Some("docs".to_owned());
             let changed = files.row(line("docs", "docs", LineKind::Folder(expanded)));
             assert!(!changed.bool("selected"));

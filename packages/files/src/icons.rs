@@ -73,6 +73,21 @@ pub fn file(path: &str, symlink: bool) -> &'static str {
     }
 }
 
+/// A stable color per top-level branch regardless of sorting, paging or
+/// folded paths. Reserve red, green and amber for Git status.
+pub fn folder_tone(id: &str) -> &'static str {
+    const COLORS: [&str; 6] = [
+        "#638cd1", "#9980c5", "#4996ad", "#7c85cc", "#488f96", "#ad75a8",
+    ];
+    let hash = id
+        .bytes()
+        .take_while(|&b| b != b'/')
+        .fold(0x811c9dc5u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x01000193)
+        });
+    COLORS[(hash as usize) % COLORS.len()]
+}
+
 pub fn folder(expanded: bool) -> &'static str {
     if expanded { "folder-open" } else { "folder" }
 }
@@ -80,6 +95,18 @@ pub fn folder(expanded: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_colors_do_not_depend_on_the_size_or_expansion_of_the_tree() {
+        let mut colors = std::collections::HashSet::new();
+        for i in 0..2500 {
+            let id = format!("branch-{i}");
+            let color = folder_tone(&id);
+            assert_eq!(folder_tone(&format!("{id}/lib/tests")), color);
+            colors.insert(color);
+        }
+        assert_eq!(colors.len(), 6);
+    }
 
     #[test]
     fn icons_follow_zed_groups() {
