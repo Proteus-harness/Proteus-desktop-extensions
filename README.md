@@ -43,6 +43,8 @@ python3 package.py --package plan
 выберите свободный идентификатор. Desktop отдаёт приоритет встроенному
 пакету с тем же именем. [Как проверить сборку и обновить каталог](PACKAGES.md).
 
+[Сравнение Rust и Wasm на TPS и Markdown](experiments/wasm/README.md) включает замеры запуска, памяти и размера пакетов.
+
 ## Лицензия
 
 Как в [Zed](https://github.com/zed-industries/zed), лицензия задана у каждого

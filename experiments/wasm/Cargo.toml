@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "proteus-benchmark"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+markdown-render = ["dep:markdown"]
+
+[dependencies]
+proteus-extension = { path = "../../sdk", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+markdown = { version = "1", optional = true }
+anyhow = "1"
+
+[profile.release]
+strip = true
+panic = "abort"
+codegen-units = 4
