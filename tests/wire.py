@@ -656,6 +656,12 @@ def exercise_metric_widget(process, identity):
         change_setting("reset_ring_display", None, {}, 2)
         badge("/session", lambda message: message["face"]["type"] == "ring" and "display" not in message["face"])
 
+    # Only the badges need empty-session data. Leaving the detail views
+    # open starts async requests that can outlive the process and appear
+    # in the next preview's HTTP counters.
+    if identity in {"context", "tps"}:
+        process.send({"type": "close", "view": "popup"})
+    badge_reads = len(READS)
     process.send({"type": "context", "workspace": "/workspace", "session_dir": "/empty-metrics"})
     empty_state = state()
     empty_state["context"] = None
@@ -665,6 +671,8 @@ def exercise_metric_widget(process, identity):
     hide = identity != "tps"
     change_setting("hide_when_empty", hide, {"hide_when_empty": hide}, 3)
     badge("/empty-metrics", lambda message: message["hidden"] == hide)
+    if identity == "tps":
+        assert ("/usage", "/empty-metrics") not in READS[badge_reads:], READS[badge_reads:]
     if identity == "context":
         empty_state["context"] = {"used": 0, "max": 200000, "trigger": 0}
         process.send({"type": "session_snapshot", "session_dir": "/empty-metrics", "state": empty_state, "entries": []})
@@ -672,6 +680,7 @@ def exercise_metric_widget(process, identity):
         assert not response["hidden"] and response["face"]["percent"] == 0, response
         assert response["face"]["tone"] == "muted", response
         assert not any("Автокомпакт" in line for line in response["lines"]), response
+        assert len(READS) == badge_reads, READS[badge_reads:]
     if identity == "quota":
         control = next(node["control"] for node in walk(page["root"]) if node.get("id") == "zero-credits")
         assert control["checked"] is True, control
@@ -907,6 +916,20 @@ def exercise(packages=PACKAGES):
         children = message["root"].get("children", [])
         return children[-1].get("rows", []) if children else []
 
+    def tree_ready(message):
+        return any(row["id"] == "src" and row["label"] == "src/lib" for row in file_rows(message))
+
+    def check_folder(process, session, message):
+        # A folded label may already say src/lib while its child listing
+        # is still in flight. Check the actual leaf before changing session.
+        folder = next(row for row in file_rows(message) if row["id"] == "src")
+        if not folder["expanded"]:
+            process.action("panel", "files", {"id": "src", "event": "select"})
+        elif any(row["id"] == "src/lib/mod.rs" for row in file_rows(message)):
+            return
+        process.wait(lambda response: response.get("session_dir") == session and any(
+            row["id"] == "src/lib/mod.rs" for row in file_rows(response)))
+
     prepared = require_ready(packages)
     wire=[]
     with api_server() as server:
@@ -957,8 +980,7 @@ def exercise(packages=PACKAGES):
                             process.render(surface, lambda message:
                                 any(n.get("text") == "Вход 10 000" for n in walk(message["root"])))
                         elif identity=="files" and surface=="panel":
-                            process.render(surface, lambda message: any(
-                                row["id"]=="src" and row["label"]=="src/lib" for row in file_rows(message)))
+                            process.render(surface, tree_ready)
                         else:
                             process.render(surface)
                 if identity=="plan":
@@ -1005,17 +1027,19 @@ def exercise(packages=PACKAGES):
                     # The initial hello.workspace stays /workspace. A later
                     # session must use its own metadata for labels and paths.
                     process.send({"type":"render","surface":"panel","view":"panel","session_dir":"/other-session"})
-                    other=process.wait(lambda message:message.get("session_dir")=="/other-session"
+                    other=process.wait(lambda message:message.get("session_dir")=="/other-session" and tree_ready(message)
                                        and any(row["id"]=="sample.py" for row in file_rows(message)))
                     root=file_rows(other)[0]
                     assert (root["label"],root["hint"])==("other-workspace","/other-workspace"),root
                     assert any(item.get("action")=="copy" and item.get("value")=="/other-workspace"
                                for item in root["menu"]),root
                     assert ROOT_LISTS.count("/other-session")==1,ROOT_LISTS
+                    check_folder(process, "/other-session", other)
                     process.send({"type":"render","surface":"panel","view":"panel","session_dir":"/legacy-session"})
-                    legacy=process.wait(lambda message:message.get("session_dir")=="/legacy-session"
+                    legacy=process.wait(lambda message:message.get("session_dir")=="/legacy-session" and tree_ready(message)
                                         and any(row.get("hint")==root["hint"] for row in file_rows(message)))
                     assert file_rows(legacy)[0] == root, legacy
+                    check_folder(process, "/legacy-session", legacy)
                     reads=READS[read_start:]
                     catalog_reads=[session for path,session in reads if path=="/sessions/current"]
                     assert catalog_reads == ["/legacy-session"],reads
@@ -1024,11 +1048,12 @@ def exercise(packages=PACKAGES):
                     assert not any(path=="/workspace/changes" for path,_ in reads),reads
                     for session,expected_tone in (("/git-legacy","warning"),("/git-missing","default")):
                         process.send({"type":"render","surface":"panel","view":"panel","session_dir":session})
-                        message=process.wait(lambda message:message.get("session_dir")==session and any(
+                        message=process.wait(lambda message:message.get("session_dir")==session and tree_ready(message) and any(
                             row["id"]=="sample.py" and row["icon_tone"]==expected_tone
                             for row in file_rows(message)))
                         file=next(row for row in file_rows(message) if row["id"]=="sample.py")
                         assert file["icon_tone"]==expected_tone,file
+                        check_folder(process, session, message)
                     git_reads=[entry for entry in READS[read_start:] if entry[0].startswith("/workspace/changes")]
                     assert ("/workspace/changes","/git-legacy") in git_reads,git_reads
                     assert not any(path=="/workspace/changes" and session!="/git-legacy"
