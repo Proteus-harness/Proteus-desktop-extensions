@@ -322,10 +322,7 @@ impl Document {
             let index = ordinal + block.ordinal;
             let id = format!("code-{index}");
             let node = match block.body {
-                fences::Body::ParserCode(source) => code_node(id, block.language, source),
-                fences::Body::ClosedCode(source) => {
-                    code_node(id, block.language, source.to_owned())
-                }
+                fences::Body::Code(source) => code_node(id, block.language, source.into_owned()),
                 fences::Body::Child(source) => ui::content(&id, &block.language, source),
             };
             pieces.push(Segment::Widget(Arc::new(node)));

@@ -205,6 +205,14 @@ enum ListingState {
 use ListingState::{Failed, Fresh, Parked, Stale};
 
 impl ListingState {
+    // Only a complete, current listing can disprove a remembered path.
+    fn complete(&self) -> Option<&Listing> {
+        match self {
+            Fresh(listing) if !listing.truncated => Some(listing),
+            _ => None,
+        }
+    }
+
     fn body(&self) -> Option<&Rc<Listing>> {
         match self {
             Fresh(listing) | Stale(listing) => Some(listing),
@@ -728,10 +736,8 @@ impl Project {
     /// Drops open folders that vanished from a complete listing of their parent.
     fn prune(&mut self) {
         let complete = |path: &str| {
-            let (parent, Fresh(listing)) = self.listings.get_key_value(path)? else {
-                return None;
-            };
-            (!listing.truncated).then_some((parent.as_str(), listing.as_ref()))
+            let (parent, state) = self.listings.get_key_value(path)?;
+            Some((parent.as_str(), state.complete()?))
         };
         // On wide, expanded sibling sets, scanning the same complete listing
         // for every open folder becomes quadratic. Only index those parents,
@@ -778,12 +784,11 @@ impl Project {
     /// Whether `path` is still listed (or its parent is unknown).
     pub fn exists(&self, path: &str) -> bool {
         path.is_empty()
-            || match self.listings.get(paths::parent(path)) {
-                Some(Fresh(listing)) if !listing.truncated => {
-                    listing.entries.iter().any(|entry| entry.path == path)
-                }
-                _ => true,
-            }
+            || self
+                .listings
+                .get(paths::parent(path))
+                .and_then(ListingState::complete)
+                .is_none_or(|listing| listing.entries.iter().any(|entry| entry.path == path))
     }
 }
 

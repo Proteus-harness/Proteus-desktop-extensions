@@ -203,12 +203,33 @@ impl BucketStatus {
     }
 
     pub(crate) fn notice(self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Self::Unreported | Self::NoNotice => None,
-            Self::Unavailable => Some(("Использование недоступно", "warning")),
-            Self::Exhausted => Some(("Лимит исчерпан", "danger")),
-        }
+        let notice = self.presentation()?;
+        Some((notice.detail, notice.tone))
     }
+
+    fn presentation(self) -> Option<BucketNotice> {
+        Some(match self {
+            Self::Unreported | Self::NoNotice => return None,
+            Self::Unavailable => BucketNotice {
+                line: "использование недоступно",
+                detail: "Использование недоступно",
+                tone: "warning",
+            },
+            Self::Exhausted => BucketNotice {
+                line: "лимит исчерпан",
+                detail: "Лимит исчерпан",
+                tone: "danger",
+            },
+        })
+    }
+}
+
+/// One visible warning, phrased separately after the bucket name and
+/// as a standalone sentence. Status priority is independent of wording.
+struct BucketNotice {
+    line: &'static str,
+    detail: &'static str,
+    tone: &'static str,
 }
 
 pub(crate) struct BadgeSummary {
@@ -239,10 +260,8 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
         } else {
             status = status.max(reported);
         }
-        match reported {
-            BucketStatus::Exhausted => lines.push(format!("{name}: лимит исчерпан")),
-            BucketStatus::Unavailable => lines.push(format!("{name}: использование недоступно")),
-            BucketStatus::Unreported | BucketStatus::NoNotice => {}
+        if let Some(notice) = reported.presentation() {
+            lines.push(format!("{name}: {}", notice.line));
         }
         for window in bucket.list("windows") {
             if let Some((left, line)) = window_line(window, now, Some(name)) {

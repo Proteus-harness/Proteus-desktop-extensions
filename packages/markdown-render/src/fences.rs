@@ -2,7 +2,7 @@
 // (replace only completed top-level registered fences).
 //! Exact source offsets and stable ordinal identity of root code/math blocks.
 use super::RenderLanguages;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Fence<'a> {
@@ -16,9 +16,16 @@ pub(super) struct Fence<'a> {
 /// Indented code and unfinished fences use the parser's normalized buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Body<'a> {
-    ParserCode(String),
-    ClosedCode(&'a str),
+    // Borrow only from a verified closed fence; the parser owns its
+    // normalized buffer for indented or unfinished code.
+    Code(Cow<'a, str>),
     Child(&'a str),
+}
+
+impl Body<'_> {
+    pub(super) fn completed(&self) -> bool {
+        matches!(self, Self::Code(Cow::Borrowed(_)) | Self::Child(_))
+    }
 }
 
 #[derive(Default)]
@@ -107,7 +114,7 @@ pub(super) fn parse<'a>(
             if let Some(block) = fence(text, node, languages, ordinal) {
                 start = block.range.end;
                 // A completed fence at EOF can still change on the next append.
-                if matches!(block.body, Body::ClosedCode(_) | Body::Child(_))
+                if block.body.completed()
                     && matches!(text.as_bytes().get(start), Some(b'\r' | b'\n'))
                 {
                     parsed.retain_through(start);
@@ -151,8 +158,8 @@ fn fence<'a>(
         language.make_ascii_lowercase();
         let body = match closed {
             Some(source) if languages.can_embed(&language) => Body::Child(source),
-            Some(source) => Body::ClosedCode(source),
-            None => Body::ParserCode(code.value),
+            Some(source) => Body::Code(Cow::Borrowed(source)),
+            None => Body::Code(Cow::Owned(code.value)),
         };
         (language, body)
     } else {
@@ -161,7 +168,7 @@ fn fence<'a>(
         let source = closed?;
         match languages.math {
             Some(language) => (language.to_owned(), Body::Child(source)),
-            None => ("latex".to_owned(), Body::ClosedCode(source)),
+            None => ("latex".to_owned(), Body::Code(Cow::Borrowed(source))),
         }
     };
     Some(Fence {
@@ -329,7 +336,7 @@ mod line_ending_tests {
                             panic!("{input:?}")
                         };
                         assert!(
-                            matches!(&block.body, Body::ParserCode(code) if code.ends_with(&closing)),
+                            matches!(&block.body, Body::Code(std::borrow::Cow::Owned(code)) if code.ends_with(&closing)),
                             "{input:?}"
                         );
                     }
@@ -444,7 +451,10 @@ mod routing_tests {
                 let input = format!("before{eol}{eol}{indent}indented");
                 let result = parse(&input, 1, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1, "{input:?}");
-                assert_eq!(result.blocks[0].body, Body::ParserCode("indented".into()));
+                assert_eq!(
+                    result.blocks[0].body,
+                    Body::Code(std::borrow::Cow::Owned("indented".into()))
+                );
             }
             for (open, close, language) in [
                 ("```mermaid", "```", "mermaid"),
