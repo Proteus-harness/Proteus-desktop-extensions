@@ -166,6 +166,11 @@ impl Default for Tps {
     }
 }
 
+// Only these live surfaces admit a sample read and keep its polling alive.
+fn reads_samples(surface: Surface) -> bool {
+    matches!(surface, Surface::Badge | Surface::Popup)
+}
+
 impl Extension for Tps {
     fn project_session_state() -> Option<fn(&mut Value)> {
         // Snapshots and config replacements can arrive before the first
@@ -205,9 +210,7 @@ impl Extension for Tps {
             // A view can change surface without closing. Pause, rather than
             // exhaust, pending cache retries when only static views remain.
             if self.sampling_visible {
-                self.sampling_visible = host.has_session_view(|surface, _| {
-                    matches!(surface, Surface::Badge | Surface::Popup)
-                });
+                self.sampling_visible = host.has_session_view(|surface, _| reads_samples(surface));
             }
             if host.is_poll_render() {
                 return Ok(());
@@ -240,7 +243,7 @@ impl Extension for Tps {
             );
             return Ok(());
         }
-        if !matches!(surface, Surface::Badge | Surface::Popup) {
+        if !reads_samples(surface) {
             bail!("Unsupported TPS surface");
         }
         let state = host.state.as_ref().unwrap_or(&Value::Null);
@@ -256,6 +259,7 @@ impl Extension for Tps {
             };
         }
         let addressed = host.session.is_some();
+        let can_read = addressed && host.server.is_some();
         self.sampling_visible = addressed;
         self.running = !state.at("execution").at("active").is_null()
             || state
@@ -267,7 +271,7 @@ impl Extension for Tps {
             .refresh
             .until_due(self.running)
             .is_some_and(|delay| delay.is_zero());
-        if due && addressed && host.server.is_some() {
+        if due && can_read {
             let retries = match self.usage(host) {
                 Ok(Value::Null) => {
                     let retries = self.refresh.retries().saturating_sub(1);
@@ -296,8 +300,7 @@ impl Extension for Tps {
         // attached popup views. Draw live and latest rates while it runs.
         if surface == Surface::Popup
             && self.average.is_none()
-            && addressed
-            && host.server.is_some()
+            && can_read
             && matches!(self.measurement, Measurement::Loaded(_))
             && self.refresh.retries() == 0
         {

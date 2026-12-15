@@ -118,22 +118,26 @@ impl FileRow {
         }
     }
 
-    pub(super) fn parse(identity: &str) -> (Self, &str) {
-        match identity.split_once(':') {
-            Some(("staged", path)) => (Self::Staged, path),
-            Some(("unstaged", path)) => (Self::Unstaged, path),
-            Some(("file", path)) => (Self::File, path),
-            _ => (Self::File, identity),
-        }
-    }
-
-    pub(super) fn id(self, path: &str) -> String {
-        let prefix = match self {
+    fn prefix(self) -> &'static str {
+        match self {
             Self::File => "file",
             Self::Staged => "staged",
             Self::Unstaged => "unstaged",
+        }
+    }
+
+    pub(super) fn parse(identity: &str) -> (Self, &str) {
+        let Some((prefix, path)) = identity.split_once(':') else {
+            return (Self::File, identity);
         };
-        format!("{prefix}:{path}")
+        [Self::File, Self::Staged, Self::Unstaged]
+            .into_iter()
+            .find(|row| row.prefix() == prefix)
+            .map_or((Self::File, identity), |row| (row, path))
+    }
+
+    pub(super) fn id(self, path: &str) -> String {
+        format!("{}:{path}", self.prefix())
     }
 
     pub(super) fn staging(self, file: impl FnOnce() -> Staging) -> Staging {

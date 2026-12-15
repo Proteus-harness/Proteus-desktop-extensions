@@ -16,28 +16,38 @@ struct Visualizations {
     last_svg: Weak<Value>,
 }
 
+// Retain a hint only after a successful build. A live SDK view owns
+// the root; matching and cache separation belong to each surface.
+fn render_held(
+    hint: &mut Weak<Value>,
+    matches: impl FnOnce(&Value) -> bool,
+    render: impl FnOnce() -> Result<Value>,
+) -> Result<Arc<Value>> {
+    if let Some(root) = hint.upgrade().filter(|root| matches(root)) {
+        return Ok(root);
+    }
+    let root = Arc::new(render()?);
+    *hint = Arc::downgrade(&root);
+    Ok(root)
+}
+
 impl Visualizations {
     fn svg(&mut self, source: &str) -> Result<Arc<Value>> {
-        if let Some(root) = self.last_svg.upgrade()
-            && root.get("source").and_then(Value::as_str) == Some(source)
-        {
-            return Ok(root);
-        }
-        // Raw SVG's viewport and bytes depend only on its exact source,
-        // unlike json-render tables whose shape can depend on host features.
-        let root = Arc::new(catalog::render("svg", source, false)?);
-        self.last_svg = Arc::downgrade(&root);
-        Ok(root)
+        // Raw SVG depends on its exact source, not the window's features.
+        render_held(
+            &mut self.last_svg,
+            |root| root.get("source").and_then(Value::as_str) == Some(source),
+            || catalog::render("svg", source, false),
+        )
     }
 
     fn preview(&mut self) -> Result<Arc<Value>> {
-        if let Some(root) = self.preview.upgrade() {
-            return Ok(root);
-        }
-        // The static demo has no filter controls or addressable document state.
-        let root = Arc::new(catalog::render("json-render", SAMPLE, false)?);
-        self.preview = Arc::downgrade(&root);
-        Ok(root)
+        // The fixed sample has no filter controls or addressable state.
+        render_held(
+            &mut self.preview,
+            |_| true,
+            || catalog::render("json-render", SAMPLE, false),
+        )
     }
 }
 
