@@ -128,7 +128,7 @@ fn ledger(input: u32) -> String {
 fn switching_sessions_cancels_the_previous_ledger_without_holding_the_input_loop() {
     let mut ext = Fixture::start();
     ext.render("slot", "popup", "/a");
-    let old = ext.request("/usage?source=cache&session_dir=%2Fa");
+    let old = ext.request("/usage?session_dir=%2Fa");
     ext.read(|frame| frame["view"] == "slot" && frame.to_string().contains("Вход —"));
 
     ext.render("slot", "page", "/b");
@@ -136,7 +136,7 @@ fn switching_sessions_cancels_the_previous_ledger_without_holding_the_input_loop
     ext.no_request(Duration::from_millis(100));
 
     ext.render("slot", "popup", "/b");
-    let current = ext.request("/usage?source=cache&session_dir=%2Fb");
+    let current = ext.request("/usage?session_dir=%2Fb");
     reply(old, "200 OK", &ledger(71));
     reply(current, "200 OK", &ledger(92));
     ext.read(|frame| {
@@ -150,7 +150,7 @@ fn malformed_usage_keeps_confirmed_totals_and_limits_retries() {
     let mut ext = Fixture::start();
     ext.render("usage", "popup", "/a");
     reply(
-        ext.request("/usage?source=cache&session_dir=%2Fa"),
+        ext.request("/usage?session_dir=%2Fa"),
         "200 OK",
         &ledger(80),
     );
@@ -159,11 +159,7 @@ fn malformed_usage_keeps_confirmed_totals_and_limits_retries() {
     let settled =
         json!({"type":"event", "context":"window", "event":"run_settled", "session_dir":"/a"});
     ext.send(settled.clone());
-    reply(
-        ext.request("/usage?source=cache&session_dir=%2Fa"),
-        "200 OK",
-        "{",
-    );
+    reply(ext.request("/usage?session_dir=%2Fa"), "200 OK", "{");
 
     // A mounted sibling sees the last confirmed reading while the worker
     // processes the broken ledger. Repeated renders cannot bypass backoff.
@@ -179,4 +175,20 @@ fn malformed_usage_keeps_confirmed_totals_and_limits_retries() {
         .expect("scheduled retry");
     reply(next, "200 OK", &ledger(93));
     ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 93"));
+}
+
+#[test]
+fn visible_totals_advance_without_waiting_for_run_settled() {
+    let mut ext = Fixture::start();
+    ext.render("usage", "popup", "/a");
+    let path = "/usage?session_dir=%2Fa";
+    reply(ext.request(path), "200 OK", &ledger(15));
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 15"));
+    let (url, next) = ext
+        .requests
+        .recv_timeout(Duration::from_secs(8))
+        .expect("live refresh");
+    assert_eq!(url, path);
+    reply(next, "200 OK", &ledger(73));
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 73"));
 }

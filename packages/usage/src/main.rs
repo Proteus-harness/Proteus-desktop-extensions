@@ -58,7 +58,9 @@ impl Usage {
             self.reset(host, origin);
         }
         if self.poll().is_none_or(|remaining| remaining.is_zero()) {
-            match host.deferred_shared_api("/usage", &[("source", "cache")]) {
+            // The published cache may stay unchanged for a whole multi-request
+            // turn. Ask for the current ledger off the protocol thread.
+            match host.deferred_shared_api("/usage", &[]) {
                 Ok(snapshot) => {
                     self.update(&snapshot);
                     // Other visible views share the scalars. Release the SDK's
