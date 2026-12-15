@@ -7,8 +7,8 @@ use crate::model::line_counts;
 use crate::widgets::{danger, file_status, icon_button};
 use crate::{Git, history};
 use proteus_extension::ui::{
-    Node, bar, button, disclosure, divider, empty, fill, note, person, search, spacer, split,
-    stats, text, tree,
+    Node, bar, button, disclosure, divider, empty, fill, note, search, spacer, split, stats, text,
+    tree,
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 use std::cell::OnceCell;
@@ -202,8 +202,7 @@ impl Git {
             .with("disabled", count == 0),
             note(format!("{current}/{count}")).with("single_line", true),
         ])];
-        let rows = history::rows(&log.entries, self.commit.as_deref());
-        left.push(history::widget("graph", "graph_log", rows));
+        left.push(history::graph_widget(&log.entries, self.commit.as_deref()));
         if log.more {
             left.push(bar(vec![
                 note(format!("{} коммитов", log.entries.len())),
@@ -275,14 +274,7 @@ impl Git {
                 icon_button("x", "close_commit_details", Value::Null, "Закрыть сведения"),
             ])
             .with("border", false),
-            person(
-                commit.str("author"),
-                &history_data::commit_time(commit.f64("time")),
-            )
-            .maybe(
-                "github_user_id",
-                history_data::github_id(commit.str("email")).map(|id| id.get()),
-            ),
+            crate::widgets::commit_author(commit, false),
             bar(vec![
                 icon_button("mail", "copy", commit.str("email"), "Копировать email")
                     .with("label", commit.str("email")),

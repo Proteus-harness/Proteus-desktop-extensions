@@ -394,10 +394,7 @@ impl Git {
         } else {
             ("Убрать всё", "unstage_all")
         };
-        let (added, deleted) = (
-            changes.i64("added").unwrap_or(0),
-            changes.i64("deleted").unwrap_or(0),
-        );
+        let [added, deleted] = model::worktree_line_counts(changes);
         // Leave enough room for the split button even in a narrow sidebar.
         // Exact counts remain available on hover and in the full document.
         let show_stats = added > 0 || deleted > 0;

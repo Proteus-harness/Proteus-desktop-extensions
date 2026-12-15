@@ -3,7 +3,7 @@
 use crate::{
     Git,
     cache::{WorkingDiff, encoded_bytes},
-    widgets::{diff_info, file_header, icon_button},
+    widgets::{FileHeader, diff_info, file_header, icon_button},
 };
 use proteus_extension::ui::{Node, button, diff_owned, muted, note, row, spacer, text};
 use proteus_extension::{Host, HttpPending, Result, Value, ValueExt, json};
@@ -15,11 +15,9 @@ const PREFETCH: usize = 4;
 const INCOMPLETE: &str = "Список изменений неполный.";
 
 // Reserve the same framing and escaped header for loading and ready rows.
-fn fit_header(left: usize, header: impl FnOnce() -> Value) -> Option<(Value, usize)> {
+fn fit_header(left: usize, header: &FileHeader<'_>) -> Option<usize> {
     let left = left.checked_sub(32)?;
-    let info = header();
-    let bytes = encoded_bytes(&info, left)?;
-    Some((info, left - bytes))
+    Some(left - encoded_bytes(header, left)?)
 }
 
 struct Part {
@@ -129,9 +127,8 @@ impl Page {
                     WorkingDiff::shared(json!({"path":entry.str("path"),"kind":"unavailable"}))
                 }
             };
-            let header = || diff_info(diff.data(), Some(entry));
-            let remaining = fit_header(self.remaining(), header)
-                .and_then(|(_, left)| Some(left - diff.encoded_patch_bytes(left)?));
+            let remaining = fit_header(self.remaining(), &diff_info(diff.data(), Some(entry)))
+                .and_then(|left| Some(left - diff.encoded_patch_bytes(left)?));
             let Some(remaining) = remaining else {
                 // A single patch can exceed the escaped wire budget. Leave
                 // an explicit note and preserve access to the following files.
@@ -190,7 +187,7 @@ impl Page {
                 .sum(),
         );
         for (entry, part) in entries[self.start..].iter().zip(&self.parts) {
-            files.push(diff_info(part.diff.data(), Some(entry)));
+            files.push(diff_info(part.diff.data(), Some(entry)).into());
             if let Some(source) = part.diff.data().opt_str("patch") {
                 patch.push_str(source);
                 if !patch.ends_with('\n') {
@@ -203,17 +200,17 @@ impl Page {
             // and paths survive subsequent redraws, including folded cards.
             let mut left = self.remaining();
             for entry in &entries[self.start + self.parts.len()..self.boundary(entries.len())] {
-                let loading = || file_header(entry.str("path"), entry, Some("Загрузка…"));
-                let Some((info, remaining)) = fit_header(left, loading) else {
+                let loading = file_header(entry.str("path"), entry, Some("Загрузка…"));
+                let Some(remaining) = fit_header(left, &loading) else {
                     break;
                 };
                 left = remaining;
-                files.push(info);
+                files.push(loading.into());
             }
         }
         // A page change gets a fresh viewport, progressive reads within
         // the same page preserve the existing one.
-        diff_owned(&format!("changes-{}", self.start), patch).with("files", files)
+        diff_owned(&format!("changes-{}", self.start), patch).with("files", Value::Array(files))
     }
 }
 
@@ -222,10 +219,7 @@ impl Git {
         let changes = Arc::clone(&self.changes);
         let entries = changes.list("entries");
         let truncated = changes.bool("truncated");
-        let (added, deleted) = (
-            changes.i64("added").unwrap_or(0),
-            changes.i64("deleted").unwrap_or(0),
-        );
+        let [added, deleted] = crate::model::worktree_line_counts(&changes);
         let count = if truncated {
             "Загружено изменений"
         } else {

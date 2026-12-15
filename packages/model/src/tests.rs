@@ -593,30 +593,30 @@ fn duplicate_model_select_does_not_mix_value_and_advertised_options() {
 fn extra_select_keeps_each_controls_own_caption_and_options() {
     let mut h = host(json!({"session_settings": [
         {"id":"x","name":"first","control":{"type":"select","value":1,"options":[{"name":"A","value":1}]}},
-        {"id":"x","name":"second","control":{"type":"select","value":2,"options":[{"name":"B","value":2}]}}
+        {"id":"x","name":"second","control":{"type":"select","value":2,"options":[
+            {"name":"B","value":2},{"name":"Unset","value":null}
+        ]}}
     ]}));
-    let first = &settings::config(&h)["session_settings"][0]["control"]["value"];
-    let mut rows = settings::extra_selects(&h).unwrap();
-    assert!(std::ptr::eq(rows.next().unwrap().selected, first));
-    assert!(std::ptr::eq(rows.next().unwrap().selected, first));
-    drop(rows);
-    h.set_session("x", Value::Null).unwrap();
-    let choices: Vec<_> = settings::extra_selects(&h)
-        .unwrap()
-        .map(|s| (s.id, s.title, s.selected, s.choices().collect::<Vec<_>>()))
-        .collect();
+    let rows = |host: &Host| settings::extra_rows(host).unwrap().collect::<Vec<_>>();
+    let first = rows(&h);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["id"], "x");
+    assert_eq!(first[1]["action"], "setting:x");
+    assert_eq!(first[0]["label"], "first");
+    assert_eq!(first[1]["label"], "second");
     assert_eq!(
-        choices,
-        [
-            ("x", "first", &Value::Null, vec![(json!(1), "A".to_owned())]),
-            (
-                "x",
-                "second",
-                &Value::Null,
-                vec![(json!(2), "B".to_owned())]
-            ),
-        ]
+        first[0]["options"],
+        json!([{"label":"A","value":1,"selected":true}])
     );
+    assert_eq!(
+        first[1]["options"],
+        json!([{"label":"B","value":2,"selected":false},{"label":"Unset","value":null,"selected":false}])
+    );
+    h.set_session("x", Value::Null).unwrap();
+    let pending = rows(&h);
+    assert_eq!(pending[0]["options"][0]["selected"], false);
+    assert_eq!(pending[1]["options"][0]["selected"], false);
+    assert_eq!(pending[1]["options"][1]["selected"], true);
 }
 
 #[test]
@@ -1235,7 +1235,7 @@ fn pending_without_a_name_shadows_the_saved_select_but_not_the_confirmed_route()
 }
 
 #[test]
-fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
+fn extra_rows_keep_visible_selects_and_efforts_borrow_only_first_unique_rows() {
     let host = host(json!({"session_settings": [
         {"id":"reasoning_effort","control":{"type":"select","value":"_default","options":[
             {"name":"Default","value":"_default"},
@@ -1256,16 +1256,11 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
     assert_eq!(efforts.len(), 2);
     assert!(std::ptr::eq(efforts[0].1, &options[1]));
     assert!(std::ptr::eq(efforts[1].1, &options[4]));
-    let mut extra = settings::extra_selects(&host).unwrap();
-    assert!(std::ptr::eq(
-        extra.next().unwrap().selected,
-        &raw[1]["control"]["value"]
-    ));
-    assert!(std::ptr::eq(
-        extra.next().unwrap().selected,
-        &raw[4]["control"]["value"]
-    ));
-    assert!(extra.next().is_none());
+    let extra: Vec<_> = settings::extra_rows(&host).unwrap().collect();
+    assert_eq!(extra.len(), 2);
+    assert_eq!(extra[0]["id"], "style");
+    assert_eq!(extra[1]["id"], "tone");
+    assert!(extra.iter().all(|row| row["options"] == json!([])));
 }
 
 #[test]

@@ -37,7 +37,7 @@ impl Visualizations {
         render_held(
             &mut self.last_svg,
             |root| root.get("source").and_then(Value::as_str) == Some(source),
-            || catalog::render("svg", source, false),
+            || catalog::render_svg(source),
         )
     }
 
@@ -46,7 +46,7 @@ impl Visualizations {
         render_held(
             &mut self.preview,
             |_| true,
-            || catalog::render("json-render", SAMPLE, false),
+            || catalog::render_json(SAMPLE, false),
         )
     }
 }
@@ -63,17 +63,22 @@ impl Extension for Visualizations {
         let content = host
             .content(view)
             .ok_or_else(|| anyhow!("content source is missing"))?;
-        if content.language == "svg" {
-            let root = self.svg(&content.source)?;
-            host.show_shared_root(view, root);
-            return Ok(());
+        let source = &content.source;
+        match content.language.as_str() {
+            "svg" => {
+                let root = self.svg(source)?;
+                host.show_shared_root(view, root);
+            }
+            "json-render" => {
+                let root =
+                    catalog::render_json(source, host.has_feature("widgets.table.filterable.v1"))?;
+                host.show(view, root);
+            }
+            language => {
+                catalog::check_source(source)?;
+                return Err(anyhow!("unsupported visualization language {language:?}"));
+            }
         }
-        let root = catalog::render(
-            &content.language,
-            &content.source,
-            host.has_feature("widgets.table.filterable.v1"),
-        )?;
-        host.show(view, root);
         Ok(())
     }
 }
@@ -95,18 +100,18 @@ mod preview_tests {
         for bad in ["  ".to_owned(), "x".repeat(256 * 1024 + 1)] {
             assert_eq!(
                 ext.svg(&bad).unwrap_err().to_string(),
-                catalog::render("svg", &bad, true).unwrap_err().to_string()
+                catalog::render_svg(&bad).unwrap_err().to_string()
             );
         }
         assert!(Arc::ptr_eq(&a, &ext.svg(first).unwrap()));
         let b = ext.svg(next).unwrap();
         assert!(!Arc::ptr_eq(&a, &b));
-        assert_eq!(*b, catalog::render("svg", next, true).unwrap());
-        assert_eq!(*a, catalog::render("svg", first, false).unwrap());
+        assert_eq!(*b, catalog::render_svg(next).unwrap());
+        assert_eq!(*a, catalog::render_svg(first).unwrap());
         drop(b);
         assert!(ext.last_svg.upgrade().is_none());
         let again = ext.svg(next).unwrap();
-        assert_eq!(*again, catalog::render("svg", next, false).unwrap());
+        assert_eq!(*again, catalog::render_svg(next).unwrap());
     }
 
     #[test]
@@ -115,7 +120,7 @@ mod preview_tests {
         let root = displays.preview().unwrap();
         assert!(Arc::ptr_eq(&root, &displays.preview().unwrap()));
         // If the fixture starts using an optional filter, revisit its presentation key.
-        assert_eq!(*root, catalog::render("json-render", SAMPLE, true).unwrap());
+        assert_eq!(*root, catalog::render_json(SAMPLE, true).unwrap());
         assert_eq!(root["children"][1]["type"], "bar_chart");
         assert_eq!(root["children"][2]["rows"][0][1], "Готово");
         drop(root);

@@ -6,7 +6,6 @@ mod operations;
 mod paths;
 mod tree;
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -74,7 +73,7 @@ struct Files {
     // Sibling panels of this session usually publish the same snapshot.
     // The hint never keeps rows alive after their views release them.
     last_panel_inputs: Weak<PanelSnapshot>,
-    modes: HashMap<String, Cow<'static, str>>,
+    modes: HashMap<String, document::Mode>,
     legacy_git_status: bool,
 }
 

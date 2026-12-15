@@ -56,13 +56,13 @@ fn segments(segments: &[Segment]) -> Vec<Value> {
         .collect()
 }
 
-/// Rows of the `lanes` widget for commits newest first.
-pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
+/// Project commits newest first into the graph document's lanes widget.
+pub(super) fn graph_widget(entries: &[LogEntry], selected: Option<&str>) -> Value {
     let layout = graph::layout(entries.iter().map(|entry| {
         let parents = entry.parents.ids();
         (entry.hash(), parents)
     }));
-    entries
+    let rows = entries
         .iter()
         .zip(layout)
         .map(|(entry, lane)| {
@@ -92,10 +92,7 @@ pub fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
                 .with("selected", Some(hash) == selected)
                 .with("menu", menu)
         })
-        .collect()
-}
-
-pub fn widget(id: &str, action: &str, rows: Vec<Value>) -> Value {
+        .collect();
     let columns = [
         ("Graph", "graph", 30.),
         ("Description", "text", 37.),
@@ -106,7 +103,7 @@ pub fn widget(id: &str, action: &str, rows: Vec<Value>) -> Value {
     .into_iter()
     .map(|(label, kind, weight)| json!({"label":label,"kind":kind,"weight":weight}))
     .collect();
-    lanes(id, columns, rows, action)
+    lanes("graph", columns, rows, "graph_log")
 }
 
 fn commit_menu(hash: &str) -> Vec<Value> {
@@ -335,19 +332,22 @@ impl Git {
             .flat_map(|log| &log.entries)
             .find(|entry| entry.hash() == hash)
             .map(LogEntry::short)
-            .unwrap_or_else(|| {
-                let end = hash
-                    .char_indices()
-                    .nth(7)
-                    .map_or(hash.len(), |(index, _)| index);
-                &hash[..end]
-            })
+            .unwrap_or_else(|| crate::history_data::short_prefix(hash))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
+        let mut root = graph_widget(entries, selected);
+        assert_eq!((root.str("id"), root.str("action")), ("graph", "graph_log"));
+        let Value::Array(rows) = root["rows"].take() else {
+            panic!("graph widget must own its projected rows");
+        };
+        rows
+    }
 
     #[test]
     fn commit_argument_keeps_cached_short_and_seven_character_fallback() {

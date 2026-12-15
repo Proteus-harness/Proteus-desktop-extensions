@@ -11,7 +11,7 @@ use crate::{Git, history_data};
 
 fn single_patch(id: &str, patch: &str, data: &Value, entry: Option<&Value>) -> Value {
     let file = diff_info(data, entry);
-    diff(id, patch).with("files", Value::Array(vec![file]))
+    diff(id, patch).with("files", Value::Array(vec![file.into()]))
 }
 
 impl Git {
@@ -97,27 +97,14 @@ impl Git {
         let commit = &snapshot.fields;
         let full = commit.str("hash");
         let mut meta = vec![
-            proteus_extension::ui::person(
-                commit.str("author"),
-                &format!(
-                    "{}  ·  {}",
-                    commit.str("email"),
-                    history_data::commit_time(commit.f64("time"))
-                ),
-            )
-            .with("inline", true)
-            .maybe(
-                "github_user_id",
-                history_data::github_id(commit.str("email")).map(|id| id.get()),
-            ),
+            crate::widgets::commit_author(commit, true),
             spacer(),
             text(commit.str("short")).with("mono", true),
             icon_button("copy", "copy", full, "Копировать хеш"),
         ];
         for parent in commit.list("parents").iter().filter_map(Value::as_str) {
-            let short: String = parent.chars().take(7).collect();
             meta.push(
-                button(&short, "open_commit")
+                button(history_data::short_prefix(parent), "open_commit")
                     .with("value", parent)
                     .with("variant", "ghost")
                     .with("icon", "git-commit-horizontal")
@@ -154,7 +141,7 @@ impl Git {
                     } else {
                         file.at("added").is_null().then_some("Двоичный файл")
                     };
-                    file_header(file.str("path"), file, message)
+                    Value::from(file_header(file.str("path"), file, message))
                 });
                 diff("commit-patch", snapshot.patch()).with("files", headers.collect::<Vec<_>>())
             }

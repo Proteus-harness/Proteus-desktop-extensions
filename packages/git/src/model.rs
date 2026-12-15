@@ -186,6 +186,11 @@ pub fn untracked(entry: &Value) -> bool {
     entry.str("status") == "untracked" && !entry.at("staged").truthy()
 }
 
+/// Aggregate worktree totals default each missing or invalid counter to zero.
+pub(super) fn worktree_line_counts(changes: &Value) -> [i64; 2] {
+    ["added", "deleted"].map(|key| changes.i64(key).unwrap_or(0))
+}
+
 /// Git omits both line statistics for e.g. a binary; a partial pair is not a total.
 pub(super) fn line_counts(file: &Value) -> Option<(u64, u64)> {
     Some((file.at("added").as_u64()?, file.at("deleted").as_u64()?))

@@ -390,14 +390,7 @@ impl Extension for Git {
             "no_verify" => self.no_verify = !self.no_verify,
             "commit" => self.commit(host, value.as_str()),
             "stage" | "unstage" | "discard" => {
-                let paths = paths();
-                if !paths.is_empty() {
-                    self.write(
-                        host,
-                        &format!("/workspace/{action}"),
-                        json!({"paths": paths}),
-                    );
-                }
+                self.write_paths(host, action, &paths());
             }
             "stage_all" | "unstage_all" | "discard_all" => {
                 let path = format!("/workspace/{}", action.trim_end_matches("_all"));
@@ -843,6 +836,18 @@ impl Git {
 
     fn write(&mut self, host: &Host, path: &str, body: Value) -> Option<()> {
         self.submit(host, path, body, HOOKS, Mutation::Changes)
+    }
+
+    fn write_paths(&mut self, host: &Host, action: &str, paths: &[&str]) {
+        let endpoint = match action {
+            "stage" => "/workspace/stage",
+            "unstage" => "/workspace/unstage",
+            "discard" => "/workspace/discard",
+            _ => return,
+        };
+        if !paths.is_empty() {
+            self.write(host, endpoint, json!({"paths": paths}));
+        }
     }
 
     fn finish_mutation(&mut self, host: &Host) -> Option<bool> {

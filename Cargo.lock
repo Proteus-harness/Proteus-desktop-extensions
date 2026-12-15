@@ -47,6 +47,7 @@ name = "extension-git"
 version = "0.2.0"
 dependencies = [
  "proteus-extension",
+ "serde",
  "serde_json",
 ]
 

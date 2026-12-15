@@ -87,8 +87,8 @@ impl Extension for Plan {
         let revision = host.mounted_entries_epoch();
         self.mounted.prepare(snapshot, revision, &mut host.entries);
         let always = settings::visibility(host.preferences()) == Visibility::Always;
-        if let Some(cache) = self.always.for_view(view, always) {
-            match (surface, cache.always(host)) {
+        if always {
+            match (surface, self.always.read_mounted(host, view)) {
                 (Surface::Badge, Ok(plan)) => {
                     let title = plan.map(|plan| plan.summary());
                     show_badge(host, view, title.as_deref(), Vec::new());
@@ -96,14 +96,12 @@ impl Extension for Plan {
                 (Surface::Badge, Err(message)) => {
                     show_badge(host, view, Some(UNAVAILABLE), vec![message.to_owned()]);
                 }
-                (_, Ok(Some(plan))) => {
-                    let root = plan.popup_root(|snapshot| presentation::details(&snapshot.steps));
-                    host.show_shared_root(view, root);
-                }
+                (_, Ok(Some(plan))) => host.show_shared_root(view, plan.popup_root()),
                 (_, Ok(None)) => host.show(view, ui::stack(Vec::new())),
                 (_, Err(message)) => host.show(view, unavailable_details(message)),
             }
         } else {
+            self.always.release(view);
             let running = host
                 .state
                 .as_ref()

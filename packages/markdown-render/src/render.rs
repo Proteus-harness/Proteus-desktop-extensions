@@ -291,38 +291,43 @@ impl Document {
             .into_iter()
             .map(|cut| cut + boundary)
             .peekable();
+        let mut render_prose = |blocks, start, end, inside_prose| {
+            segment(
+                &mut old,
+                ProseId::new(blocks, start, inside_prose),
+                &source[start..end],
+                &mut definitions,
+                policy.math,
+            )
+        };
         for block in parsed.blocks.into_iter().map(Some).chain([None]) {
             let begin = block
                 .as_ref()
                 .map_or(source.len(), |block| boundary + block.range.start);
             while let Some(cut) = cuts.next_if(|cut| *cut < begin) {
-                pieces.push(segment(
-                    &mut old,
-                    ProseId::new(blocks, start, inside_prose),
-                    &source[start..cut],
-                    &mut definitions,
-                    policy.math,
-                )?);
+                pieces.push(render_prose(blocks, start, cut, inside_prose)?);
                 start = cut;
                 inside_prose = true;
                 prefix.prose_sections += 1;
                 prefix.advance(cut, pieces.len(), blocks, inside_prose);
             }
             if start < begin || (block.is_none() && pieces.is_empty()) {
-                pieces.push(segment(
-                    &mut old,
-                    ProseId::new(blocks, start, inside_prose),
-                    &source[start..begin],
-                    &mut definitions,
-                    policy.math,
-                )?);
+                pieces.push(render_prose(blocks, start, begin, inside_prose)?);
             }
             let Some(block) = block else { break };
             let end = boundary + block.range.end;
             let index = ordinal + block.ordinal;
             let id = format!("code-{index}");
             let node = match block.body {
-                fences::Body::Code(source) => code_node(id, block.language, source.into_owned()),
+                fences::Body::Code(source) => {
+                    let source = source.into_owned();
+                    json!({"type":"code"})
+                        .with("id", id)
+                        // Preserve compact storage for owned parser output.
+                        .with("text", String::from(source.into_boxed_str()))
+                        .with("language", block.language)
+                        .with("embedded", true)
+                }
                 fences::Body::Child(source) => ui::content(&id, &block.language, source),
             };
             pieces.push(Segment::Widget(Arc::new(node)));
@@ -365,15 +370,6 @@ impl Document {
             .collect();
         ui::SharedColumn::new("medium", children)
     }
-}
-
-fn code_node(id: String, language: String, source: String) -> Value {
-    // Preserve compact payload storage for owned parser output as well.
-    json!({"type":"code"})
-        .with("id", id)
-        .with("text", String::from(source.into_boxed_str()))
-        .with("language", language)
-        .with("embedded", true)
 }
 
 // Cache identity is the source position; only a freshly rendered widget needs

@@ -152,18 +152,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Only visible whole-session surfaces keep the shared attempt resident.
-    pub fn for_view(&mut self, view: &str, needs_cache: bool) -> Option<&mut Self> {
-        if !needs_cache {
-            self.release(view);
-            return None;
-        }
-        if !self.views.contains(view) {
-            self.views.insert(view.to_owned());
-        }
-        Some(self)
-    }
-
     pub fn release(&mut self, view: &str) {
         if self.views.remove(view) && self.views.is_empty() {
             self.clear();
@@ -179,7 +167,11 @@ impl Cache {
         self.attempt.take_if(|attempt| attempt.outcome.is_err());
     }
 
-    pub fn always(&mut self, host: &Host) -> Lookup<'_> {
+    /// Only visible whole-session surfaces keep the shared attempt resident.
+    pub(super) fn read_mounted(&mut self, host: &Host, view: &str) -> Lookup<'_> {
+        if !self.views.contains(view) {
+            self.views.insert(view.to_owned());
+        }
         let event_epoch = host.session_event_epoch();
         // Plan never mutates Host state/entries. The SDK advances the epoch
         // before every input that can change this projection. Context switches
@@ -262,11 +254,9 @@ impl CachedPlan {
         self.snapshot.summary()
     }
 
-    pub(super) fn popup_root(
-        &mut self,
-        render: impl FnOnce(&Snapshot<'static>) -> Value,
-    ) -> Arc<Value> {
-        self.popup.root((), || render(&self.snapshot))
+    pub(super) fn popup_root(&mut self) -> Arc<Value> {
+        self.popup
+            .root((), || crate::presentation::details(&self.snapshot.steps))
     }
 }
 

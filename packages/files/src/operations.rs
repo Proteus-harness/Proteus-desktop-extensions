@@ -3,7 +3,7 @@
 
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
-use crate::{Files, paths, workspace_listing};
+use crate::{Files, document::Mode, paths, workspace_listing};
 
 pub(super) enum Mutation {
     Refresh,
@@ -40,7 +40,7 @@ impl Files {
             "restore" => self.write(
                 host,
                 "/workspace/discard",
-                json!({"paths": [path]}),
+                [("paths", json!([path]))],
                 Mutation::Refresh,
             ),
             "ignore" => {
@@ -48,7 +48,10 @@ impl Files {
                 self.write(
                     host,
                     "/workspace/ignore",
-                    json!({"paths": [path], "target": target.unwrap_or("gitignore")}),
+                    [
+                        ("paths", json!([path])),
+                        ("target", json!(target.unwrap_or("gitignore"))),
+                    ],
                     Mutation::Refresh,
                 )
             }
@@ -69,18 +72,12 @@ impl Files {
 
     pub(super) fn remember_mode(&mut self, path: &str, mode: &str) {
         // An explicit "file" must survive a rename over an old diff choice.
-        // Keep that entry, but share the built-in labels across all paths.
-        let own = || match mode {
-            "file" => std::borrow::Cow::Borrowed("file"),
-            "diff" => std::borrow::Cow::Borrowed("diff"),
-            "source" => std::borrow::Cow::Borrowed("source"),
-            other => std::borrow::Cow::Owned(other.to_owned()),
-        };
+        // Keep that entry, but store built-in modes without allocating a label.
         match self.modes.get_mut(path) {
-            Some(known) if known != mode => *known = own(),
+            Some(known) if known.key() != mode => *known = Mode::parse(mode),
             Some(_) => {}
             None => {
-                self.modes.insert(path.to_owned(), own());
+                self.modes.insert(path.to_owned(), Mode::parse(mode));
             }
         }
     }
@@ -94,14 +91,21 @@ impl Files {
     }
 
     /// A POST that changes the workspace; the tree and documents reload after it.
-    fn write(&mut self, host: &Host, endpoint: &str, body: Value, mutation: Mutation) -> Result {
+    fn write(
+        &mut self,
+        host: &Host,
+        endpoint: &str,
+        fields: impl IntoIterator<Item = (&'static str, Value)>,
+        mutation: Mutation,
+    ) -> Result {
         if self.mutation.is_some() {
             proteus_extension::bail!("Дождитесь завершения текущей операции с файлами.");
         }
-        let mut payload = json!({"session_dir": host.session});
-        if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), body) {
-            payload.extend(fields);
-        }
+        let payload = Value::from_iter(
+            [("session_dir", json!(host.session))]
+                .into_iter()
+                .chain(fields),
+        );
         let request =
             host.background_post(endpoint, payload, std::time::Duration::from_secs(15))?;
         self.mutation = Some((request, mutation));
@@ -179,7 +183,7 @@ impl Files {
         self.write(
             host,
             "/workspace/create",
-            json!({"path": path, "kind": kind}),
+            [("path", json!(path)), ("kind", kind.into())],
             Mutation::Create {
                 path,
                 open_in: file.then(|| view.to_owned()),
@@ -201,7 +205,7 @@ impl Files {
         self.write(
             host,
             "/workspace/rename",
-            json!({"from": from, "to": to}),
+            [("from", from.into()), ("to", json!(to))],
             Mutation::Rename {
                 from: from.to_owned(),
                 to,
@@ -248,7 +252,7 @@ impl Files {
         self.write(
             host,
             "/workspace/delete",
-            json!({"paths": [path]}),
+            [("paths", json!([path]))],
             Mutation::Delete(path.to_owned()),
         )
     }
@@ -259,24 +263,24 @@ mod tests {
     use super::*;
     #[test]
     fn explicit_modes_survive_rebinding_without_per_path_builtin_strings() {
-        use std::borrow::Cow;
         let mut files = Files::default();
         for (path, mode) in [("src/a", "file"), ("src/b", "diff")] {
             files.remember_mode(path, mode);
-            assert!(matches!(files.modes[path], Cow::Borrowed(_)));
+            assert!(!matches!(files.modes[path], Mode::Other(_)));
         }
         let other = String::from("custom/вид");
         files.remember_mode("src/a", &other);
+        let opaque = files.modes["src/a"].key().as_ptr();
+        files.remember_mode("src/a", &other);
+        assert_eq!(files.modes["src/a"].key().as_ptr(), opaque);
         drop(other);
         files.remember_mode("dst/a", "diff");
         files.moved_documents("src", "dst");
-        assert_eq!(files.modes["dst/a"], "custom/вид");
-        assert_eq!(files.modes["dst/b"], "diff");
+        assert_eq!(files.modes["dst/a"].key().as_ptr(), opaque);
+        assert_eq!(files.modes["dst/a"].key(), "custom/вид");
+        assert_eq!(files.modes["dst/b"].key(), "diff");
         files.remember_mode("dst/a", "file");
-        assert!(matches!(
-            files.modes.get("dst/a"),
-            Some(Cow::Borrowed("file"))
-        ));
+        assert!(matches!(files.modes.get("dst/a"), Some(Mode::File)));
     }
 
     #[test]
@@ -290,10 +294,10 @@ mod tests {
         ] {
             files.track_document_view(view, Some(path));
         }
-        files.modes.insert("src/a.rs".into(), "diff".into());
-        files.modes.insert("src/deep/b.rs".into(), "file".into());
-        files.modes.insert("lib/a.rs".into(), "file".into());
-        files.modes.insert("srcs/a.rs".into(), "opaque".into());
+        files.remember_mode("src/a.rs", "diff");
+        files.remember_mode("src/deep/b.rs", "file");
+        files.remember_mode("lib/a.rs", "file");
+        files.remember_mode("srcs/a.rs", "opaque");
         let changed = files.moved_documents("src", "lib");
         assert_eq!(
             changed.len(),
@@ -304,10 +308,10 @@ mod tests {
         assert_eq!(changed["src/deep/b.rs"], "lib/deep/b.rs");
         assert_eq!(files.document_views["other"].path, "srcs/a.rs");
         assert_eq!(files.document_views["one"].path, "lib/a.rs");
-        assert_eq!(files.modes["lib/a.rs"], "diff");
-        assert_eq!(files.modes["lib/deep/b.rs"], "file");
+        assert_eq!(files.modes["lib/a.rs"].key(), "diff");
+        assert_eq!(files.modes["lib/deep/b.rs"].key(), "file");
         assert!(!files.modes.contains_key("src/a.rs"));
-        assert_eq!(files.modes["srcs/a.rs"], "opaque");
+        assert_eq!(files.modes["srcs/a.rs"].key(), "opaque");
         assert!(files.moved_documents("", "ignored").is_empty());
         assert_eq!(files.modes.len(), 3);
     }

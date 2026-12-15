@@ -46,8 +46,7 @@ impl Worker {
                     stdin.flush()?;
                     // Return the request allocation with the decoded reply:
                     // the renderer keeps that same line as its exact cache key.
-                    let value =
-                        bounded_line(&mut stdout, |line| Ok(serde_json::from_slice(line)?))?;
+                    let value = read_reply(&mut stdout)?;
                     Ok((line, value))
                 })();
                 let failed = result.is_err();
@@ -125,10 +124,8 @@ impl Drop for Worker {
     }
 }
 
-fn bounded_line<T>(
-    reader: &mut impl BufRead,
-    decode: impl FnOnce(&[u8]) -> Result<T>,
-) -> Result<T> {
+// Decode a short frame in place; only a fragmented frame needs scratch.
+fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
     let mut line = Vec::new();
     loop {
         let available = reader.fill_buf()?;
@@ -142,14 +139,14 @@ fn bounded_line<T>(
             "Mermaid worker response is too large"
         );
         if end.is_some() && line.is_empty() {
-            let result = decode(&available[..take]);
+            let result = serde_json::from_slice(&available[..take]);
             reader.consume(take);
-            return result;
+            return Ok(result?);
         }
         line.extend_from_slice(&available[..take]);
         reader.consume(take);
         if end.is_some() {
-            return decode(&line);
+            return Ok(serde_json::from_slice(&line)?);
         }
     }
 }
@@ -159,14 +156,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unterminated_or_oversized_worker_output_is_rejected() {
-        let collect = |line: &[u8]| Ok(line.to_vec());
-        assert!(bounded_line(&mut &b"partial"[..], collect).is_err());
-        assert!(bounded_line(&mut vec![b'x'; MAX_REPLY + 1].as_slice(), collect).is_err());
+    fn reply_decoder_consumes_one_frame_even_when_json_is_invalid() {
+        let reply = "{\"name\":\"Привет 🦀\\r\\n\"}\r\n[\nnull\n";
+        for capacity in [1, 2, 3, 7, 8, 31, 32, 128] {
+            let mut reader = BufReader::with_capacity(capacity, reply.as_bytes());
+            assert_eq!(read_reply(&mut reader).unwrap()["name"], "Привет 🦀\r\n");
+            let bad = read_reply(&mut reader).unwrap_err();
+            let bad = bad.downcast_ref::<serde_json::Error>().unwrap();
+            assert!(bad.is_eof());
+            let expected = serde_json::from_slice::<Value>(b"[\n").unwrap_err();
+            assert_eq!(bad.to_string(), expected.to_string());
+            assert_eq!(read_reply(&mut reader).unwrap(), Value::Null);
+            assert_eq!(
+                read_reply(&mut reader).unwrap_err().to_string(),
+                "Mermaid worker closed its output"
+            );
+        }
         assert_eq!(
-            bounded_line(&mut &b"{}\nremaining"[..], collect).unwrap(),
-            b"{}\n"
+            read_reply(&mut &b"{}"[..]).unwrap_err().to_string(),
+            "Mermaid worker closed its output"
         );
+    }
+
+    #[test]
+    fn exact_reply_byte_limit_includes_the_newline_on_both_buffer_paths() {
+        let mut bytes = vec![b' '; MAX_REPLY + 1];
+        bytes[..2].copy_from_slice(b"{}");
+        for fragmented in [false, true] {
+            bytes[MAX_REPLY - 1] = b'\n';
+            bytes[MAX_REPLY] = b' ';
+            if fragmented {
+                let mut reader = BufReader::with_capacity(8192, bytes.as_slice());
+                assert_eq!(read_reply(&mut reader).unwrap(), serde_json::json!({}));
+            } else {
+                assert_eq!(
+                    read_reply(&mut bytes.as_slice()).unwrap(),
+                    serde_json::json!({})
+                );
+            }
+            bytes[MAX_REPLY - 1] = b' ';
+            bytes[MAX_REPLY] = b'\n';
+            let error = if fragmented {
+                read_reply(&mut BufReader::with_capacity(8192, bytes.as_slice())).unwrap_err()
+            } else {
+                read_reply(&mut bytes.as_slice()).unwrap_err()
+            };
+            assert_eq!(error.to_string(), "Mermaid worker response is too large");
+        }
     }
 
     #[test]

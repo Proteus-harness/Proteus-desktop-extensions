@@ -12,6 +12,7 @@ use proteus_extension::{
     tokens,
 };
 
+const CONTEXT_STATE: &str = "context";
 const HIDE_BY_DEFAULT: bool = false;
 const OPTIONAL_LEGEND: &str = "widgets.cells.legend.v1";
 const PREVIEW_USED: u32 = 18_400;
@@ -36,13 +37,9 @@ struct PopupRead {
 enum PopupPhase {
     Reading {
         compact: bool,
+        retry: Option<(Arc<Value>, Instant)>,
     },
     Ready(Arc<Value>),
-    Retry {
-        compact: bool,
-        root: Arc<Value>,
-        at: Instant,
-    },
 }
 
 impl Extension for Context {
@@ -51,7 +48,7 @@ impl Extension for Context {
         // context subtree for the popup key, not the rest of the session.
         Some(|state| {
             if let Some(state) = state.as_object_mut() {
-                state.retain(|key, _| key == "context");
+                state.retain(|key, _| key == CONTEXT_STATE);
             }
         })
     }
@@ -118,9 +115,19 @@ impl Extension for Context {
     }
 }
 
+fn context_hint(host: &Host) -> Option<&Value> {
+    host.state.as_ref().map(|state| state.at(CONTEXT_STATE))
+}
+
+// A compact report can be useful even when the window size is unknown.
+// The badge additionally needs the positive maximum before showing a ring.
+fn hinted_usage(hint: &Value) -> Option<f64> {
+    hint.f64("used").filter(|used| *used >= 0.)
+}
+
 fn present(host: &Host, view: &str) {
-    let usage = host.state.as_ref().unwrap_or(&Value::Null).at("context");
-    let used = usage.f64("used").filter(|used| *used >= 0.);
+    let usage = context_hint(host).unwrap_or(&Value::Null);
+    let used = hinted_usage(usage);
     let maximum = usage.f64("max").filter(|max| *max > 0.);
     let Some((used, maximum)) = used.zip(maximum) else {
         host.send_badge(
@@ -166,10 +173,10 @@ fn preview_snapshot() -> Value {
 
 impl Context {
     fn retry_at(&self) -> Option<Instant> {
-        match &self.read.as_ref()?.phase {
-            PopupPhase::Retry { at, .. } => Some(*at),
-            _ => None,
-        }
+        let PopupPhase::Reading { retry, .. } = &self.read.as_ref()?.phase else {
+            return None;
+        };
+        retry.as_ref().map(|(_, at)| *at)
     }
 
     fn invalidate(&mut self, host: &Host, manual: bool) {
@@ -194,33 +201,24 @@ impl Context {
             self.popups.insert(view.into());
         }
         let origin = host.server.as_ref().map(|server| &server.origin);
-        let usage = host.state.as_ref().map(|state| state.at("context"));
+        let usage = context_hint(host);
         if self
             .read
             .as_ref()
             .is_none_or(|read| read.origin.as_ref() != origin || !key_matches(&read.usage, usage))
         {
             host.invalidate_http_reads();
-            let compact = usage
-                .and_then(|hint| hint.f64("used"))
-                .is_some_and(|used| used >= 0.);
+            let compact = usage.and_then(hinted_usage).is_some();
             // Same-server backoff survives a new hint, but the next read uses
             // the new hint's route rather than the old fallback choice.
-            let phase = match self
-                .read
-                .take()
-                .filter(|read| read.origin.as_ref() == origin)
-            {
-                Some(PopupRead {
-                    phase: PopupPhase::Retry { root, at, .. },
-                    ..
-                }) => PopupPhase::Retry { compact, root, at },
-                _ => PopupPhase::Reading { compact },
-            };
+            let retry = self.read.take().and_then(|read| match read.phase {
+                PopupPhase::Reading { retry, .. } if read.origin.as_ref() == origin => retry,
+                _ => None,
+            });
             self.read = Some(PopupRead {
                 origin: origin.cloned(),
                 usage: usage.map(ToString::to_string).unwrap_or_default(),
-                phase,
+                phase: PopupPhase::Reading { compact, retry },
             });
         }
         self.read.as_mut().unwrap().root(host)
@@ -229,12 +227,17 @@ impl Context {
 
 impl PopupRead {
     fn root(&mut self, host: &Host) -> Arc<Value> {
-        let mut compact = match &self.phase {
+        let (compact, retry) = match &mut self.phase {
             PopupPhase::Ready(root) => return Arc::clone(root),
-            PopupPhase::Retry { root, at, .. } if Instant::now() < *at => return Arc::clone(root),
-            PopupPhase::Reading { compact } | PopupPhase::Retry { compact, .. } => *compact,
+            PopupPhase::Reading { compact, retry } => (compact, retry),
         };
-        match Self::snapshot(host, &mut compact) {
+        if let Some((root, at)) = retry
+            && Instant::now() < *at
+        {
+            return Arc::clone(root);
+        }
+        let mut route = *compact;
+        match Self::snapshot(host, &mut route) {
             Ok(snapshot) => {
                 // Once projected, this session's views only need the root.
                 host.invalidate_http_reads();
@@ -246,7 +249,8 @@ impl PopupRead {
                 root
             }
             Err(error) if error.is::<HttpPending>() => {
-                self.phase = PopupPhase::Reading { compact };
+                *compact = route;
+                *retry = None;
                 static LOADING: LazyLock<Arc<Value>> =
                     LazyLock::new(|| Arc::new(loading("Загрузка контекста…")));
                 Arc::clone(&LOADING)
@@ -256,11 +260,9 @@ impl PopupRead {
                     muted(format!("Не удалось получить контекст: {error}")),
                     button("Повторить", "refresh").with("icon", "refresh-cw"),
                 ]));
-                self.phase = PopupPhase::Retry {
-                    compact,
-                    root: Arc::clone(&root),
-                    at: Instant::now() + RETRY_DELAY,
-                };
+                let failed = (Arc::clone(&root), Instant::now() + RETRY_DELAY);
+                *compact = route;
+                *retry = Some(failed);
                 root
             }
         }

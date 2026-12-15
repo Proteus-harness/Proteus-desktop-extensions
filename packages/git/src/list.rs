@@ -1,6 +1,6 @@
 //! Clicks and checkboxes of the changes tree.
 
-use proteus_extension::{Host, Surface, Value, ValueExt, json};
+use proteus_extension::{Host, Surface, Value, ValueExt};
 
 use crate::Git;
 use crate::model::{self, Document, FileRow, Section, Staging};
@@ -25,7 +25,10 @@ impl Git {
         if let Some(section) = identity.strip_prefix("section:").and_then(Section::parse) {
             let key = section.key();
             let open = match event {
-                "check" => return self.check_section(host, section, entries),
+                "check" => {
+                    let (unstage, paths) = model::section_paths(entries, self.group, section);
+                    return self.change_staging(host, unstage, &paths);
+                }
                 "expand" => true,
                 "collapse" => false,
                 "select" | "open" => self.collapsed.contains(key),
@@ -44,18 +47,11 @@ impl Git {
         };
         self.select_row(host, view, identity);
         match event {
-            "check" => {
-                let path_name = if row.staging(|| model::staging(entry)) == Staging::Staged {
-                    "unstage"
-                } else {
-                    "stage"
-                };
-                self.write(
-                    host,
-                    &format!("/workspace/{path_name}"),
-                    json!({"paths": [path]}),
-                );
-            }
+            "check" => self.change_staging(
+                host,
+                row.staging(|| model::staging(entry)) == Staging::Staged,
+                &[path],
+            ),
             "select" | "preview" | "open" => {
                 let argument = Document::Diff(path).argument();
                 host.browse_document(&argument, event);
@@ -64,11 +60,8 @@ impl Git {
         }
     }
 
-    fn check_section(&mut self, host: &Host, section: Section, entries: &[Value]) {
-        let (unstage, paths) = model::section_paths(entries, self.group, section);
-        if !paths.is_empty() {
-            let path = if unstage { "unstage" } else { "stage" };
-            self.write(host, &format!("/workspace/{path}"), json!({"paths": paths}));
-        }
+    fn change_staging(&mut self, host: &Host, unstage: bool, paths: &[&str]) {
+        let action = if unstage { "unstage" } else { "stage" };
+        self.write_paths(host, action, paths);
     }
 }

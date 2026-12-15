@@ -250,11 +250,10 @@ pub fn select(
     selected: &Value,
     action: &str,
 ) -> Value {
-    let options = choices
+    let choices = choices
         .iter()
-        .map(|(value, label)| select_option(json!(value), label.clone(), value == selected))
-        .collect();
-    select_options(id, label, options, action)
+        .map(|(value, label)| (json!(value), label.clone()));
+    select_owned(id, label, choices, selected, action)
 }
 
 /// Show a select taking ownership of its choice values and labels.

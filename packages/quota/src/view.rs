@@ -4,7 +4,7 @@ use proteus_extension::ui::{Node, button, kv, note, progress, row, stack, text};
 use proteus_extension::{Value, ValueExt, local, local_time};
 
 use crate::describe::{
-    BucketStatus, bucket_name, credit_value, credits, decimal_comma, include_window, window_line,
+    BucketStatus, bucket_name, credit_caption, decimal_comma, include_window, window_line,
 };
 
 /// Detail nodes and the enforced remainder for a preview's badge.
@@ -27,8 +27,8 @@ pub fn render(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Vec<Value
         if informational {
             windows.push(note(crate::describe::INFORMATIONAL_SCOPE));
         }
-        if let Some((message, tone)) = BucketStatus::reported(bucket).notice() {
-            windows.push(note(message).with("tone", tone));
+        if let Some(notice) = BucketStatus::reported(bucket).notice() {
+            windows.push(note(notice.detail).with("tone", notice.tone));
         } else if bucket.list("windows").is_empty() {
             windows.push(note("Провайдер не сообщил окна лимита"));
         }
@@ -49,10 +49,8 @@ pub fn render(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Vec<Value
     for notice in snapshot.list("notices").iter().filter_map(Value::as_str) {
         children.push(note(notice).with("tone", "warning"));
     }
-    if let Some(credits) =
-        credits(snapshot, hide_zero_credits).filter(|credits| credits.is_object())
-    {
-        children.push(text(format!("Кредиты · {}", credit_value(credits))));
+    if let Some((true, caption)) = credit_caption(snapshot, hide_zero_credits) {
+        children.push(text(format!("Кредиты · {caption}")));
     }
     (children, limiting)
 }
@@ -113,6 +111,52 @@ fn amount(value: &Value) -> Option<Vec<(&'static str, String)>> {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    #[test]
+    fn credits_diagnostics_do_not_authorize_a_popup_card() {
+        use crate::describe::describe;
+
+        for (credits, hide, expected, reported) in [
+            (Value::Null, true, None, false),
+            (json!(false), true, Some("нет доступных"), false),
+            (json!([0]), false, Some("нет доступных"), false),
+            (json!({"available":true}), true, Some("доступны"), true),
+            (json!({"balance":"0", "available":true}), true, None, false),
+            (
+                json!({"balance":"0", "available":true}),
+                false,
+                Some("0"),
+                true,
+            ),
+            (
+                json!({"balance":" -0.0e-999 ", "available":true}),
+                true,
+                None,
+                false,
+            ),
+            (json!({"balance":"1e-999"}), true, Some("1e-999"), true),
+            (
+                json!({"unlimited":true, "balance":0}),
+                true,
+                Some("без ограничений"),
+                true,
+            ),
+            (json!({"balance":[0,true]}), true, Some("[0,true]"), true),
+        ] {
+            let snapshot = json!({"credits":credits});
+            let summary = describe(&snapshot, 0., hide);
+            assert_eq!(summary.has_visible_quota, reported, "{snapshot}");
+            let badge = expected.map(|label| format!("Кредиты: {label}"));
+            assert_eq!(summary.lines.first(), badge.as_ref(), "{snapshot}");
+            let (cards, remainder) = render(&snapshot, 0., hide);
+            let popup = expected
+                .filter(|_| reported)
+                .map(|label| format!("Кредиты · {label}"));
+            let card = cards.get(1).and_then(|node| node.opt_str("text"));
+            assert_eq!(card, popup.as_deref(), "{snapshot}");
+            assert_eq!(remainder, None, "{snapshot}");
+        }
+    }
 
     #[test]
     fn informational_bucket_explains_scope_without_hiding_reported_status() {

@@ -87,6 +87,17 @@ pub fn moved(path: &str, from: &str, to: &str) -> Option<String> {
     (!from.is_empty() && within(path, from)).then(|| format!("{to}{}", &path[from.len()..]))
 }
 
+pub(super) fn catalog_suffix(suffix: &str) -> std::borrow::Cow<'_, str> {
+    if suffix
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        suffix.into()
+    } else {
+        suffix.to_lowercase().into()
+    }
+}
+
 pub fn language(path: &str) -> &'static str {
     let name = name(path);
     if matches!(name, "Cargo.lock" | "Pipfile") {
@@ -102,14 +113,7 @@ pub fn language(path: &str) -> &'static str {
         Some(dot) if dot > 0 && dot + 1 < name.len() => &name[dot + 1..],
         _ => return "text",
     };
-    // Borrow suffixes already in catalog form. Keep the Unicode fold for
-    // uncommon names such as a Markdown suffix containing a Kelvin sign.
-    let normalized = suffix
-        .bytes()
-        .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
-        .then(|| suffix.to_lowercase());
-    let suffix = normalized.as_deref().unwrap_or(suffix);
-    match suffix {
+    match catalog_suffix(suffix).as_ref() {
         "rs" => "rust",
         "py" | "pyi" => "python",
         "js" | "mjs" | "cjs" | "jsx" => "javascript",

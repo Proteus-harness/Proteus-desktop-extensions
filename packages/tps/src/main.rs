@@ -314,30 +314,33 @@ impl Extension for Tps {
                 host.invalidate_http_reads();
             }
         }
-        let reading = if addressed {
-            self.measurement.reading(self.model.is_some())
-        } else {
-            Err("Нет активной сессии.")
-        };
         if surface == Surface::Popup {
+            let reading = if addressed {
+                self.measurement.reading(self.model.is_some())
+            } else {
+                Err("Нет активной сессии.")
+            };
             rates.average = self.average.flatten();
             host.show(view, metrics_popup(reading, precision, rates));
         } else {
-            let sample = reading.ok();
-            let tooltip = if rates.live.is_some() {
-                "Текущая скорость, оценка"
-            } else {
-                match &self.measurement {
-                    Measurement::Loaded(Some(_)) => "TPS последнего запроса",
-                    Measurement::FetchFailed(_) => "Не удалось получить TPS",
-                    Measurement::Loading if addressed => "Загрузка TPS…",
-                    _ => "Нет данных TPS",
+            let (sample, tooltip, failed) = match &self.measurement {
+                Measurement::Loaded(Some(sample)) => {
+                    (addressed.then_some(sample), "TPS последнего запроса", false)
                 }
+                Measurement::FetchFailed(_) => (None, "Не удалось получить TPS", true),
+                Measurement::Loading if addressed => (None, "Загрузка TPS…", false),
+                _ => (None, "Нет данных TPS", false),
             };
-            let hidden = rates.live.is_none()
-                && sample.is_none()
-                && !matches!(self.measurement, Measurement::FetchFailed(_))
-                && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT);
+            let (tooltip, hidden) = if rates.live.is_some() {
+                ("Текущая скорость, оценка", false)
+            } else {
+                (
+                    tooltip,
+                    sample.is_none()
+                        && !failed
+                        && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
+                )
+            };
             host.send_badge(
                 view,
                 tooltip,

@@ -29,7 +29,7 @@ impl Default for Client {
 impl Host {
     /// GET к API сервера для активной сессии.
     pub fn api(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        self.request(path, query, None, self.session.as_deref(), None)
+        self.api_for(path, query, self.session.as_deref())
     }
 
     /// Captures a GET for this session so blocking HTTP can run off the input loop.
@@ -65,8 +65,7 @@ impl Host {
                     .map(|(key, value)| (key.as_str(), value.as_str())),
                 session.as_deref(),
             );
-            let text = Self::send_http(&agent, &server, &url, body, timeout, inspector)?;
-            Ok(serde_json::from_str(&text)?)
+            Self::send_http(&agent, &server, &url, body, timeout, inspector).and_then(decode_json)
         })
     }
 
@@ -77,7 +76,8 @@ impl Host {
         query: &[(&str, &str)],
         session: Option<&str>,
     ) -> Result<Value> {
-        self.request(path, query, None, session, None)
+        self.call(path, query, None, session, None)
+            .and_then(decode_json)
     }
 
     /// Полная структурированная история активной сессии, без UI-проекции.
@@ -128,35 +128,24 @@ impl Host {
 
     /// POST с JSON-телом для активной сессии.
     pub fn post(&self, path: &str, body: Value) -> Result<Value> {
-        self.request(path, &[], Some(body), self.session.as_deref(), None)
+        self.post_with_timeout(path, body, DEFAULT_TIMEOUT)
     }
 
     /// POST для долгих операций (например, git-хуков) со своим пределом вместо 15 с.
     pub fn post_with_timeout(&self, path: &str, body: Value, timeout: Duration) -> Result<Value> {
-        self.request(
+        self.call(
             path,
             &[],
             Some(body),
             self.session.as_deref(),
             Some(timeout),
         )
+        .and_then(decode_json)
     }
 
     /// Ответ сервера как текст.
     pub fn api_text(&self, path: &str, query: &[(&str, &str)]) -> Result<String> {
         self.call(path, query, None, self.session.as_deref(), None)
-    }
-
-    fn request(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-        body: Option<Value>,
-        session: Option<&str>,
-        timeout: Option<Duration>,
-    ) -> Result<Value> {
-        let text = self.call(path, query, body, session, timeout)?;
-        Ok(serde_json::from_str(&text)?)
     }
 
     fn connected_server(&self) -> Result<&Server> {
@@ -229,6 +218,10 @@ impl Host {
         }
         Ok(text)
     }
+}
+
+fn decode_json(text: String) -> Result<Value> {
+    Ok(serde_json::from_str(&text)?)
 }
 
 fn request_url<'q>(

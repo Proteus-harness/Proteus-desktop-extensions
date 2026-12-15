@@ -175,17 +175,7 @@ impl Write for Counter {
     }
 }
 
-pub(crate) fn encoded_bytes(value: &Value, limit: usize) -> Option<usize> {
-    let mut counter = Counter(limit);
-    serde_json::to_writer(&mut counter, value).ok()?;
-    Some(limit - counter.0)
-}
-
-fn encoded_text_bytes(value: &str, limit: usize) -> Option<usize> {
-    // UTF-8 bytes cannot shrink when JSON-escaped; surrounding quotes add two.
-    if value.len().checked_add(2)? > limit {
-        return None;
-    }
+pub(crate) fn encoded_bytes(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
     let mut counter = Counter(limit);
     serde_json::to_writer(&mut counter, value).ok()?;
     Some(limit - counter.0)
@@ -214,7 +204,14 @@ impl WorkingDiff {
             return (bytes <= limit).then_some(bytes);
         }
         // A failed measurement may fit a different remaining budget later.
-        let bytes = encoded_text_bytes(self.value.str("patch"), limit)?;
+        let patch = self.value.at("patch");
+        let bytes = match patch.as_str() {
+            // Escaping cannot shrink the UTF-8 text; the quotes add two bytes.
+            Some(text) if text.len().checked_add(2)? > limit => return None,
+            Some(_) => encoded_bytes(patch, limit)?,
+            // A missing or non-text patch is the empty string on this path.
+            None => (limit >= 2).then_some(2)?,
+        };
         self.patch_bytes.set(Some(bytes));
         Some(bytes)
     }
@@ -560,8 +557,9 @@ mod tests {
     fn exact_json_cost_and_escaping_govern_both_admission_paths() {
         let text = "\u{0}\n\\\"Ж";
         let wire = serde_json::to_vec(text).unwrap().len();
-        assert_eq!(encoded_text_bytes(text, wire), Some(wire));
-        assert_eq!(encoded_text_bytes(text, wire - 1), None);
+        let diff = WorkingDiff::shared(json!({"patch":text}));
+        assert_eq!(diff.encoded_patch_bytes(wire - 1), None);
+        assert_eq!(diff.encoded_patch_bytes(wire), Some(wire));
         let value = json!({"patch":text});
         let wire = serde_json::to_vec(&value).unwrap().len();
         assert_eq!(encoded_bytes(&value, wire), Some(wire));
@@ -575,6 +573,28 @@ mod tests {
         working.insert("bb".into(), WorkingDiff::shared(value));
         assert!(!working.contains_key("bb"));
         assert!(working.contains_key("a"));
+    }
+
+    #[test]
+    fn missing_or_non_text_patch_still_costs_two_quotes() {
+        for response in [
+            Value::Null,
+            json!({}),
+            json!({"patch":null}),
+            json!({"patch":0}),
+            json!({"patch":true}),
+            json!({"patch":[]}),
+            json!({"patch":{"text":"ignored"}}),
+            json!({"patch":""}),
+        ] {
+            let diff = WorkingDiff::shared(response);
+            assert_eq!(diff.encoded_patch_bytes(0), None);
+            assert_eq!(diff.encoded_patch_bytes(1), None);
+            assert!(diff.patch_bytes.get().is_none());
+            assert_eq!(diff.encoded_patch_bytes(2), Some(2));
+            assert_eq!(diff.encoded_patch_bytes(1), None);
+            assert_eq!(diff.encoded_patch_bytes(usize::MAX), Some(2));
+        }
     }
 
     #[test]

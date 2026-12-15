@@ -183,6 +183,11 @@ impl LogEntry {
     }
 }
 
+pub(super) fn short_prefix(hash: &str) -> &str {
+    let boundary = hash.char_indices().nth(7);
+    boundary.map_or(hash, |(end, _)| &hash[..end])
+}
+
 fn is_full_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }

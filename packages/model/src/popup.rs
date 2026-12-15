@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use proteus_extension::ui::{
-    Node, button, disclosure, muted, note, picker_from_matching, row, select_owned, stack, text,
+    Node, button, disclosure, muted, note, picker_from_matching, row, stack, text,
 };
 use proteus_extension::{Host, Value, json};
 
@@ -66,7 +66,7 @@ pub(super) fn render_selected(
     } else {
         settings::adjustable_stepper(host, selected)
     };
-    let mut extra = std::cell::LazyCell::new(|| settings::extra_selects(host));
+    let mut extra = std::cell::LazyCell::new(|| settings::extra_rows(host));
     let has_summary = pending || efforts.is_some() || extra.is_some();
     // A child picker belongs to this summary. A snapshot that removes
     // either page also retires the request, including for Escape/back.
@@ -155,15 +155,7 @@ pub(super) fn render_selected(
         };
         rows.push(steps(style, labels, shown));
     }
-    for setting in extra.take().into_iter().flatten() {
-        rows.push(select_owned(
-            setting.id,
-            setting.title,
-            setting.choices(),
-            setting.selected,
-            &format!("setting:{}", setting.id),
-        ));
-    }
+    rows.extend(extra.take().into_iter().flatten());
     Page::Summary.frame(layout, rows)
 }
 

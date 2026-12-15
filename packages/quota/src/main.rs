@@ -343,12 +343,12 @@ impl Quota {
             has_visible_quota,
             lines,
         } = describe(snapshot, now(), hide_zero);
-        if let Some((title, tone)) = status.notice() {
+        if let Some(notice) = status.notice() {
             host.badge(
                 view,
-                title,
+                notice.detail,
                 lines,
-                Some(json!({"type":"icon", "tone":tone})),
+                Some(json!({"type":"icon", "tone":notice.tone})),
             );
             return;
         }

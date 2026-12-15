@@ -206,8 +206,7 @@ struct Selected {
 /// Selection and visibility must use the same execution state.
 #[derive(Clone, Copy)]
 pub(super) struct CurrentTurn<'a, 's> {
-    entries: &'a [Value],
-    selected: Option<&'s Selected>,
+    selected: Option<(&'a Value, &'s Selected)>,
     running: bool,
 }
 
@@ -238,18 +237,16 @@ impl CurrentTool {
             }
             _ => newest,
         };
-        CurrentTurn {
-            entries,
-            selected: selected.as_ref(),
-            running,
-        }
+        let selected = selected
+            .as_ref()
+            .and_then(|row| Some((entries.get(row.index)?.at("tool"), row)));
+        CurrentTurn { selected, running }
     }
 }
 
 impl<'a> CurrentTurn<'a, '_> {
     pub(super) fn snapshot(self) -> Option<Snapshot<'a>> {
-        let selected = self.selected?;
-        let tool = self.entries.get(selected.index)?.at("tool");
+        let (tool, selected) = self.selected?;
         if let Some(&(done, total)) = selected.counts.get() {
             return visible(done, total, self.running)
                 .then(|| Snapshot::from_tool(Cow::Borrowed(tool)));
@@ -271,8 +268,7 @@ impl<'a> CurrentTurn<'a, '_> {
     }
 
     pub(super) fn summary(self) -> Option<String> {
-        let selected = self.selected?;
-        let tool = self.entries.get(selected.index)?.at("tool");
+        let (tool, selected) = self.selected?;
         let &(done, total) = selected.counts.get_or_init(|| {
             let args = parsed_args(Cow::Borrowed(tool));
             borrowed_steps(args.list("plan"), false).fold((0, 0), |(done, total), step| {

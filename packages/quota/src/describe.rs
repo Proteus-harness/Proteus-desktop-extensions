@@ -144,11 +144,20 @@ fn display(value: &Value) -> Cow<'_, str> {
     }
 }
 
-/// An explicit zero balance may be hidden. A missing balance and an
-/// unlimited account carry information independent of the reported number.
-pub fn credits(snapshot: &Value, hide_zero: bool) -> Option<&Value> {
+/// Project only the display value and whether the provider supplied an
+/// object. A malformed non-null row is diagnostic, not a visible quota.
+pub(super) fn credit_caption(snapshot: &Value, hide_zero: bool) -> Option<(bool, Cow<'_, str>)> {
+    const UNAVAILABLE: &str = "нет доступных";
     let credits = snapshot.at("credits");
-    let balance = credits.at("balance");
+    if credits.is_null() {
+        return None;
+    }
+    if !credits.is_object() {
+        return Some((false, UNAVAILABLE.into()));
+    }
+    if credits.bool("unlimited") {
+        return Some((true, "без ограничений".into()));
+    }
     let zero = |balance: &Value| {
         balance.as_f64() == Some(0.)
             || balance.as_str().is_some_and(|text| {
@@ -160,23 +169,18 @@ pub fn credits(snapshot: &Value, hide_zero: bool) -> Option<&Value> {
                     && text.parse::<f64>().ok() == Some(0.)
             })
     };
-    if credits.is_null() || hide_zero && !credits.bool("unlimited") && zero(balance) {
-        None
-    } else {
-        Some(credits)
+    let balance = credits.at("balance");
+    if hide_zero && zero(balance) {
+        return None;
     }
-}
-
-pub fn credit_value(credits: &Value) -> Cow<'_, str> {
-    if credits.bool("unlimited") {
-        "без ограничений".into()
-    } else if !credits.at("balance").is_null() {
-        display(credits.at("balance"))
+    let caption = if !balance.is_null() {
+        display(balance)
     } else if credits.bool("available") {
         "доступны".into()
     } else {
-        "нет доступных".into()
-    }
+        UNAVAILABLE.into()
+    };
+    Some((true, caption))
 }
 
 /// One interpretation of a bucket's reported flags, in badge priority order.
@@ -202,12 +206,7 @@ impl BucketStatus {
         }
     }
 
-    pub(crate) fn notice(self) -> Option<(&'static str, &'static str)> {
-        let notice = self.presentation()?;
-        Some((notice.detail, notice.tone))
-    }
-
-    fn presentation(self) -> Option<BucketNotice> {
+    pub(crate) fn notice(self) -> Option<BucketNotice> {
         Some(match self {
             Self::Unreported | Self::NoNotice => return None,
             Self::Unavailable => BucketNotice {
@@ -226,10 +225,10 @@ impl BucketStatus {
 
 /// One visible warning, phrased separately after the bucket name and
 /// as a standalone sentence. Status priority is independent of wording.
-struct BucketNotice {
+pub(crate) struct BucketNotice {
     line: &'static str,
-    detail: &'static str,
-    tone: &'static str,
+    pub(crate) detail: &'static str,
+    pub(crate) tone: &'static str,
 }
 
 pub(crate) struct BadgeSummary {
@@ -260,7 +259,7 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
         } else {
             status = status.max(reported);
         }
-        if let Some(notice) = reported.presentation() {
+        if let Some(notice) = reported.notice() {
             lines.push(format!("{name}: {}", notice.line));
         }
         for window in bucket.list("windows") {
@@ -275,9 +274,9 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
         has_visible_quota = true;
         lines.push(notice.to_owned());
     }
-    if let Some(credits) = credits(snapshot, hide_zero_credits) {
-        has_visible_quota |= credits.is_object();
-        lines.push(format!("Кредиты: {}", credit_value(credits)));
+    if let Some((reported, caption)) = credit_caption(snapshot, hide_zero_credits) {
+        has_visible_quota |= reported;
+        lines.push(format!("Кредиты: {caption}"));
     }
     if let Some(time) = observed_at(snapshot) {
         lines.push(format!("Данные на {}", local_time(time)));
@@ -499,8 +498,12 @@ mod tests {
             (json!("0"), true, false),
         ] {
             let snapshot = json!({"credits": {"balance": balance, "unlimited": unlimited}});
-            assert_eq!(credits(&snapshot, true).is_none(), zero, "{snapshot}");
-            assert!(credits(&snapshot, false).is_some(), "{snapshot}");
+            assert_eq!(
+                credit_caption(&snapshot, true).is_none(),
+                zero,
+                "{snapshot}"
+            );
+            assert!(credit_caption(&snapshot, false).is_some(), "{snapshot}");
         }
     }
 }

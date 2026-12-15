@@ -1,8 +1,8 @@
-//! Reads of the session config: models, reasoning efforts and extra settings.
+//! Session config: models, reasoning efforts and extension-provided selects.
 
 use std::collections::{BTreeSet, HashMap};
 
-use proteus_extension::{Host, Value, ValueExt};
+use proteus_extension::{Host, Value, ValueExt, ui::select_owned};
 
 pub const DEFAULT: &str = "_default";
 pub const GROUPED_PICKER: &str = "widgets.picker.v4";
@@ -709,22 +709,6 @@ impl<'a> ModelSelection<'a> {
     }
 }
 
-/// The popup gets only a control's admitted key, caption, choices and effective value.
-pub(super) struct ExtraSelect<'a> {
-    pub id: &'a str,
-    pub title: &'a str,
-    pub selected: &'a Value,
-    options: &'a [Value],
-}
-
-impl ExtraSelect<'_> {
-    pub fn choices(&self) -> impl ExactSizeIterator<Item = (Value, String)> {
-        self.options
-            .iter()
-            .map(|option| (option.at("value").clone(), option.str("name").to_owned()))
-    }
-}
-
 // The badge, popup and action must agree on the rows that have an address.
 // A missing or non-string ID is not a setting whose ID is the empty string.
 fn addressed_selects(host: &Host) -> impl Iterator<Item = (&str, &Value)> {
@@ -734,7 +718,7 @@ fn addressed_selects(host: &Host) -> impl Iterator<Item = (&str, &Value)> {
 
 /// Duplicate selects keep their own labels and options but use the first value
 /// for their ID. An unconfirmed write (including null) shadows that value.
-pub(super) fn extra_selects(host: &Host) -> Option<impl Iterator<Item = ExtraSelect<'_>>> {
+pub(super) fn extra_rows(host: &Host) -> Option<impl Iterator<Item = Value>> {
     let mut rows = addressed_selects(host)
         .filter(|(id, _)| extra_id(id))
         .peekable();
@@ -754,12 +738,17 @@ pub(super) fn extra_selects(host: &Host) -> Option<impl Iterator<Item = ExtraSel
             // The last key need not be stored. A single row allocates no table.
             first.get(id).copied().unwrap_or_else(effective)
         };
-        Some(ExtraSelect {
+        let choices = control
+            .list("options")
+            .iter()
+            .map(|option| (option.at("value").clone(), option.str("name").to_owned()));
+        Some(select_owned(
             id,
-            title: row.str("name"),
+            row.str("name"),
+            choices,
             selected,
-            options: control.list("options"),
-        })
+            &format!("setting:{id}"),
+        ))
     }))
 }
 

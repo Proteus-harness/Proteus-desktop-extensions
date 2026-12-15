@@ -25,15 +25,8 @@ pub fn file(path: &str, symlink: bool) -> &'static str {
     let Some((stem, ext)) = name.rsplit_once('.').filter(|(_, ext)| !ext.is_empty()) else {
         return file_name_icon(name).unwrap_or("file");
     };
-    // Most extensions already have their final ASCII spelling. Non-ASCII
-    // still goes through the same Unicode lowercase mapping as before.
-    let normalized;
-    let suffix = if ext.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-        ext
-    } else {
-        normalized = ext.to_lowercase();
-        &normalized
-    };
+    let suffix = crate::paths::catalog_suffix(ext);
+    let suffix = suffix.as_ref();
     if matches!(suffix, "yaml" | "yml")
         && (name.starts_with("docker-compose.")
             || matches!(

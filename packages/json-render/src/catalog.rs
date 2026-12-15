@@ -12,32 +12,36 @@ const MAX_SOURCE: usize = 256 * 1024;
 const MAX_DEPTH: usize = 24;
 const MAX_NODES: usize = 2_000;
 
-pub(super) fn render(language: &str, source: &str, table_filters: bool) -> Result<Value> {
+pub(super) fn check_source(source: &str) -> Result<()> {
     if source.len() > MAX_SOURCE {
         bail!("visualization source exceeds 256 KiB");
     }
-    match language {
-        "json-render" => {
-            let document = serde_json::from_str(source).context("invalid json-render source")?;
-            let (mut root, named_elements) = element_tree::resolve(document)?;
-            let mut validation = Validation {
-                count: 0,
-                table_filters,
-                named_elements,
-            };
-            check(&mut root, 0, &mut validation)?;
-            Ok(root)
-        }
-        // The package only chooses the preferred viewport. SVG validation,
-        // fragment references and drawing belong to the shared host primitive.
-        // This never treats source as a path or loads assets.
-        "svg" if !source.trim().is_empty() => {
-            let (width, height) = svg_size::dimensions(source);
-            Ok(ui::svg(source, width, height))
-        }
-        "svg" => bail!("svg source is empty"),
-        _ => bail!("unsupported visualization language {language:?}"),
+    Ok(())
+}
+
+pub(super) fn render_json(source: &str, table_filters: bool) -> Result<Value> {
+    check_source(source)?;
+    let document = serde_json::from_str(source).context("invalid json-render source")?;
+    let (mut root, named_elements) = element_tree::resolve(document)?;
+    let mut validation = Validation {
+        count: 0,
+        table_filters,
+        named_elements,
+    };
+    check(&mut root, 0, &mut validation)?;
+    Ok(root)
+}
+
+// The package only chooses the preferred viewport. SVG validation,
+// fragment references and drawing belong to the shared host primitive.
+// This never treats source as a path or loads assets.
+pub(super) fn render_svg(source: &str) -> Result<Value> {
+    check_source(source)?;
+    if source.trim().is_empty() {
+        bail!("svg source is empty");
     }
+    let (width, height) = svg_size::dimensions(source);
+    Ok(ui::svg(source, width, height))
 }
 
 fn object<'a>(value: &'a mut Value, allowed: &[&str]) -> Result<&'a mut Map<String, Value>> {

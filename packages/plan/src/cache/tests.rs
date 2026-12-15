@@ -315,38 +315,34 @@ fn malformed_latest_clears_and_unsupported_endpoint_is_useful_without_a_retry_lo
 fn mounted_popups_share_one_root_and_only_the_current_attempt() {
     let mut host = host();
     let mut cache = Cache::default();
-    let builds = Cell::new(0);
-    let render = |plan: &Snapshot<'_>| {
-        builds.set(builds.get() + 1);
-        json!({"step": plan.steps[0].text.as_ref()})
-    };
+    fn assert_step(root: &Value, expected: &str) {
+        assert_eq!(root["children"][0]["children"][1]["text"], expected);
+    }
     let load = |label| move || Ok(Some(tool(label)));
     let plan = cache.lookup(key(&host), 1, load("first")).unwrap().unwrap();
-    let older_view = plan.popup_root(render);
-    let newer_view = plan.popup_root(render);
+    let older_view = plan.popup_root();
+    let newer_view = plan.popup_root();
     assert!(Arc::ptr_eq(&older_view, &newer_view));
     drop(newer_view);
-    let reopened = plan.popup_root(render);
+    let reopened = plan.popup_root();
     assert!(Arc::ptr_eq(&older_view, &reopened));
-    assert_eq!(builds.get(), 1);
 
+    let weak_root = Arc::downgrade(&older_view);
     drop((older_view, reopened));
-    let weak_root = &plan.popup.root;
     assert!(weak_root.upgrade().is_none());
-    let old_attempt = plan.popup_root(render);
-    assert_eq!(builds.get(), 2);
-    assert_eq!(old_attempt["step"], "first");
+    let old_attempt = plan.popup_root();
+    assert!(!Weak::ptr_eq(&weak_root, &Arc::downgrade(&old_attempt)));
+    assert_step(&old_attempt, "first");
 
     host.entries.push(json!({"tool":tool("different")}));
     let plan = cache
         .lookup(key(&host), 2, load("second"))
         .unwrap()
         .unwrap();
-    let new_attempt = plan.popup_root(render);
+    let new_attempt = plan.popup_root();
     assert!(!Arc::ptr_eq(&old_attempt, &new_attempt));
-    assert_eq!(old_attempt["step"], "first");
-    assert_eq!(new_attempt["step"], "second");
-    assert_eq!(builds.get(), 3);
+    assert_step(&old_attempt, "first");
+    assert_step(&new_attempt, "second");
 
     cache.clear();
     assert!(cache.attempt.is_none());
@@ -354,8 +350,7 @@ fn mounted_popups_share_one_root_and_only_the_current_attempt() {
     // A second session is dispatched to a separate Plan instance by the SDK.
     let mut cache = Cache::default();
     let plan = cache.lookup(key(&host), 4, load("other")).unwrap().unwrap();
-    assert_eq!(plan.popup_root(render)["step"], "other");
-    assert_eq!(builds.get(), 4);
+    assert_step(&plan.popup_root(), "other");
 }
 
 #[test]

@@ -72,53 +72,51 @@ impl Documents {
     }
 }
 
-// The built-in modes own rendering and their wire route. Other labels still
-// address their own cache bucket, even when they render like a file.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode<'a> {
+// Stored modes own routing and the exact cache label. Opaque values
+// still have separate cached bodies, but show the usual file controls.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Mode {
+    #[default]
     File,
     Source,
     Diff,
-    Other(&'a str),
+    Other(Box<str>),
 }
 
-impl<'a> Mode<'a> {
-    fn parse(key: &'a str) -> Self {
+impl Mode {
+    pub(super) fn parse(key: &str) -> Self {
         match key {
             "file" => Self::File,
             "source" => Self::Source,
             "diff" => Self::Diff,
-            key => Self::Other(key),
+            key => Self::Other(key.into()),
         }
     }
 
-    fn key(self) -> &'a str {
+    pub(super) fn key(&self) -> &str {
         match self {
-            Self::File => "file",
+            Self::Other(key) => key,
+            _ => self.toolbar_key(),
+        }
+    }
+
+    fn toolbar_key(&self) -> &'static str {
+        match self {
+            Self::File | Self::Other(_) => "file",
             Self::Source => "source",
             Self::Diff => "diff",
-            Self::Other(key) => key,
         }
     }
 
-    fn alternate(self) -> Option<Self> {
+    fn alternate(&self) -> Option<&'static str> {
         match self {
-            Self::File => Some(Self::Source),
-            Self::Source => Some(Self::File),
+            Self::File => Some(Self::Source.toolbar_key()),
+            Self::Source => Some(Self::File.toolbar_key()),
             _ => None,
         }
     }
 
-    fn built_in(self) -> Option<Mode<'static>> {
-        Some(match self {
-            Self::File => Mode::File,
-            Self::Source => Mode::Source,
-            Self::Diff => Mode::Diff,
-            Self::Other(_) => return None,
-        })
-    }
-
-    fn endpoint_and_field(self) -> (&'static str, &'static str) {
+    fn endpoint_and_field(&self) -> (&'static str, &'static str) {
         match self {
             Self::Diff => ("/workspace/diff", "patch"),
             _ => ("/workspace/file", "text"),
@@ -126,13 +124,18 @@ impl<'a> Mode<'a> {
     }
 }
 
-fn preview_body(document: &Value, path: &str, mode: Mode<'_>) -> Value {
-    let is_diff = mode == Mode::Diff;
-    match document.opt_str(mode.endpoint_and_field().1) {
+fn preview_body<'a>(
+    source: Option<&str>,
+    kind: impl FnOnce() -> &'a str,
+    path: &str,
+    mode: &Mode,
+) -> Value {
+    let is_diff = *mode == Mode::Diff;
+    match source {
         Some("") if is_diff => muted("Изменений нет"),
         Some(source) if is_diff => diff("content", source).with("file_in_tab", true),
         Some(source) => file_text(source, path, mode),
-        None => muted(match (is_diff, document.str("kind")) {
+        None => muted(match (is_diff, kind()) {
             (_, "binary") => "Двоичный файл",
             (false, "too_large") => "Файл превышает предел предпросмотра",
             (true, "too_large") => "Изменения слишком велики для предпросмотра",
@@ -142,9 +145,9 @@ fn preview_body(document: &Value, path: &str, mode: Mode<'_>) -> Value {
     }
 }
 
-fn file_text(source: &str, path: &str, mode: Mode<'_>) -> Value {
+fn file_text(source: &str, path: &str, mode: &Mode) -> Value {
     let language = paths::language(path);
-    if language == "markdown" && mode != Mode::Source {
+    if language == "markdown" && *mode != Mode::Source {
         return content("content", "text/markdown", source);
     }
     let mut widget = code("content", source, language);
@@ -179,7 +182,7 @@ enum Toolbar {
     Changes,
     Back,
     Markdown {
-        selected: Mode<'static>,
+        selected: &'static str,
         changes: bool,
     },
 }
@@ -188,9 +191,9 @@ impl Toolbar {
     fn with_body(self, path: &str, body: Arc<Value>) -> Vec<Arc<Value>> {
         // The tab already names the document. No header is needed without
         // an action, including for regular source files in a clean tree.
-        let switch = |label: &str, mode: Mode<'_>| {
+        let switch = |label: &str, mode: &str| {
             button(label, "document-mode")
-                .with("value", json!([path, mode.key()]))
+                .with("value", json!([path, mode]))
                 .with("variant", "ghost")
         };
         let buttons = match self {
@@ -199,16 +202,16 @@ impl Toolbar {
                 // Every tab addresses this same path. Compare just the mode
                 // and construct each [path, mode] once in its final button.
                 let tab = |label, mode| switch(label, mode).with("selected", selected == mode);
-                let preview = tab("Просмотр", Mode::File);
-                let source = tab("Исходник", Mode::Source);
+                let preview = tab("Просмотр", Mode::File.toolbar_key());
+                let source = tab("Исходник", Mode::Source.toolbar_key());
                 if changes {
-                    vec![preview, source, tab("Изменения", Mode::Diff)]
+                    vec![preview, source, tab("Изменения", Mode::Diff.toolbar_key())]
                 } else {
                     vec![preview, source]
                 }
             }
-            Toolbar::Changes => vec![switch("Изменения", Mode::Diff)],
-            Toolbar::Back => vec![switch("К файлу", Mode::File)],
+            Toolbar::Changes => vec![switch("Изменения", Mode::Diff.toolbar_key())],
+            Toolbar::Back => vec![switch("К файлу", Mode::File.toolbar_key())],
         };
         vec![Arc::new(row(buttons)), body]
     }
@@ -253,28 +256,19 @@ impl Files {
     ) -> Option<Vec<Arc<Value>>> {
         // A plain preview needs the change list for its toolbar even if the
         // tree is closed. A diff already has its own endpoint and a back button.
-        let built_in = self
-            .modes
-            .get(path)
-            .map_or(Some(Mode::File), |mode| Mode::parse(mode).built_in());
-        if built_in != Some(Mode::Diff) {
+        if self.modes.get(path) != Some(&Mode::Diff) {
             self.refresh(host);
         }
-        // Built-ins need no second lookup. Only a legacy label must be
-        // borrowed after the refresh, keeping that exact cache address.
-        let mode = built_in.unwrap_or_else(|| {
-            self.modes
-                .get(path)
-                .map_or(Mode::File, |mode| Mode::parse(mode))
-        });
-        let diff = mode == Mode::Diff;
+        let file = Mode::File;
+        let mode = self.modes.get(path).unwrap_or(&file);
+        let diff = *mode == Mode::Diff;
         let changed = diff || self.git.row(path, false).changed();
         let toolbar_for = |body: &Value| {
             if paths::language(path) == "markdown"
                 && (diff || matches!(body.str("type"), "content" | "code"))
             {
                 Toolbar::Markdown {
-                    selected: mode.built_in().unwrap_or(Mode::File),
+                    selected: mode.toolbar_key(),
                     changes: changed,
                 }
             } else if diff {
@@ -322,11 +316,14 @@ impl Files {
 impl Documents {
     // Revalidation still reads the server. Its one-second SDK cache owns the
     // reply: compare source bytes there before copying a large unchanged file.
-    fn store_reply(&mut self, path: &str, mode: Mode<'_>, reply: &Value) -> Arc<Value> {
+    fn store_reply(&mut self, path: &str, mode: &Mode, reply: &Value) -> Arc<Value> {
         if let Some(other) = mode.alternate() {
-            self.remove(path, other.key());
+            self.remove(path, other);
         }
-        let render = || preview_body(reply, path, mode);
+        // The cache and renderer consume the same decoded field, including
+        // an explicit empty string. Only a missing source needs its kind.
+        let source = reply.opt_str(mode.endpoint_and_field().1);
+        let render = || preview_body(source, || reply.str("kind"), path, mode);
         let Some(saved) = self
             .0
             .get_mut(mode.key())
@@ -336,10 +333,7 @@ impl Documents {
         };
         // One revalidation decision for both real sources and placeholders.
         // Different replies may still map to the same visible notice.
-        let replacement = match saved
-            .source(true)
-            .zip(reply.opt_str(mode.endpoint_and_field().1))
-        {
+        let replacement = match saved.source(true).zip(source) {
             Some((old, new)) => (old != new).then(render),
             None => Some(render()).filter(|body| body != saved.body.as_ref()),
         };
@@ -350,7 +344,7 @@ impl Documents {
         Arc::clone(&saved.body)
     }
 
-    fn body(&mut self, host: &Host, path: &str, mode: Mode<'_>) -> Result<Arc<Value>> {
+    fn body(&mut self, host: &Host, path: &str, mode: &Mode) -> Result<Arc<Value>> {
         // The server bounds each preview. Recheck only the active document on
         // the package's existing poll interval; hidden retained views keep their
         // snapshot until activation, and sibling views share this one read.
@@ -364,13 +358,13 @@ impl Documents {
         }
         // A local switch retains one body without extending its deadline.
         if let Some(other) = mode.alternate()
-            && let Some(saved) = reusable(other.key())
+            && let Some(saved) = reusable(other)
             && paths::language(path) == "markdown"
             && let Some(source) = saved.source(false)
         {
             let checked = saved.checked;
             let body = file_text(source, path, mode);
-            self.remove(path, other.key());
+            self.remove(path, other);
             return Ok(self.insert(path, mode.key(), body, checked));
         }
         let document = host.deferred_shared_api(mode.endpoint_and_field().0, &[("path", path)])?;
@@ -382,6 +376,15 @@ impl Documents {
 mod tests {
     use super::*;
     use proteus_extension::{Extension, Surface};
+
+    fn preview_reply(reply: &Value, path: &str, mode: &Mode) -> Value {
+        preview_body(
+            reply.opt_str(mode.endpoint_and_field().1),
+            || reply.str("kind"),
+            path,
+            mode,
+        )
+    }
 
     #[test]
     fn revalidation_reuses_only_the_same_published_source_in_its_mode() {
@@ -414,9 +417,9 @@ mod tests {
                 json!({"kind":"too_large"}),
                 json!({field:3}),
             ] {
-                let expected = preview_body(&data, path, Mode::parse(mode));
+                let expected = preview_reply(&data, path, &Mode::parse(mode));
                 let reply = Arc::new(data);
-                let got = docs.store_reply(path, Mode::parse(mode), &reply);
+                let got = docs.store_reply(path, &Mode::parse(mode), &reply);
                 let released = Arc::downgrade(&reply);
                 drop(reply);
                 assert!(released.upgrade().is_none());
@@ -463,7 +466,7 @@ mod tests {
     fn seed(files: &mut Files, path: &str, mode: &str) {
         files.documents.store_reply(
             path,
-            Mode::parse(mode),
+            &Mode::parse(mode),
             &json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
         );
     }
@@ -491,16 +494,16 @@ mod tests {
     fn markdown_uses_the_document_renderer_and_keeps_its_diff_as_a_patch() {
         for path in ["README.md", "docs/manual.MARKDOWN"] {
             let file = json!({"text": "# Heading", "patch": "+# Heading"});
-            let preview = preview_body(&file, path, Mode::File);
+            let preview = preview_reply(&file, path, &Mode::File);
             assert_eq!(preview["type"], "content");
             assert_eq!(preview["language"], "text/markdown");
             assert_eq!(preview["source"], "# Heading");
-            let source = preview_body(&file, path, Mode::Source);
+            let source = preview_reply(&file, path, &Mode::Source);
             assert_eq!(
                 source,
                 code("content", "# Heading", "markdown").with("wrap", true)
             );
-            let patch = preview_body(&file, path, Mode::Diff);
+            let patch = preview_reply(&file, path, &Mode::Diff);
             assert_eq!(patch["type"], "diff");
             assert_eq!(patch["file_in_tab"], true);
             assert_eq!(patch["patch"], "+# Heading");
@@ -533,16 +536,20 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                preview_body(
+                preview_reply(
                     &payload,
                     "sample.rs",
-                    if diff { Mode::Diff } else { Mode::File }
+                    if diff { &Mode::Diff } else { &Mode::File }
                 ),
                 muted(expected)
             );
         }
         assert_eq!(
-            preview_body(&json!({"kind": "text", "text": ""}), "empty.rs", Mode::File),
+            preview_reply(
+                &json!({"kind": "text", "text": ""}),
+                "empty.rs",
+                &Mode::File
+            ),
             code("content", "", "rust")
         );
     }
@@ -621,7 +628,7 @@ mod tests {
         files.event(&mut host, "run_settled");
         seed(&mut files, "dirty.rs", "diff");
         seed(&mut files, "dirty.rs", "file");
-        files.modes.insert("dirty.rs".into(), "diff".into());
+        files.remember_mode("dirty.rs", "diff");
 
         let view = files
             .document_children(&host, "fixture-view", "dirty.rs")
@@ -643,7 +650,7 @@ mod tests {
             seed(&mut files, "shared.rs", mode);
         }
         seed(&mut files, "other.rs", "file");
-        files.modes.insert("shared.rs".into(), "diff".into());
+        files.remember_mode("shared.rs", "diff");
         for (view, path) in [
             ("window-a", "shared.rs"),
             ("window-b", "shared.rs"),
@@ -668,10 +675,7 @@ mod tests {
         assert!(!contains(&files, "shared.rs", "file"));
         assert!(!contains(&files, "shared.rs", "diff"));
         assert!(contains(&files, "other.rs", "file"));
-        assert_eq!(
-            files.modes.get("shared.rs").map(AsRef::<str>::as_ref),
-            Some("diff")
-        );
+        assert_eq!(files.modes.get("shared.rs").map(Mode::key), Some("diff"));
     }
 
     #[test]
@@ -772,10 +776,7 @@ mod tests {
             }
             assert!(contains(&files, "shared.rs", "file"));
             assert!(contains(&files, "shared.rs", "diff"));
-            assert_eq!(
-                files.modes.get("shared.rs").map(AsRef::<str>::as_ref),
-                Some(mode)
-            );
+            assert_eq!(files.modes.get("shared.rs").map(Mode::key), Some(mode));
             assert_eq!(files.document_views.len(), 2);
         }
     }
@@ -800,10 +801,7 @@ mod tests {
         files
             .action(&mut host, "peer", "document-mode", &action)
             .unwrap();
-        assert_eq!(
-            files.modes.get("a.rs").map(AsRef::<str>::as_ref),
-            Some("diff")
-        );
+        assert_eq!(files.modes.get("a.rs").map(Mode::key), Some("diff"));
     }
 
     #[test]
@@ -851,7 +849,7 @@ mod tests {
         files
             .render(&mut host, "next", Surface::Document, Some("next.rs"))
             .unwrap();
-        files.modes.insert("next.rs".into(), "file".into());
+        files.remember_mode("next.rs", "file");
         files.session_changed(&mut host);
         assert!(files.documents.0.is_empty());
         assert!(files.document_views.is_empty());
@@ -941,7 +939,7 @@ mod tests {
             assert_eq!(
                 files
                     .documents
-                    .body(&host, "shared.rs", Mode::parse(mode))
+                    .body(&host, "shared.rs", &Mode::parse(mode))
                     .unwrap()[field],
                 "OLD!"
             );
@@ -957,7 +955,7 @@ mod tests {
             assert_eq!(
                 files
                     .documents
-                    .body(&host, "shared.rs", Mode::parse(mode))
+                    .body(&host, "shared.rs", &Mode::parse(mode))
                     .unwrap()[field],
                 "OLD!"
             );
@@ -972,7 +970,7 @@ mod tests {
             let checked = saved.checked;
             let fresh = files
                 .documents
-                .body(&host, "shared.rs", Mode::parse(mode))
+                .body(&host, "shared.rs", &Mode::parse(mode))
                 .unwrap();
             assert!(Arc::ptr_eq(&previous, &fresh));
             assert!(files.documents.get("shared.rs", mode).unwrap().checked > checked);
@@ -988,7 +986,7 @@ mod tests {
             assert!(
                 files
                     .documents
-                    .body(&host, "shared.rs", Mode::parse(mode))
+                    .body(&host, "shared.rs", &Mode::parse(mode))
                     .is_err()
             );
             let saved = files.documents.get("shared.rs", mode).unwrap();
@@ -997,14 +995,14 @@ mod tests {
             assert_eq!(
                 files
                     .documents
-                    .body(&host, "shared.rs", Mode::parse(mode))
+                    .body(&host, "shared.rs", &Mode::parse(mode))
                     .unwrap()[field],
                 "NEW!"
             );
             assert_eq!(
                 files
                     .documents
-                    .body(&host, "shared.rs", Mode::parse(mode))
+                    .body(&host, "shared.rs", &Mode::parse(mode))
                     .unwrap()[field],
                 "NEW!"
             );
