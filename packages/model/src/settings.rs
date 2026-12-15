@@ -264,6 +264,7 @@ pub(super) struct ModelSelection<'a> {
     pub host: &'a Host,
     confirmed: &'a Value,
     input: ModelInput<'a>,
+    pub queued: bool,
 }
 
 enum ModelInput<'a> {
@@ -296,13 +297,21 @@ impl<'a> ModelInput<'a> {
 }
 
 pub(super) fn model_selection(host: &Host) -> ModelSelection<'_> {
-    let input = match host.pending_setting("model") {
+    selection_with_queue(host, None)
+}
+
+pub(super) fn selection_with_queue<'a>(
+    host: &'a Host,
+    queued: Option<&'a Value>,
+) -> ModelSelection<'a> {
+    let input = match queued.or_else(|| host.pending_setting("model")) {
         Some(value) => ModelInput::Pending(value),
         None => ModelInput::Confirmed(host.setting("model")),
     };
     let confirmed = config(host).at("model");
     ModelSelection {
         host,
+        queued: queued.is_some(),
         current: selected_from(input.value(), confirmed),
         confirmed,
         input,
@@ -477,21 +486,9 @@ pub(super) fn changed_model_value<'a>(host: &Host, click: &'a Value) -> Option<&
     if current.is_some_and(|route| route.matches(provider, model)) {
         return None;
     }
-    // A queued qualified request can switch away before this command runs.
-    Some(
-        if selection.confirmed.opt_str("provider") == Some(provider)
-            && !selection.input.value().is_some_and(Value::is_object)
-            && selection.legacy_options().is_some_and(|options| {
-                options
-                    .iter()
-                    .any(|option| option.opt_str("value") == Some(model))
-            })
-        {
-            name
-        } else {
-            click
-        },
-    )
+    // Never demote a grouped choice to a name. The active provider may
+    // change while this request is behind another command in Desktop.
+    Some(click)
 }
 
 #[cfg(test)]
@@ -523,14 +520,14 @@ mod command_tests {
             changed_model_value(&host, &missing).unwrap(),
             &missing
         ));
-        assert!(std::ptr::eq(command(&host), &qualified["model"]));
+        assert!(std::ptr::eq(command(&host), &qualified));
         host.set_session("model", qualified.clone()).unwrap();
         assert!(changed_model_value(&host, &qualified).is_none());
         host.set_session("model", json!({"provider":"b","model":"different"}))
             .unwrap();
         assert!(std::ptr::eq(command(&host), &qualified));
         host.set_session("model", Value::Null).unwrap();
-        assert!(std::ptr::eq(command(&host), &qualified["model"]));
+        assert!(std::ptr::eq(command(&host), &qualified));
     }
 }
 

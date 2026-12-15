@@ -39,7 +39,8 @@ fn picker_keeps_activity_and_pending_edits_without_runs_or_chat_payloads() {
     state["connected"] = json!(true);
     state["activity"] = json!({"status":"running"});
     state["future"] = json!({"key":true});
-    let expected = state.clone();
+    let mut expected = state.clone();
+    expected["model_run_active"] = true.into();
     state["execution"] = json!({"active":{"run_id":"r"},"last":{"error":"diagnostic"}});
     state["context"] = json!({"used":10,"max":20});
     state["pending"] = json!({"queued_user_messages":[{"text":"draft"}]});
@@ -581,7 +582,7 @@ fn duplicate_model_select_does_not_mix_value_and_advertised_options() {
     assert!(settings::changed_model_value(&host, &click("a")).is_none());
     assert_eq!(
         settings::changed_model_value(&host, &click("b")),
-        Some(&json!("b"))
+        Some(&click("b"))
     );
     assert_eq!(
         settings::changed_model_value(&host, &click("z")),
@@ -1030,7 +1031,7 @@ fn grouped_picker_keeps_provider_order_and_distinguishes_equal_model_ids() {
 }
 
 #[test]
-fn grouped_picker_uses_advertised_bare_value_for_the_current_provider() {
+fn grouped_picker_keeps_the_current_provider_even_for_advertised_bare_values() {
     let mut host = fixture("_default");
     host.features.insert(GROUPED_PICKER.into());
     let root = popup::render(&host, true);
@@ -1043,7 +1044,10 @@ fn grouped_picker_uses_advertised_bare_value_for_the_current_provider() {
     model
         .action(&mut host, "popup", "model", rows[1].at("value"))
         .unwrap();
-    assert_eq!(host.setting_value("model"), Some(json!("nova")));
+    assert_eq!(
+        host.setting_value("model"),
+        Some(json!({"provider":"fixture", "model":"nova"}))
+    );
 }
 
 #[test]
@@ -1296,4 +1300,39 @@ fn reusing_a_view_for_another_surface_releases_only_its_old_picker_state() {
     let sibling = &model.views["sibling"];
     assert!(sibling.is_preview() && sibling.models_open);
     assert_eq!(host.state, live_config);
+}
+
+#[test]
+fn busy_provider_change_waits_for_idle_keeps_last_route_and_can_be_cancelled() {
+    let mut h = fixture("_default");
+    h.state.as_mut().unwrap()["connected"] = true.into();
+    h.state.as_mut().unwrap()["model_run_active"] = true.into();
+    let mut model = Model::default();
+    let pick = |m: &mut Model, h: &mut Host, provider: &str, name: &str| {
+        m.action(
+            h,
+            "popup",
+            "model",
+            &json!({"provider":provider,"model":name}),
+        )
+        .unwrap()
+    };
+    pick(&mut model, &mut h, "custom", "astra");
+    assert!(model.queued.is_some());
+    pick(&mut model, &mut h, "fixture", "astra");
+    assert!(model.queued.is_none());
+    pick(&mut model, &mut h, "custom", "sol");
+    pick(&mut model, &mut h, "custom", "luna");
+    model.closed(&mut h, "popup");
+    model.submit_queued(&mut h).unwrap();
+    assert!(h.pending_setting("model").is_none());
+    let selection = settings::selection_with_queue(&h, model.queued.as_ref());
+    assert_eq!(selected_badge(selection).0["text"], "→ luna");
+    h.state.as_mut().unwrap()["model_run_active"] = false.into();
+    model.submit_queued(&mut h).unwrap();
+    assert_eq!(
+        h.pending_setting("model"),
+        Some(&json!({"provider":"custom","model":"luna"}))
+    );
+    assert!(model.queued.is_none());
 }

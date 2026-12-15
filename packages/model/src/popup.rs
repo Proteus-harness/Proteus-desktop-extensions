@@ -133,6 +133,14 @@ pub(super) fn render_selected(
         text(name)
     }];
     let mut rows = vec![row(header)];
+    if let Some(provider) = selected.and_then(|m| m.provider)
+        && host.has_feature(settings::GROUPED_PICKER)
+    {
+        rows.push(muted(provider));
+    }
+    if selection.queued {
+        rows.push(note("Модель сменится после ответа"));
+    }
     rows.extend(catalog_notice);
     if pending {
         if style.state

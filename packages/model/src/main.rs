@@ -14,9 +14,36 @@ use settings::GROUPED_PICKER;
 #[derive(Default)]
 struct Model {
     views: HashMap<String, ModelView>,
+    // SDK instances are session-scoped. The last click wins even if its
+    // popup closes; a preview never dispatches a live edit.
+    queued: Option<Value>,
 }
 
 impl Model {
+    fn busy(host: &Host) -> bool {
+        host.state.as_ref().is_some_and(|state| {
+            state.at("model_run_active").as_bool().unwrap_or_else(|| {
+                state
+                    .at("activity")
+                    .opt_str("status")
+                    .is_some_and(|s| s != "idle")
+            })
+        })
+    }
+
+    fn submit_queued(&mut self, host: &mut Host) -> Result {
+        if self.queued.is_some()
+            && !Self::busy(host)
+            && host.state.as_ref().is_some_and(|s| s.bool("connected"))
+        {
+            let value = self.queued.take().unwrap();
+            if settings::changed_model_value(host, &value).is_some() {
+                host.set_session("model", value)?;
+            }
+        }
+        Ok(())
+    }
+
     fn view(&mut self, id: &str) -> &mut ModelView {
         self.views.entry(id.to_owned()).or_default()
     }
@@ -69,11 +96,15 @@ impl Model {
 
 impl Extension for Model {
     fn project_session_state() -> Option<fn(&mut Value)> {
-        // Fallback checks connected + activity.status, not the run payload.
-        // Pending edits live in Host::pending_setting, not the chat queue.
+        // The session list's activity can lag execution updates. Keep just
+        // the authoritative active flag, not the run or its diagnostics.
         Some(|state| {
             if let Some(state) = state.as_object_mut() {
-                for name in ["pending", "execution", "context"] {
+                if let Some(execution) = state.remove("execution") {
+                    let active = !execution.at("active").is_null();
+                    state.insert("model_run_active".into(), active.into());
+                }
+                for name in ["pending", "context"] {
                     state.remove(name);
                 }
                 if let Some(Value::Object(config)) = state.get_mut("config") {
@@ -111,11 +142,16 @@ impl Extension for Model {
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        if matches!(surface, Surface::Badge | Surface::Popup) {
+            self.submit_queued(host)?;
+        }
         if !matches!(surface, Surface::Preview | Surface::Popup) {
             self.update_view(view, ModelView::clear_navigation);
             if surface == Surface::Badge {
                 let mut selection = settings::model_selection(host);
-                if let Some(target) = self.fallback(view, &selection) {
+                if self.queued.is_none()
+                    && let Some(target) = self.fallback(view, &selection)
+                {
                     let key = (target.provider.into(), target.name.into());
                     let update = json!({
                         "model": {"provider": target.provider, "model": target.name},
@@ -125,6 +161,9 @@ impl Extension for Model {
                     self.view(view).fallback_attempt = Some(Box::new(key));
                     // Only a successful write changed the host's pending settings.
                     selection = settings::model_selection(host);
+                }
+                if self.queued.is_some() {
+                    selection = settings::selection_with_queue(host, self.queued.as_ref());
                 }
                 let (face, lines, hidden) = selected_badge(selection);
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
@@ -137,14 +176,18 @@ impl Extension for Model {
         let demo = surface == Surface::Preview;
         let mut home = false;
         let (source, models_open) = if demo {
-            self.view(view).preview(host.has_feature(GROUPED_PICKER))
+            self.views
+                .entry(view.to_owned())
+                .or_default()
+                .preview(host.has_feature(GROUPED_PICKER))
         } else {
             (
                 &*host,
                 self.views.get_mut(view).map_or(&mut home, ModelView::live),
             )
         };
-        let selection = settings::model_selection(source);
+        let selection =
+            settings::selection_with_queue(source, if demo { None } else { self.queued.as_ref() });
         let mut root =
             popup::render_selected(&selection, models_open, popup::StepStyle::from_host(host));
         if demo {
@@ -194,8 +237,21 @@ impl Extension for Model {
         match action {
             "escape" => host.close_popup(),
             "model" => {
-                if let Some(value) = settings::changed_model_value(host, value) {
-                    host.set_session("model", value.clone())?;
+                let target = settings::changed_model_value(host, value);
+                if Self::busy(host)
+                    && (self.queued.is_some()
+                        || value.opt_str("provider").is_some_and(|p| {
+                            settings::config(host).at("model").opt_str("provider") != Some(p)
+                        }))
+                {
+                    // A cross-provider switch rebinds the adapter. Core only
+                    // admits this while idle. Clicking the live row cancels.
+                    self.queued = target.cloned();
+                } else {
+                    self.queued = None;
+                    if let Some(value) = target {
+                        host.set_session("model", value.clone())?;
+                    }
                 }
                 self.close_models(view);
             }
@@ -239,7 +295,14 @@ fn selected_badge(selection: settings::ModelSelection<'_>) -> (Value, Vec<String
     let text = badge_label(selected.map(|model| model.name), effort);
     let mut lines = vec![format!("Профиль {}", settings::config(host).str("profile"))];
     if pending {
-        lines.push("Переключаем модель".into());
+        lines.push(
+            if selection.queued {
+                "После завершения ответа"
+            } else {
+                "Переключаем модель"
+            }
+            .into(),
+        );
         if let Some(default) = effort {
             lines.push(format!("По умолчанию: {default}"));
         }
@@ -247,6 +310,14 @@ fn selected_badge(selection: settings::ModelSelection<'_>) -> (Value, Vec<String
     if let Some(notice) = catalog_notice {
         lines.push(notice.into());
     }
+    if let Some(provider) = selected.and_then(|m| m.provider) {
+        lines.push(format!("Провайдер: {provider}"));
+    }
+    let text = if selection.queued {
+        Cow::Owned(format!("→ {text}"))
+    } else {
+        text
+    };
     (badge_face(text, error), lines, hidden)
 }
 
