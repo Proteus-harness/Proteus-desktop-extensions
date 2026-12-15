@@ -12,7 +12,7 @@ pub(super) struct Document {
     segments: Vec<Segment>,
     prefix: Prefix,
     languages: Vec<String>,
-    definitions: Vec<String>,
+    definitions: String,
     #[cfg(test)]
     parsed_bytes: usize,
 }
@@ -23,12 +23,22 @@ struct Prefix {
     hash: u64,
     segments: usize,
     blocks: usize,
-    definitions: usize,
+    definition_bytes: usize,
     inside_prose: bool,
+    deferred_cut: bool,
     prose_sections: usize,
 }
 
 impl Prefix {
+    // Record the last reusable cut. Its hash and reference boundary are finished
+    // only once, when no later fence or prose boundary can supersede it.
+    fn advance(&mut self, bytes: usize, segments: usize, blocks: usize, inside_prose: bool) {
+        self.bytes = bytes;
+        self.segments = segments;
+        self.blocks = blocks;
+        self.inside_prose = inside_prose;
+    }
+
     // Only a cached block can depend on the complete renderer registry.
     // The tail is always parsed with the current registry. Reusable prose
     // depends solely on which inline math renderer is selected.
@@ -80,13 +90,9 @@ fn paragraph_body(node: &Value) -> Option<&str> {
         .strip_suffix("</p>")
 }
 
-/// References are read in source order across the retained prefix and the
-/// just-parsed tail. Borrow both until rendering has succeeded.
-struct Definitions<'a> {
-    prefix: &'a [String],
-    tail: &'a [super::references::Definition],
-    // Reused only while rendering this update; never retained in Document.
-    resolved: String,
+/// One normalized header, followed by at most one temporary prose fragment.
+struct Definitions {
+    text: String,
     header_len: usize,
 }
 
@@ -95,37 +101,46 @@ fn reads_definitions(source: &str) -> bool {
     source.contains('[')
 }
 
-impl Definitions<'_> {
+impl Definitions {
+    fn prepare(mut text: String, keep: usize, tail: String) -> (Self, bool) {
+        // The verified prefix already contains its complete canonical lines.
+        let changed = text[keep..] != tail;
+        if changed {
+            if keep == 0 {
+                text = tail;
+            } else {
+                text.truncate(keep);
+                text.reserve_exact(tail.len());
+                text.push_str(&tail);
+            }
+        }
+        (
+            Self {
+                header_len: text.len(),
+                text,
+            },
+            changed,
+        )
+    }
+
     fn for_prose<'a>(&'a mut self, source: &'a str) -> &'a str {
-        if (self.prefix.is_empty() && self.tail.is_empty()) || !reads_definitions(source) {
+        if self.header_len == 0 || !reads_definitions(source) {
             return source;
         }
-        if self.header_len == 0 {
-            // One newline per definition plus a blank line before the prose.
-            // Keep source order: the first definition of a label wins.
-            let lines = self
-                .prefix
-                .iter()
-                .chain(self.tail.iter().map(|item| &item.source));
-            let capacity = lines
-                .clone()
-                .try_fold(source.len(), |len, line| {
-                    len.checked_add(line.len())?.checked_add(1)
-                })
-                .and_then(|len| len.checked_add(1))
-                .expect("resolved Markdown length overflow");
-            self.resolved.reserve_exact(capacity);
-            for line in lines {
-                self.resolved.push_str(line);
-                self.resolved.push('\n');
-            }
-            self.resolved.push('\n');
-            self.header_len = self.resolved.len();
-        } else {
-            self.resolved.truncate(self.header_len);
+        if self.text.len() == self.header_len {
+            self.text.reserve_exact(source.len() + 1);
         }
-        self.resolved.push_str(source);
-        &self.resolved
+        self.text.truncate(self.header_len);
+        self.text.push('\n');
+        self.text.push_str(source);
+        &self.text
+    }
+
+    fn finish(mut self) -> String {
+        // The document must not retain the last fragment or its reservation.
+        self.text.truncate(self.header_len);
+        self.text.shrink_to_fit();
+        self.text
     }
 }
 
@@ -175,10 +190,20 @@ impl Document {
             old = Vec::new();
         }
         // Footnotes have numbering and back links scoped to one HTML fragment.
-        let split_prose = !source.contains("[^");
+        let budget = if source.contains("[^") {
+            0
+        } else {
+            MAX_PROSE_SECTIONS
+        };
+        // A footnote in the edited tail can change how earlier prose is split.
+        let cuts_match = if budget == 0 {
+            prefix.prose_sections == 0
+        } else {
+            !prefix.deferred_cut
+        };
         let prefix_matches = prefix.bytes > 0
             && !policy_changed
-            && (split_prose || prefix.prose_sections == 0)
+            && cuts_match
             // The fingerprint excludes this lookahead byte. Recheck the
             // ended-line condition that made the closing fence cacheable.
             && ((prefix.inside_prose && source.len() > prefix.bytes)
@@ -191,50 +216,41 @@ impl Document {
                     !source[prefix.bytes..].starts_with('\u{feff}')
                         && fingerprint(bytes) == prefix.hash
                 });
-        let mut boundary = if prefix_matches { prefix.bytes } else { 0 };
+        if !prefix_matches {
+            prefix = Prefix::default();
+        }
         // The merge can reuse prose only. Drop every unverified widget before
         // parsing its replacement, even when a paragraph follows the fence.
-        let keep = if prefix_matches { prefix.segments } else { 0 };
-        old.extract_if(keep.., |piece| matches!(piece, Segment::Widget(_)))
-            .for_each(drop);
-        let check_prose_start = prefix_matches && prefix.inside_prose;
-        let mut parsed =
-            fences::parse(&source[boundary..], split_prose, &policy, check_prose_start);
+        old.extract_if(prefix.segments.., |piece| {
+            matches!(piece, Segment::Widget(_))
+        })
+        .for_each(drop);
+        let mut parsed = fences::parse(
+            &source[prefix.bytes..],
+            budget - prefix.prose_sections,
+            &policy,
+            prefix.inside_prose,
+        );
         // A prose split depends on the next block still starting here. The
         // suffix can change from a paragraph to a table after one appended line.
-        if check_prose_start && !parsed.prose_at_start {
-            boundary = 0;
+        if prefix.inside_prose && !parsed.prose_at_start {
+            prefix = Prefix::default();
             // A table can invalidate a paragraph split without introducing
             // any routed block. Only prose is reusable; release old widgets
             // before reparsing. Keep the allocation order for block edits.
             if parsed.blocks.is_empty() {
                 old.retain(|piece| matches!(piece, Segment::Prose { .. }));
             }
-            parsed = fences::parse(source, split_prose, &policy, false);
+            parsed = fences::parse(source, budget, &policy, false);
         }
-        let reuse = boundary > 0;
-        let ordinal = if reuse { prefix.blocks } else { 0 };
-        let prefix_definitions = if reuse { prefix.definitions } else { 0 };
-        let tail = &parsed.definitions;
-        let definition_count = prefix_definitions + tail.len();
-        // Retained prefix strings match by construction; only compare the tail.
-        let definitions_changed = self.definitions.len() != definition_count
-            || !self.definitions[prefix_definitions..]
-                .iter()
-                .map(String::as_str)
-                .eq(tail.iter().map(|item| item.source.as_str()));
-        if definitions_changed {
-            // The parser now owns the replacement tail; only the verified
-            // prefix is read while rebuilding prose. Drop stale strings first.
-            self.definitions.truncate(prefix_definitions);
-        }
-        let mut definitions = Definitions {
-            prefix: &self.definitions[..prefix_definitions],
-            tail,
-            resolved: String::new(),
-            header_len: 0,
-        };
-        let mut pieces = if reuse {
+        let boundary = prefix.bytes;
+        let ordinal = prefix.blocks;
+        let (mut definitions, definitions_changed) = Definitions::prepare(
+            std::mem::take(&mut self.definitions),
+            prefix.definition_bytes,
+            parsed.definitions,
+        );
+        let mut pieces = if boundary != 0 {
             // Preserve the allocation holding completed segments. Only the
             // unverified tail moves into the list of reuse candidates.
             let tail = old.split_off(prefix.segments);
@@ -259,9 +275,6 @@ impl Document {
                 }
             }
         }
-        if !reuse {
-            prefix = Prefix::default();
-        }
         let mut old = old.into_iter();
         let mut start = boundary;
         let mut blocks = ordinal;
@@ -273,8 +286,6 @@ impl Document {
             self.parsed_bytes = source.len() - boundary;
         }
         let mut inside_prose = prefix.inside_prose;
-        let mut prose_sections = prefix.prose_sections;
-        let mut anchor = None;
         let mut cuts = parsed
             .prose_breaks
             .into_iter()
@@ -285,11 +296,6 @@ impl Document {
                 .as_ref()
                 .map_or(source.len(), |block| boundary + block.range.start);
             while let Some(cut) = cuts.next_if(|cut| *cut < begin) {
-                if prose_sections >= MAX_PROSE_SECTIONS
-                    || cut.saturating_sub(start) < fences::PROSE_SECTION_BYTES
-                {
-                    continue;
-                }
                 pieces.push(segment(
                     &mut old,
                     ProseId::new(blocks, start, inside_prose),
@@ -299,8 +305,8 @@ impl Document {
                 )?);
                 start = cut;
                 inside_prose = true;
-                prose_sections += 1;
-                anchor = Some((cut, pieces.len(), blocks, inside_prose));
+                prefix.prose_sections += 1;
+                prefix.advance(cut, pieces.len(), blocks, inside_prose);
             }
             if start < begin || (block.is_none() && pieces.is_empty()) {
                 pieces.push(segment(
@@ -315,38 +321,31 @@ impl Document {
             let end = boundary + block.range.end;
             let index = ordinal + block.ordinal;
             let id = format!("code-{index}");
-            let (node, closed) = match block.body {
-                fences::Body::ParserCode(source) => (code_node(id, block.language, source), false),
+            let node = match block.body {
+                fences::Body::ParserCode(source) => code_node(id, block.language, source),
                 fences::Body::ClosedCode(source) => {
-                    (code_node(id, block.language, source.to_owned()), true)
+                    code_node(id, block.language, source.to_owned())
                 }
-                fences::Body::Child(source) => (ui::content(&id, &block.language, source), true),
+                fences::Body::Child(source) => ui::content(&id, &block.language, source),
             };
             pieces.push(Segment::Widget(Arc::new(node)));
             start = end;
             blocks = index + 1;
             inside_prose = false;
-            if closed && matches!(source.as_bytes().get(end), Some(b'\r' | b'\n')) {
-                anchor = Some((end, pieces.len(), blocks, inside_prose));
+            if block.range.end == parsed.retained_end {
+                prefix.advance(end, pieces.len(), blocks, inside_prose);
             }
         }
-        drop(definitions);
-        // Hash the last verified boundary once per update.
-        if let Some((end, segments, blocks, inside_prose)) = anchor {
-            let definitions_before = parsed
-                .definitions
-                .iter()
-                .take_while(|definition| definition.end <= end - boundary)
-                .count();
-            prefix = Prefix {
-                bytes: end,
-                hash: fingerprint(&source[..end]),
-                segments,
-                blocks,
-                definitions: prefix_definitions + definitions_before,
-                inside_prose,
-                prose_sections,
-            };
+        self.definitions = definitions.finish();
+        if prefix.bytes > boundary {
+            // The editable tail will be routed again anyway. Preserve a skipped
+            // cut only when a subsequent block actually locked it in the prefix.
+            prefix.deferred_cut |= budget == 0
+                && parsed
+                    .deferred_cut
+                    .is_some_and(|cut| cut < prefix.bytes - boundary);
+            prefix.hash = fingerprint(&source[..prefix.bytes]);
+            prefix.definition_bytes += parsed.retained_definitions;
         }
         self.segments = pieces;
         if policy_changed || had_blocks != (prefix.blocks != 0) {
@@ -355,17 +354,6 @@ impl Document {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect();
-        }
-        if definitions_changed {
-            // A streaming edit may change a destination without adding a label.
-            // Reuse the prefix in place, but keep a tight table when its size changes.
-            if self.definitions.capacity() != definition_count {
-                let mut resized = Vec::with_capacity(definition_count);
-                resized.append(&mut self.definitions);
-                self.definitions = resized;
-            }
-            self.definitions
-                .extend(parsed.definitions.into_iter().map(|item| item.source));
         }
         self.prefix = prefix;
         Ok(self.root())
@@ -421,7 +409,7 @@ fn segment(
     old: &mut IntoIter<Segment>,
     id: ProseId,
     source: &str,
-    definitions: &mut Definitions<'_>,
+    definitions: &mut Definitions,
     math_language: Option<&str>,
 ) -> Result<Segment> {
     // Merge two ordered tails. Never scan past a future candidate: an edit
@@ -1154,6 +1142,41 @@ mod tests {
             .filter_map(|node| node["html"].as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_single_line_reference_label_is_not_normalized_twice() {
+        let mut document = Document::default();
+        for ending in ["\n", "\r", "\r\n"] {
+            let fence = format!("{ending}{ending}~~~text{ending}x{ending}~~~{ending}{ending}");
+            let reads = "[F][red green blue] [I][redgreenblue]";
+            let first = format!("[red green blue]: /first{fence}{reads}");
+            let last = format!("[red green blue]: /last{fence}{reads}");
+            let duplicate =
+                format!("[red green blue]: /first{ending}[red green blue]: /second{fence}{reads}");
+            let removed = format!("{fence}{reads}");
+            for (text, expected) in [
+                (&first, Some("/first")),
+                (&duplicate, Some("/first")),
+                (&last, Some("/last")),
+                (&removed, None),
+                (&first, Some("/first")),
+            ] {
+                let warm = document.render(text, &[]).unwrap();
+                assert_eq!(warm, Document::default().render(text, &[]).unwrap());
+                let html = all_html(&warm);
+                let direct =
+                    markdown::to_html_with_options(text, &markdown::Options::gfm()).unwrap();
+                assert!(!html.contains(">I</a>"), "{html}");
+                assert!(!direct.contains(">I</a>"), "{direct}");
+                if let Some(target) = expected {
+                    let link = format!("<a href=\"{target}\">F</a>");
+                    assert!(direct.contains(&link) && html.contains(&link), "{html}");
+                } else {
+                    assert!(!html.contains(">F</a>"), "{html}");
+                }
+            }
+        }
     }
 
     #[test]

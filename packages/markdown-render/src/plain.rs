@@ -7,6 +7,7 @@ use proteus_extension::{Result, Value, ui};
 use std::ops::Range;
 
 pub(super) fn render(id: &str, source: &str) -> Result<Value> {
+    let escape = super::push_escaped::<true>;
     let links = links(source)?;
     const OPEN: &str = "<div style=\"white-space: pre-wrap\">";
     const CLOSE: &str = "</div>";
@@ -31,6 +32,14 @@ pub(super) fn render(id: &str, source: &str) -> Result<Value> {
 }
 
 fn links(source: &str) -> Result<Vec<Range<usize>>> {
+    const MIN_GAP: usize = 8 * 1024;
+    // Keep LF precedence even in mixed messages. In CRLF pairs the first
+    // LF precedes the full second line ending; keep that ending intact.
+    let blank_line = |text: &str| {
+        ["\n\n", "\n\r\n"]
+            .into_iter()
+            .find_map(|mark| text.find(mark).map(|at| (mark, at)))
+    };
     // Only a literal lowercase HTTP(S) prefix can pass collect's source check.
     let is_http = |end| {
         let prefix = &source[..end];
@@ -39,15 +48,10 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
     let Some((first, _)) = source.match_indices("://").find(|&(end, _)| is_http(end)) else {
         return Ok(Vec::new());
     };
-    // For CRLF paragraphs the first newline's trailing LF precedes a full
-    // second CRLF. Keep that second line ending intact at the slice start.
     let mut ranges = Vec::new();
-    let blank = if source.contains("\n\n") {
-        "\n\n"
-    } else if source.contains("\n\r\n") {
-        "\n\r\n"
-    } else {
-        parse_links(source, 0, &mut ranges)?;
+    let Some((blank, _)) = blank_line(source) else {
+        // No paragraph boundary can crop the message or split its interior.
+        full_links(source, 0..source.len(), &mut ranges)?;
         return Ok(ranges);
     };
     let last = source
@@ -62,52 +66,34 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
     let end = source[last..]
         .find(blank)
         .map_or(source.len(), |i| last + i + blank.len());
-    parse_links(&source[start..end], start, &mut ranges)?;
+    // Both the outer crop and sparse interior cuts use message offsets.
+    // Keep one blank line on each side; a URL cannot cross either cut.
+    let mut part = start;
+    if end - start >= MIN_GAP {
+        let mut previous_end = None;
+        for (relative, _) in source[start..end].match_indices("://") {
+            let next = start + relative;
+            let Some(gap_start) = previous_end.replace(next + 3) else {
+                continue;
+            };
+            let gap = &source[gap_start..next];
+            if gap.len() >= MIN_GAP
+                && let Some((mark, left)) = blank_line(gap)
+                && let Some(right) = gap.rfind(mark)
+                && right.saturating_sub(left + 1) >= MIN_GAP
+            {
+                let cut = gap_start + left + mark.len();
+                full_links(source, part..cut, &mut ranges)?;
+                part = gap_start + right + 1;
+            }
+        }
+    }
+    full_links(source, part..end, &mut ranges)?;
     Ok(ranges)
 }
 
-// Store positions in full-message coordinates in one list, even across slices.
-// Do not feed large, unrelated plain paragraphs to the Markdown parser just
-// because there are links on both sides. Keep short/dense spans in one parse.
-fn parse_links(source: &str, offset: usize, ranges: &mut Vec<Range<usize>>) -> Result<()> {
-    const MIN_GAP: usize = 8 * 1024;
-    if source.len() < MIN_GAP {
-        return full_links(source, offset, ranges);
-    }
-    let mut start = 0;
-    let mut separators = source.match_indices("://").map(|(i, _)| i);
-    let Some(mut previous) = separators.next() else {
-        return Ok(());
-    };
-    for next in separators {
-        let gap_start = previous + 3;
-        previous = next;
-        let gap = &source[gap_start..next];
-        if gap.len() < MIN_GAP {
-            continue;
-        }
-        // Preserve a trailing blank line before each cut and a leading real
-        // line ending after it. No literal URL can span this gap.
-        let blank = if gap.contains("\n\n") {
-            "\n\n"
-        } else {
-            "\n\r\n"
-        };
-        if let (Some(left), Some(right)) = (gap.find(blank), gap.rfind(blank))
-            && right.saturating_sub(left + 1) >= MIN_GAP
-        {
-            let end = gap_start + left + blank.len();
-            full_links(&source[start..end], offset + start, ranges)?;
-            start = gap_start + right + 1;
-        }
-    }
-    if start == 0 {
-        return full_links(source, offset, ranges);
-    }
-    full_links(&source[start..], offset + start, ranges)
-}
-
-fn full_links(source: &str, offset: usize, ranges: &mut Vec<Range<usize>>) -> Result<()> {
+fn full_links(message: &str, span: Range<usize>, ranges: &mut Vec<Range<usize>>) -> Result<()> {
+    let source = &message[span.clone()];
     // No emphasis, escapes, code, HTML, images or authored Markdown links are
     // interpreted. Autolink literal is the only enabled construct.
     let constructs = Constructs {
@@ -154,7 +140,7 @@ fn full_links(source: &str, offset: usize, ranges: &mut Vec<Range<usize>>) -> Re
         },
     )
     .map_err(|error| anyhow!("{error}"))?;
-    collect(&root, source, offset, ranges);
+    collect(&root, source, span.start, ranges);
     Ok(())
 }
 
@@ -178,41 +164,13 @@ fn collect(node: &Node, source: &str, offset: usize, links: &mut Vec<Range<usize
     }
 }
 
-fn escape(source: &str, output: &mut String, ending: &str) {
-    let mut start = 0;
-    for (index, byte) in source.bytes().enumerate() {
-        let replacement = match byte {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            _ => continue,
-        };
-        // Matched ASCII bytes cannot be inside a UTF-8 code point.
-        if start < index {
-            output.push_str(&source[start..index]);
-        }
-        output.push_str(replacement);
-        start = index + 1;
-    }
-    let tail = &source[start..];
-    if !ending.is_empty() {
-        // Reserve the final literal bytes and closing tag together. A large
-        // ordinary tail can then move into rich_text without a growth or copy
-        // just to append the footer.
-        output.reserve_exact(tail.len() + ending.len());
-    }
-    output.push_str(tail);
-    output.push_str(ending);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn reference(source: &str) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
-        full_links(source, 0, &mut ranges).unwrap();
+        full_links(source, 0..source.len(), &mut ranges).unwrap();
         ranges
     }
 
@@ -234,6 +192,10 @@ mod tests {
         assert!(!html.contains("<strong>"));
         assert!(!html.contains("<code>"));
         assert!(!html.contains("<img"));
+        assert_eq!(
+            render("plain", r#""'&<>"#).unwrap()["html"],
+            r#"<div style="white-space: pre-wrap">&quot;'&amp;&lt;&gt;</div>"#
+        );
     }
 
     #[test]
@@ -292,10 +254,21 @@ mod tests {
                 let source = format!(
                     "начало{before}\u{feff}(https://example.org/α).\r\nhttp://example.com/x?q=1&b=2!{after}конец"
                 );
-                let mut uncropped = Vec::new();
-                parse_links(&source, 0, &mut uncropped).unwrap();
-                assert_eq!(links(&source).unwrap(), uncropped);
+                assert_eq!(links(&source).unwrap(), reference(&source));
             }
+        }
+    }
+
+    #[test]
+    fn sparse_crop_keeps_absolute_offsets_through_mixed_breaks_and_non_http_markers() {
+        for size in [8190, 8191, 8192, 8193] {
+            let padding = "x".repeat(size);
+            let source = format!(
+                "пролог\n\n🌊 http://example.org/a\r\n\r\n{padding}\r\n\r\nother://b\n\n{padding}\n\nhttps://example.net/α?q=1&b=2!\n\nконец"
+            );
+            let ranges = links(&source).unwrap();
+            assert_eq!(ranges, reference(&source));
+            assert_eq!(ranges.len(), 2);
         }
     }
 

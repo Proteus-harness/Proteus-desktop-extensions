@@ -26,8 +26,13 @@ impl Node for Value {
     }
 }
 
+// Plain text, loading and empty states all own one tightly sized label.
+pub(crate) fn text_node(kind: &'static str, value: String) -> Value {
+    json!({"type": kind}).with("text", tight_string(value))
+}
+
 pub fn text(value: impl ToString) -> Value {
-    json!({"type": "text"}).with("text", tight_string(value.to_string()))
+    text_node("text", value.to_string())
 }
 
 /// Stack whose immutable widgets are shared with an extension's render cache.

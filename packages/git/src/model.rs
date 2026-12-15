@@ -243,11 +243,7 @@ pub fn panel_sections(
     entries: &[Value],
     group: Group,
     is_open: impl Fn(Section) -> bool,
-) -> (
-    Counts,
-    Option<&Value>,
-    impl Iterator<Item = SectionRows<'_>>,
-) {
+) -> (Counts<'_>, impl Iterator<Item = SectionRows<'_>>) {
     let mut buckets = group.section_order().map(|section| SectionRows {
         section,
         open: is_open(section),
@@ -260,7 +256,7 @@ pub fn panel_sections(
         items: Vec::new(),
     });
     // The panel controls and tree use the same decoded row flags.
-    let (counts, candidate) = Counts::scan_with(entries, |entry, status, staged, unstaged| {
+    let summary = Counts::scan_with(entries, |entry, status, staged, unstaged| {
         for (bucket, member) in buckets
             .iter_mut()
             .zip(group.membership_for(status, || (staged, unstaged)))
@@ -285,8 +281,7 @@ pub fn panel_sections(
         }
     });
     (
-        counts,
-        candidate,
+        summary,
         buckets.into_iter().filter(|bucket| bucket.count != 0),
     )
 }
@@ -297,7 +292,7 @@ fn sections(
     group: Group,
     is_open: impl Fn(Section) -> bool,
 ) -> impl Iterator<Item = SectionRows<'_>> {
-    panel_sections(entries, group, is_open).2
+    panel_sections(entries, group, is_open).1
 }
 
 /// An action on one header does not need the unrelated sections.
@@ -356,74 +351,67 @@ fn section_staging(section: Section, items: &[&Value]) -> Staging {
     }
 }
 
-/// Counts behind the panel's buttons.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Counts {
+/// The editor and submit action derive their suggestion from the same
+/// entries as the button state. A collapsed section still counts.
+#[derive(Clone, Copy, Default)]
+pub struct Counts<'a> {
     pub total: usize,
     pub staged: usize,
-    pub unstaged: usize,
     pub tracked: usize,
-    pub staged_tracked: usize,
     pub untracked: usize,
-    pub unstaged_conflicts: usize,
+    pub has_unstaged: bool,
+    has_unstaged_conflict: bool,
+    candidate: Option<&'a Value>,
 }
 
-impl Counts {
-    /// Collect counts and find the sole file eligible for a suggested message.
-    pub fn scan(entries: &[Value]) -> (Self, Option<&Value>) {
+impl<'a> Counts<'a> {
+    pub fn scan(entries: &'a [Value]) -> Self {
         Self::scan_with(entries, |_, _, _, _| {})
     }
 
-    fn scan_with<'a>(
+    fn scan_with(
         entries: &'a [Value],
         mut visit: impl FnMut(&'a Value, &'a str, bool, bool),
-    ) -> (Self, Option<&'a Value>) {
-        let mut counts = Self {
+    ) -> Self {
+        let mut summary = Self {
             total: entries.len(),
             ..Self::default()
         };
-        let mut staged_entry = None;
-        let mut tracked_entry = None;
         let mut has_conflict = false;
         for entry in entries {
             let status = entry.str("status");
             let staged = entry.at("staged").truthy();
             let unstaged = entry.at("unstaged").truthy();
-            if staged {
-                counts.staged += 1;
-                staged_entry = Some(entry);
+            let conflict = status == "conflict";
+            let tracked = !conflict && !created_status(status);
+            summary.staged += usize::from(staged);
+            summary.tracked += usize::from(tracked);
+            summary.untracked += usize::from(status == "untracked" && !staged);
+            summary.has_unstaged |= unstaged;
+            has_conflict |= conflict;
+            summary.has_unstaged_conflict |= conflict && unstaged;
+            // Once the index has a file, no unstaged row can displace it.
+            if staged || (tracked && summary.staged == 0) {
+                summary.candidate = Some(entry);
             }
-            counts.unstaged += usize::from(unstaged);
-            if status == "conflict" {
-                has_conflict = true;
-                counts.unstaged_conflicts += usize::from(unstaged);
-            } else if !created_status(status) {
-                counts.tracked += 1;
-                counts.staged_tracked += usize::from(staged);
-                tracked_entry = Some(entry);
-            }
-            counts.untracked += usize::from(status == "untracked" && !staged);
             visit(entry, status, staged, unstaged);
         }
-        let candidate = match (has_conflict, counts.staged, counts.tracked) {
-            (false, 1, _) => staged_entry,
-            (false, 0, 1) => tracked_entry,
-            _ => None,
-        };
-        (counts, candidate)
+        if has_conflict || !matches!((summary.staged, summary.tracked), (1, _) | (0, 1)) {
+            summary.candidate = None;
+        }
+        summary
     }
-}
 
-/// Zed's message for a commit of one file: «Обновить a.rs», «Создать …», «Удалить …».
-pub fn suggestion(candidate: Option<&Value>) -> Option<String> {
-    let entry = candidate?;
-    let verb = match entry.str("status") {
-        "deleted" => "Удалить",
-        "added" | "untracked" => "Создать",
-        "modified" | "renamed" => "Обновить",
-        _ => return None,
-    };
-    Some(format!("{verb} {}", name(entry.str("path"))))
+    pub fn suggestion(self) -> Option<String> {
+        let entry = self.candidate?;
+        let verb = match entry.str("status") {
+            "deleted" => "Удалить",
+            "added" | "untracked" => "Создать",
+            "modified" | "renamed" => "Обновить",
+            _ => return None,
+        };
+        Some(format!("{verb} {}", name(entry.str("path"))))
+    }
 }
 
 /// The message a commit uses: the typed text or, when nothing is typed, the suggestion.
@@ -450,7 +438,7 @@ pub struct CommitButton<'a> {
 }
 
 pub fn commit_button<'a>(
-    counts: Counts,
+    counts: Counts<'_>,
     amend: bool,
     typed: &'a str,
     suggestion: Option<&'a str>,
@@ -461,7 +449,7 @@ pub fn commit_button<'a>(
         (false, true, _) => "Commit",
         (false, false, _) => "Commit Tracked",
     };
-    let message = if counts.unstaged_conflicts > 0 {
+    let message = if counts.has_unstaged_conflict {
         Err("Сначала разрешите конфликты")
     } else if counts.staged == 0 && counts.tracked == 0 && !amend {
         Err("Нет изменений для коммита")
@@ -573,9 +561,9 @@ mod tests {
         let status: Vec<_> = sections(&entries, Group::Status, |_| true).collect();
         assert_eq!(status[1].checked, Staging::Partial);
         assert_eq!(status[2].checked, Staging::Unstaged);
-        let counts = Counts::scan(&entries).0;
+        let counts = Counts::scan(&entries);
         assert_eq!((counts.staged, counts.tracked, counts.untracked), (2, 2, 1));
-        assert_eq!(counts.unstaged_conflicts, 1);
+        assert!(counts.has_unstaged_conflict);
     }
 
     #[test]
@@ -665,7 +653,7 @@ mod tests {
             entry("b.py", "modified", None, Some("modified")),
         ];
         assert_eq!(
-            suggestion(Counts::scan(&staged).1).as_deref(),
+            Counts::scan(&staged).suggestion().as_deref(),
             Some("Обновить a.rs")
         );
         let tracked = [
@@ -673,20 +661,20 @@ mod tests {
             entry("new.md", "untracked", None, Some("untracked")),
         ];
         assert_eq!(
-            suggestion(Counts::scan(&tracked).1).as_deref(),
+            Counts::scan(&tracked).suggestion().as_deref(),
             Some("Удалить gone.txt")
         );
         let created = [entry("n.rs", "added", Some("added"), None)];
         assert_eq!(
-            suggestion(Counts::scan(&created).1).as_deref(),
+            Counts::scan(&created).suggestion().as_deref(),
             Some("Создать n.rs")
         );
         let many = [
             entry("a", "modified", None, Some("modified")),
             entry("b", "modified", None, Some("modified")),
         ];
-        assert_eq!(suggestion(Counts::scan(&many).1), None);
-        let proposed = suggestion(Counts::scan(&created).1);
+        assert_eq!(Counts::scan(&many).suggestion(), None);
+        let proposed = Counts::scan(&created).suggestion();
         assert_eq!(message("", proposed.as_deref()), Some("Создать n.rs"));
         assert_eq!(message("  ", proposed.as_deref()), None);
         assert_eq!(message("Fix", None), Some("Fix"));
@@ -700,29 +688,35 @@ mod tests {
             entry("src/c", "added", Some("added"), None),
         ];
         assert_eq!(
-            suggestion(Counts::scan(&entries).1).as_deref(),
+            Counts::scan(&entries).suggestion().as_deref(),
             Some("Создать c")
         );
+        entries.rotate_right(1);
+        let (hidden, _) = panel_sections(&entries, Group::Staging, |_| false);
+        assert!(hidden.has_unstaged);
+        assert!(std::ptr::eq(hidden.candidate.unwrap(), &entries[0]));
         entries.push(entry("d", "conflict", None, Some("conflict")));
-        assert_eq!(suggestion(Counts::scan(&entries).1), None);
+        assert_eq!(Counts::scan(&entries).suggestion(), None);
         entries.pop();
         entries.push(entry("d", "conflict", None, None));
-        let (counts, candidate) = Counts::scan(&entries);
-        assert_eq!(counts.unstaged_conflicts, 0);
-        assert!(candidate.is_none());
+        let counts = Counts::scan(&entries);
+        assert!(!counts.has_unstaged_conflict);
+        assert!(counts.candidate.is_none());
         entries.pop();
         entries.push(entry("e", "untracked", Some("added"), None));
-        assert_eq!(suggestion(Counts::scan(&entries).1), None);
+        assert_eq!(Counts::scan(&entries).suggestion(), None);
     }
 
     #[test]
     fn commit_button_explains_why_it_is_disabled() {
-        let counts = Counts::scan(&sample()).0;
+        let entries = sample();
+        let counts = Counts::scan(&entries);
         assert_eq!(
             commit_button(counts, false, "Fix", None).message.err(),
             Some("Сначала разрешите конфликты")
         );
-        let tracked = Counts::scan(&[entry("a", "modified", None, Some("modified"))]).0;
+        let entries = [entry("a", "modified", None, Some("modified"))];
+        let tracked = Counts::scan(&entries);
         let button = commit_button(tracked, false, "Fix", None);
         assert_eq!(
             (button.label, button.message.err(), button.all_tracked),
@@ -742,7 +736,8 @@ mod tests {
             Some("Нет изменений для коммита")
         );
         assert_eq!(commit_button(empty, true, "Fix", None).message.err(), None);
-        let staged = Counts::scan(&[entry("a", "modified", Some("modified"), None)]).0;
+        let entries = [entry("a", "modified", Some("modified"), None)];
+        let staged = Counts::scan(&entries);
         assert_eq!(commit_button(staged, false, "Fix", None).label, "Commit");
     }
 }

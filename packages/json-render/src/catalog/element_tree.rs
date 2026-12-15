@@ -5,9 +5,11 @@ use serde_json::{Map, Value};
 
 use super::{MAX_DEPTH, MAX_NODES, validate_fields};
 
-pub(super) fn resolve(document: Value) -> Result<Value> {
-    let Value::Object(mut document) = document else {
-        bail!("catalog entry must be an object");
+// Keep the input form with its resolved tree: only named elements admit display scalars.
+pub(super) fn resolve(document: Value) -> Result<(Value, bool)> {
+    let mut document = match document {
+        Value::Object(fields) if fields.contains_key("elements") => fields,
+        inline => return Ok((inline, false)),
     };
     validate_fields(&document, &["root", "elements"])?;
     let Some(Value::String(root)) = document.swap_remove("root") else {
@@ -23,7 +25,7 @@ pub(super) fn resolve(document: Value) -> Result<Value> {
     if !elements.is_empty() {
         bail!("some elements are unreachable from the root");
     }
-    Ok(root)
+    Ok((root, true))
 }
 
 fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<Value> {
@@ -42,17 +44,7 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
     let Some((type_key, Value::String(mut type_name))) = entry.swap_remove_entry("type") else {
         bail!("type must be a string");
     };
-    let kind = match type_name.as_str() {
-        "Stack" | "stack" => "stack",
-        "Card" | "card" => "card",
-        "Text" | "text" => "text",
-        "Metric" | "metric" => "metric",
-        "Table" | "table" => "table",
-        "BarChart" | "bar_chart" => "bar_chart",
-        "Tabs" | "tabs" => "tabs",
-        "Svg" | "SVG" | "svg" => "svg",
-        other => bail!("unsupported display widget {other:?}"),
-    };
+    let (kind, canonical) = super::WidgetKind::parse(&type_name, true)?;
     // After taking all three admitted fields, the decoded envelope can
     // become the widget itself when there are no properties to move.
     let children = entry.swap_remove_entry("children");
@@ -69,7 +61,7 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         None => None,
         _ => bail!("children must be an array"),
     };
-    let mut resolve_child = |child: Value| {
+    let mut resolve_child = |child: &Value| {
         let child = child
             .as_str()
             .context("child reference must be an element ID")?;
@@ -77,52 +69,48 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
     };
     match (kind, children) {
         // Preserve omission on containers, rather than emitting children: [].
-        ("stack" | "card", Some((key, children))) => {
-            let children = children
-                .into_iter()
-                .map(resolve_child)
-                .collect::<Result<_>>()?;
+        (super::WidgetKind::Stack | super::WidgetKind::Card, Some((key, mut children))) => {
+            for child in &mut children {
+                *child = resolve_child(child)?;
+            }
             props.insert(key, Value::Array(children));
         }
-        ("tabs", children) => {
-            let children = children.map(|(_, rows)| rows).unwrap_or_default();
+        (super::WidgetKind::Tabs, children) => {
+            // A tab occupies the slot of its child ID, just like a container child.
+            let mut tabs = children.map(|(_, rows)| rows).unwrap_or_default();
             let Value::Array(labels) = props.remove("labels").context("tabs need labels")? else {
                 bail!("labels must be an array");
             };
-            if labels.len() != children.len() {
+            if labels.len() != tabs.len() {
                 bail!("tabs need one child per label");
             }
             if let Some(key) = props.keys().next() {
                 bail!("unsupported field {key:?}");
             }
-            let tabs = labels
-                .into_iter()
-                .zip(children)
-                .map(|(label, child)| {
-                    if !label.is_string() {
-                        bail!("tab label must be a string");
-                    }
-                    Ok(Value::Object(Map::from_iter([
-                        ("label".into(), label),
-                        ("children".into(), Value::Array(vec![resolve_child(child)?])),
-                    ])))
-                })
-                .collect::<Result<_>>()?;
+            for (label, child) in labels.into_iter().zip(&mut tabs) {
+                if !label.is_string() {
+                    bail!("tab label must be a string");
+                }
+                *child = Value::Object(Map::from_iter([
+                    ("label".into(), label),
+                    ("children".into(), Value::Array(vec![resolve_child(child)?])),
+                ]));
+            }
             props.insert("tabs".into(), Value::Array(tabs));
         }
         (_, Some((_, children))) if !children.is_empty() => {
-            bail!("widget {kind:?} cannot have children")
+            bail!("widget {canonical:?} cannot have children")
         }
         _ => {}
     }
-    if type_name != kind {
+    if type_name != canonical {
         // Reuse the decoded buffer when it fits exactly, without retaining
         // spare capacity or growing the old buffer for a longer alias.
-        if type_name.capacity() == kind.len() {
+        if type_name.capacity() == canonical.len() {
             type_name.clear();
-            type_name.push_str(kind);
+            type_name.push_str(canonical);
         } else {
-            type_name = kind.into();
+            type_name = canonical.into();
         }
     }
     props.insert(type_key, Value::String(type_name));
@@ -151,7 +139,8 @@ mod tests {
         };
         let root_key = key(&document["elements"]["r"]);
         let card_key = key(&document["elements"]["b"]);
-        let widget = resolve(document).unwrap();
+        let (widget, named) = resolve(document).unwrap();
+        assert!(named);
         assert_eq!(
             widget,
             json!({"type":"stack","children":[
@@ -170,7 +159,8 @@ mod tests {
         let name: Box<str> = Box::from("Text");
         let original = name.as_ptr();
         document["elements"]["row"]["type"] = Value::String(name.into_string());
-        let widget = resolve(document).unwrap();
+        let (widget, named) = resolve(document).unwrap();
+        assert!(named);
         assert_eq!(widget, json!({"text":"Alpha","type":"text"}));
         assert_eq!(widget["type"].as_str().unwrap().as_ptr(), original);
     }

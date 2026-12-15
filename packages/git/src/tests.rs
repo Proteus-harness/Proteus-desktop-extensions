@@ -757,7 +757,6 @@ fn amend_owns_only_an_untouched_prefill_not_an_equal_authored_draft() {
     let seed = "ordinary source paragraph\n".repeat(4096);
     let mut git = Git {
         message: Rc::from(seed.as_str()),
-        amend: true,
         draft: super::AmendDraft::LegacyPrefill,
         ..Git::default()
     };
@@ -772,9 +771,8 @@ fn amend_owns_only_an_untouched_prefill_not_an_equal_authored_draft() {
     git.edit_message(&seed);
     git.toggle_amend(&Host::default());
     assert_eq!(&*git.message, seed);
-    assert!(!git.amend);
+    assert!(!git.amend());
 
-    git.amend = true;
     git.draft = super::AmendDraft::LegacyPrefill;
     git.edit_message(&seed);
     git.toggle_amend(&Host::default());
@@ -799,7 +797,7 @@ fn commit_sends_options_and_amend_prefills_the_message() {
                    "no_verify": false, "all_tracked": false})
         )
     );
-    assert_eq!((fake.git.message.as_ref(), fake.git.amend), ("", false));
+    assert_eq!((fake.git.message.as_ref(), fake.git.amend()), ("", false));
     fake.act("amend", Value::Null);
     fake.act("amend", Value::Null);
     assert_eq!(fake.git.message.as_ref(), "");
@@ -825,7 +823,7 @@ fn completed_commit_leaves_a_new_amend_choice_and_its_draft_alone() {
         assert!(fake.finish_mutation());
         assert_eq!(fake.last().1["amend"], initial_amend);
         assert_eq!(&*fake.git.message, "Same text");
-        assert_eq!(fake.git.amend, !initial_amend);
+        assert_eq!(fake.git.amend(), !initial_amend);
     }
 }
 
@@ -861,7 +859,7 @@ fn accepted_commit_clears_only_its_unmodified_draft() {
             }
             assert!(fake.finish_mutation());
             assert_eq!(&*fake.git.message, if keep { "same" } else { "" });
-            assert_eq!(fake.git.amend, keep && initial_amend);
+            assert_eq!(fake.git.amend(), keep && initial_amend);
             let calls = fake.calls.lock().unwrap();
             assert_eq!(
                 calls
@@ -1346,7 +1344,7 @@ fn render_panel_view(fake: &mut Fake, view: &str) -> Value {
 
 fn select_panel_tab(fake: &mut Fake, view: &str, value: Value) {
     // Direct unit fixtures have no SDK routes; stdio exercises the action gate.
-    fake.git.select_panel_tab(view, &value);
+    fake.git.select_panel_tab(view, value.as_u64());
 }
 
 fn panel_history(root: &Value) -> &Value {
@@ -1459,8 +1457,8 @@ fn closing_a_panel_discards_only_its_selection_not_shared_data() {
     }
     // Invoke the production callback. SDK route removal itself is not run here.
     fake.git.closed(&mut fake.host, "a");
-    assert!(!fake.git.history_panels.contains("a"));
-    assert!(fake.git.history_panels.contains("b"));
+    assert!(!fake.git.panels.contains_key("a"));
+    assert!(fake.git.panels["b"].history);
     assert!(fake.git.log.loaded.is_some());
     let reopened = fake.git.panel(&fake.host, "a");
     assert_eq!(
@@ -1478,15 +1476,33 @@ fn unshown_view_reset_is_local_even_with_a_stale_selection_entry() {
     select_panel_tab(&mut fake, "a", json!(1));
     render_panel_view(&mut fake, "a");
     // Synthetic stale-entry control for the existing !is_shown reset rule.
-    fake.git.history_panels.insert("unshown".into());
+    select_panel_tab(&mut fake, "unshown", json!(1));
     assert!(!fake.host.is_shown("unshown"));
     let root = render_panel_view(&mut fake, "unshown");
-    assert!(!fake.git.history_panels.contains("unshown"));
+    assert!(!fake.git.panels.contains_key("unshown"));
     assert_eq!(
         panel_history(&root)["children"][0]["text"],
         "Загрузка истории…"
     );
-    assert!(fake.git.history_panels.contains("a"));
+    assert!(fake.git.panels["a"].history);
+}
+
+#[test]
+fn tab_reset_keeps_the_selected_row_until_the_panel_is_released() {
+    let mut fake = panel_view_fixture();
+    fake.git
+        .edit_panel("a", |panel| panel.row = Some("file:src/lib.rs".into()));
+    select_panel_tab(&mut fake, "a", json!(1));
+    assert!(fake.git.panels["a"].history);
+    assert!(!fake.host.is_shown("a"));
+    render_panel_view(&mut fake, "a");
+    assert!(!fake.git.panels["a"].history);
+    assert_eq!(fake.git.panels["a"].row.as_deref(), Some("file:src/lib.rs"));
+    select_panel_tab(&mut fake, "a", json!(1));
+    select_panel_tab(&mut fake, "a", json!(0));
+    assert_eq!(fake.git.panels["a"].row.as_deref(), Some("file:src/lib.rs"));
+    fake.git.closed(&mut fake.host, "a");
+    assert!(fake.git.panels.is_empty());
 }
 
 #[test]
@@ -1498,13 +1514,13 @@ fn only_views_requesting_history_are_retained() {
             select_panel_tab(&mut fake, &view, index);
         }
     }
-    assert!(fake.git.history_panels.is_empty());
+    assert!(fake.git.panels.is_empty());
     for _ in 0..8 {
         select_panel_tab(&mut fake, "keep", json!(1));
     }
-    assert_eq!(fake.git.history_panels.len(), 1);
+    assert_eq!(fake.git.panels.len(), 1);
     select_panel_tab(&mut fake, "keep", json!(0));
-    assert!(fake.git.history_panels.is_empty());
+    assert!(fake.git.panels.is_empty());
 }
 
 #[test]
@@ -1535,7 +1551,7 @@ fn session_change_keeps_the_existing_tab_reset_policy() {
     select_panel_tab(&mut fake, "a", json!(1));
     select_panel_tab(&mut fake, "b", json!(1));
     fake.git.session_changed(&mut fake.host);
-    assert!(fake.git.history_panels.is_empty());
+    assert!(fake.git.panels.is_empty());
     // This checks the extension callback, not native selected-tab reconciliation.
 }
 
@@ -1763,9 +1779,13 @@ fn modern_amend_is_bound_to_full_head_not_other_refs() {
     status["head"]["hash"] = json!("abc1234fffffffffffffffffffffffffffffffff");
     fake.git.update(status);
     assert!(fake.git.draft == AmendDraft::Unavailable);
-    assert!(fake.git.amend && fake.git.message.is_empty());
+    assert!(fake.git.amend() && fake.git.message.is_empty());
     fake.act("commit", Value::Null);
     assert!(fake.git.mutation.is_none());
     fake.act("message", json!("my own"));
     assert!(fake.git.draft == AmendDraft::Authored);
+    assert!(fake.git.amend());
+    fake.act("amend", Value::Null);
+    assert!(!fake.git.amend());
+    assert_eq!(&*fake.git.message, "my own");
 }

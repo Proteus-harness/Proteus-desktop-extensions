@@ -35,7 +35,6 @@ pub struct Analytics {
 // decide which chat a page follows, including the unscoped session roster.
 struct Cache {
     entries: VecDeque<Cached>,
-    bytes: usize,
     entry_limit: usize,
     byte_limit: usize,
 }
@@ -47,7 +46,6 @@ impl Analytics {
             ttl,
             cache: Cache {
                 entries: VecDeque::new(),
-                bytes: 0,
                 entry_limit: ENTRIES,
                 byte_limit: BYTES,
             },
@@ -89,12 +87,11 @@ impl Analytics {
 
     /// Drops cached answers of one path, e.g. after `run_settled`.
     pub fn forget(&mut self, path: &str) {
-        self.cache.retain_cached(|key| key.0 != path);
+        self.cache.entries.retain(|entry| entry.key.0 != path);
     }
 
     pub fn clear(&mut self) {
         self.cache.entries.clear();
-        self.cache.bytes = 0;
     }
 
     /// Select of saved sessions; sends action `session`.
@@ -115,7 +112,8 @@ impl Analytics {
                 if self.ttl.is_some() {
                     // Core's global roster does not change when the picker
                     // selects a different report. Keep only its existing TTL.
-                    self.cache.retain_cached(|(path, session, query)| {
+                    self.cache.entries.retain(|entry| {
+                        let (path, session, query) = &entry.key;
                         path == SESSION_ROSTER && session.is_none() && query.is_empty()
                     });
                 } else {
@@ -193,7 +191,6 @@ impl Cache {
         };
         let entry = &self.entries[index];
         if ttl.is_some_and(|ttl| entry.fetched.elapsed() >= ttl) {
-            self.bytes -= entry.bytes;
             self.entries.remove(index);
             return None;
         }
@@ -215,11 +212,13 @@ impl Cache {
         if self.entry_limit == 0 {
             return value;
         }
-        while self.entries.len() >= self.entry_limit || bytes > self.byte_limit - self.bytes {
+        // Sum at most ENTRIES stored sizes on admission. Expiry and invalidation
+        // can drop entries without maintaining a second byte ledger.
+        let mut retained: usize = self.entries.iter().map(|entry| entry.bytes).sum();
+        while self.entries.len() >= self.entry_limit || bytes > self.byte_limit - retained {
             let removed = self.entries.pop_front().expect("occupied cache budget");
-            self.bytes -= removed.bytes;
+            retained -= removed.bytes;
         }
-        self.bytes += bytes;
         self.entries.push_back(Cached {
             key,
             fetched: Instant::now(),
@@ -227,17 +226,6 @@ impl Cache {
             bytes,
         });
         value
-    }
-
-    fn retain_cached(&mut self, retain: impl Fn(&Key) -> bool) {
-        self.entries.retain(|entry| {
-            if retain(&entry.key) {
-                true
-            } else {
-                self.bytes -= entry.bytes;
-                false
-            }
-        });
     }
 }
 

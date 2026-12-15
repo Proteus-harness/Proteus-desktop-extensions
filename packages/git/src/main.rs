@@ -54,16 +54,13 @@ pub struct Git {
     has_detailed_snapshot: bool,
     collapsed: HashSet<&'static str>,
     group: Group,
-    /// Only panels displaying History need the shared log. The host owns tab selection.
-    history_panels: HashSet<String>,
-    // Selection is a property of the mounted changes tree, not of the worktree.
-    selected_rows: HashMap<String, String>,
+    /// One sparse record per panel, not per worktree. The host owns tab selection.
+    panels: HashMap<String, PanelSelection>,
     // Selection shown by the graph inspector, not the branch history list.
     commit: Option<String>,
     // Only untouched automatic text belongs to Amend.
     message: Rc<str>,
     draft: AmendDraft,
-    amend: bool,
     /// The commit editor is hidden, only its footer shows.
     editor_collapsed: bool,
     signoff: bool,
@@ -81,9 +78,16 @@ pub struct Git {
     graph_query: details::GraphQuery,
 }
 
+#[derive(Default)]
+struct PanelSelection {
+    row: Option<String>,
+    history: bool,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum AmendDraft {
     #[default]
+    Off,
     Authored,
     LegacyPrefill,
     Loading,
@@ -98,6 +102,14 @@ impl AmendDraft {
             Self::Unavailable => Some("Введите сообщение или выберите Amend заново"),
             _ => None,
         }
+    }
+}
+
+fn amend_text(subject: &str, body: &str) -> Rc<str> {
+    if body.is_empty() {
+        subject.into()
+    } else {
+        format!("{subject}\n\n{body}").into()
     }
 }
 
@@ -209,7 +221,7 @@ fn preview(host: &Host) -> Value {
         json!({"path":"src/main.rs","status":"modified","staged":false}),
         json!({"path":"README.md","status":"added","staged":true}),
     ];
-    let (rows, _, _) = panel::change_rows(&entries, Group::default(), &HashSet::new(), None);
+    let (rows, _) = panel::change_rows(&entries, Group::default(), &HashSet::new(), None);
     badge_preview(host, badge_face("main"), tree("git-preview", rows, "tree"))
 }
 
@@ -248,8 +260,7 @@ impl Extension for Git {
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
-        self.selected_rows.remove(view);
-        self.history_panels.remove(view);
+        self.panels.remove(view);
         self.change_pages.remove(view);
         self.diffs.release_reader(view);
     }
@@ -261,13 +272,11 @@ impl Extension for Git {
         surface: Surface,
         argument: Option<&str>,
     ) -> Result {
-        // A view ID can change from a panel to a document/preview without a
-        // close. Only the currently mounted panel can own its tab selection.
-        if surface != Surface::Panel || !host.is_shown(view) {
-            self.history_panels.remove(view);
-        }
+        // Rebinding drops the panel. A fresh mount resets only the host tab.
         if surface != Surface::Panel {
-            self.selected_rows.remove(view);
+            self.panels.remove(view);
+        } else if !host.is_shown(view) {
+            self.select_panel_tab(view, None);
         }
         let document =
             (surface == Surface::Document).then(|| Document::parse(argument.unwrap_or_default()));
@@ -367,7 +376,7 @@ impl Extension for Git {
             }
         };
         match action {
-            "tab" => self.select_panel_tab(view, value),
+            "tab" => self.select_panel_tab(view, value.as_u64()),
             "group" => {
                 self.group = match value.as_str() {
                     Some("staging") => Group::Staging,
@@ -626,14 +635,8 @@ fn checkout_label(changes: &Value) -> (&str, Checkout) {
 fn amend_oid(changes: &Value) -> Option<&str> {
     let head = changes.at("head");
     let short = head.str("short");
-    head.opt_str("hash").filter(|oid| {
-        !short.is_empty()
-            && matches!(oid.len(), 40 | 64)
-            && oid.bytes().all(|c| c.is_ascii_hexdigit())
-            && oid
-                .get(..short.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(short))
-    })
+    head.opt_str("hash")
+        .filter(|oid| !short.is_empty() && history_data::oid_matches(oid, short))
 }
 
 fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
@@ -645,13 +648,22 @@ fn refs_identity(changes: &Value) -> (&Value, &Value, &Value) {
 }
 
 impl Git {
-    fn select_panel_tab(&mut self, view: &str, value: &Value) {
-        if value.as_u64().unwrap_or(0) as usize == 1 {
-            if !self.history_panels.contains(view) {
-                self.history_panels.insert(view.to_owned());
+    fn edit_panel(&mut self, view: &str, edit: impl FnOnce(&mut PanelSelection)) {
+        let panel = match self.panels.get_mut(view) {
+            Some(panel) => panel,
+            None => self.panels.entry(view.to_owned()).or_default(),
+        };
+        edit(panel);
+    }
+
+    fn select_panel_tab(&mut self, view: &str, index: Option<u64>) {
+        if index.unwrap_or(0) as usize == 1 {
+            self.edit_panel(view, |panel| panel.history = true);
+        } else if let Some(panel) = self.panels.get_mut(view) {
+            panel.history = false;
+            if panel.row.is_none() {
+                self.panels.remove(view);
             }
-        } else {
-            self.history_panels.remove(view);
         }
     }
 
@@ -865,8 +877,7 @@ impl Git {
             Mutation::Remote => self.invalidate_refs(),
             Mutation::Commit { clear_draft: true } => {
                 self.message = Rc::default();
-                self.amend = false;
-                self.draft = AmendDraft::Authored;
+                self.draft = AmendDraft::Off;
             }
             _ => {}
         }
@@ -881,43 +892,36 @@ impl Git {
         }
     }
 
+    // Only an enabled Amend can own an automatic prefill or wait for HEAD.
+    fn amend(&self) -> bool {
+        self.draft != AmendDraft::Off
+    }
+
     fn toggle_amend(&mut self, host: &Host) {
         self.preserve_new_draft();
-        self.amend = !self.amend;
-        if self.amend {
-            if self.message.trim().is_empty() {
-                if amend_oid(&self.changes).is_some() {
-                    self.draft = AmendDraft::Loading;
-                    self.continue_amend(host);
-                    return;
-                }
-                // Legacy status has no exact snapshot identity; keep its old
-                // synchronous/cached path, never apply a late short-hash result.
-                if self.changes.at("head").get("hash").is_some() {
-                    self.draft = AmendDraft::Unavailable;
-                    return;
-                }
-                let short = self.changes.at("head").str("short").to_owned();
-                let message = self
-                    .commit_details(host, &short)
-                    .map(|commit| {
-                        let (summary, body) =
-                            (commit.fields.str("summary"), commit.fields.str("body"));
-                        if body.is_empty() {
-                            summary.to_owned()
-                        } else {
-                            format!("{summary}\n\n{body}")
-                        }
-                    })
-                    .unwrap_or_else(|_| self.changes.at("head").str("summary").to_owned());
-                self.message = message.into();
-                self.draft = AmendDraft::LegacyPrefill;
+        if self.amend() {
+            if matches!(
+                std::mem::take(&mut self.draft),
+                AmendDraft::LegacyPrefill | AmendDraft::Ready
+            ) {
+                self.message = Rc::default();
             }
-        } else if matches!(
-            std::mem::take(&mut self.draft),
-            AmendDraft::LegacyPrefill | AmendDraft::Ready
-        ) {
-            self.message = Rc::default();
+        } else if !self.message.trim().is_empty() {
+            self.draft = AmendDraft::Authored;
+        } else if amend_oid(&self.changes).is_some() {
+            self.draft = AmendDraft::Loading;
+            self.continue_amend(host);
+        } else if self.changes.at("head").get("hash").is_some() {
+            self.draft = AmendDraft::Unavailable;
+        } else {
+            // Legacy status has no exact snapshot identity; keep its old
+            // synchronous/cached path, never apply a late short-hash result.
+            let short = self.changes.at("head").str("short").to_owned();
+            self.message = self
+                .commit_details(host, &short)
+                .map(|commit| amend_text(commit.fields.str("summary"), commit.fields.str("body")))
+                .unwrap_or_else(|_| self.changes.at("head").str("summary").into());
+            self.draft = AmendDraft::LegacyPrefill;
         }
     }
 
@@ -939,15 +943,11 @@ impl Git {
             if !commit.str("hash").eq_ignore_ascii_case(oid) {
                 proteus_extension::bail!("Ответ относится к другому коммиту");
             }
-            Ok(if body.is_empty() {
-                subject.to_owned()
-            } else {
-                format!("{subject}\n\n{body}")
-            })
+            Ok(amend_text(subject, body))
         });
         match result {
             Ok(message) => {
-                self.message = message.into();
+                self.message = message;
                 self.draft = AmendDraft::Ready;
             }
             Err(error) if error.is::<proteus_extension::HttpPending>() => {}
@@ -962,7 +962,9 @@ impl Git {
         if typed != &*self.message {
             self.preserve_new_draft();
             self.message = typed.into();
-            self.draft = AmendDraft::Authored;
+            if self.amend() {
+                self.draft = AmendDraft::Authored;
+            }
         }
     }
 
@@ -975,13 +977,14 @@ impl Git {
             return;
         }
         let entries = self.changes.list("entries");
-        let (counts, candidate) = model::Counts::scan(entries);
+        let counts = model::Counts::scan(entries);
         let suggestion = if self.message.is_empty() {
-            model::suggestion(candidate)
+            counts.suggestion()
         } else {
             None
         };
-        let button = model::commit_button(counts, self.amend, &self.message, suggestion.as_deref());
+        let button =
+            model::commit_button(counts, self.amend(), &self.message, suggestion.as_deref());
         let message = match button.message {
             Ok(message) => message,
             Err(reason) => {
@@ -989,7 +992,7 @@ impl Git {
                 return;
             }
         };
-        let body = json!({"message": message, "amend": self.amend,
+        let body = json!({"message": message, "amend": self.amend(),
                           "signoff": self.signoff, "no_verify": self.no_verify,
                           "all_tracked": button.all_tracked});
         self.submit(

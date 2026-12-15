@@ -326,8 +326,10 @@ impl Reads {
         }
         self.requests.retain(|_, entry| !entry.expired(now));
         if self.requests.len() < MAX_READS
-            && let Some(pending) =
-                ReadTransfer::start_read(host.prepare_http(path, query, None, None, inspector)?)?
+            && let Some(pending) = {
+                let request = host.prepare_http(path.to_owned(), query, None, None, inspector)?;
+                ReadTransfer::start_read(request)?
+            }
         {
             let wake = Wake::default();
             subscribe(&wake);
@@ -408,7 +410,8 @@ impl Host {
         body: Value,
         timeout: Duration,
     ) -> Result<PendingHttp> {
-        Transfer::start(self.prepare_http(path, &[], Some(body), Some(timeout), false)?)?
+        let request = self.prepare_http(path.to_owned(), &[], Some(body), Some(timeout), false)?;
+        Transfer::start(request)?
             .map(PendingHttp)
             .ok_or_else(|| anyhow!("Слишком много запросов расширения. Повторите действие."))
     }

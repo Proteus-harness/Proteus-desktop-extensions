@@ -30,23 +30,19 @@ fn many_saved_turns_share_entry_and_exact_encoded_byte_budgets() {
             analytics.cache.remember(key(turn), value.clone()).as_ref(),
             &value
         );
-        assert!(analytics.cache.entries.len() <= 4);
-        assert!(analytics.cache.bytes <= 1500);
-        assert_eq!(
-            analytics.cache.bytes,
-            analytics
-                .cache
-                .entries
-                .iter()
-                .map(|entry| entry.bytes)
-                .sum::<usize>()
-        );
+        let entries = &analytics.cache.entries;
+        assert!(entries.len() <= 4);
+        let expected = "/analysis".len()
+            + "/saved".len()
+            + format!(r#"[("turn_id", "{turn}")]"#).len()
+            + serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(entries.back().unwrap().bytes, expected);
+        assert!(entries.iter().map(|entry| entry.bytes).sum::<usize>() <= 1500);
     }
     assert!(cached(&mut analytics, 0).is_none());
     assert!(cached(&mut analytics, 499).is_some());
     analytics.forget("/analysis");
     assert!(analytics.cache.entries.is_empty());
-    assert_eq!(analytics.cache.bytes, 0);
 }
 
 #[test]
@@ -85,11 +81,10 @@ fn ttl_expiration_and_clear_release_retention_and_encoded_size_counts_utf8() {
     analytics.cache.entries.front_mut().unwrap().fetched = Instant::now() - Duration::from_secs(6);
     assert!(cached(&mut analytics, 1).is_none());
     assert!(expired.upgrade().is_none());
-    assert_eq!(analytics.cache.bytes, 0);
+    assert!(analytics.cache.entries.is_empty());
     analytics.cache.remember(key(2), json!({"text":"another"}));
     analytics.clear();
     assert!(analytics.cache.entries.is_empty());
-    assert_eq!(analytics.cache.bytes, 0);
 }
 
 #[test]

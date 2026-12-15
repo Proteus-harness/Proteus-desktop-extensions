@@ -17,24 +17,17 @@ pub fn details<'a>(steps: impl IntoIterator<Item = impl Into<Step<'a>>>) -> Valu
                 } else {
                     text
                 };
-                let (icon, tone) = match status {
-                    Status::Completed => ("circle-check", "success"),
-                    Status::InProgress => ("circle-dot", "warning"),
-                    Status::Pending => ("minus", "muted"),
-                    Status::Unknown => ("triangle-alert", "warning"),
+                let (icon, icon_tone, text_tone) = match status {
+                    Status::Completed => ("circle-check", "success", "muted"),
+                    Status::InProgress => ("circle-dot", "warning", "default"),
+                    Status::Pending => ("minus", "muted", "default"),
+                    Status::Unknown => ("triangle-alert", "warning", "default"),
                 };
                 let mut content = vec![
-                    ui::icon(icon).with("tone", tone),
+                    ui::icon(icon).with("tone", icon_tone),
                     ui::text("")
-                        .with("text", Value::String(label.into_owned()))
-                        .with(
-                            "tone",
-                            if status == Status::Completed {
-                                "muted"
-                            } else {
-                                "default"
-                            },
-                        ),
+                        .with("text", label.into_owned())
+                        .with("tone", text_tone),
                 ];
                 if status == Status::Unknown {
                     content.push(ui::muted("Статус неизвестен"));

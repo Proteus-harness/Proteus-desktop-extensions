@@ -30,13 +30,19 @@ struct Context {
 struct PopupRead {
     origin: Option<String>,
     usage: String,
-    use_compact_route: bool,
-    cached: Option<PopupRoot>,
+    phase: PopupPhase,
 }
 
-struct PopupRoot {
-    root: Arc<Value>,
-    retry_at: Option<Instant>,
+enum PopupPhase {
+    Reading {
+        compact: bool,
+    },
+    Ready(Arc<Value>),
+    Retry {
+        compact: bool,
+        root: Arc<Value>,
+        at: Instant,
+    },
 }
 
 impl Extension for Context {
@@ -160,7 +166,10 @@ fn preview_snapshot() -> Value {
 
 impl Context {
     fn retry_at(&self) -> Option<Instant> {
-        self.read.as_ref()?.cached.as_ref()?.retry_at
+        match &self.read.as_ref()?.phase {
+            PopupPhase::Retry { at, .. } => Some(*at),
+            _ => None,
+        }
     }
 
     fn invalidate(&mut self, host: &Host, manual: bool) {
@@ -192,20 +201,26 @@ impl Context {
             .is_none_or(|read| read.origin.as_ref() != origin || !key_matches(&read.usage, usage))
         {
             host.invalidate_http_reads();
-            // A new hint must not erase the retry interval of the same server.
-            let cached = self
+            let compact = usage
+                .and_then(|hint| hint.f64("used"))
+                .is_some_and(|used| used >= 0.);
+            // Same-server backoff survives a new hint, but the next read uses
+            // the new hint's route rather than the old fallback choice.
+            let phase = match self
                 .read
                 .take()
                 .filter(|read| read.origin.as_ref() == origin)
-                .and_then(|read| read.cached)
-                .filter(|cached| cached.retry_at.is_some());
+            {
+                Some(PopupRead {
+                    phase: PopupPhase::Retry { root, at, .. },
+                    ..
+                }) => PopupPhase::Retry { compact, root, at },
+                _ => PopupPhase::Reading { compact },
+            };
             self.read = Some(PopupRead {
                 origin: origin.cloned(),
                 usage: usage.map(ToString::to_string).unwrap_or_default(),
-                use_compact_route: usage
-                    .and_then(|hint| hint.f64("used"))
-                    .is_some_and(|used| used >= 0.),
-                cached,
+                phase,
             });
         }
         self.read.as_mut().unwrap().root(host)
@@ -214,44 +229,46 @@ impl Context {
 
 impl PopupRead {
     fn root(&mut self, host: &Host) -> Arc<Value> {
-        if let Some(cached) = &self.cached
-            && cached.retry_at.is_none_or(|at| Instant::now() < at)
-        {
-            return Arc::clone(&cached.root);
-        }
-
-        let cached = match self.snapshot(host) {
+        let mut compact = match &self.phase {
+            PopupPhase::Ready(root) => return Arc::clone(root),
+            PopupPhase::Retry { root, at, .. } if Instant::now() < *at => return Arc::clone(root),
+            PopupPhase::Reading { compact } | PopupPhase::Retry { compact, .. } => *compact,
+        };
+        match Self::snapshot(host, &mut compact) {
             Ok(snapshot) => {
                 // Once projected, this session's views only need the root.
                 host.invalidate_http_reads();
-                PopupRoot {
-                    root: Arc::new(view::root(
-                        Arc::unwrap_or_clone(snapshot),
-                        host.has_feature(OPTIONAL_LEGEND),
-                    )),
-                    retry_at: None,
-                }
+                let root = Arc::new(view::root(
+                    Arc::unwrap_or_clone(snapshot),
+                    host.has_feature(OPTIONAL_LEGEND),
+                ));
+                self.phase = PopupPhase::Ready(Arc::clone(&root));
+                root
             }
             Err(error) if error.is::<HttpPending>() => {
-                self.cached = None;
+                self.phase = PopupPhase::Reading { compact };
                 static LOADING: LazyLock<Arc<Value>> =
                     LazyLock::new(|| Arc::new(loading("Загрузка контекста…")));
-                return Arc::clone(&LOADING);
+                Arc::clone(&LOADING)
             }
-            Err(error) => PopupRoot {
-                root: Arc::new(row(vec![
+            Err(error) => {
+                let root = Arc::new(row(vec![
                     muted(format!("Не удалось получить контекст: {error}")),
                     button("Повторить", "refresh").with("icon", "refresh-cw"),
-                ])),
-                retry_at: Some(Instant::now() + RETRY_DELAY),
-            },
-        };
-        Arc::clone(&self.cached.insert(cached).root)
+                ]));
+                self.phase = PopupPhase::Retry {
+                    compact,
+                    root: Arc::clone(&root),
+                    at: Instant::now() + RETRY_DELAY,
+                };
+                root
+            }
+        }
     }
 
     /// The hint picks a route. The actual report always comes from Core.
-    fn snapshot(&mut self, host: &Host) -> Result<Arc<Value>> {
-        if self.use_compact_route {
+    fn snapshot(host: &Host, compact: &mut bool) -> Result<Arc<Value>> {
+        if *compact {
             match host.deferred_shared_api("/context", &[("view", "usage")]) {
                 Ok(snapshot) => {
                     // An older server may have sent a full report already.
@@ -274,7 +291,7 @@ impl PopupRead {
             }
             // Stay on this route while it is pending. The compact reply may
             // expire in the SDK before a slow full response arrives.
-            self.use_compact_route = false;
+            *compact = false;
         }
         host.deferred_shared_api("/context", &[])
     }

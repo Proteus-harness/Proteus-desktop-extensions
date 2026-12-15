@@ -130,17 +130,17 @@ fn folded_expand_all_agrees_with_ordinary_expand_and_collapse_intent() {
     all.lines("p", &mut loader(&folders)).unwrap();
     one.expand("a/b", &mut loader(&folders));
     all.expand_all("a/b", &mut loader(&folders));
-    assert_eq!(one.expanded, all.expanded);
+    assert_eq!(one.open_paths(), all.open_paths());
     one.collapse("a/b");
     all.collapse("a/b");
-    assert_eq!(one.expanded, all.expanded);
-    assert_eq!(all.expanded, HashSet::from([String::new()]));
+    assert_eq!(one.open_paths(), all.open_paths());
+    assert_eq!(all.open_paths(), HashSet::from([String::new()]));
 
     one.expand("a/b", &mut loader(&folders));
     all.expand_all("a/b", &mut loader(&folders));
     one.clear_expanded_subtree("a/b");
     all.clear_expanded_subtree("a/b");
-    assert_eq!(one.expanded, all.expanded);
+    assert_eq!(one.open_paths(), all.open_paths());
     assert!(all.is_expanded("a")); // Existing collapse_all scope is unchanged.
     assert!(!all.is_expanded("a/b"));
 }
@@ -173,7 +173,10 @@ fn collapse_removes_only_the_path_prefixes_inside_its_folded_head() {
         ("a/b", Some("unrelated")),
     ] {
         let mut project = Project {
-            expanded: keys.into_iter().map(str::to_owned).collect(),
+            expanded: keys
+                .into_iter()
+                .map(|path| (path.to_owned(), None))
+                .collect(),
             ..Project::default()
         };
         if let Some(head) = head {
@@ -186,10 +189,15 @@ fn collapse_removes_only_the_path_prefixes_inside_its_folded_head() {
             .map(str::to_owned)
             .collect();
         project.collapse(path);
-        assert_eq!(project.expanded, expected, "path={path:?}, head={head:?}");
+        assert_eq!(
+            project.open_paths(),
+            expected,
+            "path={path:?}, head={head:?}"
+        );
         project.collapse(path);
         assert_eq!(
-            project.expanded, expected,
+            project.open_paths(),
+            expected,
             "repeating collapse changed a sibling"
         );
     }
@@ -205,13 +213,13 @@ fn expand_all_without_a_known_folded_head_does_not_reveal_other_ancestors() {
     let mut plain = Project::default();
     plain.expand_all("outer/target", &mut loader(&folders));
     assert_eq!(
-        plain.expanded,
+        plain.open_paths(),
         HashSet::from([String::new(), "outer/target".into()])
     );
     let mut root = Project::default();
     root.expand_all("", &mut loader(&folders));
     assert_eq!(
-        root.expanded,
+        root.open_paths(),
         HashSet::from([String::new(), "outer".into(), "outer/target".into(),])
     );
 }
@@ -226,8 +234,10 @@ fn recorded_folded_head_needs_no_extra_reads_after_cache_invalidation() {
     ]);
     let mut project = Project::default();
     project.expand("outer", &mut loader(&before));
-    project.lines("p", &mut loader(&before)).unwrap();
-    assert_eq!(project.heads["outer/a/b"], "outer/a");
+    let rows = project.lines("p", &mut loader(&before)).unwrap();
+    let row = rows.iter().find(|row| row.path() == "outer/a/b").unwrap();
+    assert_eq!(row.id(), "outer/a");
+    assert!(std::ptr::eq(row.id(), project.heads[row.path()].as_ref()));
     project.invalidate(true); // The last rendered heads are deliberately retained.
     let mut reads = Vec::new();
     project.expand_all("outer/a/b", &mut |path| {
@@ -241,6 +251,8 @@ fn recorded_folded_head_needs_no_extra_reads_after_cache_invalidation() {
     project.invalidate(false);
     project.lines("p", &mut loader(&gone)).unwrap();
     assert!(!project.is_expanded("outer/a"));
+    assert_eq!(project.folder_for_row("outer/a"), None);
+    assert_eq!(row.id(), "outer/a"); // A sibling still holds the old snapshot.
 }
 
 #[test]
@@ -330,7 +342,7 @@ fn folds_single_folder_chains_into_one_row() {
     assert!(project.is_expanded("a") && project.is_expanded("a/b"));
 
     project.collapse("a/b/c");
-    assert_eq!(project.expanded, HashSet::from([String::new()]));
+    assert_eq!(project.open_paths(), HashSet::from([String::new()]));
     let lines = project.lines("proj", &mut load).unwrap();
     assert_eq!(lines[1].label(), "a/b/c");
 }
@@ -378,7 +390,7 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
             (length > CHAIN + 1).then_some(false)
         );
         project.collapse(path);
-        assert_eq!(project.expanded, HashSet::from([String::new()]));
+        assert_eq!(project.open_paths(), HashSet::from([String::new()]));
         assert_eq!(project.lines("p", &mut load).unwrap(), rows);
     }
 }
@@ -413,29 +425,31 @@ fn expand_all_and_collapse_all_stay_below_the_folder() {
     let mut project = Project::default();
     let mut load = loader(&folders);
     project.expand_all("a", &mut load);
-    assert!(project.expanded.contains("a/b") && !project.expanded.contains("z"));
-    project.expanded.insert("z".to_owned());
+    assert!(project.is_expanded("a/b") && !project.is_expanded("z"));
+    project.mark_open("z".to_owned());
     project.clear_expanded_subtree("a");
-    assert!(!project.expanded.contains("a") && !project.expanded.contains("a/b"));
-    assert!(project.expanded.contains("z"));
+    assert!(!project.is_expanded("a") && !project.is_expanded("a/b"));
+    assert!(project.is_expanded("z"));
     project.clear_expanded_subtree("");
-    assert_eq!(project.expanded, HashSet::from([String::new()]));
+    assert_eq!(project.open_paths(), HashSet::from([String::new()]));
 }
 
 #[test]
 fn refresh_drops_vanished_folders_and_keeps_renamed_ones() {
     let before = workspace(&[("", &[("a", true), ("b", true)]), ("a", &[]), ("b", &[])]);
     let mut project = Project::default();
-    project.expanded.extend(["a".to_owned(), "b".to_owned()]);
+    for path in ["a".to_owned(), "b".to_owned()] {
+        project.mark_open(path);
+    }
     project.lines("p", &mut loader(&before)).unwrap();
     let after = workspace(&[("", &[("b", true)]), ("b", &[])]);
     project.invalidate(true);
     project.lines("p", &mut loader(&after)).unwrap();
-    assert!(!project.expanded.contains("a") && project.expanded.contains("b"));
+    assert!(!project.is_expanded("a") && project.is_expanded("b"));
     assert!(!project.exists("a") && project.exists("b"));
 
     project.moved("b", "c");
-    assert!(project.expanded.contains("c") && !project.expanded.contains("b"));
+    assert!(project.is_expanded("c") && !project.is_expanded("b"));
 }
 
 #[test]
@@ -456,7 +470,9 @@ fn failed_expanded_listing_keeps_intent_and_retries_on_partial_refresh() {
         ("a/b", &[("nested.rs", false)]),
     ]);
     let mut project = Project::default();
-    project.expanded.extend(["a".into(), "a/b".into()]);
+    for path in ["a".into(), "a/b".into()] {
+        project.mark_open(path);
+    }
     project.lines("p", &mut loader(&folders)).unwrap();
     project.invalidate(false);
 
@@ -518,14 +534,16 @@ fn collapsed_failure_expires_but_successful_lookahead_stays_cached() {
             .iter()
             .any(|line| line.path == "a/b" && line.kind.expanded() == Some(false))
     );
-    assert_eq!(project.expanded, HashSet::from([String::new()]));
+    assert_eq!(project.open_paths(), HashSet::from([String::new()]));
 }
 
 #[test]
 fn only_complete_parent_absence_prunes_unknown_descendants() {
     let folders = workspace(&[("", &[("a", true)]), ("a", &[("b", true)]), ("a/b", &[])]);
     let mut project = Project::default();
-    project.expanded.extend(["a".into(), "a/b".into()]);
+    for path in ["a".into(), "a/b".into()] {
+        project.mark_open(path);
+    }
     project
         .listings
         .insert(String::new(), Fresh(Rc::new(folders[""].clone())));
@@ -556,7 +574,7 @@ fn only_complete_parent_absence_prunes_unknown_descendants() {
 fn recovered_listing_does_not_reverse_explicit_collapse() {
     let folders = workspace(&[("", &[("a", true)]), ("a", &[("file.rs", false)])]);
     let mut project = Project::default();
-    project.expanded.insert("a".into());
+    project.mark_open("a".into());
     project.lines("p", &mut loader(&folders)).unwrap();
     project.invalidate(false);
     let mut unavailable = |path: &str| {
@@ -605,14 +623,14 @@ fn failed_collapsed_lookahead_still_obeys_per_render_budget() {
     project.invalidate(false);
     project.lines("p", &mut load).unwrap();
     assert_eq!(attempts.get(), LOOKAHEAD * 2);
-    assert_eq!(project.expanded, HashSet::from([String::new()]));
+    assert_eq!(project.open_paths(), HashSet::from([String::new()]));
 }
 
 #[test]
 fn failed_full_refresh_also_preserves_expanded_intent() {
     let folders = workspace(&[("", &[("a", true)]), ("a", &[("file.rs", false)])]);
     let mut project = Project::default();
-    project.expanded.insert("a".into());
+    project.mark_open("a".into());
     project.lines("p", &mut loader(&folders)).unwrap();
     project.invalidate(true);
     let mut unavailable = |path: &str| {
@@ -706,7 +724,9 @@ fn open_branches_keep_their_rows_and_types_while_each_replacement_is_pending() {
         data.insert(folder.into(), Listing::parse(&json!({"entries": entries})));
     }
     let mut project = Project::default();
-    project.expanded.extend(["a".into(), "b".into()]);
+    for path in ["a".into(), "b".into()] {
+        project.mark_open(path);
+    }
     let before = project.lines("p", &mut loader(&data)).unwrap();
     assert_eq!(before.len(), 304);
     project.invalidate(false);
@@ -797,7 +817,7 @@ fn one_click_finishes_a_cold_folded_chain_under_its_original_row_id() {
         }
     }
     project.collapse("a/b/c");
-    assert_eq!(project.expanded, HashSet::from([String::new()]));
+    assert_eq!(project.open_paths(), HashSet::from([String::new()]));
 }
 
 #[test]
@@ -871,7 +891,7 @@ fn a_confirmed_removal_drops_cached_descendants_and_their_open_state() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert!(project.listings.keys().all(String::is_empty));
-    assert_eq!(project.expanded, HashSet::from([String::new()]));
+    assert_eq!(project.open_paths(), HashSet::from([String::new()]));
     assert!(!project.listings.values().any(|row| matches!(row, Stale(_))));
 }
 
@@ -1016,11 +1036,11 @@ fn folder_rename_moves_only_the_original_matching_keys() {
     let mut project = Project::default();
     project.expanded = ["", "src", "src/sub", "src/sub/a", "src-other", "lib"]
         .into_iter()
-        .map(str::to_owned)
+        .map(|path| (path.to_owned(), None))
         .collect();
     project.moved("src", "src/sub");
     assert_eq!(
-        project.expanded,
+        project.open_paths(),
         [
             "",
             "src/sub",
@@ -1036,7 +1056,7 @@ fn folder_rename_moves_only_the_original_matching_keys() {
     project.moved("src/sub", "lib");
     project.moved("", "ignored");
     assert_eq!(
-        project.expanded,
+        project.open_paths(),
         ["", "lib", "lib/sub", "lib/sub/a", "src-other"]
             .into_iter()
             .map(str::to_owned)
@@ -1116,8 +1136,8 @@ fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
 #[test]
 fn reveal_opens_outer_ancestors_even_when_inner_folder_is_remembered() {
     let mut project = Project::default();
-    project.expanded.insert("папка/β".into());
-    project.expanded.insert("sibling".into());
+    project.mark_open("папка/β".into());
+    project.mark_open("sibling".into());
     project.reveal("папка/β/файл.rs");
     assert!(project.is_expanded("папка/β"));
     assert!(project.is_expanded("папка"));
@@ -1133,7 +1153,7 @@ fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
         let mut entries = Vec::new();
         for index in 0..32 {
             let path = format!("{parent}/{index}");
-            p.expanded.insert(path.clone());
+            p.mark_open(path.clone());
             if index % 3 != 0 {
                 entries.push(Entry::new(
                     index.to_string().into(),
@@ -1159,9 +1179,9 @@ fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
             })),
         );
     }
-    p.expanded.insert("unknown/nested".into());
+    p.mark_open("unknown/nested".into());
     p.prune();
-    assert!(p.expanded.contains("") && p.expanded.contains("unknown/nested"));
+    assert!(p.is_expanded("") && p.is_expanded("unknown/nested"));
     for index in 0..32 {
         for parent in ["a", "b", "partial"] {
             assert_eq!(

@@ -114,26 +114,27 @@ impl EncodedByteBudget {
         self.bytes
     }
 
-    fn add(&mut self, len: usize) -> Option<()> {
+    // Cached byte counts and freshly serialized chunks share the same admission rule.
+    pub(crate) fn charge(&mut self, len: usize) -> Result<(), &'static str> {
         self.bytes = self
             .bytes
             .checked_add(len)
-            .filter(|bytes| *bytes <= self.limit)?;
-        Some(())
+            .filter(|bytes| *bytes <= self.limit)
+            .ok_or(self.message)?;
+        Ok(())
     }
 }
 
 #[cfg(feature = "http-api")]
 impl std::fmt::Write for EncodedByteBudget {
     fn write_str(&mut self, input: &str) -> std::fmt::Result {
-        self.add(input.len()).ok_or(std::fmt::Error)
+        self.charge(input.len()).map_err(|_| std::fmt::Error)
     }
 }
 
 impl std::io::Write for EncodedByteBudget {
     fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        self.add(input.len())
-            .ok_or_else(|| std::io::Error::other(self.message))?;
+        self.charge(input.len()).map_err(std::io::Error::other)?;
         Ok(input.len())
     }
 

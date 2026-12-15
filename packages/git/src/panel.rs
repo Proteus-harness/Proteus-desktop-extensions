@@ -10,20 +10,8 @@ use proteus_extension::ui::{
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::model::{self, Counts, FileRow, Group, Staging};
-use crate::widgets::{danger, stage_action, status_icon};
+use crate::widgets::{danger, file_status, stage_action};
 use crate::{Git, branch_name, history};
-
-pub fn status_label(status: &str) -> &str {
-    match status {
-        "conflict" => "конфликт",
-        "deleted" => "удалён",
-        "untracked" => "новый",
-        "added" => "добавлен",
-        "renamed" => "переименован",
-        "modified" => "изменён",
-        other => other,
-    }
-}
 
 /// Zed's entry context menu.
 fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Value {
@@ -90,7 +78,7 @@ pub fn change_rows<'a>(
     group: Group,
     collapsed: &std::collections::HashSet<&'static str>,
     selected: Option<&str>,
-) -> (Vec<Value>, Counts, Option<&'a Value>) {
+) -> (Vec<Value>, Counts<'a>) {
     fn checked(staging: Staging) -> Value {
         match staging {
             Staging::Staged => true.into(),
@@ -99,7 +87,7 @@ pub fn change_rows<'a>(
         }
     }
 
-    let (counts, candidate, sections) =
+    let (counts, sections) =
         model::panel_sections(entries, group, |section| !collapsed.contains(section.key()));
     let mut rows = Vec::new();
     for bucket in sections {
@@ -114,7 +102,7 @@ pub fn change_rows<'a>(
         for entry in bucket.items {
             let path = entry.str("path");
             let status = entry.str("status");
-            let (icon, tone) = status_icon(status);
+            let display = file_status(status);
             let id = row.id(path);
             let staging = model::staging(entry);
             let parent = model::parent(path);
@@ -124,7 +112,7 @@ pub fn change_rows<'a>(
                     .to_owned(),
                 None => parent.to_owned(),
             };
-            let hint = format!("{path} — {}", status_label(status));
+            let hint = format!("{path} — {}", display.label);
             let is_selected = selected == Some(id.as_str()) || selected == Some(path);
             // Move owned projections and the menu directly into their wire slots.
             // Tighten formatted strings as the previous JSON conversion did.
@@ -134,11 +122,11 @@ pub fn change_rows<'a>(
                 ("detail", detail.into()),
                 ("depth", 1.into()),
                 ("expanded", Value::Null),
-                ("icon", icon.into()),
-                ("icon_tone", tone.into()),
+                ("icon", display.icon.into()),
+                ("icon_tone", display.tone.into()),
                 ("selected", is_selected.into()),
                 ("checked", checked(row.staging(|| staging))),
-                ("strike", (status == "deleted").into()),
+                ("strike", display.strike.into()),
                 (
                     "menu",
                     entry_menu(path, status, staging, model::untracked(entry)),
@@ -150,7 +138,7 @@ pub fn change_rows<'a>(
             rows.push(Value::from_iter(fields.into_iter().chain(counts)));
         }
     }
-    (rows, counts, candidate)
+    (rows, counts)
 }
 
 fn ask(title: &str, message: &str, ok: &str) -> Value {
@@ -161,7 +149,7 @@ fn ask(title: &str, message: &str, ok: &str) -> Value {
 }
 
 /// Zed's panel context menu, opened by the chevron of «Добавить всё».
-fn panel_menu(counts: Counts) -> Vec<Value> {
+fn panel_menu(counts: Counts<'_>) -> Vec<Value> {
     fn discard(entry: Value, count: usize, title: &str, message: &str, ok: &str) -> Value {
         entry
             .with("danger", true)
@@ -172,7 +160,7 @@ fn panel_menu(counts: Counts) -> Vec<Value> {
     vec![
         item("Stage All", "stage_all")
             .with("icon", "plus")
-            .with("disabled", counts.unstaged == 0),
+            .with("disabled", !counts.has_unstaged),
         item("Unstage All", "unstage_all")
             .with("icon", "minus")
             .with("disabled", counts.staged == 0),
@@ -367,26 +355,27 @@ impl Git {
     }
 
     pub fn panel(&mut self, host: &Host, view: &str) -> Value {
+        let selection = self.panels.get(view);
+        let history = selection.is_some_and(|panel| panel.history);
         let changes = Arc::clone(&self.changes);
         if !changes.bool("repository") {
             return fill(vec![empty("Нет git-репозитория")]);
         }
-        let (rows, counts, candidate) = change_rows(
+        let (rows, counts) = change_rows(
             changes.list("entries"),
             self.group,
             &self.collapsed,
-            self.selected_rows.get(view).map(String::as_str),
+            selection.and_then(|panel| panel.row.as_deref()),
         );
         let mut changes_tab = self.changes_tab(&changes, counts, rows);
         changes_tab.extend(self.error.as_ref().map(danger));
         changes_tab.push(self.footer(host, &changes));
         let head = changes.at("head");
         let short = head.opt_str("short").filter(|short| !short.is_empty());
-        let suggestion = model::suggestion(candidate);
-        changes_tab.push(self.commit_editor(short.is_some(), counts, suggestion));
+        changes_tab.push(self.commit_editor(short.is_some(), counts));
         // If History is selected, its first page can also answer whether HEAD
         // has a parent. The hidden tab stays lazy and keeps the one-row lookup.
-        let history_tab = if self.history_panels.contains(view) {
+        let history_tab = if history {
             self.history_tab(host, &changes)
         } else {
             vec![proteus_extension::ui::loading("Загрузка истории…")]
@@ -397,9 +386,9 @@ impl Git {
         panel_tabs(counts.total, changes_tab, history_tab)
     }
 
-    fn changes_tab(&self, changes: &Value, counts: Counts, rows: Vec<Value>) -> Vec<Value> {
+    fn changes_tab(&self, changes: &Value, counts: Counts<'_>, rows: Vec<Value>) -> Vec<Value> {
         let clean = counts.total == 0;
-        let stages = clean || counts.unstaged > 0;
+        let stages = clean || counts.has_unstaged;
         let (label, action) = if stages {
             ("Stage All", "stage_all")
         } else {
@@ -498,9 +487,10 @@ impl Git {
     }
 
     /// Zed's commit editor and the commit footer under it.
-    fn commit_editor(&self, has_head: bool, counts: Counts, suggestion: Option<String>) -> Value {
+    fn commit_editor(&self, has_head: bool, counts: Counts<'_>) -> Value {
+        let suggestion = counts.suggestion();
         let mut state =
-            model::commit_button(counts, self.amend, &self.message, suggestion.as_deref());
+            model::commit_button(counts, self.amend(), &self.message, suggestion.as_deref());
         let wait = self.draft.wait();
         if let Some(reason) = wait {
             state.message = Err(reason);
@@ -510,14 +500,14 @@ impl Git {
             .unwrap_or("Введите сообщение коммита");
         let mut options = Vec::new();
         if has_head {
-            options.push(item("Amend Commit", "amend").with("checked", self.amend));
+            options.push(item("Amend Commit", "amend").with("checked", self.amend()));
         }
         options.extend([
             item("Подпись (signoff)", "signoff").with("checked", self.signoff),
             item("Skip Hooks", "no_verify").with("checked", self.no_verify),
         ]);
         let flags: String = [
-            (self.amend, " --amend"),
+            (self.amend(), " --amend"),
             (self.signoff, " --signoff"),
             (self.no_verify, " --no-verify"),
         ]

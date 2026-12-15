@@ -33,6 +33,14 @@ struct Quota {
     expedite_next_poll: Cell<bool>,
 }
 
+// A retry still owns the failed badge, but not its old retry action.
+enum Reading<'a> {
+    Ready(&'a Value),
+    Empty(&'static str),
+    Retrying,
+    Failed(&'a str),
+}
+
 // A reusable reading owns its deadline even when it was too large to share.
 enum Expiry {
     Local(Instant),
@@ -167,14 +175,28 @@ impl Extension for Quota {
             self.live_views.insert(view.to_owned());
         }
         self.refresh(host);
+        let reading = self.reading();
+        let popup = |children| stack(children).with("gap", "small");
+        let message = match reading {
+            Reading::Ready(snapshot) => {
+                if surface == Surface::Popup {
+                    host.show(view, popup(view::render(snapshot, now(), hide_zero).0));
+                } else {
+                    Self::present(host, view, snapshot, hide_zero);
+                }
+                return Ok(());
+            }
+            Reading::Empty(message) => message.into(),
+            Reading::Retrying => "Загрузка…".into(),
+            Reading::Failed(error) => format!("Не удалось получить: {error}"),
+        };
         if surface == Surface::Popup {
-            let children = match self.snapshot() {
-                Ok(snapshot) => view::render(snapshot, now(), hide_zero).0,
-                Err(message) => view::status(message, self.can_retry()),
-            };
-            host.show(view, stack(children).with("gap", "small"));
+            let retry = matches!(reading, Reading::Failed(_));
+            host.show(view, popup(view::status(message, retry)));
         } else {
-            self.present(host, view, hide_zero);
+            let hide = matches!(reading, Reading::Empty(_))
+                && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT);
+            host.send_badge(view, "Лимиты модели", vec![message], None, hide);
         }
         Ok(())
     }
@@ -218,7 +240,10 @@ impl Extension for Quota {
         }
         // A delayed retry from a previous popup must not invalidate a newer
         // successful reading, or enqueue another request during the retry.
-        if action == "refresh" && host.surface(view) == Some(Surface::Popup) && self.can_retry() {
+        if action == "refresh"
+            && host.surface(view) == Some(Surface::Popup)
+            && matches!(self.reading(), Reading::Failed(_))
+        {
             recent::invalidate();
             self.stale = true;
         }
@@ -298,36 +323,20 @@ impl Quota {
         self.response = Some(result);
     }
 
-    fn can_retry(&self) -> bool {
-        self.request.is_none() && matches!(self.response, Some(Err(_)))
-    }
-
-    fn snapshot(&self) -> std::result::Result<&Value, String> {
+    fn reading(&self) -> Reading<'_> {
         match &self.response {
-            Some(Err(_)) if self.request.is_some() => Err("Загрузка…".into()),
-            Some(Err(error)) => Err(format!("Не удалось получить: {error}")),
-            _ if self.active_config.is_none() => Err("Нет активной сессии.".into()),
-            None => Err("Загрузка…".into()),
-            Some(Ok(snapshot)) if snapshot.is_null() => Err("Провайдер не сообщает лимиты.".into()),
-            Some(Ok(snapshot)) => Ok(snapshot),
+            Some(Err(_)) if self.request.is_some() => Reading::Retrying,
+            Some(Err(error)) => Reading::Failed(error),
+            _ if self.active_config.is_none() => Reading::Empty("Нет активной сессии."),
+            None => Reading::Empty("Загрузка…"),
+            Some(Ok(snapshot)) if snapshot.is_null() => {
+                Reading::Empty("Провайдер не сообщает лимиты.")
+            }
+            Some(Ok(snapshot)) => Reading::Ready(snapshot),
         }
     }
 
-    fn present(&self, host: &Host, view: &str, hide_zero: bool) {
-        let snapshot = match self.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(message) => {
-                host.send_badge(
-                    view,
-                    "Лимиты модели",
-                    vec![message],
-                    None,
-                    !matches!(self.response, Some(Err(_)))
-                        && metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
-                );
-                return;
-            }
-        };
+    fn present(host: &Host, view: &str, snapshot: &Value, hide_zero: bool) {
         let BadgeSummary {
             remaining,
             status,

@@ -4,7 +4,7 @@
 use crate::history_data::{self, LogEntry};
 use crate::inline_list::InlineList;
 use crate::model::line_counts;
-use crate::widgets::{danger, icon_button, status_icon};
+use crate::widgets::{danger, file_status, icon_button};
 use crate::{Git, history};
 use proteus_extension::ui::{
     Node, bar, button, disclosure, divider, empty, fill, note, person, search, spacer, split,
@@ -79,9 +79,8 @@ fn files_in<'a>(
                 continue;
             }
             let leaf_path = file.str("path");
-            let status = file.str("status");
-            let (icon, tone) = status_icon(status);
-            let mut entry = json!({"id":leaf_path,"label":name,"depth":depth,"icon":icon,"icon_tone":tone,"selected":picked == Some(leaf_path),"strike":status=="deleted","hint":leaf_path});
+            let display = file_status(file.str("status"));
+            let mut entry = json!({"id":leaf_path,"label":name,"depth":depth,"icon":display.icon,"icon_tone":display.tone,"selected":picked == Some(leaf_path),"strike":display.strike,"hint":leaf_path});
             if let Some((a, d)) = lines {
                 entry["stats"] = stats(a, d);
             }

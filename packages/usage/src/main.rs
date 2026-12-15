@@ -18,19 +18,34 @@ const TITLE: &str = "Объём сессии";
 struct Usage {
     views: HashSet<String>,
     origin: Option<String>,
-    summary: SummaryCache,
+    wake: Option<Wake>,
+    // Only derived totals survive a read; a cache miss need not erase them.
+    totals: Option<report::Totals>,
+}
+
+// Only a failed read must wait even if another run settles. No wake is
+// scheduled while the SDK owns a pending request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Wake {
+    Fresh(Instant),
+    Retry(Instant),
 }
 
 impl Usage {
+    fn reset(&mut self, host: &Host, origin: Option<&String>) {
+        host.invalidate_http_reads();
+        self.origin = origin.cloned();
+        self.wake = None;
+        self.totals = None;
+    }
+
     fn release_view(&mut self, host: &Host, view: &str) {
         if self.views.remove(view) && self.views.is_empty() {
-            host.invalidate_http_reads();
-            self.origin = None;
-            self.summary = SummaryCache::default();
+            self.reset(host, None);
         }
     }
 
-    fn totals(&mut self, host: &Host, view: &str) -> Option<&report::Totals> {
+    fn read_totals(&mut self, host: &Host, view: &str) -> Option<&report::Totals> {
         if host.session.as_deref().is_none_or(str::is_empty) {
             self.release_view(host, view);
             return None;
@@ -40,24 +55,28 @@ impl Usage {
         }
         let origin = host.server.as_ref().map(|server| &server.origin);
         if self.origin.as_ref() != origin {
-            host.invalidate_http_reads();
-            self.origin = origin.cloned();
-            self.summary = SummaryCache::default();
+            self.reset(host, origin);
         }
-        if self.summary.refresh_due() {
-            self.summary.deadline = None;
+        if self.poll().is_none_or(|remaining| remaining.is_zero()) {
             match host.deferred_shared_api("/usage", &[("source", "cache")]) {
                 Ok(snapshot) => {
-                    self.summary.update(&snapshot);
+                    self.update(&snapshot);
                     // Other visible views share the scalars. Release the SDK's
                     // temporary ledger immediately after folding it.
                     host.invalidate_http_reads();
                 }
-                Err(error) if error.is::<HttpPending>() => {}
-                Err(_) => self.summary.complete(true),
+                Err(error) if error.is::<HttpPending>() => self.wake = None,
+                Err(_) => self.wake = Some(Wake::Retry(Instant::now() + POLL)),
             }
         }
-        self.summary.totals.as_ref()
+        self.totals.as_ref()
+    }
+
+    fn update(&mut self, snapshot: &Value) {
+        if !snapshot.is_null() {
+            self.totals = Some(report::summarize(snapshot.list("requests")));
+        }
+        self.wake = Some(Wake::Fresh(Instant::now() + POLL));
     }
 }
 
@@ -70,9 +89,8 @@ impl Extension for Usage {
         if self.views.is_empty() {
             return None;
         }
-        self.summary
-            .deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        let (Wake::Fresh(at) | Wake::Retry(at)) = self.wake?;
+        Some(at.saturating_duration_since(Instant::now()))
     }
 
     fn poll_ready(&self) -> bool {
@@ -87,7 +105,7 @@ impl Extension for Usage {
         // still distinguishes them: only the latter replaces confirmed data.
         let empty = report::Totals::default();
         let totals = if surface == Surface::Popup || badge.is_some_and(badge::Mode::needs_usage) {
-            self.totals(host, view).unwrap_or(&empty)
+            self.read_totals(host, view).unwrap_or(&empty)
         } else {
             self.release_view(host, view);
             &empty
@@ -116,42 +134,14 @@ impl Extension for Usage {
     fn event(&mut self, host: &mut Host, event: &str) {
         if matches!(event, "session_opened" | "run_settled") {
             host.invalidate_http_reads();
-            if !self.summary.backoff {
-                self.summary.deadline = None;
+            if matches!(self.wake, Some(Wake::Fresh(_))) {
+                self.wake = None;
             }
         }
     }
 
     fn closed(&mut self, host: &mut Host, view: &str) {
         self.release_view(host, view);
-    }
-}
-
-#[derive(Default)]
-struct SummaryCache {
-    // The SDK scopes this instance to one session; only its derived totals
-    // survive a read. A confirmed cache miss is fresh but need not erase them.
-    deadline: Option<Instant>,
-    backoff: bool,
-    totals: Option<report::Totals>,
-}
-
-impl SummaryCache {
-    fn refresh_due(&self) -> bool {
-        self.deadline
-            .is_none_or(|deadline| deadline <= Instant::now())
-    }
-
-    fn update(&mut self, snapshot: &Value) {
-        if !snapshot.is_null() {
-            self.totals = Some(report::summarize(snapshot.list("requests")));
-        }
-        self.complete(false);
-    }
-
-    fn complete(&mut self, failed: bool) {
-        self.backoff = failed;
-        self.deadline = Some(Instant::now() + POLL);
     }
 }
 
@@ -192,7 +182,7 @@ mod tests {
     }
 
     fn cached_totals(text: &str) -> Result<Option<report::Totals>> {
-        let mut cache = SummaryCache::default();
+        let mut cache = Usage::default();
         cache.update(&text.parse()?);
         Ok(cache.totals)
     }
@@ -363,35 +353,43 @@ mod tests {
         for view in ["a", "b"] {
             usage.render(&mut host, view, Surface::Popup, None).unwrap();
         }
-        usage.summary.update(&telemetry_fixture());
+        usage.update(&telemetry_fixture());
         usage.render(&mut host, "a", Surface::Page, None).unwrap();
         assert!(usage.poll().is_some_and(|remaining| remaining <= POLL));
-        assert!(usage.summary.totals.is_some());
+        assert!(usage.totals.is_some());
         usage.closed(&mut host, "b");
         assert_eq!(usage.poll(), None);
-        assert!(usage.summary.totals.is_none());
+        assert!(usage.totals.is_none());
     }
 
     #[test]
     fn a_settled_run_invalidates_freshness_without_forgetting_the_display() {
         let mut usage = Usage::default();
         let mut host = Host::default();
-        usage.summary.update(&telemetry_fixture());
-        let fetched = usage.summary.deadline;
+        usage.update(&telemetry_fixture());
+        let fetched = usage.wake;
         assert!(fetched.is_some());
         usage.event(&mut host, "navigation_changed");
-        assert_eq!(usage.summary.deadline, fetched);
+        assert_eq!(usage.wake, fetched);
         usage.event(&mut host, "run_settled");
-        assert!(usage.summary.deadline.is_none());
-        assert_eq!(usage.summary.totals.as_ref().unwrap().output, Some(270));
-        usage.summary.update(&Value::Null);
-        assert!(usage.summary.deadline.is_some());
-        assert_eq!(usage.summary.totals.as_ref().unwrap().output, Some(270));
+        assert!(usage.wake.is_none());
+        assert_eq!(usage.totals.as_ref().unwrap().output, Some(270));
+        let retry = Some(Wake::Retry(Instant::now() + POLL));
+        usage.wake = retry;
+        for event in ["session_opened", "run_settled"] {
+            usage.event(&mut host, event);
+            assert_eq!(usage.wake, retry);
+        }
+        usage.update(&Value::Null);
+        assert!(usage.wake.is_some());
+        usage.event(&mut host, "session_opened");
+        assert!(usage.wake.is_none());
+        assert_eq!(usage.totals.as_ref().unwrap().output, Some(270));
     }
 
     #[test]
     fn a_cache_miss_keeps_the_last_confirmed_totals() {
-        let mut cache = SummaryCache::default();
+        let mut cache = Usage::default();
         cache.update(&Value::Null);
         assert!(cache.totals.is_none());
         cache.update(&telemetry_fixture());

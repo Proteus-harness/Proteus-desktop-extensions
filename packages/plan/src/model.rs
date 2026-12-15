@@ -60,12 +60,12 @@ pub(super) fn compact_plan_inputs(entries: &mut [Value]) {
         let Some(tool) = entry.get_mut("tool") else {
             continue;
         };
-        if tool.str("name") != "update_plan" {
+        let Some(update) = Update::read(tool) else {
             continue;
-        }
+        };
         // Neither reader can select a rejected update. Keep the row and
         // user boundary: later splices address positions and replace whole rows.
-        if matches!(tool.str("status"), "failed" | "denied" | "interrupted") {
+        if update == Update::Rejected {
             *tool = Value::Null;
         } else if args_key(tool) == "effective_args"
             && let Some(original) = tool.get_mut("args")
@@ -156,18 +156,33 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-fn plan_update(tool: &Value, allow_running: bool) -> bool {
-    tool.str("name") == "update_plan"
-        && match tool.str("status") {
-            "done" => true,
-            "running" => allow_running,
-            _ => false,
-        }
+// Retention and selection use the same classification. Unknown statuses
+// are not selected, but unlike known rejects leave their row compactable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Accepted,
+    Draft,
+    Rejected,
+    Unknown,
 }
 
-/// Match the compact saved-plan projection: only a successful tool result.
+impl Update {
+    fn read(tool: &Value) -> Option<Self> {
+        (tool.str("name") == "update_plan").then(|| match tool.str("status") {
+            "done" => Self::Accepted,
+            "running" => Self::Draft,
+            "failed" | "denied" | "interrupted" => Self::Rejected,
+            _ => Self::Unknown,
+        })
+    }
+
+    fn selectable(self, drafts: bool) -> bool {
+        self == Self::Accepted || (drafts && self == Self::Draft)
+    }
+}
+
 pub(super) fn accepted_plan_update(tool: &Value) -> bool {
-    plan_update(tool, false)
+    Update::read(tool) == Some(Update::Accepted)
 }
 
 /// Read only the current turn. Preview a draft only while execution is active:
@@ -176,16 +191,15 @@ pub(super) fn accepted_plan_update(tool: &Value) -> bool {
 /// Whole-chat mode has its own authoritative history source.
 #[derive(Default)]
 pub(super) struct CurrentTool {
-    epoch: u64,
-    // Both lookup policies share the entries; neither evicts the other.
-    // An initialized None is a known miss for this revision.
-    positions: [OnceCell<Option<Selected>>; 2],
+    newest: OnceCell<Option<Selected>>,
+    // Only consulted if a draft masks an earlier update when execution settles.
+    previous: OnceCell<Option<Selected>>,
 }
 
-// Whichever surface renders first supplies progress for this revision and policy.
-// Never retain parsed arguments or a second copy of the step labels.
+// Counts belong to the selected row, not to the running flag or the surface.
 struct Selected {
     index: usize,
+    draft: bool,
     counts: OnceCell<(usize, usize)>,
 }
 
@@ -200,28 +214,30 @@ pub(super) struct CurrentTurn<'a, 's> {
 impl CurrentTool {
     /// Each package instance belongs to one session. Its mounted views share
     /// positions into the entries, never a copied entry or plan.
-    pub(super) fn find<'a>(
-        &mut self,
-        entries: &'a [Value],
-        epoch: u64,
-        running: bool,
-    ) -> CurrentTurn<'a, '_> {
-        if self.epoch != epoch {
-            self.positions = Default::default();
-            self.epoch = epoch;
-        }
-        let selected = self.positions[usize::from(running)].get_or_init(|| {
+    pub(super) fn find<'a>(&self, entries: &'a [Value], running: bool) -> CurrentTurn<'a, '_> {
+        let find = |end: usize, drafts: bool| {
             entries
+                .get(..end)?
                 .iter()
                 .enumerate()
                 .rev()
                 .take_while(|(_, entry)| entry.str("role") != "user")
-                .find(|(_, entry)| plan_update(entry.at("tool"), running))
-                .map(|(index, _)| Selected {
-                    index,
-                    counts: OnceCell::new(),
+                .find_map(|(index, entry)| {
+                    let update = Update::read(entry.at("tool"))?;
+                    update.selectable(drafts).then_some(Selected {
+                        index,
+                        draft: update == Update::Draft,
+                        counts: OnceCell::new(),
+                    })
                 })
-        });
+        };
+        let newest = self.newest.get_or_init(|| find(entries.len(), true));
+        let selected = match newest {
+            Some(row) if row.draft && !running => {
+                self.previous.get_or_init(|| find(row.index, false))
+            }
+            _ => newest,
+        };
         CurrentTurn {
             entries,
             selected: selected.as_ref(),

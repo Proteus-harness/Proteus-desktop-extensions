@@ -22,30 +22,27 @@ struct DemoChoices {
 impl Mode {
     fn preview(&self, host: &Host, view: &str) -> Value {
         let choices = self.previews.get(view).copied().unwrap_or_default();
-        let permission = DEMO_PERMISSIONS[choices.permission].at("value");
-        let behavior = DEMO_BEHAVIORS[choices.behavior].at("value");
+        let behavior = &DEMO_BEHAVIORS[choices.behavior];
         let body = popup(
             &DEMO_PERMISSIONS,
-            permission,
-            Some((&DEMO_BEHAVIORS, behavior)),
+            DEMO_PERMISSIONS[choices.permission].at("value"),
+            Some((&DEMO_BEHAVIORS, behavior.at("value"))),
         );
-        badge_preview_with(host, body, || badge_face(label(&DEMO_BEHAVIORS, behavior)))
+        badge_preview_with(host, body, || badge_face(option_label(behavior)))
     }
 
     fn preview_choice(&mut self, view: &str, selector: Selector, value: &Value) {
-        let options = match selector {
-            Selector::Permission => &*DEMO_PERMISSIONS,
-            Selector::Behavior => &*DEMO_BEHAVIORS,
+        let mut choices = self.previews.get(view).copied().unwrap_or_default();
+        // Bind the catalog and its index together. The first matching row
+        // owns both the visible value and its label.
+        let (options, slot) = match selector {
+            Selector::Permission => (&*DEMO_PERMISSIONS, &mut choices.permission),
+            Selector::Behavior => (&*DEMO_BEHAVIORS, &mut choices.behavior),
         };
-        let Some(index) = options.iter().position(|row| row.at("value") == value) else {
+        let Some((index, _)) = offered(options, value) else {
             return;
         };
-
-        let mut choices = self.previews.get(view).copied().unwrap_or_default();
-        match selector {
-            Selector::Permission => choices.permission = index,
-            Selector::Behavior => choices.behavior = index,
-        }
+        *slot = index;
         if choices == DemoChoices::default() {
             self.previews.remove(view);
         } else {
@@ -88,10 +85,10 @@ impl Extension for Mode {
         // Rebinding a view ID does not require a close. Its demo choices
         // belong to the preview, not the real surface that replaced it.
         self.previews.remove(view);
-        let (permission, behavior_setting) = controls(host);
-        let options = permission.map_or(&[][..], |control| control.list("options"));
-        let current = displayed_value(host, Selector::Permission.action(), permission);
-        let behavior = behavior_control(host, behavior_setting);
+        let (permission, current) = Selector::Permission.live(host);
+        let options = permission.unwrap_or_default();
+        let current = current.unwrap_or(&Value::Null);
+        let behavior = behavior_control(host);
         match surface {
             Surface::Badge => {
                 let (title, text, lines) = match behavior {
@@ -129,11 +126,9 @@ impl Extension for Mode {
             self.preview_choice(view, selector, value);
             return Ok(());
         }
-        if options_for(host, action)
-            .iter()
-            .any(|option| option.at("value") == value)
-        {
-            if host.setting_value_ref(action) != Some(value) {
+        let (options, current) = selector.live(host);
+        if offered(options.unwrap_or_default(), value).is_some() {
+            if current != Some(value) {
                 host.set_session(action, value.clone())?;
             }
             host.close_popup();
@@ -146,48 +141,18 @@ fn badge_face(text: Cow<'_, str>) -> Value {
     json!({"type":"text", "caret":true, "text":text, "tone":"muted"})
 }
 
-fn options_for<'a>(host: &'a Host, id: &str) -> &'a [Value] {
-    host.setting(id)
-        .map(|control| control.list("options"))
-        .unwrap_or(&[])
-}
-
-/// Both display controls come from the first matching select, as in Host::setting.
-fn controls(host: &Host) -> (Option<&Value>, Option<&Value>) {
-    let mut permission = None;
-    let mut behavior = None;
-    for setting in host.iter_session_settings() {
-        match Selector::for_action(setting.str("id")) {
-            Some(Selector::Permission) => {
-                permission.get_or_insert_with(|| setting.at("control"));
-            }
-            Some(Selector::Behavior) => {
-                behavior.get_or_insert_with(|| setting.at("control"));
-            }
-            _ => {}
-        }
-        if permission.is_some() && behavior.is_some() {
-            break;
-        }
-    }
-    (permission, behavior)
-}
-
-fn displayed_value<'a>(host: &'a Host, id: &str, control: Option<&'a Value>) -> &'a Value {
-    // Display treats absent and null alike, but a pending null still overrides
-    // a configured choice.
-    host.pending_setting(id)
-        .or_else(|| control.map(|control| control.at("value")))
-        .unwrap_or(&Value::Null)
+fn offered<'a>(options: &'a [Value], value: &Value) -> Option<(usize, &'a Value)> {
+    options
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.at("value") == value)
 }
 
 /// A single baseline option needs no second selector. Clients expose no
 /// package-specific behavior; this extension consumes the generic setting ID.
-fn behavior_control<'a>(
-    host: &'a Host,
-    control: Option<&'a Value>,
-) -> Option<(&'a [Value], &'a Value)> {
-    let options = control?.list("options");
+fn behavior_control(host: &Host) -> Option<(&[Value], &Value)> {
+    let (options, current) = Selector::Behavior.live(host);
+    let options = options?;
     options
         .iter()
         .any(|option| {
@@ -196,12 +161,7 @@ fn behavior_control<'a>(
                 .as_str()
                 .is_some_and(|id| id != "_default")
         })
-        .then(|| {
-            (
-                options,
-                displayed_value(host, Selector::Behavior.action(), control),
-            )
-        })
+        .then_some((options, current.unwrap_or(&Value::Null)))
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +182,17 @@ impl Selector {
         [Self::Permission, Self::Behavior]
             .into_iter()
             .find(|selector| selector.action() == action)
+    }
+
+    // Read exactly one control for display and clicks. Unlike a saved null,
+    // a pending null is a value, including after its control disappears.
+    fn live(self, host: &Host) -> (Option<&[Value]>, Option<&Value>) {
+        let id = self.action();
+        let control = host.setting(id);
+        let current = host
+            .pending_setting(id)
+            .or_else(|| control?.get("value").filter(|value| !value.is_null()));
+        (control.map(|control| control.list("options")), current)
     }
 
     fn picker(self, options: &[Value], current: &Value) -> Value {
@@ -275,10 +246,7 @@ fn option_label(option: &Value) -> Cow<'_, str> {
 }
 
 fn label<'a>(options: &'a [Value], current: &'a Value) -> Cow<'a, str> {
-    options
-        .iter()
-        .find(|option| option.at("value") == current)
-        .map_or_else(|| raw_label(current), option_label)
+    offered(options, current).map_or_else(|| raw_label(current), |(_, option)| option_label(option))
 }
 
 fn raw_label(value: &Value) -> Cow<'_, str> {
@@ -345,7 +313,7 @@ mod tests {
             .push(json!({"id":"mode","control":{"type":"select","value":"duplicate"}}));
         project(state);
         assert_ne!(key(&other), key(state));
-        assert_eq!(controls(&h).0.unwrap().str("value"), "normal");
+        assert_eq!(Selector::Permission.live(&h).1, Some(&json!("normal")));
     }
 
     #[test]
@@ -492,10 +460,14 @@ mod tests {
     #[test]
     fn baseline_only_hides_behavior_but_keeps_permission_and_named_modes_use_distinct_actions() {
         let baseline = host(vec![behavior_preview().remove(0)]);
-        assert!(behavior_control(&baseline, controls(&baseline).1).is_none());
+        assert!(behavior_control(&baseline).is_none());
         let host = host(behavior_preview());
-        let behavior = behavior_control(&host, controls(&host).1);
-        let root = popup(options_for(&host, "mode"), &json!("normal"), behavior);
+        let behavior = behavior_control(&host);
+        let root = popup(
+            Selector::Permission.live(&host).0.unwrap(),
+            &json!("normal"),
+            behavior,
+        );
         let children = root.list("children");
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].str("action"), "behavior_mode");
@@ -514,26 +486,46 @@ mod tests {
             json!({"id":"mode","control":{"type":"slider","value":9}}),
         );
         settings.push(json!({"id":"mode","control":{"type":"select","value":"duplicate"}}));
-        for (id, control) in [
-            ("mode", controls(&host).0),
-            ("behavior_mode", controls(&host).1),
-        ] {
-            assert!(std::ptr::eq(control.unwrap(), host.setting(id).unwrap()));
-            assert_eq!(
-                displayed_value(&host, id, control),
-                host.setting_value_ref(id).unwrap()
-            );
+        for selector in [Selector::Permission, Selector::Behavior] {
+            let id = selector.action();
+            let (options, current) = selector.live(&host);
+            assert!(std::ptr::eq(
+                options.unwrap(),
+                host.setting(id).unwrap().list("options")
+            ));
+            assert_eq!(current, host.setting_value_ref(id));
         }
         host.set_session("mode", Value::Null).unwrap();
-        assert_eq!(
-            displayed_value(&host, "mode", controls(&host).0),
-            &Value::Null
-        );
+        assert_eq!(Selector::Permission.live(&host).1, Some(&Value::Null));
         host.set_session("behavior_mode", json!("review")).unwrap();
+        assert_eq!(behavior_control(&host).unwrap().1, "review");
+        host.state = None;
         assert_eq!(
-            displayed_value(&host, "behavior_mode", controls(&host).1),
-            &json!("review")
+            Selector::Behavior.live(&host),
+            (None, Some(&json!("review")))
         );
+        assert!(behavior_control(&host).is_none());
+    }
+
+    #[test]
+    fn saved_null_and_pending_null_look_the_same_without_merging_click_state() {
+        let mut host = host(behavior_preview());
+        host.session = Some("/synthetic/current-chat".into());
+        host.features.insert("session.settings.v1".into());
+        let control = &mut host.state.as_mut().unwrap()["config"]["session_settings"][0]["control"];
+        control["value"] = Value::Null;
+        control["options"] = json!([{"name":"Сброс","value":null},{"name":"Второй","value":null}]);
+        let mut mode = Mode::default();
+        let (options, saved) = Selector::Permission.live(&host);
+        assert_eq!(saved, None);
+        assert_eq!(label(options.unwrap(), &Value::Null), "Сброс");
+        mode.action(&mut host, "popup", "mode", &Value::Null)
+            .unwrap();
+        let (options, pending) = Selector::Permission.live(&host);
+        assert_eq!(pending, Some(&Value::Null));
+        assert_eq!(label(options.unwrap(), &Value::Null), "Сброс");
+        host.state = None;
+        assert_eq!(Selector::Permission.live(&host), (None, Some(&Value::Null)));
     }
 
     #[test]
@@ -570,7 +562,7 @@ mod tests {
             .unwrap();
         assert_eq!(host.setting_value("mode"), Some(json!("auto")));
         assert_eq!(
-            label(options_for(&host, "mode"), &json!("auto")),
+            label(Selector::Permission.live(&host).0.unwrap(), &json!("auto")),
             "Автоматически (legacy)"
         );
         mode.action(&mut host, "popup", "mode", &json!("full_access"))

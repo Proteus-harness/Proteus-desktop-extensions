@@ -39,75 +39,10 @@ pub(super) fn duration(ms: f64) -> String {
     }
 }
 
-/// None retries on a later popup render; Some(None) caches an empty result.
-/// The SDK parsed and bounded this snapshot on its worker. Borrow its rows.
-pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<Option<f64>> {
-    (!snapshot.is_null()).then(|| {
-        let mut tokens = 0_u64;
-        let mut elapsed = 0_u64;
-        for row in snapshot.list("requests") {
-            if !sample::completed(row) || !sample::matches_model(row, selected) {
-                continue;
-            }
-            let Some(output) = row.at("usage").at("output_tokens").as_u64() else {
-                continue;
-            };
-            // The ledger accepts numeric timestamps; latest still requires integers.
-            let Some(duration) = row
-                .i64("finished_at_ms")
-                .zip(row.i64("started_at_ms"))
-                .and_then(|(end, start)| end.checked_sub(start))
-                .filter(|ms| *ms > 0)
-            else {
-                continue;
-            };
-            // Both sums only grow. An overflow already rules out a usable mean.
-            tokens = tokens.checked_add(output)?;
-            elapsed = elapsed.checked_add(duration as u64)?;
-        }
-        (elapsed > 0).then(|| sample::rate(tokens, elapsed))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proteus_extension::json;
-
-    #[test]
-    fn session_mean_weights_only_measured_calls_for_the_matching_model() {
-        let request = |ms, output| json!({"model":{"provider":"f","model":"x"},"status":"completed","origin":"direct","started_at_ms":0,"finished_at_ms":ms,"usage":{"output_tokens":output}});
-        let mut other = request(10, 500);
-        other["model"]["model"] = json!("y");
-        let mut aux = request(10, 900);
-        aux["origin"] = json!("auxiliary");
-        let mut failed = request(500, 900);
-        failed["status"] = json!("error");
-        let mut missing = request(100, 12);
-        missing["usage"] = Value::Null;
-        let v = json!({"requests":[request(1000,5),request(3000,95),other,aux,failed,missing,request(0,30)]});
-        let m = Model {
-            provider: "f".into(),
-            name: "x".into(),
-        };
-        assert_eq!(mean(&v, Some(&m)), Some(Some(25.)));
-        assert_eq!(mean(&json!({"requests":[]}), None), Some(None));
-        assert_eq!(
-            mean(&json!({"requests":[request(50,0)]}), None),
-            Some(Some(0.))
-        );
-    }
-
-    #[test]
-    fn cache_distinguishes_null_empty_and_overflow() {
-        let row = json!({"origin":"direct","status":"completed","started_at_ms":0,
-            "finished_at_ms":1000,"usage":{"output_tokens":1}});
-        let mut max = row.clone();
-        max["usage"]["output_tokens"] = json!(u64::MAX);
-        assert_eq!(mean(&json!({"requests":[max,row]}), None), Some(None));
-        assert_eq!(mean(&json!({"requests":null}), None), Some(None));
-        assert_eq!(mean(&Value::Null, None), None);
-    }
 
     #[test]
     fn streamed_rates_are_scoped_and_elapsed_units_do_not_wrap() {

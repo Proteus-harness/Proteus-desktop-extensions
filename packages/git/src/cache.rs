@@ -77,7 +77,6 @@ struct Weighted<E> {
 /// independently for mutable worktree snapshots and immutable history.
 struct Retention<E> {
     entries: VecDeque<Weighted<E>>,
-    bytes: usize,
     entry_limit: usize,
     byte_limit: usize,
 }
@@ -86,7 +85,6 @@ impl<E> Retention<E> {
     fn with_limits(entry_limit: usize, byte_limit: usize) -> Self {
         Self {
             entries: VecDeque::new(),
-            bytes: 0,
             entry_limit,
             byte_limit,
         }
@@ -107,33 +105,41 @@ impl<E> Retention<E> {
         self.entries.back().map(|entry| &entry.entry)
     }
 
-    fn insert(&mut self, entry: E, bytes: usize, replaces: Option<fn(&E, &E) -> bool>) {
+    fn replace(
+        &mut self,
+        entry: E,
+        replaces: impl Fn(&E, &E) -> bool,
+        weight: impl FnOnce(&E, usize) -> Option<usize>,
+    ) {
+        // Count the surviving charges during the required replacement scan.
+        // Their sum is bounded by the previous budget, even at usize::MAX.
+        let mut retained = 0;
+        self.entries.retain(|old| {
+            if replaces(&old.entry, &entry) {
+                return false;
+            }
+            retained += old.bytes;
+            true
+        });
+        let Some(bytes) = weight(&entry, self.byte_limit) else {
+            return;
+        };
         if self.entry_limit == 0 || bytes > self.byte_limit {
             return;
         }
-        if let Some(replaces) = replaces {
-            self.retain(|old| !replaces(old, &entry));
+        while self.entries.len() >= self.entry_limit || bytes > self.byte_limit - retained {
+            retained -= self.entries.pop_front().expect("occupied retention").bytes;
         }
-        while self.entries.len() >= self.entry_limit || bytes > self.byte_limit - self.bytes {
-            self.bytes -= self.entries.pop_front().expect("occupied retention").bytes;
-        }
-        self.bytes += bytes;
         self.entries.push_back(Weighted { entry, bytes });
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&E) -> bool) {
-        self.entries.retain(|entry| {
-            let keep = keep(&entry.entry);
-            if !keep {
-                self.bytes -= entry.bytes;
-            }
-            keep
-        });
+        self.entries.retain(|item| keep(&item.entry));
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.entries.iter().map(|item| item.bytes).sum()
     }
 }
 
@@ -219,6 +225,12 @@ struct WorkingEntry {
     diff: Rc<WorkingDiff>,
 }
 
+impl WorkingEntry {
+    fn revision_key(&self) -> Option<(&str, &str)> {
+        Some((&self.path, self.diff.data().opt_str("revision")?))
+    }
+}
+
 /// Mutable worktree snapshots have their own shared per-session retention
 /// budget; immutable commit records cannot crowd them out (or vice versa).
 #[derive(Default)]
@@ -279,16 +291,14 @@ impl WorkingCache {
     pub(crate) fn insert(&mut self, path: String, diff: Rc<WorkingDiff>) {
         // A refreshed worktree diff invalidates its previous value even when
         // the replacement is too large to keep.
-        self.remove(&path);
-        let Some(available) = self.retention.byte_limit.checked_sub(path.len()) else {
-            return;
-        };
-        let Some(bytes) = encoded_bytes(diff.data(), available) else {
-            return;
-        };
-        let cost = path.len() + bytes;
-        self.retention
-            .insert(WorkingEntry { path, diff }, cost, None);
+        self.retention.replace(
+            WorkingEntry { path, diff },
+            |old, new| old.path == new.path,
+            |new, limit| {
+                let available = limit.checked_sub(new.path.len())?;
+                Some(new.path.len() + encoded_bytes(new.diff.data(), available)?)
+            },
+        );
     }
 
     pub(crate) fn remove(&mut self, path: &str) {
@@ -296,63 +306,44 @@ impl WorkingCache {
     }
 
     pub(crate) fn retain_revisions<'a>(&mut self, entries: impl IntoIterator<Item = &'a Value>) {
-        if self.retention.entries.is_empty() {
+        // The request owns the cached path. Status may report a path more
+        // than once; any exact match suffices, but a missing token never does.
+        let mut reported = entries.into_iter().filter_map(|row| {
+            let revision = row.opt_str("revision")?;
+            Some((row.str("path"), revision))
+        });
+        let count = self.retention.entries.len();
+        if count <= 1 {
+            self.retention.retain(|entry| {
+                entry
+                    .revision_key()
+                    .is_some_and(|key| reported.any(|row| row == key))
+            });
             return;
         }
-        let mut keep;
-        {
-            // Index only cached diffs, borrowing their keys and revision tokens.
-            // No index proportional to the size of the incoming Git snapshot.
-            let mut revisions_with_cache_indices = self
-                .retention
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, cached)| {
-                    let entry = &cached.entry;
-                    Some((
-                        (entry.path.as_str(), entry.diff.data().opt_str("revision")?),
-                        index,
-                    ))
-                });
-            if self.retention.entries.len() == 1 {
-                // A single cached diff needs no hash table or decision buffer.
-                let matched =
-                    revisions_with_cache_indices
-                        .next()
-                        .is_some_and(|((path, revision), _)| {
-                            entries.into_iter().any(|row| {
-                                row.opt_str("revision") == Some(revision) && row.str("path") == path
-                            })
-                        });
-                if !matched {
-                    self.clear();
-                }
-                return;
-            }
-            keep = vec![false; self.retention.entries.len()];
-            let mut pending: HashMap<_, _> = revisions_with_cache_indices.collect();
-            if !pending.is_empty() {
-                for entry in entries {
-                    if let Some(revision) = entry.opt_str("revision")
-                        && let Some(index) = pending.remove(&(entry.str("path"), revision))
-                    {
-                        keep[index] = true;
-                        if pending.is_empty() {
-                            break;
-                        }
-                    }
-                }
+
+        // Borrow only the cached keys. Each match marks its LRU slot directly.
+        let mut keep = vec![false; count];
+        let mut pending: HashMap<_, _> = self
+            .retention
+            .entries
+            .iter()
+            .zip(&mut keep)
+            .filter_map(|(item, slot)| Some((item.entry.revision_key()?, slot)))
+            .collect();
+        while !pending.is_empty() {
+            let Some(row) = reported.next() else { break };
+            if let Some(slot) = pending.remove(&row) {
+                *slot = true;
             }
         }
         let mut keep = keep.into_iter();
-        // Retention owns byte accounting and preserves LRU order.
         self.retention
-            .retain(|_| keep.next().expect("one decision per cached diff"));
+            .retain(|_| keep.next().expect("one slot per cached diff"));
     }
 
     pub(crate) fn clear(&mut self) {
-        self.retention.clear();
+        self.retention.entries.clear();
     }
 
     #[cfg(test)]
@@ -446,17 +437,17 @@ impl HistoryCache {
         };
         let value = Arc::new(HistorySnapshot { fields: raw, text });
         let Some(bytes) = bytes else { return value };
-        self.retention.insert(
+        self.retention.replace(
             Entry {
                 kind,
                 aliases,
                 value: Arc::clone(&value),
             },
-            bytes,
-            Some(|old, new| {
+            |old, new| {
                 old.kind.path() == new.kind.path()
                     && new.aliases.iter().any(|alias| old.aliases.contains(alias))
-            }),
+            },
+            |_, _| Some(bytes),
         );
         value
     }
@@ -559,7 +550,7 @@ mod tests {
         assert!(weak.upgrade().is_some());
         cache.release_reader("diff");
         assert!(weak.upgrade().is_none());
-        assert_eq!(cache.retention.bytes, 0);
+        assert_eq!(cache.retention.bytes(), 0);
         cache.release_reader("diff");
         cache.read_from("new");
         assert!(cache.get(path).is_none());
@@ -635,7 +626,7 @@ mod tests {
                 n.to_string(),
                 WorkingDiff::shared(json!({"patch":"\n\\\"Ж".repeat(30_000), "revision":"r"})),
             );
-            assert!(cache.retention.bytes <= BYTES);
+            assert!(cache.retention.bytes() <= BYTES);
             assert!(cache.len() <= ENTRIES);
         }
         assert!(cache.get("0").is_none());
@@ -648,7 +639,7 @@ mod tests {
         assert!(!cache.contains_key("large"));
         assert!(cache.contains_key("99"));
         cache.retain_revisions(&[]);
-        assert_eq!(cache.retention.bytes, 0);
+        assert_eq!(cache.retention.bytes(), 0);
     }
 
     #[test]
@@ -703,14 +694,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+        let cost = |path: &str, revision| {
+            path.len()
+                + serde_json::to_vec(&json!({"revision":revision}))
+                    .unwrap()
+                    .len()
+        };
         assert_eq!(
-            cache.retention.bytes,
-            cache
-                .retention
-                .entries
-                .iter()
-                .map(|x| x.bytes)
-                .sum::<usize>()
+            cache.retention.bytes(),
+            cost("same", "v1") + cost("empty-token", "")
         );
         let mut visits = 0;
         cache.retain_revisions(rows.iter().chain(&rows).inspect(|_| visits += 1));
@@ -718,14 +710,14 @@ mod tests {
 
         // With only one remaining diff, a later exact match still wins.
         cache.remove("empty-token");
-        let bytes = cache.retention.bytes;
+        let bytes = cache.retention.bytes();
         let mut visits = 0;
         cache.retain_revisions(rows.iter().inspect(|_| visits += 1));
         assert_eq!(visits, 4099);
-        assert_eq!(cache.retention.bytes, bytes);
+        assert_eq!(cache.retention.bytes(), bytes);
         assert!(cache.contains_key("same"));
         cache.retain_revisions([&json!({"path":"same","revision":"changed"})]);
-        assert_eq!((cache.len(), cache.retention.bytes), (0, 0));
+        assert_eq!((cache.len(), cache.retention.bytes()), (0, 0));
     }
 
     #[test]
@@ -802,27 +794,25 @@ mod tests {
     #[test]
     fn commit_and_diff_share_entry_and_byte_budgets() {
         let mut cache = HistoryCache::with_limits(3, 200);
+        let mut previous = 0;
         for n in 0..100 {
-            cache.insert_commit(
-                &format!("{n}"),
-                commit(&format!("full-{n}"), &format!("{n}")),
-            );
-            cache.insert_diff(
-                &format!("full-{n}"),
-                "file",
-                json!({"patch":"synthetic\\\"\n☕"}),
-            );
+            let short = n.to_string();
+            let full = format!("full-{n}");
+            let meta = commit(&full, &short);
+            let file = json!({"patch":"synthetic\\\"\n☕"});
+            let aliases = full.len() + short.len();
+            let commit_bytes = aliases + serde_json::to_vec(&meta).unwrap().len();
+            let diff_bytes = aliases + "file".len() + serde_json::to_vec(&file).unwrap().len();
+            cache.insert_commit(&short, meta);
+            cache.insert_diff(&full, "file", file);
             assert!(cache.retention.entries.len() <= 3);
-            assert!(cache.retention.bytes <= 200);
+            assert!(cache.retention.bytes() <= 200);
+            // Only the previous diff survives beside the newest commit and diff.
             assert_eq!(
-                cache.retention.bytes,
-                cache
-                    .retention
-                    .entries
-                    .iter()
-                    .map(|entry| entry.bytes)
-                    .sum::<usize>()
+                cache.retention.bytes(),
+                previous + commit_bytes + diff_bytes
             );
+            previous = diff_bytes;
         }
     }
 
@@ -837,7 +827,7 @@ mod tests {
         assert!(cache.commit("first").is_none());
         assert!(cache.commit("first-full").is_none());
         assert!(cache.commit("other").is_some());
-        assert!(cache.retention.bytes <= bytes + 1);
+        assert!(cache.retention.bytes() <= bytes + 1);
     }
 
     #[test]
@@ -884,7 +874,7 @@ mod tests {
         let a = cache.insert_commit("abc", all);
         let b = cache.insert_diff("full", "b", file);
         assert_ne!(a.patch(), b.patch());
-        assert_eq!(cache.retention.bytes, expected);
+        assert_eq!(cache.retention.bytes(), expected);
         let c = cache.insert_diff("not-related", "b2", json!({"patch":a.patch()}));
         assert!(!Arc::ptr_eq(
             a.text.as_ref().unwrap(),

@@ -18,12 +18,8 @@ pub(super) fn render(language: &str, source: &str, table_filters: bool) -> Resul
     }
     match language {
         "json-render" => {
-            let mut root: Value =
-                serde_json::from_str(source).context("invalid json-render source")?;
-            let named_elements = root.get("elements").is_some();
-            if named_elements {
-                root = element_tree::resolve(root)?;
-            }
+            let document = serde_json::from_str(source).context("invalid json-render source")?;
+            let (mut root, named_elements) = element_tree::resolve(document)?;
             let mut validation = Validation {
                 count: 0,
                 table_filters,
@@ -146,6 +142,41 @@ fn children(map: &mut Map<String, Value>, depth: usize, validation: &mut Validat
     Ok(())
 }
 
+// Both input forms use one catalog; the inline form accepts only canonical
+// wire names, while named elements also accept their authored aliases.
+#[derive(Clone, Copy)]
+enum WidgetKind {
+    Stack,
+    Card,
+    Text,
+    Metric,
+    Table,
+    BarChart,
+    Tabs,
+    Svg,
+}
+
+impl WidgetKind {
+    fn parse(spelling: &str, aliases: bool) -> Result<(Self, &'static str)> {
+        let found = match spelling {
+            "stack" | "Stack" => (Self::Stack, "stack"),
+            "card" | "Card" => (Self::Card, "card"),
+            "text" | "Text" => (Self::Text, "text"),
+            "metric" | "Metric" => (Self::Metric, "metric"),
+            "table" | "Table" => (Self::Table, "table"),
+            "bar_chart" | "BarChart" => (Self::BarChart, "bar_chart"),
+            "tabs" | "Tabs" => (Self::Tabs, "tabs"),
+            "svg" | "Svg" | "SVG" => (Self::Svg, "svg"),
+            _ => bail!("unsupported display widget {spelling:?}"),
+        };
+        anyhow::ensure!(
+            aliases || spelling == found.1,
+            "unsupported display widget {spelling:?}"
+        );
+        Ok(found)
+    }
+}
+
 fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result<()> {
     if depth > MAX_DEPTH {
         bail!("visualization exceeds {MAX_DEPTH} levels");
@@ -161,19 +192,20 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
         .get("type")
         .and_then(Value::as_str)
         .context("catalog entry needs a string type")?;
+    let (kind, _) = WidgetKind::parse(kind, false)?;
     match kind {
-        "stack" => {
+        WidgetKind::Stack => {
             validate_fields(map, &["type", "direction", "gap", "children"])?;
             choice(map, "direction", &["column", "row"])?;
             choice(map, "gap", &["none", "small", "medium", "large"])?;
             children(map, depth, validation)?;
         }
-        "card" => {
+        WidgetKind::Card => {
             validate_fields(map, &["type", "title", "children"])?;
             optional_string(map, "title")?;
             children(map, depth, validation)?;
         }
-        "text" => {
+        WidgetKind::Text => {
             validate_fields(
                 map,
                 &["type", "text", "single_line", "tone", "size", "mono"],
@@ -184,7 +216,7 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
             optional_flag(map, "single_line")?;
             optional_flag(map, "mono")?;
         }
-        "metric" => {
+        WidgetKind::Metric => {
             validate_fields(map, &["type", "label", "value", "detail", "tone"])?;
             string(map, "label")?;
             if !map
@@ -196,7 +228,7 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
             optional_string(map, "detail")?;
             tone(map)?;
         }
-        "table" => {
+        WidgetKind::Table => {
             validate_fields(map, &["type", "columns", "rows", "filterable"])?;
             optional_flag(map, "filterable")?;
             let columns = array(map, "columns")?;
@@ -215,7 +247,7 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
                 map.remove("filterable");
             }
         }
-        "bar_chart" => {
+        WidgetKind::BarChart => {
             validate_fields(map, &["type", "bars", "unit"])?;
             optional_string(map, "unit")?;
             for bar in array(map, "bars")? {
@@ -231,7 +263,7 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
                 tone(bar)?;
             }
         }
-        "tabs" => {
+        WidgetKind::Tabs => {
             validate_fields(map, &["type", "tabs"])?;
             for tab in array(map, "tabs")? {
                 let tab = object(tab, &["label", "count", "children"])?;
@@ -245,7 +277,7 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
                 children(tab, depth, validation)?;
             }
         }
-        "svg" => {
+        WidgetKind::Svg => {
             validate_fields(map, &["type", "source", "width", "height"])?;
             if string(map, "source")?.trim().is_empty() {
                 bail!("svg source is empty");
@@ -260,7 +292,6 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
                 }
             }
         }
-        _ => bail!("unsupported display widget {kind:?}"),
     }
     Ok(())
 }

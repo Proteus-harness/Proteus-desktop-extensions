@@ -208,7 +208,7 @@ fn rehost_refresh_and_closed_view_do_not_reuse_the_last_request_id() {
     );
     host.handle(&mut fixture, json!({"type":"close", "view":"content:one"}))
         .unwrap();
-    assert!(!host.views.contains_key("content:one"));
+    assert!(!host.routes.contains_key("content:one"));
     host.sent.borrow_mut().clear();
     host.render_all(&mut fixture);
     assert!(frames(&host).is_empty());
@@ -221,8 +221,7 @@ fn showing_another_view_never_borrows_the_addressed_request_token() {
     let mut host = Host::default();
     let mut fixture = Fixture("other");
     enable(&mut host, &mut fixture);
-    host.views
-        .insert("content:other".into(), (Surface::Content, None));
+    host.fixture_view("content:other", Surface::Content);
     host.handle(&mut fixture, render(Some("one-only"), 7))
         .unwrap();
     let sent = frames(&host);
@@ -281,8 +280,7 @@ fn raw_error_and_foreign_output_use_current_causality_instead_of_caller_tokens()
         let mut host = Host::default();
         let mut fixture = Fixture(mode);
         enable(&mut host, &mut fixture);
-        host.views
-            .insert("content:other".into(), (Surface::Content, None));
+        host.fixture_view("content:other", Surface::Content);
         host.handle(&mut fixture, render(Some("actual"), 7))
             .unwrap();
         let sent = frames(&host);

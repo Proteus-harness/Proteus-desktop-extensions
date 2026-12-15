@@ -108,6 +108,41 @@ impl Measurement {
     }
 }
 
+// A new sample request has its full retry budget. After a read, its
+// remaining budget belongs to that specific deadline, even while paused.
+#[derive(Clone, Copy)]
+enum Refresh {
+    Requested,
+    Waiting { until: Instant, retries: u8 },
+}
+
+impl Refresh {
+    fn retries(self) -> u8 {
+        match self {
+            Self::Requested => CACHED_USAGE_RETRIES,
+            Self::Waiting { retries, .. } => retries,
+        }
+    }
+
+    fn until_due(self, running: bool) -> Option<Duration> {
+        match self {
+            Self::Requested => Some(Duration::ZERO),
+            Self::Waiting { until, retries } if running || retries > 0 => {
+                Some(until.saturating_duration_since(Instant::now()))
+            }
+            Self::Waiting { .. } => None,
+        }
+    }
+
+    fn poll_delay(self, running: bool) -> Option<Duration> {
+        if matches!(self, Self::Requested) {
+            return Some(POLL);
+        }
+        self.until_due(running)
+            .map(|delay| delay.max(Duration::from_millis(50)))
+    }
+}
+
 // The SDK already keeps one instance per addressed session.
 struct Tps {
     model: Option<Model>,
@@ -115,8 +150,7 @@ struct Tps {
     average: Option<Option<f64>>,
     running: bool,
     sampling_visible: bool,
-    deadline: Option<Instant>,
-    usage_retries: u8,
+    refresh: Refresh,
 }
 
 impl Default for Tps {
@@ -127,8 +161,7 @@ impl Default for Tps {
             average: None,
             running: false,
             sampling_visible: false,
-            deadline: None,
-            usage_retries: CACHED_USAGE_RETRIES,
+            refresh: Refresh::Requested,
         }
     }
 }
@@ -161,14 +194,10 @@ impl Extension for Tps {
     }
 
     fn poll(&self) -> Option<Duration> {
-        if !self.sampling_visible || !self.needs_periodic_sample() {
+        if !self.sampling_visible {
             return None;
         }
-        Some(self.deadline.map_or(POLL, |deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(50))
-        }))
+        self.refresh.poll_delay(self.running)
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
@@ -235,28 +264,33 @@ impl Extension for Tps {
                 .is_some_and(|count| count > 0);
         let mut rates = Rates::read(state, self.model.as_ref(), self.running && addressed);
         let due = self
-            .deadline
-            .is_none_or(|deadline| self.needs_periodic_sample() && Instant::now() >= deadline);
+            .refresh
+            .until_due(self.running)
+            .is_some_and(|delay| delay.is_zero());
         if due && addressed && host.server.is_some() {
-            match self.usage(host) {
+            let retries = match self.usage(host) {
                 Ok(Value::Null) => {
-                    self.usage_retries = self.usage_retries.saturating_sub(1);
-                    if self.usage_retries == 0 && matches!(self.measurement, Measurement::Loading) {
+                    let retries = self.refresh.retries().saturating_sub(1);
+                    if retries == 0 && matches!(self.measurement, Measurement::Loading) {
                         self.measurement = Measurement::Loaded(None);
                     }
+                    retries
                 }
                 Ok(snapshot) => {
-                    self.usage_retries = 0;
                     self.measurement = sample::latest(snapshot, self.model.as_ref())
                         .map_or_else(Measurement::Unmeasured, Measurement::Loaded);
+                    0
                 }
                 Err(error) => {
-                    self.usage_retries = 0;
                     self.measurement =
                         Measurement::FetchFailed(format!("Не удалось получить скорость: {error}"));
+                    0
                 }
-            }
-            self.deadline = Some(Instant::now() + POLL);
+            };
+            self.refresh = Refresh::Waiting {
+                until: Instant::now() + POLL,
+                retries,
+            };
         }
         // SDK coalesces and bounds the background read and wakes only its
         // attached popup views. Draw live and latest rates while it runs.
@@ -265,12 +299,12 @@ impl Extension for Tps {
             && addressed
             && host.server.is_some()
             && matches!(self.measurement, Measurement::Loaded(_))
-            && self.usage_retries == 0
+            && self.refresh.retries() == 0
         {
             self.average = host
                 .deferred_shared_api("/usage", &[("source", "cache")])
                 .ok()
-                .and_then(|snapshot| performance::mean(&snapshot, self.model.as_ref()));
+                .and_then(|snapshot| sample::mean(&snapshot, self.model.as_ref()));
             if self.average.is_some() {
                 // All views of this session share the scalar. Release the
                 // SDK's copy of the ledger as soon as the fold completes.
@@ -316,9 +350,8 @@ impl Extension for Tps {
         if matches!(event, "session_opened" | "run_settled") {
             // Discard the old freshness deadline: live surfaces sample immediately,
             // while settings and previews do not trigger a read.
-            self.deadline = None;
+            self.refresh = Refresh::Requested;
             self.average = None;
-            self.usage_retries = CACHED_USAGE_RETRIES;
             host.invalidate_http_reads();
         }
     }
@@ -339,10 +372,6 @@ impl Extension for Tps {
 }
 
 impl Tps {
-    fn needs_periodic_sample(&self) -> bool {
-        self.running || self.usage_retries > 0
-    }
-
     fn usage(&self, host: &Host) -> Result<Value> {
         let cached = ("source", "cache");
         if let Some(model) = &self.model {
@@ -421,11 +450,38 @@ mod scope_tests {
     }
 
     #[test]
+    fn one_refresh_clock_keeps_the_retry_and_live_admission_independent() {
+        let request = Refresh::Requested;
+        assert_eq!(request.until_due(false), Some(Duration::ZERO));
+        assert_eq!(request.poll_delay(false), Some(POLL));
+        assert_eq!(request.retries(), CACHED_USAGE_RETRIES);
+
+        let now = Instant::now();
+        for retries in [0, 1, 7] {
+            for (until, expired) in [(now - POLL, true), (now + 10 * POLL, false)] {
+                let refresh = Refresh::Waiting { until, retries };
+                assert_eq!(refresh.until_due(false).is_some(), retries > 0);
+                assert_eq!(refresh.retries(), retries);
+                assert_eq!(refresh.until_due(true).unwrap().is_zero(), expired);
+                let delay = refresh.poll_delay(true).unwrap();
+                if expired {
+                    assert_eq!(delay, Duration::from_millis(50));
+                } else {
+                    assert!(delay > POLL);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_static_view_pauses_the_remaining_idle_cache_retries() {
         let mut host = Host::default();
         host.session = Some("/fixture".into());
         let mut tps = Tps {
-            usage_retries: 3,
+            refresh: Refresh::Waiting {
+                until: Instant::now() + POLL,
+                retries: 3,
+            },
             ..Tps::default()
         };
 
@@ -435,7 +491,7 @@ mod scope_tests {
         assert_eq!(tps.poll(), None);
         tps.render(&mut host, "slot", Surface::Popup, None).unwrap();
         assert!(tps.poll().is_some());
-        assert_eq!(tps.usage_retries, 3);
+        assert_eq!(tps.refresh.retries(), 3);
     }
 
     #[test]

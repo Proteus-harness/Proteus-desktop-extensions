@@ -11,7 +11,7 @@ use proteus_extension::{Host, Result, Value, ValueExt, json};
 use crate::Git;
 use crate::cache::CommitView;
 use crate::graph::{self, Segment};
-use crate::history_data::{Log, LogEntry, RefKind};
+use crate::history_data::{Log, LogEntry, RefKind, oid_matches};
 use crate::model::Document;
 
 pub const PAGE: usize = 100;
@@ -268,12 +268,7 @@ impl Git {
         }
         let mut reply = host.deferred_commit_inspector(hash)?;
         let (view, value) = if let Some(summary) = reply.get_mut("commit_summary") {
-            let id = summary.str("hash");
-            if !matches!(id.len(), 40 | 64)
-                || !id.bytes().all(|b| b.is_ascii_hexdigit())
-                || !id
-                    .get(..hash.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(hash))
+            if !oid_matches(summary.str("hash"), hash)
                 || summary.get("patch").is_some()
                 || summary.get("truncated").is_some()
             {

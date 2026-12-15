@@ -183,6 +183,17 @@ impl LogEntry {
     }
 }
 
+fn is_full_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn oid_matches(oid: &str, prefix: &str) -> bool {
+    is_full_oid(oid)
+        && oid
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
 impl Log {
     #[cfg(test)]
     pub(super) fn from_page(page: Value) -> Self {
@@ -196,9 +207,7 @@ impl Log {
         let more = page.bool("has_more");
         let head = page
             .opt_str("head")
-            .filter(|oid| {
-                matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
-            })
+            .filter(|oid| is_full_oid(oid))
             .map(str::to_owned);
         let entries = page
             .list("entries")

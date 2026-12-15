@@ -8,49 +8,12 @@ use std::collections::HashMap;
 use proteus_extension::ui::{Node, badge_preview_with};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
 
-use preview::Preview;
+use preview::ModelView;
 use settings::GROUPED_PICKER;
-
-/// Live summaries have no entry. An open model list or a demo owns one view ID.
-#[derive(Default)]
-struct ModelView {
-    models_open: bool,
-    // A live picker never allocates a synthetic Host.
-    preview: Option<Box<Preview>>,
-}
-
-impl ModelView {
-    /// A new demo starts at its own home, never at the live picker's last page.
-    fn preview(&mut self, grouped: bool) -> (&Host, &mut bool) {
-        let sample = self.preview.get_or_insert_with(|| {
-            self.models_open = false;
-            Box::new(Preview::new(grouped))
-        });
-        (sample.snapshot(), &mut self.models_open)
-    }
-
-    // A late edit never creates a preview and never becomes a session command.
-    fn edit_preview(&mut self, action: &str, value: &Value) {
-        let Some(sample) = self.preview.as_mut() else {
-            return;
-        };
-        match action {
-            "model" => {
-                self.models_open = false;
-                sample.choose_model(value);
-            }
-            "effort" => sample.choose_effort(value),
-            _ => {}
-        }
-    }
-}
 
 #[derive(Default)]
 struct Model {
     views: HashMap<String, ModelView>,
-    /// The SDK scopes this instance to one session. Each view only owns the
-    /// provider and model for which it already tried the default.
-    fallback_attempts: HashMap<String, (String, String)>,
 }
 
 impl Model {
@@ -63,57 +26,44 @@ impl Model {
         self.views.get(id).is_some_and(|view| view.models_open)
     }
 
-    fn close_models(&mut self, id: &str) -> bool {
-        let Some(view) = self.views.get_mut(id) else {
-            return false;
-        };
-        let was_open = std::mem::take(&mut view.models_open);
-        if view.preview.is_none() {
+    fn update_view<T>(&mut self, id: &str, update: impl FnOnce(&mut ModelView) -> T) -> Option<T> {
+        let state = self.views.get_mut(id)?;
+        let result = update(state);
+        if !state.retained() {
             self.views.remove(id);
         }
-        was_open
+        Some(result)
     }
 
-    fn apply_fallback_effort(&mut self, host: &mut Host, view: &str) -> Result {
+    fn close_models(&mut self, id: &str) -> bool {
+        self.update_view(id, |state| std::mem::take(&mut state.models_open))
+            .unwrap_or(false)
+    }
+
+    fn fallback<'a>(
+        &mut self,
+        view: &str,
+        selection: &settings::ModelSelection<'a>,
+    ) -> Option<settings::FallbackEffort<'a>> {
+        let host = selection.host;
         let writable = host.session.is_some() && host.has_feature("session.settings.v1");
+        let previous = self
+            .views
+            .get(view)
+            .and_then(|state| state.fallback_attempt.as_deref());
         // A read-only render can only retire an earlier attempt for this view.
-        if !writable && !self.fallback_attempts.contains_key(view) {
-            return Ok(());
+        if !writable && previous.is_none() {
+            return None;
         }
-        let Some(control) = host.setting("reasoning_effort") else {
-            return Ok(());
-        };
-        let Some(confirmed) = control.opt_str("value") else {
-            return Ok(());
-        };
-        if confirmed != settings::DEFAULT {
-            self.fallback_attempts.remove(view);
-            return Ok(());
+        let control = host.setting("reasoning_effort")?;
+        if control.opt_str("value")? != settings::DEFAULT {
+            self.update_view(view, |state| state.fallback_attempt = None);
+            return None;
         }
         if !writable {
-            return Ok(());
+            return None;
         }
-        let Some(model) = settings::fallback_target(host) else {
-            return Ok(());
-        };
-        if self
-            .fallback_attempts
-            .get(view)
-            .is_some_and(|(old_provider, old_name)| {
-                old_provider == model.provider && old_name == model.name
-            })
-        {
-            return Ok(());
-        }
-        let Some(effort) = model.effort(control.list("options")) else {
-            return Ok(());
-        };
-        let key = (model.provider.into(), model.name.into());
-        let update =
-            json!({"model": {"provider": model.provider, "model": model.name}, "if_unset": effort});
-        host.set_session("reasoning_effort", update)?;
-        self.fallback_attempts.insert(view.into(), key);
-        Ok(())
+        settings::fallback_effort(selection, control, previous)
     }
 }
 
@@ -162,10 +112,21 @@ impl Extension for Model {
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         if !matches!(surface, Surface::Preview | Surface::Popup) {
-            self.views.remove(view);
+            self.update_view(view, ModelView::clear_navigation);
             if surface == Surface::Badge {
-                self.apply_fallback_effort(host, view)?;
-                let (face, lines, hidden) = badge(host);
+                let mut selection = settings::model_selection(host);
+                if let Some(target) = self.fallback(view, &selection) {
+                    let key = (target.provider.into(), target.name.into());
+                    let update = json!({
+                        "model": {"provider": target.provider, "model": target.name},
+                        "if_unset": target.effort
+                    });
+                    host.set_session("reasoning_effort", update)?;
+                    self.view(view).fallback_attempt = Some(Box::new(key));
+                    // Only a successful write changed the host's pending settings.
+                    selection = settings::model_selection(host);
+                }
+                let (face, lines, hidden) = selected_badge(selection);
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
             }
             return Ok(());
@@ -178,13 +139,10 @@ impl Extension for Model {
         let (source, models_open) = if demo {
             self.view(view).preview(host.has_feature(GROUPED_PICKER))
         } else {
-            let open = self.views.get_mut(view).map_or(&mut home, |state| {
-                if state.preview.take().is_some() {
-                    state.models_open = false;
-                }
-                &mut state.models_open
-            });
-            (&*host, open)
+            (
+                &*host,
+                self.views.get_mut(view).map_or(&mut home, ModelView::live),
+            )
         };
         let selection = settings::model_selection(source);
         let mut root =
@@ -195,7 +153,7 @@ impl Extension for Model {
                 badge_face(badge_label(name, selection.badge_effort()), false)
             });
         } else if !*models_open {
-            self.views.remove(view);
+            self.update_view(view, ModelView::clear_navigation);
         }
         host.show(view, root);
         Ok(())
@@ -205,7 +163,6 @@ impl Extension for Model {
     // window opening this session does not end the lifetime of our picker.
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.views.remove(view);
-        self.fallback_attempts.remove(view);
     }
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
@@ -265,8 +222,13 @@ fn badge_face(text: Cow<'_, str>, error: bool) -> Value {
         .with("tone", if error { "warning" } else { "muted" })
 }
 
+#[cfg(test)]
 fn badge(host: &Host) -> (Value, Vec<String>, bool) {
-    let selection = settings::model_selection(host);
+    selected_badge(settings::model_selection(host))
+}
+
+fn selected_badge(selection: settings::ModelSelection<'_>) -> (Value, Vec<String>, bool) {
+    let host = selection.host;
     let pending = selection.pending();
     let selected = selection.current.as_ref();
     let catalog_notice = settings::catalog_error(host)

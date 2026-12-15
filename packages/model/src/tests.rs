@@ -408,10 +408,10 @@ fn badge_applies_minimum_when_the_provider_has_no_default() {
     );
     assert_eq!(steps(&popup::render(&host, false))["selected"], 0);
 
-    let high = settings::efforts(&host)
-        .unique()
-        .position(|(id, _)| id == "effort:high")
-        .unwrap();
+    let high = {
+        let (_, mut choices) = settings::efforts(&host).unwrap();
+        choices.position(|(id, _)| id == "effort:high").unwrap()
+    };
     extension
         .action(&mut host, "popup", "effort", &json!(high))
         .unwrap();
@@ -595,6 +595,11 @@ fn extra_select_keeps_each_controls_own_caption_and_options() {
         {"id":"x","name":"first","control":{"type":"select","value":1,"options":[{"name":"A","value":1}]}},
         {"id":"x","name":"second","control":{"type":"select","value":2,"options":[{"name":"B","value":2}]}}
     ]}));
+    let first = &settings::config(&h)["session_settings"][0]["control"]["value"];
+    let mut rows = settings::extra_selects(&h).unwrap();
+    assert!(std::ptr::eq(rows.next().unwrap().selected, first));
+    assert!(std::ptr::eq(rows.next().unwrap().selected, first));
+    drop(rows);
     h.set_session("x", Value::Null).unwrap();
     let choices: Vec<_> = settings::extra_selects(&h)
         .unwrap()
@@ -757,7 +762,8 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
             {"value": "effort:high", "name": "Custom"}
         ]}
     }]}));
-    let efforts: Vec<_> = settings::efforts(&host).unique().collect();
+    let (_, choices) = settings::efforts(&host).unwrap();
+    let efforts: Vec<_> = choices.collect();
     assert_eq!(efforts.len(), 2);
     let model = settings::model_selection(&host);
     let build = settings::adjustable_stepper(&host, model.current.as_ref()).unwrap();
@@ -1089,7 +1095,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
             &json!({"provider": "openai_codex", "model": "shared"}),
         )
         .unwrap();
-    assert!(settings::efforts(&host).unique().next().is_none());
+    assert!(settings::efforts(&host).is_none());
     let (face, lines, hidden) = badge(&host);
     assert_eq!(face["text"], "shared · medium");
     assert!(lines.iter().any(|line| line == "По умолчанию: medium"));
@@ -1244,7 +1250,8 @@ fn projections_borrow_only_visible_settings_and_first_unique_efforts() {
         {"id":"tone","control":{"type":"select","value":"dry","options":[]}}
     ]}));
     let raw = settings::config(&host).list("session_settings");
-    let efforts: Vec<_> = settings::efforts(&host).unique().collect();
+    let (_, choices) = settings::efforts(&host).unwrap();
+    let efforts: Vec<_> = choices.collect();
     let options = raw[0].at("control").list("options");
     assert_eq!(efforts.len(), 2);
     assert!(std::ptr::eq(efforts[0].1, &options[1]));
@@ -1290,8 +1297,8 @@ fn reusing_a_view_for_another_surface_releases_only_its_old_picker_state() {
         .render(&mut host, "moving", Surface::Preview, None)
         .unwrap();
     let moving = &model.views["moving"];
-    assert!(moving.preview.is_some() && !moving.models_open);
+    assert!(moving.is_preview() && !moving.models_open);
     let sibling = &model.views["sibling"];
-    assert!(sibling.preview.is_some() && sibling.models_open);
+    assert!(sibling.is_preview() && sibling.models_open);
     assert_eq!(host.state, live_config);
 }

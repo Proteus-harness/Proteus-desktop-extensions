@@ -117,8 +117,8 @@ struct Attempt {
     outcome: std::result::Result<Option<CachedPlan>, Cow<'static, str>>,
 }
 
-/// Only mounted views keep the tree alive. The current turn is keyed by
-/// (entries epoch, running); a saved plan is already scoped to one attempt.
+/// Only mounted views keep the tree alive. Within a revision the current turn
+/// distinguishes running from settled; a saved plan belongs to one attempt.
 #[derive(Debug, Default)]
 pub(super) struct MountedPopup<K> {
     key: K,

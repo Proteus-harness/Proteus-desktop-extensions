@@ -403,13 +403,18 @@ impl Files {
             .rows
             .iter()
             .map(|(line, status)| {
-                Self::project_row(
-                    line,
-                    *status,
-                    inputs.repository,
-                    inputs.cwd.as_deref(),
+                let path = line.path();
+                let hint = Self::absolute(inputs.cwd.as_deref(), path);
+                let menu = menu::build(line, &hint, inputs.repository, *status);
+                let fields = Self::row_fields(
+                    (path, line.label(), line.depth, line.kind),
+                    line.id(),
+                    status.color().map(git::Status::tone),
                     inputs.selected.as_deref(),
-                )
+                    hint,
+                );
+                // Include the menu in the initial allocation of each live row.
+                fields.chain([("menu", Value::Array(menu))]).collect()
             })
             .collect();
         children.push(Self::tree("files", rows));
@@ -451,18 +456,6 @@ impl Files {
             .with("guides", true)
     }
 
-    #[cfg(test)]
-    fn row(&self, line: Line) -> Value {
-        let status = Self::row_status(&self.git, &line);
-        Self::project_row(
-            &line,
-            status,
-            self.git.repository,
-            self.cwd.as_deref(),
-            self.selected.as_deref(),
-        )
-    }
-
     fn row_status(git: &Git, line: &Line) -> git::RowStatus {
         let directory = matches!(line.kind, LineKind::Folder(_));
         // A folded row represents the outer directory, including deleted siblings
@@ -472,28 +465,6 @@ impl Files {
         } else {
             git.row(line.id(), directory)
         }
-    }
-
-    fn project_row(
-        line: &Line,
-        status: git::RowStatus,
-        repository: bool,
-        cwd: Option<&str>,
-        selected: Option<&str>,
-    ) -> Value {
-        let path = line.path();
-        let absolute = Self::absolute(cwd, path);
-        let items = menu::build(line, &absolute, repository, status);
-        let fields = Self::row_fields(
-            (path, line.label(), line.depth, line.kind),
-            line.id(),
-            status.color().map(git::Status::tone),
-            selected,
-            absolute,
-        );
-        // Include the live menu in the initial size; appending it grows
-        // every retained row after the display fields have been collected.
-        Value::from_iter(fields.chain([("menu", Value::Array(items))]))
     }
 
     // Workspace actions belong to the live tree, not the selectable settings sample.
@@ -510,18 +481,15 @@ impl Files {
             Some(open) => icons::folder(open),
             None => icons::file(path, kind == LineKind::Symlink),
         };
-        let (tone, icon_tone) = match expanded {
-            Some(true) if path.is_empty() => ("default", "default"),
-            Some(true) => (
-                "default",
-                change_tone.unwrap_or_else(|| icons::folder_tone(id)),
-            ),
-            Some(false) if path.is_empty() => ("muted", "muted"),
-            Some(false) => (
-                "muted",
-                change_tone.unwrap_or_else(|| icons::folder_tone(id)),
-            ),
-            None => ("default", change_tone.unwrap_or("default")),
+        let tone = if expanded == Some(false) {
+            "muted"
+        } else {
+            "default"
+        };
+        let icon_tone = match expanded {
+            Some(_) if path.is_empty() => tone,
+            Some(_) => change_tone.unwrap_or_else(|| icons::folder_tone(id)),
+            None => change_tone.unwrap_or(tone),
         };
         // The row owns its compact display strings.
         let id = if id.is_empty() { ROOT } else { id };
@@ -589,6 +557,22 @@ mod tests {
 
     fn line(path: &str, label: &str, kind: LineKind) -> Line {
         Line::labelled(path.to_owned(), label.to_owned(), 1, kind)
+    }
+
+    impl Files {
+        fn row(&self, line: Line) -> Value {
+            let status = Self::row_status(&self.git, &line);
+            let mut root = Self::panel(&PanelInputs {
+                rows: vec![(line, status)],
+                cwd: self.cwd.clone(),
+                selected: self.selected.clone(),
+                repository: self.git.repository,
+                error: None,
+                truncated: false,
+                git_truncated: false,
+            });
+            root["children"].as_array_mut().unwrap().last_mut().unwrap()["rows"][0].take()
+        }
     }
 
     #[test]
@@ -773,7 +757,7 @@ mod tests {
     fn toggling_a_sibling_folder_keeps_the_active_file_highlighted() {
         let mut files = Files::default();
         files.selected = Some("README.md".into());
-        files.project.expanded.insert("src".into());
+        files.project.reveal("src/synthetic.txt");
         let mut load = |path: &str| {
             Ok(tree::Listing::parse(&match path {
                 "" => json!({"entries": [
@@ -797,13 +781,7 @@ mod tests {
         assert!(!files.project.is_expanded("src"));
         files.file(&host, "src", "expand");
         assert!(files.project.is_expanded("src"));
-        let row = Files::project_row(
-            &line("README.md", "README.md", LineKind::File),
-            git::RowStatus::Clean,
-            false,
-            None,
-            files.selected.as_deref(),
-        );
+        let row = files.row(line("README.md", "README.md", LineKind::File));
         assert!(row.bool("selected"));
     }
 

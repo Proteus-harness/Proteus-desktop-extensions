@@ -72,23 +72,22 @@ impl Host {
             return Ok(());
         }
         let mut target = None;
-        for (view, (surface, argument)) in &mut self.views {
-            if *surface != Surface::Document
-                || argument.as_deref().map(String::as_str) != Some(from)
+        for (view, route) in &mut self.routes {
+            if route.surface != Some(Surface::Document)
+                || route.argument.as_deref().map(String::as_str) != Some(from)
             {
                 continue;
             }
             let session = self
-                .routes
-                .get(view)
-                .and_then(|route| self.contexts.get(&route.context))
+                .contexts
+                .get(&route.context)
                 .and_then(|scope| scope.session.as_deref());
             if session == self.session.as_deref() {
-                *argument = Some(Arc::clone(
+                route.argument = Some(Arc::clone(
                     target.get_or_insert_with(|| Arc::new(to.to_owned())),
                 ));
                 // The next render already sees the new argument; discard the old root here.
-                self.shown.remove(view);
+                self.shown.remove(view.as_ref());
             }
         }
         if self.active_document.as_ref().and_then(Value::as_str) == Some(from) {
@@ -126,12 +125,10 @@ mod tests {
                     ..Scope::default()
                 },
             );
-            host.bind_view(context, context.into(), false);
-            host.views.insert(
-                context.into(),
-                (Surface::Document, Some(Arc::new("old".into()))),
-            );
-            host.routes.get_mut(context).unwrap().sequence = 17;
+            let route = host.fixture_view(context, Surface::Document);
+            route.context = context.into();
+            route.argument = Some(Arc::new("old".into()));
+            route.sequence = 17;
             host.show(context, ui::text("old"));
         }
         host.retarget_document("old", "new").unwrap();
@@ -171,7 +168,8 @@ mod tests {
                     ..Scope::default()
                 },
             );
-            host.bind_view(&format!("{context}.panel"), context.into(), false);
+            host.fixture_view(&format!("{context}.panel"), Surface::Panel)
+                .context = context.into();
         }
         host.open_document_for("closed", "first.rs", false, true);
         host.open_document_for("unrelated.panel", "first.rs", false, true);
@@ -189,10 +187,7 @@ mod tests {
     #[test]
     fn unsupported_retarget_does_not_change_arguments() {
         let mut host = Host::default();
-        host.views.insert(
-            "doc".into(),
-            (Surface::Document, Some(Arc::new("old".into()))),
-        );
+        host.fixture_view("doc", Surface::Document).argument = Some(Arc::new("old".into()));
         assert!(host.retarget_document("old", "new").is_err());
         assert_eq!(host.argument("doc"), Some("old"));
         assert!(host.sent.borrow().is_empty());

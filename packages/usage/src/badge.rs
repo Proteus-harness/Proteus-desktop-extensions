@@ -3,15 +3,6 @@ use proteus_extension::{Host, Preferences, Result, Value, exact, json};
 
 use crate::report::Totals;
 
-const DISPLAY: &str = "badge_display";
-const LENGTH: &str = "badge_length";
-const LABELS: &str = "badge_labels";
-const LENGTHS: [(&str, &str); 2] = [
-    ("compact", "Короткие (23m)"),
-    ("exact", "Точные (23 000 000)"),
-];
-const LABEL_STYLES: [(&str, &str); 2] = [("named", "С подписями"), ("bare", "Только числа")];
-
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Title,
@@ -22,23 +13,95 @@ pub(super) enum Mode {
     All,
 }
 
-const MODES: [(Mode, &str, &str); 6] = [
-    (Mode::Title, "title", "Иконка и название"),
-    (Mode::Icon, "icon", "Только иконка"),
-    (Mode::Cache, "cache", "Cache hit"),
-    (Mode::Input, "input", "Вход"),
-    (Mode::Output, "output", "Выход"),
-    (Mode::All, "all", "Все показатели"),
-];
+// A setting owns the wire key, the options offered to the user, and
+// their typed meanings. The first row is both the fallback and reset choice.
+type Choice<T> = (&'static str, &'static str, T);
+
+struct Setting<T: 'static> {
+    key: &'static str,
+    row: &'static str,
+    title: &'static str,
+    choices: &'static [Choice<T>],
+}
+
+const DISPLAY: Setting<Mode> = Setting {
+    key: "badge_display",
+    row: "badge-display",
+    title: "В строке чата",
+    choices: &[
+        ("title", "Иконка и название", Mode::Title),
+        ("icon", "Только иконка", Mode::Icon),
+        ("cache", "Cache hit", Mode::Cache),
+        ("input", "Вход", Mode::Input),
+        ("output", "Выход", Mode::Output),
+        ("all", "Все показатели", Mode::All),
+    ],
+};
+const LENGTH: Setting<fn(Option<i64>) -> String> = Setting {
+    key: "badge_length",
+    row: "badge_length",
+    title: "Длина чисел",
+    choices: &[
+        ("compact", "Короткие (23m)", compact_tokens),
+        ("exact", "Точные (23 000 000)", exact),
+    ],
+};
+const LABELS: Setting<bool> = Setting {
+    key: "badge_labels",
+    row: "badge_labels",
+    title: "Все показатели",
+    choices: &[
+        ("named", "С подписями", false),
+        ("bare", "Только числа", true),
+    ],
+};
+
+impl<T: Copy> Setting<T> {
+    fn index(&self, value: &Value) -> Option<usize> {
+        let id = value.as_str()?;
+        self.choices.iter().position(|&(key, _, _)| key == id)
+    }
+
+    fn selected(&self, preferences: &Preferences) -> Choice<T> {
+        let index = preferences
+            .get(self.key)
+            .and_then(|value| self.index(value))
+            .unwrap_or(0);
+        self.choices[index]
+    }
+
+    fn row(&self, preferences: &Preferences) -> Value {
+        let (value, label, _) = self.selected(preferences);
+        let options = self
+            .choices
+            .iter()
+            .map(|&(id, label, _)| (json!(id), label.into()));
+        setting_row(
+            self.row,
+            self.title,
+            select_owned(self.key, label, options, &json!(value), self.key),
+        )
+    }
+
+    fn action(&self, key: &str, value: &Value) -> Option<usize> {
+        if key == self.key {
+            self.index(value)
+        } else {
+            None
+        }
+    }
+}
+
+fn choice(action: &str, value: &Value) -> Option<usize> {
+    DISPLAY
+        .action(action, value)
+        .or_else(|| LENGTH.action(action, value))
+        .or_else(|| LABELS.action(action, value))
+}
 
 impl Mode {
     pub(super) fn read(preferences: &Preferences) -> Self {
-        if let Some(id) = preferences.get(DISPLAY).and_then(Value::as_str)
-            && let Some(&(mode, _, _)) = MODES.iter().find(|(_, option, _)| *option == id)
-        {
-            return mode;
-        }
-        MODES[0].0
+        DISPLAY.selected(preferences).2
     }
 
     pub(super) fn needs_usage(self) -> bool {
@@ -46,13 +109,7 @@ impl Mode {
     }
 
     pub(super) fn face(self, preferences: &Preferences, totals: &Totals) -> Value {
-        let token_format = || -> fn(Option<i64>) -> String {
-            if enabled(preferences, LENGTH, LENGTHS) {
-                exact
-            } else {
-                compact_tokens
-            }
-        };
+        let token_format = || LENGTH.selected(preferences).2;
         let count = |n| token_format()(Some(n));
         let cache = || totals.cache_hit_percent().map(|n| format!("{n}%"));
         // None selects the ordinary title face; a missing count is not zero.
@@ -68,7 +125,7 @@ impl Mode {
                 let tokens = token_format();
                 let input = tokens(totals.input);
                 let output = tokens(totals.output);
-                Some(if enabled(preferences, LABELS, LABEL_STYLES) {
+                Some(if LABELS.selected(preferences).2 {
                     format!("{cache} · {input} · {output}")
                 } else {
                     format!("Cache hit {cache} · Вх {input} · Вых {output}")
@@ -79,44 +136,19 @@ impl Mode {
     }
 }
 
-fn enabled(preferences: &Preferences, key: &str, choices: [(&str, &str); 2]) -> bool {
-    preferences.get(key).and_then(Value::as_str) == Some(choices[1].0)
-}
-
 pub fn settings(preferences: &Preferences) -> Value {
-    // The first option is the default for all three controls.
-    let row = |row_id: &str, key: &str, title: &str, choices: &[(&str, &str)]| {
-        let selected = preferences.get(key).and_then(Value::as_str);
-        let &(value, label) = choices
-            .iter()
-            .find(|(id, _)| Some(*id) == selected)
-            .unwrap_or(&choices[0]);
-        let options = choices.iter().map(|&(id, label)| (json!(id), label.into()));
-        setting_row(
-            row_id,
-            title,
-            select_owned(key, label, options, &json!(value), key),
-        )
-    };
-    let modes = MODES.map(|(_, id, label)| (id, label));
     stack(vec![
-        row("badge-display", DISPLAY, "В строке чата", &modes),
-        row(LENGTH, LENGTH, "Длина чисел", &LENGTHS),
-        row(LABELS, LABELS, "Все показатели", &LABEL_STYLES),
+        DISPLAY.row(preferences),
+        LENGTH.row(preferences),
+        LABELS.row(preferences),
     ])
 }
 
 pub fn save(host: &mut Host, action: &str, value: &Value) -> Result {
-    let Some(id) = value.as_str() else {
-        return Ok(());
-    };
-    let default = match action {
-        DISPLAY if MODES.iter().any(|(_, choice, _)| *choice == id) => MODES[0].1,
-        LENGTH if LENGTHS.iter().any(|(choice, _)| *choice == id) => LENGTHS[0].0,
-        LABELS if LABEL_STYLES.iter().any(|(choice, _)| *choice == id) => LABEL_STYLES[0].0,
-        _ => return Ok(()),
-    };
-    host.set_visual_preference(action, (id != default).then(|| json!(id)))
+    if let Some(index) = choice(action, value) {
+        host.set_visual_preference(action, (index != 0).then(|| value.clone()))?;
+    }
+    Ok(())
 }
 
 fn compact_tokens(count: Option<i64>) -> String {
@@ -148,6 +180,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_offered_choices_are_writable_and_the_first_resets() {
+        let page = settings(&Preferences::default());
+        for row in page["children"].as_array().unwrap() {
+            let control = &row["control"];
+            let action = control["action"].as_str().unwrap();
+            for (index, option) in control["options"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(choice(action, &option["value"]), Some(index));
+                assert_eq!(option["selected"], index == 0);
+            }
+            for unknown in [json!(""), json!(false), Value::Null] {
+                assert_eq!(choice(action, &unknown), None);
+            }
+        }
+    }
+
+    #[test]
     fn compact_counts_distinguish_missing_from_zero_and_promote_units_on_rounding() {
         for (count, expected) in [
             (None, "—"),
@@ -172,8 +220,8 @@ mod tests {
         assert_eq!(face["icon"], false);
         let preferences = Preferences::from_values(
             [
-                (LENGTH.into(), json!("exact")),
-                (LABELS.into(), json!("bare")),
+                (LENGTH.key.into(), json!("exact")),
+                (LABELS.key.into(), json!("bare")),
             ]
             .into_iter()
             .collect(),

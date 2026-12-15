@@ -392,18 +392,17 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
     let mut host = Host::default();
     host.session = Some("/fixture/🦀".into());
     // Exercise output before the first surface; do not fake a mounted page.
-    host.bind_view("figure", "fixture".into(), false);
-    host.routes.get_mut("figure").unwrap().sequence = 17;
+    let route = host.index_view("figure");
+    route.context = "fixture".into();
+    route.sequence = 17;
     assert_eq!(host.surface("figure"), None);
-    host.content.insert(
-        "figure".into(),
-        Content {
-            language: "figure".into(),
-            source: "source".into(),
-            context: Value::Null,
-            source_revision: Some(42),
-        },
-    );
+    let source = || Content {
+        language: "figure".into(),
+        source: "source".into(),
+        context: Value::Null,
+        source_revision: Some(42),
+    };
+    host.routes.get_mut("figure").unwrap().content = Some(Box::new(source()));
     for titled in [false, true] {
         let root = json!({"type":"text", "text":"owned tree 🦀\n\"quoted\""});
         let text = root["text"].as_str().unwrap().as_ptr();
@@ -424,7 +423,7 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
             panic!("owned fixture");
         };
         assert_eq!(shown["text"].as_str().unwrap().as_ptr(), text);
-        host.views.insert("figure".into(), (Surface::Content, None));
+        host.fixture_view("figure", Surface::Content);
         host.failed("figure", "failed content");
         assert_eq!(
             host.sent.borrow().last().unwrap(),
@@ -434,8 +433,7 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
         );
         // Reuse the view ID for an ordinary page. Its failed replacement
         // still uses the last successful tree, even if Content failed first.
-        host.views.insert("figure".into(), (Surface::Page, None));
-        host.content.remove("figure");
+        host.fixture_view("figure", Surface::Page).content = None;
         host.failed("figure", "failed page");
         let sent = host.sent.borrow();
         let fallback = sent.last().unwrap();
@@ -448,15 +446,7 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
         };
         assert_eq!(shown["text"].as_str().unwrap().as_ptr(), text);
         drop(sent);
-        host.content.insert(
-            "figure".into(),
-            Content {
-                language: "figure".into(),
-                source: "source".into(),
-                context: Value::Null,
-                source_revision: Some(42),
-            },
-        );
+        host.routes.get_mut("figure").unwrap().content = Some(Box::new(source()));
     }
     let public = json!({"type":"fixture", "custom":["unchanged"]});
     host.send(public.clone());

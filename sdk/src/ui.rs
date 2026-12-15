@@ -3,6 +3,7 @@
 //! `button("Обновить", "refresh").with("icon", "refresh-cw")`.
 
 use crate::value::{compact, tight_string};
+use crate::widget_primitives::text_node;
 use serde_json::{Map, Value, json};
 
 pub mod metric_badge;
@@ -30,7 +31,7 @@ pub fn muted(value: impl ToString) -> Value {
 
 /// Small muted text.
 pub fn note(value: impl ToString) -> Value {
-    text(value).with("tone", "muted").with("size", "small")
+    muted(value).with("size", "small")
 }
 
 pub fn stack(children: Vec<Value>) -> Value {
@@ -124,23 +125,14 @@ pub fn panel_editor(children: Vec<Value>) -> Value {
     json!({"type": "panel_editor"}).with("children", Value::Array(children))
 }
 
-// Formatting owns the label already. Move its compact storage into the
-// final node instead of asking serde's Value serializer to copy it again.
-fn status_text(kind: &str, text: String) -> Value {
-    Value::Object(Map::from_iter([
-        ("type".into(), kind.into()),
-        ("text".into(), tight_string(text)),
-    ]))
-}
-
 /// Shared delayed spinner; no custom animation is needed in a package.
 pub fn loading(text: impl ToString) -> Value {
-    status_text("loading", text.to_string())
+    text_node("loading", text.to_string())
 }
 
 /// A muted message centered in the room left, for an empty list.
 pub fn empty(text: impl ToString) -> Value {
-    status_text("empty", text.to_string())
+    text_node("empty", text.to_string())
 }
 
 /// A small Lucide icon; option `tone` (muted by default).
@@ -529,7 +521,8 @@ mod tests {
             }
         }
 
-        let cases: [(&str, fn(Formatted) -> Value); 2] = [("loading", loading), ("empty", empty)];
+        let cases: [(&str, fn(Formatted) -> Value); 3] =
+            [("text", text), ("loading", loading), ("empty", empty)];
         for (kind, render) in cases {
             let label = String::from("Загрузка \"данных\"… 🧪\n");
             let expected = json!({"type":kind,"text":label}).to_string();

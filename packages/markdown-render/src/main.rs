@@ -11,6 +11,36 @@ use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, run};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
+// Plain text is also copied into quoted link attributes. Inline formula
+// fallbacks occur only in text nodes, where quotes must stay literal.
+fn push_escaped<const ESCAPE_QUOTES: bool>(source: &str, output: &mut String, ending: &str) {
+    let mut start = 0;
+    for (index, byte) in source.bytes().enumerate() {
+        let replacement = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' if ESCAPE_QUOTES => "&quot;",
+            _ => continue,
+        };
+        // Matched ASCII bytes cannot be inside a UTF-8 code point.
+        if start < index {
+            output.push_str(&source[start..index]);
+        }
+        output.push_str(replacement);
+        start = index + 1;
+    }
+    let tail = &source[start..];
+    if !ending.is_empty() {
+        // Reserve the final literal bytes and closing tag together. A large
+        // ordinary tail can then move into rich_text without a growth or copy
+        // just to append the footer.
+        output.reserve_exact(tail.len() + ending.len());
+    }
+    output.push_str(tail);
+    output.push_str(ending);
+}
+
 /// Renderer policy is fixed for one document update and shared by both parsers.
 struct RenderLanguages<'a> {
     enabled: &'a [&'a str],

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Host, set_view};
+use super::Host;
 use crate::Extension;
 use crate::widget_primitives::{Node as _, SharedColumn, button, row, text};
 
@@ -69,8 +69,8 @@ impl Host {
         // belongs to this snapshot, without cloning or rotating the list.
         let mut preferred = None;
         let mut others = Vec::new();
-        for view in self.views.keys().filter(|view| matches(self, view)) {
-            if first == Some(view.as_str()) {
+        for view in self.view_order.iter().filter(|view| matches(self, view)) {
+            if first == Some(view.as_ref()) {
                 preferred = first;
             } else {
                 others.push(view.clone());
@@ -108,7 +108,12 @@ impl Host {
         });
         let keep = matches!(on_content, OnContent::Retain)
             || self.surface(view) != Some(crate::Surface::Content);
-        set_view(&mut self.shown, view, keep.then_some(root));
+        let root = keep.then_some(root);
+        if let Some(previous) = self.shown.get_mut(view) {
+            *previous = root;
+        } else {
+            self.shown.insert(view.to_owned(), root);
+        }
     }
 
     pub(super) fn failed(&self, view: &str, error: &str) {
@@ -144,7 +149,7 @@ mod tests {
     #[test]
     fn owned_content_remembers_delivery_without_retaining_its_tree() {
         let mut host = Host::default();
-        host.views.insert("v".into(), (Surface::Content, None));
+        host.fixture_view("v", Surface::Content);
         host.show("v", ui::text("rendered content"));
         assert!(host.is_shown("v"));
         assert!(host.shown["v"].is_none());
@@ -159,7 +164,7 @@ mod tests {
         host.show("v", ui::text("owned content again"));
         assert!(weak.upgrade().is_none());
 
-        host.views.insert("page".into(), (Surface::Page, None));
+        host.fixture_view("page", Surface::Page);
         host.show("page", ui::text("keep me"));
         host.failed("page", "failed");
         assert_eq!(
@@ -172,7 +177,7 @@ mod tests {
     fn transient_root_releases_only_on_content_after_delivery() {
         for surface in [Surface::Content, Surface::Preview] {
             let mut host = Host::default();
-            host.views.insert("v".into(), (surface, None));
+            host.fixture_view("v", surface);
             let root = Arc::new(ui::svg("<svg/>", 12.0, 12.0));
             let weak = Arc::downgrade(&root);
             host.show_shared_root("v", root.clone());
@@ -195,7 +200,7 @@ mod tests {
         let mut host = Host::default();
         let root = Arc::new(ui::svg("<svg><!-- shared 🧪 --></svg>", 100.0, 200.0));
         let retained = Arc::downgrade(&root);
-        host.views.insert("figure".into(), (Surface::Page, None));
+        host.fixture_view("figure", Surface::Page);
         host.show("figure", root.as_ref().clone());
         host.show_shared_root("figure", root);
         let frames = host.sent.borrow();
@@ -218,7 +223,7 @@ mod tests {
         let content = Arc::new(ui::code("content", "shared 🧪", "text"));
         let header = Arc::new(ui::text("header"));
         let expected = ui::fill(vec![(*header).clone(), (*content).clone()]);
-        host.views.insert("file".into(), (Surface::Document, None));
+        host.fixture_view("file", Surface::Document);
         host.show_shared_fill("file", vec![header, Arc::clone(&content)]);
         assert_eq!(
             host.sent.borrow().last().unwrap()["root"].to_string(),
@@ -240,7 +245,7 @@ mod tests {
     #[test]
     fn shared_content_column_keeps_weak_cache_until_replaced() {
         let mut host = Host::default();
-        host.views.insert("v".into(), (Surface::Content, None));
+        host.fixture_view("v", Surface::Content);
         let segment = Arc::new(ui::text("first"));
         let weak = Arc::downgrade(&segment);
         host.show_shared_column("v", ui::SharedColumn::new("medium", vec![segment]));
@@ -254,7 +259,7 @@ mod tests {
     #[test]
     fn transient_column_keeps_non_content_fallback() {
         let mut host = Host::default();
-        host.views.insert("page".into(), (Surface::Page, None));
+        host.fixture_view("page", Surface::Page);
         let column = ui::SharedColumn::new("medium", vec![Arc::new(ui::text("first"))]);
         host.show_transient_column("page", column);
         host.failed("page", "retry");
@@ -265,7 +270,7 @@ mod tests {
     #[test]
     fn content_column_delivers_without_pinning_the_renderers_previous_widgets() {
         let mut host = Host::default();
-        host.views.insert("md".into(), (Surface::Content, None));
+        host.fixture_view("md", Surface::Content);
         let segment = Arc::new(ui::text("first"));
         let weak = Arc::downgrade(&segment);
         host.show_transient_column("md", ui::SharedColumn::new("medium", vec![segment.clone()]));
@@ -292,12 +297,12 @@ mod tests {
         assert_eq!(Arc::strong_count(&widget), 2);
         drop(widget);
 
-        host.views.insert("figure".into(), (Surface::Content, None));
+        host.fixture_view("figure", Surface::Content);
         host.failed("figure", "old revision");
         assert_eq!(host.sent.borrow().last().unwrap()["type"], "content_error");
         assert_eq!(cached.strong_count(), 1);
 
-        host.views.insert("figure".into(), (Surface::Page, None));
+        host.fixture_view("figure", Surface::Page);
         for _ in 0..2 {
             host.failed("figure", "fallback");
             let sent = host.sent.borrow();

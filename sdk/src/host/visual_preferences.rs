@@ -59,7 +59,7 @@ impl Host {
             .current_view
             .clone()
             .ok_or_else(|| anyhow!("visual preferences require an addressed view"))?;
-        if self.routes.get(&view).map(|route| &route.context) != Some(&context) {
+        if self.routes.get(view.as_str()).map(|route| &route.context) != Some(&context) {
             bail!("visual preference view no longer belongs to this context");
         }
         if self
@@ -195,7 +195,10 @@ impl Host {
         };
         let state = &mut scope.visual;
         while state.pending.front().is_some_and(|write| {
-            self.routes.get(&write.view).map(|r| r.context.as_str()) != Some(context)
+            self.routes
+                .get(write.view.as_str())
+                .map(|r| r.context.as_str())
+                != Some(context)
         }) {
             state.pending.pop_front();
         }

@@ -472,8 +472,7 @@ fn retained() -> (Host, Ordered) {
         ("panel", Surface::Panel),
         ("popup", Surface::Popup),
     ] {
-        host.views.insert(view.into(), (surface, None));
-        host.bind_view(view, "fixture".into(), false);
+        host.fixture_view(view, surface).context = "fixture".into();
     }
     host.current_context = Some("fixture".into());
     host.contexts.insert(
@@ -666,7 +665,7 @@ fn preview_is_sessionless_demand_driven_and_releases_its_retained_source() {
     assert!(host.shown.is_empty());
     assert!(host.poll(&extension).is_none());
     // An ordinary retained surface still enables its existing production timer.
-    host.views.insert("badge".into(), (Surface::Badge, None));
+    host.fixture_view("badge", Surface::Badge);
     assert!(host.poll(&extension).is_none());
     host.server = Some(Server {
         origin: "http://fixture.invalid".into(),
@@ -914,6 +913,28 @@ fn content_views_retain_independent_payloads_and_release_them_on_close() {
     assert!(host.content("content:b").is_some());
 }
 
+#[test]
+fn rehost_preserves_a_source_but_hidden_rebind_releases_it() {
+    let (mut host, mut extension) = (Host::default(), ContentProbe::default());
+    let mut send = |message| host.handle(&mut extension, message).unwrap();
+    send(json!({"type":"context","context":"a","session_dir":"/one"}));
+    send(json!({"type":"context","context":"b","session_dir":"/one"}));
+    send(
+        json!({"type":"render","context":"a","session_dir":"/one","surface":"content",
+        "view":"same","content":{"language":"svg","source":"kept"}}),
+    );
+    send(json!({"type":"rehost","context":"b","view":"same"}));
+    send(
+        json!({"type":"render","context":"b","session_dir":"/one","view":"same",
+        "surface":"panel","hidden":true}),
+    );
+    send(json!({"type":"rehost","context":"a","view":"same"}));
+    assert_eq!(extension.sources.len(), 2);
+    assert_eq!(extension.sources[0], extension.sources[1]);
+    assert!(host.content("same").is_none());
+    assert!(host.routes["same"].hidden);
+}
+
 #[derive(Default)]
 struct ScopedProbe {
     draft: String,
@@ -1051,8 +1072,7 @@ fn retained_render_fanout_preserves_scope_and_freezes_membership_before_callback
         );
     }
     for (view, context) in [("e", "e"), ("d", "a"), ("c", "b"), ("b", "b"), ("a", "a")] {
-        host.views.insert(view.into(), (Surface::Page, None));
-        host.bind_view(view, context.into(), false);
+        host.fixture_view(view, Surface::Page).context = context.into();
     }
 
     host.activate_context("a");

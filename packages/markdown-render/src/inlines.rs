@@ -151,7 +151,10 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     }
     let root = markdown::to_mdast(source, &markdown::ParseOptions::gfm())
         .map_err(|error| anyhow!("{error}"))?;
-    let mut pairs = Vec::new();
+    // An all-formula prefix needs no offsets. Keep accepted delimiters only
+    // from the first gap with a literal dollar, in source order.
+    let mut cursor = 0;
+    let mut accepted = Vec::new();
     let mut opener = None;
     visit_inlines(&root, &mut |node| {
         if let Node::Text(text) = node
@@ -169,7 +172,13 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
                     && !after.is_some_and(|c| c.is_ascii_digit())
                     && !source[start + 1..offset].contains(['\r', '\n'])
                 {
-                    pairs.extend([start, offset]);
+                    for delimiter in [start, offset] {
+                        if accepted.is_empty() && !source[cursor..delimiter].contains('$') {
+                            cursor = delimiter + 1;
+                        } else {
+                            accepted.push(delimiter);
+                        }
+                    }
                 } else if single && after.is_some_and(|c| !c.is_whitespace()) {
                     // A fresh opener after whitespace supersedes a currency opener.
                     opener = Some(offset);
@@ -179,26 +188,20 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
         true
     });
     drop(root);
-    if pairs.is_empty() {
+    if cursor == 0 && accepted.is_empty() {
         return Ok(None);
     }
-    let mut rewritten = None;
-    let mut accepted = pairs.into_iter().peekable();
-    for (offset, _) in source.match_indices('$') {
-        if accepted.peek() == Some(&offset) {
-            accepted.next();
-        } else {
-            // '%' has the same ASCII punctuation class, no Markdown construct
-            // of its own, and the same UTF-8 length. It is never user output.
-            rewritten.get_or_insert_with(|| source.as_bytes().to_vec())[offset] = b'%';
+    // Delay the copy until the GFM tree is gone. '%' preserves the byte
+    // offset and ASCII punctuation class; it is never user output.
+    let mut guarded = Cow::Borrowed(source);
+    let mut accepted = accepted.into_iter().peekable();
+    for (index, _) in source[cursor..].match_indices('$') {
+        let at = cursor + index;
+        if accepted.next_if_eq(&at).is_none() {
+            guarded.to_mut().replace_range(at..at + 1, "%");
         }
     }
-    Ok(Some(match rewritten {
-        Some(bytes) => {
-            Cow::Owned(String::from_utf8(bytes).expect("ASCII substitutions keep UTF-8"))
-        }
-        None => Cow::Borrowed(source),
-    }))
+    Ok(Some(guarded))
 }
 
 fn token_prefix(source: &str) -> String {
@@ -256,19 +259,7 @@ fn push_inline_fallback(html: &mut String, slot: &str, source: &str) {
     html.push_str(OPEN);
     html.push_str(slot);
     html.push_str(BODY);
-    // Only ASCII text-node specials match, so the untouched slices remain UTF-8.
-    let mut end = 0;
-    for (offset, matched) in source.match_indices(['&', '<', '>']) {
-        html.push_str(&source[end..offset]);
-        html.push_str(match matched {
-            "&" => "&amp;",
-            "<" => "&lt;",
-            ">" => "&gt;",
-            _ => unreachable!("matched one of the three escape characters"),
-        });
-        end = offset + matched.len();
-    }
-    html.push_str(&source[end..]);
+    super::push_escaped::<false>(source, html, "");
     html.push_str(CLOSE);
 }
 
@@ -365,6 +356,19 @@ mod tests {
             guarded_source("$x$").unwrap(),
             Some(Cow::Borrowed("$x$"))
         ));
+    }
+
+    #[test]
+    fn masked_gaps_preserve_utf8_and_leave_only_approved_delimiters() {
+        let source = r"Цена $12 и $α$ `$skip$` потом $β$ и \$";
+        let guarded = guarded_source(source).unwrap().unwrap();
+        assert_eq!(guarded, r"Цена %12 и $α$ `%skip%` потом $β$ и \%");
+        assert_eq!(guarded.len(), source.len());
+        assert!(matches!(
+            guarded_source("$α$ и $β$").unwrap(),
+            Some(Cow::Borrowed(_))
+        ));
+        assert!(guarded_source("Цена $12 и `$skip$`").unwrap().is_none());
     }
 
     #[test]

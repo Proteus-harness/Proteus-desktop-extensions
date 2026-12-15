@@ -8,11 +8,9 @@ use crate::model::{self, Document, FileRow, Section, Staging};
 impl Git {
     pub(super) fn select_row(&mut self, host: &Host, view: &str, row: &str) {
         if host.surface(view) == Some(Surface::Panel) {
-            if let Some(previous) = self.selected_rows.get_mut(view) {
-                row.clone_into(previous);
-            } else {
-                self.selected_rows.insert(view.to_owned(), row.to_owned());
-            }
+            self.edit_panel(view, |panel| {
+                row.clone_into(panel.row.get_or_insert_default())
+            });
         }
     }
 

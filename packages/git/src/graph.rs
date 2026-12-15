@@ -51,60 +51,11 @@ impl Row {
 enum Lane {
     #[default]
     Empty,
-    First {
-        start: usize,
-        color: u8,
-    },
-    Merge {
-        start: usize,
-        child: usize,
-    },
+    First(usize),
+    Merge(usize),
 }
 
-impl Lane {
-    fn finish_at(
-        &mut self,
-        rows: &mut [Row],
-        end: usize,
-        column: usize,
-        parent: usize,
-        parent_color: u8,
-        last_commit_end: usize,
-    ) {
-        let (start, merge_from, middle, color) = match std::mem::take(self) {
-            Self::Empty => return,
-            Self::First { start, color } => (start, None, column, color),
-            Self::Merge { start, child } => {
-                // Stay in our own lane if moving straight to the parent
-                // would cross a commit already placed there.
-                let middle = if start + 1 < last_commit_end {
-                    column
-                } else {
-                    parent
-                };
-                (start, Some(child), middle, parent_color)
-            }
-        };
-        for row in start..end {
-            let from = if row == start {
-                merge_from.unwrap_or(middle)
-            } else {
-                middle
-            };
-            let to = if row + 1 == end { parent } else { middle };
-            // Merge bends just below its child (including a one-row edge);
-            // checkout bends just above its parent. Interior segments are straight.
-            let joint = if row == start && merge_from.is_some() {
-                to
-            } else {
-                from
-            };
-            put(rows, row, false, from, joint, color);
-            put(rows, row + 1, true, joint, to, color);
-        }
-    }
-}
-
+#[derive(Default)]
 struct LaneSlot {
     active: Lane,
     // Palette color survives the active line and belongs to this lane index.
@@ -131,11 +82,7 @@ impl<'a> Graph<'a> {
             .position(|slot| matches!(slot.active, Lane::Empty))
             .map(|offset| start + offset)
             .unwrap_or_else(|| {
-                self.lanes.push(LaneSlot {
-                    active: Lane::Empty,
-                    palette: None,
-                    last_commit_end: 0,
-                });
+                self.lanes.push(LaneSlot::default());
                 self.lanes.len() - 1
             });
         self.first_candidate = candidate;
@@ -169,29 +116,15 @@ impl<'a> Graph<'a> {
             color,
             ..Row::default()
         });
-        let last_commit_end = self.lanes[lane].last_commit_end;
         for &column in columns {
-            self.lanes[column].active.finish_at(
-                &mut self.rows,
-                row,
-                column,
-                lane,
-                color,
-                last_commit_end,
-            );
+            self.finish_line(column, lane, row);
         }
         drop(incoming);
         for (index, parent) in parents.into_iter().enumerate() {
             let (column, line) = if index == 0 {
-                (lane, Lane::First { start: row, color })
+                (lane, Lane::First(row))
             } else {
-                (
-                    self.first_empty_lane(),
-                    Lane::Merge {
-                        start: row,
-                        child: lane,
-                    },
-                )
+                (self.first_empty_lane(), Lane::Merge(row))
             };
             self.lanes[column].active = line;
             self.parent_to_lanes.entry(parent).or_default().push(column);
@@ -199,25 +132,46 @@ impl<'a> Graph<'a> {
         self.lanes[lane].last_commit_end = row + 1;
     }
 
-    /// Lines to parents outside the loaded commits run off the bottom edge.
-    fn finish(&mut self) {
-        self.first_candidate = 0;
-        let end = self.rows.len();
-        for column in 0..self.lanes.len() {
-            if matches!(self.lanes[column].active, Lane::Empty) {
-                continue;
-            }
-            let color = self.lane_color(column);
-            let slot = &mut self.lanes[column];
-            slot.active.finish_at(
-                &mut self.rows,
-                end,
-                column,
-                column,
-                color,
-                slot.last_commit_end,
-            );
+    fn finish_line(&mut self, column: usize, parent: usize, end: usize) {
+        // The child dot already owns its color and display position. Only
+        // drawing uses that clipped position; routing still uses full lanes.
+        let (start, merge) = match std::mem::take(&mut self.lanes[column].active) {
+            Lane::Empty => return,
+            Lane::First(start) => (start, false),
+            Lane::Merge(start) => (start, true),
+        };
+        let color = if merge {
+            self.lane_color(parent)
+        } else {
+            self.rows[start].color
+        };
+        // A merge can go straight to the parent unless that crosses a commit.
+        let middle = if merge && start + 1 >= self.lanes[parent].last_commit_end {
+            parent
+        } else {
+            column
+        };
+        for row in start..end {
+            let bend = merge && row == start;
+            let from = if bend {
+                usize::from(self.rows[start].lane)
+            } else {
+                middle
+            };
+            let to = if row + 1 == end { parent } else { middle };
+            // Merge bends just below its child, checkout just above its parent.
+            let joint = if bend { to } else { from };
+            put(&mut self.rows, row, false, from, joint, color);
+            put(&mut self.rows, row + 1, true, joint, to, color);
         }
+    }
+
+    /// Lines to parents outside the loaded commits run off the bottom edge.
+    fn finish(mut self) -> Vec<Row> {
+        for column in 0..self.lanes.len() {
+            self.finish_line(column, column, self.rows.len());
+        }
+        self.rows
     }
 }
 
@@ -249,8 +203,7 @@ where
     for (hash, parents) in commits {
         graph.add(hash, parents);
     }
-    graph.finish();
-    graph.rows
+    graph.finish()
 }
 
 #[cfg(test)]
@@ -335,6 +288,21 @@ mod tests {
         assert_eq!((rows[1].lane, rows[1].color), ((LANES - 1) as u8, 1));
         let edge = (LANES - 1) as u8;
         assert_eq!(rows[1].up().first(), Some(&segment(edge, edge, 1)));
+    }
+
+    #[test]
+    fn a_clipped_child_keeps_its_first_color_and_bends_to_the_merge_parent() {
+        let ids: Vec<_> = (0..=LANES).map(|i| i.to_string()).collect();
+        let rows = layout([
+            ("merge", ids.iter().map(String::as_str).collect::<Vec<_>>()),
+            (&ids[LANES], vec!["base", &ids[0]]),
+            (&ids[0], vec!["base"]),
+            ("base", vec![]),
+        ]);
+        let edge = (LANES - 1) as u8;
+        assert_eq!((rows[1].lane, rows[1].color), (edge, 1));
+        assert!(rows[1].down().contains(&segment(edge, 0, 0)));
+        assert!(rows[3].up().contains(&segment(edge, 0, 1)));
     }
 
     #[test]

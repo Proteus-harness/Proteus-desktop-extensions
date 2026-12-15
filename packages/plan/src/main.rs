@@ -10,10 +10,16 @@ use settings::Visibility;
 
 #[derive(Default)]
 struct Plan {
-    current_popup: cache::MountedPopup<(u64, bool)>,
-    current: model::CurrentTool,
+    mounted: MountedEntries,
     always: cache::Cache,
-    compacted_entries: Option<(u64, u64)>,
+}
+
+// Row positions, counts and popup all belong to the same mounted revision.
+#[derive(Default)]
+struct MountedEntries {
+    version: Option<(u64, u64)>,
+    current: model::CurrentTool,
+    popup: cache::MountedPopup<bool>,
 }
 
 const UNAVAILABLE: &str = "План недоступен";
@@ -40,9 +46,9 @@ fn show_badge(host: &Host, view: &str, title: Option<&str>, lines: Vec<String>) 
     }
 }
 
-impl Plan {
-    fn compact_inputs(&mut self, snapshot: u64, revision: u64, entries: &mut [Value]) {
-        let start = match self.compacted_entries {
+impl MountedEntries {
+    fn prepare(&mut self, snapshot: u64, revision: u64, entries: &mut [Value]) {
+        let start = match self.version {
             Some(prev) if prev == (snapshot, revision) => return,
             // Resolving or finishing a live tool replaces its whole row,
             // including the original args. Revisit only the tail on a splice.
@@ -51,7 +57,10 @@ impl Plan {
             _ => 0,
         };
         model::compact_plan_inputs(&mut entries[start..]);
-        self.compacted_entries = Some((snapshot, revision));
+        *self = Self {
+            version: Some((snapshot, revision)),
+            ..Self::default()
+        };
     }
 }
 
@@ -74,8 +83,9 @@ impl Extension for Plan {
             return Ok(());
         }
 
-        let entries = host.mounted_entries_epoch();
-        self.compact_inputs(host.mounted_snapshot_epoch(), entries, &mut host.entries);
+        let snapshot = host.mounted_snapshot_epoch();
+        let revision = host.mounted_entries_epoch();
+        self.mounted.prepare(snapshot, revision, &mut host.entries);
         let always = settings::visibility(host.preferences()) == Visibility::Always;
         if let Some(cache) = self.always.for_view(view, always) {
             match (surface, cache.always(host)) {
@@ -98,11 +108,11 @@ impl Extension for Plan {
                 .state
                 .as_ref()
                 .is_some_and(|state| !state.at("execution").at("active").is_null());
-            let turn = self.current.find(&host.entries, entries, running);
+            let turn = self.mounted.current.find(&host.entries, running);
             if surface == Surface::Badge {
                 show_badge(host, view, turn.summary().as_deref(), Vec::new());
             } else {
-                let root = self.current_popup.root((entries, running), || {
+                let root = self.mounted.popup.root(running, || {
                     turn.snapshot().map_or_else(
                         || ui::stack(Vec::new()),
                         |plan| presentation::details(plan.steps),

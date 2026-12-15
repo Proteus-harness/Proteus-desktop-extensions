@@ -42,11 +42,11 @@ impl Sample {
     }
 }
 
-pub(super) fn rate(tokens: u64, elapsed_ms: u64) -> f64 {
+fn rate(tokens: u64, elapsed_ms: u64) -> f64 {
     tokens as f64 * 1000. / elapsed_ms as f64
 }
 
-pub(super) fn completed(request: &Value) -> bool {
+fn completed(request: &Value) -> bool {
     request.str("origin") == "direct" && request.str("status") == "completed"
 }
 
@@ -54,6 +54,41 @@ pub(super) fn matches_model(row: &Value, selected: Option<&Model>) -> bool {
     selected.is_none_or(|m| {
         let model = row.at("model");
         model.str("provider") == m.provider && model.str("model") == m.name
+    })
+}
+
+// The two endpoints decode timestamps differently. Once decoded, a valid
+// observation always uses the same duration and unduplicated output count.
+fn measure(row: &Value, start: Option<i64>, end: i64) -> Result<(u64, u64), &'static str> {
+    let start = start.ok_or("Провайдер не сообщил время начала запроса.")?;
+    let ms = end
+        .checked_sub(start)
+        .filter(|ms| *ms > 0)
+        .ok_or("Длительность запроса неизвестна или некорректна.")?;
+    let tokens = row
+        .at("usage")
+        .at("output_tokens")
+        .as_u64()
+        .ok_or("Провайдер не сообщил число выходных токенов.")?;
+    Ok((tokens, ms as u64))
+}
+
+/// None retries later; Some(None) caches an empty result. Unlike latest,
+/// the ledger accepts numeric timestamps and skips rows without a measurement.
+pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<Option<f64>> {
+    (!snapshot.is_null()).then(|| {
+        let (mut tokens, mut elapsed) = (0_u64, 0_u64);
+        for row in snapshot.list("requests") {
+            if completed(row)
+                && matches_model(row, selected)
+                && let Some(end) = row.i64("finished_at_ms")
+                && let Ok((output, ms)) = measure(row, row.i64("started_at_ms"), end)
+            {
+                tokens = tokens.checked_add(output)?;
+                elapsed = elapsed.checked_add(ms)?;
+            }
+        }
+        (elapsed > 0).then(|| rate(tokens, elapsed))
     })
 }
 
@@ -90,19 +125,7 @@ pub fn latest(
     let Some((request, finished_at)) = latest else {
         return Ok(None);
     };
-    let start = request
-        .at("started_at_ms")
-        .as_i64()
-        .ok_or("Провайдер не сообщил время начала запроса.")?;
-    let elapsed_ms = finished_at
-        .checked_sub(start)
-        .filter(|duration| *duration > 0)
-        .ok_or("Длительность запроса неизвестна или некорректна.")? as u64;
-    let output = request
-        .at("usage")
-        .at("output_tokens")
-        .as_u64()
-        .ok_or("Провайдер не сообщил число выходных токенов.")?;
+    let (output, elapsed_ms) = measure(request, request.at("started_at_ms").as_i64(), finished_at)?;
     // The transport snapshot is no longer needed. Keep only the winner's
     // owned identity, without copying its provider/model strings.
     let mut model = request.get_mut("model").and_then(Value::as_object_mut);
@@ -141,6 +164,41 @@ mod tests {
         json!({"origin":"direct","status":"completed","started_at_ms":1000,
             "finished_at_ms":end,"model":{"provider":"fixture","model":"model"},
             "usage":{"output_tokens":output,"reasoning_output_tokens":99}})
+    }
+
+    #[test]
+    fn session_mean_weights_only_measured_calls_for_the_matching_model() {
+        let request = |ms, output| json!({"model":{"provider":"f","model":"x"},"status":"completed","origin":"direct","started_at_ms":0,"finished_at_ms":ms,"usage":{"output_tokens":output}});
+        let mut other = request(10, 500);
+        other["model"]["model"] = json!("y");
+        let mut aux = request(10, 900);
+        aux["origin"] = json!("auxiliary");
+        let mut failed = request(500, 900);
+        failed["status"] = json!("error");
+        let mut missing = request(100, 12);
+        missing["usage"] = Value::Null;
+        let v = json!({"requests":[request(1000,5),request(3000,95),other,aux,failed,missing,request(0,30)]});
+        let m = Model {
+            provider: "f".into(),
+            name: "x".into(),
+        };
+        assert_eq!(mean(&v, Some(&m)), Some(Some(25.)));
+        assert_eq!(mean(&json!({"requests":[]}), None), Some(None));
+        assert_eq!(
+            mean(&json!({"requests":[request(50,0)]}), None),
+            Some(Some(0.))
+        );
+    }
+
+    #[test]
+    fn cache_distinguishes_null_empty_and_overflow() {
+        let row = json!({"origin":"direct","status":"completed","started_at_ms":0,
+            "finished_at_ms":1000,"usage":{"output_tokens":1}});
+        let mut max = row.clone();
+        max["usage"]["output_tokens"] = json!(u64::MAX);
+        assert_eq!(mean(&json!({"requests":[max,row]}), None), Some(None));
+        assert_eq!(mean(&json!({"requests":null}), None), Some(None));
+        assert_eq!(mean(&Value::Null, None), None);
     }
 
     #[test]
@@ -193,6 +251,13 @@ mod tests {
             0.
         );
         assert!(latest(Value::Null, None).is_err());
+
+        // The mean accepts fractional times; latest must not reuse the older row.
+        let mut row = request(3000, json!(30));
+        row["started_at_ms"] = json!(1000.5);
+        let v = json!({"requests":[request(2000, json!(60)), row]});
+        assert_eq!(mean(&v, None), Some(Some(30.)));
+        assert!(latest(v, None).is_err());
     }
 
     #[test]

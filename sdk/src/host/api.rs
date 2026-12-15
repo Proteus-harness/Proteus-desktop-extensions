@@ -38,24 +38,20 @@ impl Host {
         &self,
         path: &'static str,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
-        let (agent, server, session) = self.http_snapshot()?;
-        Ok(move || {
-            let url = request_url(&server.origin, path, std::iter::empty(), session.as_deref());
-            let text = Self::send_http(&agent, &server, &url, None, None, false)?;
-            Ok(serde_json::from_str(&text)?)
-        })
+        self.prepare_http(path, &[], None, None, false)
     }
 
     pub(super) fn prepare_http(
         &self,
-        path: &str,
+        path: impl AsRef<str> + Send + 'static,
         query: &[(&str, &str)],
         body: Option<Value>,
         timeout: Option<Duration>,
         inspector: bool,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
-        let (agent, server, session) = self.http_snapshot()?;
-        let path = path.to_owned();
+        let server = self.connected_server()?.clone();
+        let agent = self.http.agent.clone();
+        let session = self.session.clone();
         let query = query
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -63,7 +59,7 @@ impl Host {
         Ok(move || {
             let url = request_url(
                 &server.origin,
-                &path,
+                path.as_ref(),
                 query
                     .iter()
                     .map(|(key, value)| (key.as_str(), value.as_str())),
@@ -167,11 +163,6 @@ impl Host {
         self.server
             .as_ref()
             .ok_or_else(|| anyhow!("сервер ещё не подключён"))
-    }
-
-    fn http_snapshot(&self) -> Result<(ureq::Agent, Server, Option<String>)> {
-        let server = self.connected_server()?.clone();
-        Ok((self.http.agent.clone(), server, self.session.clone()))
     }
 
     fn call(

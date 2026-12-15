@@ -1,5 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -28,16 +29,16 @@ impl Write for ByteCounter {
 struct Entry {
     key: Box<str>,
     root: Arc<Value>,
-    owners: HashSet<String>,
     bytes: usize,
+    leases: Rc<()>,
 }
 
 #[derive(Default)]
 pub(super) struct Cache {
     entries: VecDeque<Entry>,
-    // Each mounted view lives either on one entry or here. Eviction drops
-    // the SVG, not the mount: it still counts for the worker's lifetime.
-    uncached: HashSet<String>,
+    // Only weak leases are mounted. Eviction releases the SVG and key without
+    // moving any views; expired and empty mounts still keep the worker alive.
+    mounts: HashMap<Box<str>, Weak<()>>,
 }
 
 impl Cache {
@@ -52,34 +53,38 @@ impl Cache {
             .iter()
             .position(|entry| entry.key.as_ref() == key)
             .and_then(|position| self.entries.remove(position));
-        if let Some(mut entry) = hit {
-            if !entry.owners.contains(view) {
-                self.closed(view);
-                entry.owners.insert(view.to_owned());
+        if let Some(entry) = hit {
+            let mount = Rc::downgrade(&entry.leases);
+            if let Some(current) = self.mounts.get_mut(view) {
+                if !Weak::ptr_eq(current, &mount) {
+                    *current = mount;
+                    self.prune();
+                }
+            } else {
+                self.mounts.insert(view.into(), mount);
             }
             let root = Arc::clone(&entry.root);
             self.entries.push_back(entry);
             return Ok(root);
         }
 
-        // Release the previous root before rendering. The exclusive borrow
-        // keeps this view detached until the new root is published.
+        // Release the previous root before starting a fallible render.
         self.closed(view);
         let (key, root) = render(key)?;
         let mut counter = ByteCounter(key.len());
         if serde_json::to_writer(&mut counter, root.as_ref()).is_err() || counter.0 > MAX_BYTES {
-            self.uncached.insert(view.to_owned());
+            self.mounts.insert(view.into(), Weak::new());
             return Ok(root);
         }
-        let bytes = counter.0;
-        self.entries.push_back(Entry {
-            // The worker returns a growable JSON line. Keep only the exact
-            // UTF-8 bytes charged to this immutable cache key.
+        let entry = Entry {
             key: key.into_boxed_str(),
             root: Arc::clone(&root),
-            owners: HashSet::from([view.to_owned()]),
-            bytes,
-        });
+            bytes: counter.0,
+            leases: Rc::new(()),
+        };
+        self.mounts
+            .insert(view.into(), Rc::downgrade(&entry.leases));
+        self.entries.push_back(entry);
         let mut retained_bytes = self.entries.iter().map(|entry| entry.bytes).sum::<usize>();
         while self.entries.len() > MAX_ENTRIES || retained_bytes > MAX_BYTES {
             let evicted = self
@@ -87,23 +92,24 @@ impl Cache {
                 .pop_front()
                 .expect("over-budget cache is nonempty");
             retained_bytes -= evicted.bytes;
-            self.uncached.extend(evicted.owners);
         }
         Ok(root)
     }
 
     pub fn has_views(&self) -> bool {
-        !self.entries.is_empty() || !self.uncached.is_empty()
+        !self.mounts.is_empty()
     }
 
     pub fn closed(&mut self, view: &str) {
-        if self.uncached.remove(view) {
-            return;
+        if self.mounts.remove(view).is_some() {
+            self.prune();
         }
-        self.entries.retain_mut(|entry| {
-            entry.owners.remove(view);
-            !entry.owners.is_empty()
-        });
+    }
+
+    fn prune(&mut self) {
+        // Only mounts may keep weak handles between operations.
+        self.entries
+            .retain(|entry| Rc::weak_count(&entry.leases) != 0);
     }
 }
 
@@ -193,7 +199,11 @@ mod tests {
         );
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.entries[0].key.as_ref(), "old");
-        assert_eq!(cache.entries[0].owners, HashSet::from(["second".into()]));
+        assert_eq!(Rc::weak_count(&cache.entries[0].leases), 1);
+        assert!(Weak::ptr_eq(
+            &cache.mounts["second"],
+            &Rc::downgrade(&cache.entries[0].leases)
+        ));
         cache.closed("second");
         assert!(cache.entries.is_empty());
         assert!(cache.has_views(), "oversized root is still mounted");

@@ -6,19 +6,8 @@ use proteus_extension::ui::{
 use proteus_extension::{Host, Value, ValueExt, json};
 
 use crate::model::{self, Document};
-use crate::widgets::{danger, icon_button, stage_action};
+use crate::widgets::{danger, diff_info, file_header, icon_button, stage_action};
 use crate::{Git, history_data};
-
-pub(super) fn diff_info(data: &Value, entry: Option<&Value>) -> Value {
-    let message = match data.str("kind") {
-        "binary" => Some("Двоичный файл"),
-        "too_large" => Some("Diff превышает предел 512 КБ"),
-        "unavailable" => Some("Diff недоступен"),
-        _ => None,
-    };
-    json!({"path": data.str("path"), "status": entry.map(|entry| entry.str("status")).unwrap_or(""),
-           "message": message})
-}
 
 fn single_patch(id: &str, patch: &str, data: &Value, entry: Option<&Value>) -> Value {
     let file = diff_info(data, entry);
@@ -158,12 +147,17 @@ impl Git {
                 &diff.fields,
                 files.iter().find(|file| file.str("path") == path),
             ),
-            None => diff("commit-patch", snapshot.patch()).with("files", files.iter().map(|file| {
-                let message = if truncated {
-                    Some("Выберите файл в дереве графа коммитов")
-                } else if file.at("added").is_null() { Some("Двоичный файл") } else { None };
-                json!({"path":file.str("path"), "status":file.str("status"), "message":message})
-            }).collect::<Vec<_>>()),
+            None => {
+                let headers = files.iter().map(|file| {
+                    let message = if truncated {
+                        Some("Выберите файл в дереве графа коммитов")
+                    } else {
+                        file.at("added").is_null().then_some("Двоичный файл")
+                    };
+                    file_header(file.str("path"), file, message)
+                });
+                diff("commit-patch", snapshot.patch()).with("files", headers.collect::<Vec<_>>())
+            }
         };
         let mut children = vec![stack(header)];
         if partial_list {

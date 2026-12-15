@@ -11,16 +11,16 @@ use crate::describe::{
 pub fn render(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Vec<Value>, Option<f64>) {
     let mut children = Vec::new();
     let mut limiting = None;
-    let metadata = metadata(snapshot, now);
+    let mut subtitle = metadata(snapshot, now).map(|metadata| note(format!("· {metadata}")));
     let buckets = snapshot.list("buckets");
     if buckets.is_empty() {
-        children.push(heading("Лимиты", metadata.as_deref()));
+        children.push(heading("Лимиты", subtitle.take()));
     }
     for (index, bucket) in buckets.iter().enumerate() {
         let name = bucket_name(bucket);
         let informational = bucket.bool("informational");
         let mut windows = vec![if index == 0 {
-            heading(name, metadata.as_deref())
+            heading(name, subtitle.take())
         } else {
             text(name)
         }];
@@ -57,28 +57,23 @@ pub fn render(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Vec<Value
     (children, limiting)
 }
 
-fn heading(name: &str, metadata: Option<&str>) -> Value {
+fn heading(name: &str, trailing: Option<Value>) -> Value {
     let mut items = vec![text(name).with("size", "large")];
-    if let Some(metadata) = metadata {
-        items.push(note(format!("· {metadata}")));
-    }
+    items.extend(trailing);
     row(items).with("gap", "small")
 }
 
 pub fn status(message: String, failed: bool) -> Vec<Value> {
-    if !failed {
-        return vec![heading("Лимиты", None), note(message)];
-    }
-    vec![
-        row(vec![
-            text("Лимиты").with("size", "large"),
-            button("Повторить", "refresh")
-                .with("variant", "ghost")
-                .with("icon", "refresh-cw"),
-        ])
-        .with("gap", "small"),
-        note(message).with("tone", "danger"),
-    ]
+    let message = note(message);
+    let (retry, message) = if failed {
+        let retry = button("Повторить", "refresh")
+            .with("variant", "ghost")
+            .with("icon", "refresh-cw");
+        (Some(retry), message.with("tone", "danger"))
+    } else {
+        (None, message)
+    };
+    vec![heading("Лимиты", retry), message]
 }
 
 fn metadata(snapshot: &Value, now: f64) -> Option<String> {

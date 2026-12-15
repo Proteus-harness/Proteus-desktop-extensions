@@ -389,19 +389,22 @@ fn rejected_updates_release_only_the_tool_and_keep_previous_plans_and_boundaries
 fn current_popups_share_only_mounted_roots_for_the_same_projection() {
     use proteus_extension::ui;
 
-    let mut cache = MountedPopup::<(u64, bool)>::default();
-    let first = cache.root((1, true), || ui::text("running"));
-    let sibling = cache.root((1, true), || unreachable!());
+    let mut mounted = crate::MountedEntries::default();
+    mounted.prepare(1, 1, &mut []);
+    let first = mounted.popup.root(true, || ui::text("running"));
+    mounted.prepare(1, 1, &mut []);
+    let sibling = mounted.popup.root(true, || unreachable!());
     assert!(Arc::ptr_eq(&first, &sibling));
-    let later = cache.root((1, false), || ui::text("settled"));
+    let later = mounted.popup.root(false, || ui::text("settled"));
     assert!(!Arc::ptr_eq(&first, &later));
-    let fresh = cache.root((2, false), || ui::text("next entry"));
+    mounted.prepare(1, 2, &mut []);
+    let fresh = mounted.popup.root(false, || ui::text("next entry"));
     assert_ne!(later, fresh);
     let last = Arc::downgrade(&fresh);
     drop(fresh);
     assert!(last.upgrade().is_none());
     assert_eq!(
-        cache.root((2, false), || ui::text("rebuilt")).as_ref(),
+        mounted.popup.root(false, || ui::text("rebuilt")).as_ref(),
         &ui::text("rebuilt")
     );
 }

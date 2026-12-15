@@ -321,9 +321,10 @@ class SelectedPackageReview(unittest.TestCase):
                 self.assertEqual(info.external_attr >> 16 & 0o777, path.stat().st_mode & 0o777)
 
     def full_archive(self, *, failing=False, invalid=False):
-        def assemble(destination, **_):
-            import shutil
-            shutil.copytree(self.package, destination / "plan")
+        import shutil
+        source = self.root / "archive-input" / "plan"
+        shutil.copytree(self.package, source)
+        event = dict(self.event, manifest_path=str(source / "Cargo.toml"))
         original = zipfile.ZipFile.write
         written = []
 
@@ -335,12 +336,19 @@ class SelectedPackageReview(unittest.TestCase):
             return result
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(self.module, "assemble", assemble))
+            stack.enter_context(patch.object(self.module, "PACKAGES", source.parent))
             stack.enter_context(patch.object(zipfile.ZipFile, "write", write))
             if invalid:
                 stack.enter_context(patch.object(zipfile.ZipFile, "testzip", return_value="corrupt"))
-            self.invoke("--output", str(self.dist))
+            self.invoke("--output", str(self.dist), events=[event, self.finished])
         return written
+
+    def test_full_zip_stages_all_packages_before_replacing_the_first_archive(self):
+        (self.package / "LICENSE-GPL").unlink()
+        with patch.object(self.module, "binaries", return_value={}):
+            with self.assertRaisesRegex(SystemExit, "plan: no LICENSE"):
+                self.invoke("--output", str(self.dist))
+        self.assert_untouched()
 
     def test_full_zip_write_failure_preserves_previous_archive_and_removes_temporary(self):
         with self.assertRaisesRegex(OSError, "synthetic disk failure"):
@@ -409,6 +417,9 @@ class SelectedPackageReview(unittest.TestCase):
     def test_executable_directory_is_rejected(self):
         self.event["executable"] = str(self.binary.parent)
         self.assert_selection_failure()
+
+    def test_duplicate_report_of_the_same_executable_is_rejected(self):
+        self.assert_selection_failure(events=[self.event, self.event, self.finished])
 
     def test_two_distinct_matching_outputs_are_rejected(self):
         other = copy.deepcopy(self.event)
@@ -682,6 +693,18 @@ class SelectedPackageReview(unittest.TestCase):
         for name in ("plan", "files"):
             with zipfile.ZipFile(self.dist / f"{name}.zip") as archive:
                 self.assertEqual(archive.read(f"bin/{name}"), f"new default {name}".encode())
+
+    def test_split_build_preserves_order_and_scopes_even_one_isolated_group(self):
+        files = self.packages / "files"
+        with patch.object(self.module, "built_binaries", side_effect=lambda group, cmd: {p: p for p in group}) as cargo:
+            with patch.object(self.module, "HTTP_FREE_PACKAGES", {"files"}):
+                self.assertEqual(list(self.module.binaries(isolate_http_free=True)), [files, self.package])
+            self.assertEqual(cargo.call_count, 2)
+            cargo.reset_mock()
+            with patch.object(self.module, "HTTP_FREE_PACKAGES", {"files", "plan"}):
+                self.module.binaries(isolate_http_free=True)
+            cargo.assert_called_once()
+            self.assertEqual(cargo.call_args.args[1][6:], ["-p", "extension-files", "-p", "extension-plan"])
 
     def test_no_build_reuses_complete_set_without_cargo(self):
         target = self.root / "relative cache/release"

@@ -125,7 +125,10 @@ fn several_new_fences_retain_only_the_last_terminated_boundary() {
     assert_eq!(document.parsed_bytes, edited.len() - first);
     assert_eq!(document.prefix.bytes, prefix.len());
     assert_eq!(document.prefix.blocks, 3);
-    assert_eq!(document.prefix.definitions, 2);
+    assert_eq!(
+        &document.definitions[..document.prefix.definition_bytes],
+        "[a]: </a>\n[b]: </b>\n"
+    );
 
     let appended = format!("{edited}\n\n[a] [b] [c]");
     let warm = document.render(&appended, &languages).unwrap();
@@ -135,7 +138,23 @@ fn several_new_fences_retain_only_the_last_terminated_boundary() {
     );
     assert_eq!(document.parsed_bytes, appended.len() - prefix.len());
     assert_eq!(document.prefix.bytes, edited.len());
-    assert_eq!(document.prefix.definitions, 3);
+    assert_eq!(
+        &document.definitions[..document.prefix.definition_bytes],
+        "[a]: </a>\n[b]: </b>\n[c]: </c>\n"
+    );
+}
+
+#[test]
+fn canonical_header_discards_prose_and_replaces_only_the_unverified_tail() {
+    let mut doc = Document::default();
+    let prefix = "[a]: /α\n\n~~~rust\nx\n~~~\n";
+    for target in ["/first", "/other", "/β", "/first"] {
+        let source = format!("{prefix}\n[b]: {target}\n\n[a] [b] {}", "x".repeat(8192));
+        let warm = doc.render(&source, &[]).unwrap();
+        assert_eq!(warm, Document::default().render(&source, &[]).unwrap());
+        assert_eq!(doc.definitions, format!("[a]: </α>\n[b]: <{target}>\n"));
+        assert!(doc.definitions.capacity() < 8192);
+    }
 }
 
 #[test]
@@ -217,4 +236,39 @@ fn an_interior_bom_at_a_prose_cut_is_not_a_document_bom() {
         assert_eq!(ordinary.render(&initial_bom, &[]).unwrap(), first);
         assert_eq!(ordinary.parsed_bytes, "Tail".len());
     }
+}
+
+#[test]
+fn removing_the_last_footnote_restores_cuts_before_retained_blocks() {
+    let languages = vec!["latex".into()];
+    let paragraph = format!("{}{}\n\n", "$ab$ ".repeat(256), "x".repeat(254));
+    let source = format!("{paragraph}$b$\n\n~~~rust\nx\n~~~\n\nTail");
+    let note = format!("{source} [^n]\n\n[^n]: note");
+    let (warm, _, _) = compare_after_edit(&note, &source, &languages);
+    assert_eq!(warm["children"][1]["inlines"][0]["source"], "b");
+}
+
+#[test]
+fn only_deferred_cuts_in_the_verified_prefix_require_rerouting() {
+    let fence = "~~~rust\nx\n~~~";
+    let long = "x".repeat(1600);
+    let split = format!("{long}\n\nSecond");
+    for prefix in [fence.to_owned(), format!("{long}\n\n{fence}")] {
+        let after = format!("{prefix}\n\n{split}");
+        let before = format!("{after} [^n]\n\n[^n]: note");
+        let (_, parsed, boundary) = compare_after_edit(&before, &after, &[]);
+        assert_eq!(parsed, after.len() - boundary);
+    }
+    let mut doc = Document::default();
+    let prefix = format!("{split}\n\n{fence}");
+    let note = "\n\nTail [^n]\n\n[^n]: note";
+    doc.render(&format!("{prefix}{note}"), &[]).unwrap();
+    let extended = format!("{prefix}\n\n{fence}");
+    doc.render(&format!("{extended}{note}"), &[]).unwrap();
+    assert_eq!(doc.parsed_bytes, extended.len() + note.len() - prefix.len());
+    let removed = format!("{extended}\n\nTail");
+    assert_eq!(
+        doc.render(&removed, &[]).unwrap(),
+        Document::default().render(&removed, &[]).unwrap()
+    );
 }

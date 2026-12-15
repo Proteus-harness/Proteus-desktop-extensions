@@ -24,16 +24,29 @@ pub(super) enum Body<'a> {
 #[derive(Default)]
 pub(super) struct Parsed<'a> {
     pub blocks: Vec<Fence<'a>>,
-    pub definitions: Vec<super::references::Definition>,
+    pub definitions: String,
+    pub retained_end: usize,
+    pub retained_definitions: usize,
     pub prose_breaks: Vec<usize>,
+    // One witness is sufficient to invalidate a prefix when splitting resumes.
+    pub deferred_cut: Option<usize>,
     pub prose_at_start: bool,
+}
+
+impl Parsed<'_> {
+    // Both offsets are relative to this parse. A cut never bisects a root
+    // block, so all definitions visited so far belong to that prefix.
+    fn retain_through(&mut self, end: usize) {
+        self.retained_end = end;
+        self.retained_definitions = self.definitions.len();
+    }
 }
 
 pub(super) const PROSE_SECTION_BYTES: usize = 1536;
 
 pub(super) fn parse<'a>(
     text: &'a str,
-    split_prose: bool,
+    section_budget: usize,
     languages: &RenderLanguages<'_>,
     check_prose_start: bool,
 ) -> Parsed<'a> {
@@ -52,7 +65,7 @@ pub(super) fn parse<'a>(
     // Skip the routing tree if there can be no code, math, definitions or
     // enabled prose boundaries. The HTML parser still sees the full prose.
     if !check_prose_start
-        && !(split_prose && text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
+        && !(section_budget != 0 && text.len() >= PROSE_SECTION_BYTES && has_blank_line(text))
         && !has_definition_marker
         && !["```", "~~~", "$$", "    ", "\t"]
             .iter()
@@ -66,11 +79,6 @@ pub(super) fn parse<'a>(
     let Ok(root) = markdown::to_mdast(text, &options) else {
         return Parsed::default();
     };
-    let definitions = if has_definition_marker {
-        super::references::collect(&root)
-    } else {
-        Vec::new()
-    };
     use markdown::mdast::Node;
     let Node::Root(root) = root else {
         return Parsed::default();
@@ -82,70 +90,111 @@ pub(super) fn parse<'a>(
             .filter(|node| is_prose(node))
             .and_then(Node::position)
             .is_some_and(|position| !text[..position.start.offset].contains(['\r', '\n']));
-    let prose_breaks = if split_prose && text.len() >= PROSE_SECTION_BYTES {
-        root.children
-            .windows(2)
-            .filter_map(|nodes| prose_break(text, &nodes[0], &nodes[1]))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let blocks = root
-        .children
-        .into_iter()
-        // Reserve the ordinal before skipping an incomplete display formula.
-        .filter(|node| matches!(node, Node::Code(_) | Node::Math(_)))
-        .enumerate()
-        .filter_map(|(ordinal, node)| {
-            let position = node.position()?;
-            let range = position.start.offset..position.end.offset;
-            let raw = text.get(range.clone())?;
-            let closed = closed_source(raw).map(|source| &raw[source]);
-            let (language, body) = if let Node::Code(code) = node {
-                let mut language = code.lang.unwrap_or_default();
-                language.make_ascii_lowercase();
-                let body = match closed {
-                    Some(source) if languages.can_embed(&language) => Body::Child(source),
-                    Some(source) => Body::ClosedCode(source),
-                    None => Body::ParserCode(code.value),
-                };
-                (language, body)
-            } else {
-                // The parser accepts EOF as a math terminator. Leave an
-                // unfinished formula in prose, including its opening delimiter.
-                let source = closed?;
-                match languages.math {
-                    Some(language) => (language.to_owned(), Body::Child(source)),
-                    None => ("latex".to_owned(), Body::ClosedCode(source)),
-                }
-            };
-            Some(Fence {
-                ordinal,
-                range,
-                language,
-                body,
-            })
-        })
-        .collect();
-    Parsed {
-        blocks,
-        definitions,
-        prose_breaks,
+    // Route in source order. A cut is relative to the last accepted section
+    // or emitted block; never retain every paragraph boundary in a long reply.
+    let mut children = root.children.into_iter();
+    let mut parsed = Parsed {
         prose_at_start,
+        ..Default::default()
+    };
+    let mut start = 0;
+    let mut ordinal = 0;
+    while let Some(node) = children.next() {
+        if has_definition_marker {
+            super::references::append(&node, text, &mut parsed.definitions);
+        }
+        if matches!(node, Node::Code(_) | Node::Math(_)) {
+            if let Some(block) = fence(text, node, languages, ordinal) {
+                start = block.range.end;
+                // A completed fence at EOF can still change on the next append.
+                if matches!(block.body, Body::ClosedCode(_) | Body::Child(_))
+                    && matches!(text.as_bytes().get(start), Some(b'\r' | b'\n'))
+                {
+                    parsed.retain_through(start);
+                }
+                parsed.blocks.push(block);
+            }
+            // An unfinished formula still occupies its original ordinal.
+            ordinal += 1;
+        } else if (parsed.prose_breaks.len() < section_budget
+            || section_budget == 0 && parsed.deferred_cut.is_none())
+            && text.len() - start >= PROSE_SECTION_BYTES
+            && let Some(next) = children.as_slice().first()
+            && let Some(cut) = prose_break(text, &node, next)
+            && cut.saturating_sub(start) >= PROSE_SECTION_BYTES
+        {
+            if section_budget == 0 {
+                parsed.deferred_cut = Some(cut);
+            } else {
+                parsed.retain_through(cut);
+                parsed.prose_breaks.push(cut);
+                start = cut;
+            }
+        }
     }
+    parsed
 }
 
-fn has_blank_line(text: &str) -> bool {
-    text.match_indices(['\n', '\r']).any(|(offset, ending)| {
-        let rest = &text[offset + 1..];
-        let rest = if ending == "\r" {
-            rest.strip_prefix('\n').unwrap_or(rest)
-        } else {
-            rest
+fn fence<'a>(
+    text: &'a str,
+    node: markdown::mdast::Node,
+    languages: &RenderLanguages<'_>,
+    ordinal: usize,
+) -> Option<Fence<'a>> {
+    use markdown::mdast::Node;
+    let position = node.position()?;
+    let range = position.start.offset..position.end.offset;
+    let raw = text.get(range.clone())?;
+    let closed = closed_source(raw).map(|source| &raw[source]);
+    let (language, body) = if let Node::Code(code) = node {
+        let mut language = code.lang.unwrap_or_default();
+        language.make_ascii_lowercase();
+        let body = match closed {
+            Some(source) if languages.can_embed(&language) => Body::Child(source),
+            Some(source) => Body::ClosedCode(source),
+            None => Body::ParserCode(code.value),
         };
-        rest.trim_start_matches([' ', '\t'])
-            .starts_with(['\n', '\r'])
+        (language, body)
+    } else {
+        // The parser accepts EOF as a math terminator. Leave an
+        // unfinished formula in prose, including its opening delimiter.
+        let source = closed?;
+        match languages.math {
+            Some(language) => (language.to_owned(), Body::Child(source)),
+            None => ("latex".to_owned(), Body::ClosedCode(source)),
+        }
+    };
+    Some(Fence {
+        ordinal,
+        range,
+        language,
+        body,
     })
+}
+
+const LINE_ENDINGS: [char; 2] = ['\r', '\n'];
+
+// CRLF is one break. Return the original tail without normalizing its bytes.
+fn after_line_ending(text: &str) -> Option<&str> {
+    text.strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix(LINE_ENDINGS))
+}
+
+fn after_next_line_ending(text: &str) -> Option<&str> {
+    after_line_ending(&text[text.find(LINE_ENDINGS)?..])
+}
+
+fn has_blank_line(mut text: &str) -> bool {
+    while let Some(tail) = after_next_line_ending(text) {
+        if tail
+            .trim_start_matches([' ', '\t'])
+            .starts_with(LINE_ENDINGS)
+        {
+            return true;
+        }
+        text = tail;
+    }
+    false
 }
 
 fn prose_break(
@@ -159,14 +208,12 @@ fn prose_break(
     }
     let end = previous.position()?.end.offset;
     let start = next.position()?.start.offset;
-    let line = text[..start].rfind(['\r', '\n'])? + 1;
+    let line = text[..start].rfind(LINE_ENDINGS)? + 1;
     let between = text.get(end..line)?.trim_start_matches([' ', '\t']);
-    let after_line = between
-        .strip_prefix("\r\n")
-        .or_else(|| between.strip_prefix(['\r', '\n']))?;
+    let after_line = after_line_ending(between)?;
     // Keep the entire blank line in the verified prefix: a later edit at
     // the beginning of the next block cannot extend the previous paragraph.
-    (after_line.trim().is_empty() && after_line.contains(['\r', '\n'])).then_some(line)
+    (after_line.trim().is_empty() && after_line.contains(LINE_ENDINGS)).then_some(line)
 }
 
 fn is_prose(node: &markdown::mdast::Node) -> bool {
@@ -177,13 +224,7 @@ fn is_prose(node: &markdown::mdast::Node) -> bool {
 }
 
 fn closed_source(raw: &str) -> Option<Range<usize>> {
-    let first_break = raw.find(['\r', '\n'])?;
-    let first_end = first_break
-        + if raw[first_break..].starts_with("\r\n") {
-            2
-        } else {
-            1
-        };
+    let first_end = raw.len() - after_next_line_ending(raw)?.len();
     let opening = raw[..first_end].trim_start_matches(' ');
     let marker = opening.as_bytes().first().copied()?;
     if !matches!(marker, b'`' | b'~' | b'$') {
@@ -193,8 +234,8 @@ fn closed_source(raw: &str) -> Option<Range<usize>> {
     if length < if marker == b'$' { 2 } else { 3 } {
         return None;
     }
-    let end = raw.trim_end_matches(['\r', '\n']);
-    let closing_start = end.rfind(['\r', '\n'])? + 1;
+    let end = raw.trim_end_matches(LINE_ENDINGS);
+    let closing_start = end.rfind(LINE_ENDINGS)? + 1;
     if closing_start < first_end {
         return None;
     }
@@ -243,8 +284,8 @@ mod line_ending_tests {
                     panic!("expected a root");
                 };
                 assert!(matches!(expected.children.as_slice(), [Node::Paragraph(_)]));
-                for split in [false, true] {
-                    let actual = parse(&text, split, &languages, true);
+                for budget in [0, 1] {
+                    let actual = parse(&text, budget, &languages, true);
                     assert!(actual.prose_at_start);
                     assert!(actual.blocks.is_empty());
                     assert!(actual.definitions.is_empty());
@@ -260,7 +301,7 @@ mod line_ending_tests {
             let source = format!("```MeRmAiD{separator}α --> β{separator}```");
             let document = parse(
                 &source,
-                true,
+                1,
                 &RenderLanguages::new(&["mermaid".into()]),
                 false,
             );
@@ -280,7 +321,7 @@ mod line_ending_tests {
             for (open, marker) in [("```mermaid", "```"), ("~~~mermaid", "~~~"), ("$$", "$$")] {
                 for closing in [format!("    {marker}"), format!("{marker}\u{a0}")] {
                     let input = format!("{open}{eol}x{eol}{closing}");
-                    let doc = parse(&input, true, &policy, false);
+                    let doc = parse(&input, 1, &policy, false);
                     if marker == "$$" {
                         assert!(doc.blocks.is_empty(), "{input:?}");
                     } else {
@@ -294,7 +335,7 @@ mod line_ending_tests {
                     }
                 }
                 let valid = format!("{open}{eol}x{eol}   {marker} \t");
-                let doc = parse(&valid, true, &policy, false);
+                let doc = parse(&valid, 1, &policy, false);
                 assert!(matches!(doc.blocks[0].body, Body::Child(_)), "{valid:?}");
             }
         }
@@ -337,17 +378,62 @@ mod routing_tests {
             "{}[^ref]\n\nЗаголовок\n\n~~~mermaid\nA-->B\n~~~\n\n[link]: https://example.test",
             "длинный текст ".repeat(140)
         );
-        let split = parse(&long, true, &policy, false);
-        let whole = parse(&long, false, &policy, false);
+        let split = parse(&long, 1, &policy, false);
+        let whole = parse(&long, 0, &policy, false);
         assert!(!split.prose_breaks.is_empty());
         assert!(whole.prose_breaks.is_empty());
         assert_eq!(whole.blocks, split.blocks);
-        assert_eq!(whole.definitions[0].source, split.definitions[0].source);
+        assert_eq!(whole.definitions, "[link]: <https://example.test>\n");
+        assert_eq!(whole.definitions, split.definitions);
+        assert_eq!(whole.retained_definitions, split.retained_definitions);
+        assert_eq!(whole.retained_definitions, 0);
 
         let short = "первый\n\nвторой\n\n~~~mermaid\nA-->B\n~~~";
-        let parsed = parse(short, true, &policy, false);
+        let parsed = parse(short, 1, &policy, false);
         assert!(parsed.prose_breaks.is_empty());
         assert_eq!(parsed.blocks.len(), 1);
+    }
+
+    #[test]
+    fn routes_only_eligible_sections_and_keeps_blocks_after_budget_is_spent() {
+        let languages = RenderLanguages::new(&["mermaid"]);
+        let short = "a\n\n".repeat(PROSE_SECTION_BYTES / 3 - 1);
+        let fence = "~~~mermaid\nA-->B\n~~~";
+        let source = format!("{short}b\n\nc\n\nz\n\n{fence}\n\n{short}d\n\ne\n\n{fence}");
+        let first = PROSE_SECTION_BYTES;
+        // The two newlines after the fence count, but do not alone complete
+        // the short section. Adding d and its blank line does.
+        let second = source.find("e\n\n").unwrap();
+        for (budget, expected) in [(0, vec![]), (1, vec![first]), (2, vec![first, second])] {
+            let parsed = parse(&source, budget, &languages, false);
+            assert_eq!(parsed.prose_breaks, expected);
+            assert_eq!(parsed.blocks.len(), 2);
+        }
+    }
+
+    #[test]
+    fn nested_definitions_follow_the_last_committed_cut_not_the_last_block() {
+        let policy = RenderLanguages::new(&["mermaid"]);
+        for eol in ["\n", "\r", "\r\n"] {
+            let first = "> [a]: /α\n\n~~~mermaid\nA-->B\n~~~".replace('\n', eol);
+            let text = "Next\n\n[c]: /γ\n\n~~~rust\nx\n~~~".replace('\n', eol);
+            let prose = format!("\n\n> [b]: /β\n\n{}\n\n", "x".repeat(1536)).replace('\n', eol);
+            let paragraph = first.clone() + &prose;
+            let source = paragraph.clone() + &text;
+            for (budget, end, retained) in [
+                (0, first.len(), "[a]: </α>\n"),
+                (1, paragraph.len(), "[a]: </α>\n[b]: </β>\n"),
+            ] {
+                let parsed = parse(&source, budget, &policy, false);
+                assert_eq!(parsed.definitions, "[a]: </α>\n[b]: </β>\n[c]: </γ>\n");
+                assert_eq!(parsed.retained_end, end);
+                assert_eq!(parsed.retained_definitions, retained.len());
+            }
+            let extended = source.clone() + eol;
+            let finalised = parse(&extended, 1, &policy, false);
+            assert_eq!(finalised.retained_end, source.len());
+            assert_eq!(finalised.retained_definitions, finalised.definitions.len());
+        }
     }
 
     #[test]
@@ -356,7 +442,7 @@ mod routing_tests {
         for eol in ["\n", "\r", "\r\n"] {
             for indent in ["    ", "\t", "  \t"] {
                 let input = format!("before{eol}{eol}{indent}indented");
-                let result = parse(&input, true, &RenderLanguages::new(&languages), false);
+                let result = parse(&input, 1, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1, "{input:?}");
                 assert_eq!(result.blocks[0].body, Body::ParserCode("indented".into()));
             }
@@ -366,16 +452,17 @@ mod routing_tests {
                 ("$$", "$$", "latex"),
             ] {
                 let input = format!("   {open}{eol}α{eol}{close}{eol}");
-                let result = parse(&input, true, &RenderLanguages::new(&languages), false);
+                let result = parse(&input, 1, &RenderLanguages::new(&languages), false);
                 assert_eq!(result.blocks.len(), 1);
                 assert_eq!(result.blocks[0].language, language);
                 assert!(matches!(result.blocks[0].body, Body::Child(_)));
             }
             let input = format!("> [late{eol}> label]: https://example.org/x");
             assert_eq!(
-                parse(&input, true, &RenderLanguages::new(&languages), false)
+                parse(&input, 1, &RenderLanguages::new(&languages), false)
                     .definitions
-                    .len(),
+                    .lines()
+                    .count(),
                 1
             );
         }
@@ -391,15 +478,16 @@ mod unsplit_prose_tests {
         let policy = RenderLanguages::new(&["latex", "mermaid"]);
         for eol in ["\n", "\r", "\r\n"] {
             let text = format!("{}[^ref]{eol}{eol}Следующий абзац.", "Текст ".repeat(160));
-            let split = parse(&text, true, &policy, false);
-            let unsplit = parse(&text, false, &policy, false);
+            let split = parse(&text, 1, &policy, false);
+            let unsplit = parse(&text, 0, &policy, false);
             assert!(!split.prose_breaks.is_empty());
             assert!(unsplit.prose_breaks.is_empty());
             assert!(unsplit.blocks.is_empty() && unsplit.definitions.is_empty());
             let with_routes =
                 format!("{text}{eol}{eol}[link]: /example{eol}{eol}~~~mermaid{eol}A-->B{eol}~~~");
-            let routed = parse(&with_routes, false, &policy, false);
-            assert_eq!(routed.definitions.len(), 1);
+            let routed = parse(&with_routes, 0, &policy, false);
+            assert_eq!(routed.definitions, "[link]: </example>\n");
+            assert_eq!(routed.retained_definitions, 0);
             assert_eq!(routed.blocks.len(), 1);
             assert!(matches!(routed.blocks[0].body, Body::Child(_)));
             assert!(routed.prose_breaks.is_empty());

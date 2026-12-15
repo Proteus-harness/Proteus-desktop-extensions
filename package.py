@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent
 PACKAGES = ROOT / "packages"
 SOURCE = ("src", "Cargo.toml", "bin", "__pycache__", "*.pyc", "update-vendor.py")
 
+CARGO_RELEASE = ("cargo", "build", "--release", "--locked", "--quiet")
+CARGO_JSON = "--message-format=json-render-diagnostics"
 
 # These packages opt out of the SDK's HTTP feature. Cargo would turn it
 # back on if they shared the normal extension build.
@@ -38,20 +40,22 @@ def binaries(build=True, *, isolate_http_free=False):
     if not programs:
         return {}
     if build:
-        crates = list(programs)
-        command = ["cargo", "build", "--release", "--locked", "--quiet",
-                   "--message-format=json-render-diagnostics"]
-        http_free = [p for p in crates if p.name in HTTP_FREE_PACKAGES] if isolate_http_free else []
-        if not http_free:
-            outputs = built_binaries(crates, command)
-        else:
-            ordinary = [p for p in crates if p not in http_free]
-            outputs = {}
-            for group in (ordinary, http_free):
-                if group:
-                    selection = [arg for p in group for arg in ("-p", f"extension-{p.name}")]
-                    outputs.update(built_binaries(group, command + selection))
-        return {package: (outputs[package], program) for package, program in programs.items()}
+        ordinary, http_free = [], []
+        for package in programs:
+            group = http_free if isolate_http_free and package.name in HTTP_FREE_PACKAGES else ordinary
+            group.append(package)
+        # Return manifest order even when builds are split by SDK features.
+        artifacts = dict.fromkeys(programs)
+        for group in (ordinary, http_free):
+            if not group:
+                continue
+            command = [*CARGO_RELEASE, CARGO_JSON]
+            if http_free:
+                command.extend(arg for p in group for arg in ("-p", f"extension-{p.name}"))
+            paths = built_binaries(group, command)
+            for package in group:
+                artifacts[package] = paths[package], programs[package]
+        return artifacts
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     if not target.is_absolute():
         target = ROOT / target
@@ -76,6 +80,13 @@ def stage_package(source, destination, artifact):
         raise SystemExit(f"{source.name}: no LICENSE-GPL or LICENSE-APACHE")
 
 
+def _stage_bundle(root, built):
+    """Prepare every package before publishing a bundle or its first ZIP."""
+    for manifest in sorted(PACKAGES.glob("*/extension.json")):
+        source = manifest.parent
+        stage_package(source, root / source.name, built.get(source))
+
+
 def assemble(destination, build=True):
     destination = destination.resolve()
     mode = None
@@ -88,9 +99,7 @@ def assemble(destination, build=True):
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         staged = Path(temporary) / "bundle"
         staged.mkdir()
-        for manifest in sorted(PACKAGES.glob("*/extension.json")):
-            source = manifest.parent
-            stage_package(source, staged / source.name, built.get(source))
+        _stage_bundle(staged, built)
         if mode is not None:
             staged.chmod(mode)
         os.replace(staged, destination)
@@ -132,9 +141,7 @@ def selected_package(name):
 def selected_binary(package):
     """Use only the selected bin artifact reported by this successful build."""
     name = package.name
-    command = ["cargo", "build", "--release", "--locked", "--quiet",
-               "-p", f"extension-{name}", "--bin", name,
-               "--message-format=json-render-diagnostics"]
+    command = [*CARGO_RELEASE, "-p", f"extension-{name}", "--bin", name, CARGO_JSON]
     return built_binaries([package], command)[package]
 
 
@@ -152,7 +159,9 @@ def built_binaries(packages, command):
     """Resolve every requested executable from one successful Cargo invocation."""
     name = ", ".join(package.name for package in packages)
     manifests = {str((package / "Cargo.toml").resolve()): package for package in packages}
-    artifacts = {package: [] for package in packages}
+    # Keep request order, not Cargo event order. A repeated path is still a duplicate.
+    artifacts = dict.fromkeys(packages)
+    duplicate = False
     result = subprocess.run(command,
         cwd=ROOT, check=False, stdout=subprocess.PIPE, text=True)
     finished = []
@@ -186,20 +195,20 @@ def built_binaries(packages, command):
                 and isinstance(profile, dict) and profile.get("test") is False
                 and isinstance(message.get("executable"), str)
                 and message["executable"]):
-            artifacts[package].append(Path(message["executable"]))
+            if artifacts[package] is not None:
+                duplicate = True
+            else:
+                artifacts[package] = Path(message["executable"])
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, result.args, output=result.stdout)
     if invalid_json:
         raise SystemExit(f"{name}: invalid Cargo JSON output")
-    if len(finished) != 1 or finished[0] is not True or any(len(paths) != 1 for paths in artifacts.values()):
+    if len(finished) != 1 or finished[0] is not True or duplicate or None in artifacts.values():
         raise SystemExit(f"{name}: expected one executable from one successful Cargo build")
-    outputs = {}
-    for package, paths in artifacts.items():
-        binary = paths[0]
+    for package, binary in artifacts.items():
         if not binary.is_absolute() or not binary.is_file():
             raise SystemExit(f"{package.name}: Cargo executable is not an existing absolute file: {binary}")
-        outputs[package] = binary
-    return outputs
+    return artifacts
 
 
 @contextmanager
@@ -404,8 +413,9 @@ def main():
         return
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
-        assemble(Path(directory), build=not args.no_build)
-        for package in sorted(Path(directory).iterdir()):
+        staged = Path(directory)
+        _stage_bundle(staged, binaries(build=not args.no_build, isolate_http_free=True))
+        for package in sorted(staged.iterdir()):
             publish_archive(package, args.output)
 
 

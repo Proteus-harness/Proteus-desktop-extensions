@@ -124,23 +124,21 @@ fn settings_budget<'a>(
     value: &Value,
 ) -> io::Result<usize> {
     // Reserve the next generated id and tuple punctuation as well as values.
-    const LIMIT: usize = 1024 * 1024;
-    const MESSAGE: &str = "pending session settings exceed 1 MiB";
-    let mut bytes = 64usize;
+    let mut counter =
+        EncodedByteBudget::new(64, 1024 * 1024, "pending session settings exceed 1 MiB");
     let mut count = 0usize;
     for session in pending {
         count = count.saturating_add(session.len());
         if count >= 128 {
             return Err(io::Error::other("too many pending session settings"));
         }
-        bytes = bytes
-            .checked_add(session.encoded_bytes())
-            .filter(|bytes| *bytes <= LIMIT)
-            .ok_or_else(|| io::Error::other(MESSAGE))?;
+        counter
+            .charge(session.encoded_bytes())
+            .map_err(io::Error::other)?;
     }
-    let mut counter = EncodedByteBudget::new(bytes, LIMIT, MESSAGE);
+    let before = counter.bytes();
     serde_json::to_writer(&mut counter, &(kind, value))?;
-    Ok(counter.bytes() - bytes)
+    Ok(counter.bytes() - before)
 }
 
 #[cfg(test)]

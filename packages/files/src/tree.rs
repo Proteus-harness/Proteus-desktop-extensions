@@ -3,7 +3,7 @@
 //! whose only child is a folder shows as one row `a/b/c`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use proteus_extension::{Result, Value, ValueExt};
@@ -143,7 +143,7 @@ impl Listing {
 #[derive(Debug, PartialEq)]
 pub struct Line {
     path: String,
-    folded_from: Option<String>,
+    folded_from: Option<Rc<str>>,
     label: EntryName,
     pub depth: usize,
     pub kind: LineKind,
@@ -215,22 +215,21 @@ impl ListingState {
 
 pub struct Project {
     listings: HashMap<String, ListingState>,
-    pub expanded: HashSet<String>,
+    // An open folder owns the remaining edge budget for its pending fold.
+    // Some(0) is still a pending final read; None is an ordinary open folder.
+    expanded: BTreeMap<String, Option<u8>>,
     // A delayed recursive expansion belongs to this tree and its target subtree.
     expanding_subtree: Option<String>,
-    /// A click on an incompletely loaded chain opens its remaining folders.
-    opening_chains: HashMap<String, usize>,
-    /// First folder of each folded row by its deepest folder.
-    heads: HashMap<String, String>,
+    /// Share the exact folded row ID with its click target, even after invalidation.
+    heads: HashMap<String, Rc<str>>,
 }
 
 impl Default for Project {
     fn default() -> Self {
         Self {
             listings: HashMap::new(),
-            expanded: HashSet::from([String::new()]),
+            expanded: BTreeMap::from([(String::new(), None)]),
             expanding_subtree: None,
-            opening_chains: HashMap::new(),
             heads: HashMap::new(),
         }
     }
@@ -245,10 +244,10 @@ impl Project {
         // descendants. For a collapsed, file-only folder, folding needs only
         // the negative answer; reopening the panel alone need not fetch it.
         let selected_parent = selected.map(paths::parent);
-        let parents: HashSet<_> = self.expanded.iter().map(|p| paths::parent(p)).collect();
+        let parents: HashSet<_> = self.expanded.keys().map(|p| paths::parent(p)).collect();
         for (path, cached) in &mut self.listings {
             if !path.is_empty()
-                && !self.expanded.contains(path)
+                && !self.expanded.contains_key(path)
                 && !parents.contains(path.as_str())
                 && selected_parent != Some(path.as_str())
                 && cached.body().is_some_and(|listing| {
@@ -265,8 +264,8 @@ impl Project {
     pub fn invalidate(&mut self, full: bool) {
         self.listings.retain(|path, state| match state {
             Failed => false,
-            Parked => !full && !self.expanded.contains(path),
-            Fresh(body) if full || path.is_empty() || self.expanded.contains(path) => {
+            Parked => !full && !self.expanded.contains_key(path),
+            Fresh(body) if full || path.is_empty() || self.expanded.contains_key(path) => {
                 *state = Stale(Rc::clone(body));
                 true
             }
@@ -354,7 +353,7 @@ impl Project {
     pub(super) fn folder_for_row(&self, id: &str) -> Option<&str> {
         self.heads
             .iter()
-            .find_map(|(path, head)| (head == id).then_some(path.as_str()))
+            .find_map(|(path, head)| (head.as_ref() == id).then_some(path.as_str()))
     }
 
     /// Resolve the root label from the same listing that seeds traversal.
@@ -370,7 +369,7 @@ impl Project {
             _ => self.read_listing("", load).0?,
         };
         let label = root_label(root.workspace_path.as_deref());
-        let open = self.expanded.contains("");
+        let open = self.expanded.contains_key("");
         emit(Line::labelled(
             String::new(),
             label,
@@ -395,8 +394,10 @@ impl Project {
                 }
                 result
             };
-            if !self.opening_chains.is_empty()
-                || self.expanded.iter().any(|path| !self.settled(path))
+            if self
+                .expanded
+                .iter()
+                .any(|(path, remaining)| remaining.is_some() || !self.settled(path))
             {
                 self.read_open_children(&root, &mut load);
             }
@@ -415,18 +416,17 @@ impl Project {
 
     fn read_open_children(&mut self, listing: &Listing, load: &mut Loader) {
         for path in listing.folders() {
-            if !self.expanded.contains(path) {
+            if !self.expanded.contains_key(path) {
                 continue;
             }
             let (child, pending) = self.listing(path, load);
             if !pending
-                && let Some(remaining) = self.opening_chains.remove(path)
+                && let Some(remaining) = self.expanded.get_mut(path).and_then(Option::take)
                 && remaining > 0
                 && let Some(target) = child.as_ref().and_then(|child| child.single_folder())
             {
-                self.expanded.insert(target.path.clone());
-                self.opening_chains
-                    .insert(target.path.clone(), remaining - 1);
+                self.expanded
+                    .insert(target.path.clone(), Some(remaining - 1));
             }
             if let Some(child) = child {
                 self.read_open_children(&child, load);
@@ -470,15 +470,20 @@ impl Project {
                 continue;
             }
             let (path, label) = self.fold(entry, load, budget);
-            let open = self.expanded.contains(&path);
+            let open = self.expanded.contains_key(&path);
             // Retain the child before moving the same path into its row.
             let child = if open {
                 self.listing(&path, load).0
             } else {
                 None
             };
+            let folded_from = (path != entry.path).then(|| {
+                let head = Rc::<str>::from(entry.path.as_str());
+                self.heads.insert(path.clone(), Rc::clone(&head));
+                head
+            });
             emit(Line {
-                folded_from: (path != entry.path).then(|| entry.path.clone()),
+                folded_from,
                 path,
                 label,
                 depth,
@@ -508,8 +513,8 @@ impl Project {
             let listing = match self.listings.get(&path) {
                 Some(Fresh(listing)) => Some(Rc::clone(listing)),
                 Some(Failed) => break,
-                Some(Parked) if !self.expanded.contains(&path) => break,
-                cached if *budget == 0 && !self.expanded.contains(&path) => {
+                Some(Parked) if !self.expanded.contains_key(&path) => break,
+                cached if *budget == 0 && !self.expanded.contains_key(&path) => {
                     cached.and_then(ListingState::body).cloned()
                 }
                 _ => {
@@ -520,16 +525,13 @@ impl Project {
             let Some(child) = listing.as_deref().and_then(Listing::single_folder) else {
                 break;
             };
-            if self.expanded.contains(&path) && !self.expanded.contains(&child.path) {
+            if self.expanded.contains_key(&path) && !self.expanded.contains_key(&child.path) {
                 break;
             }
             let label = label.to_mut();
             label.push('/');
             label.push_str(child.name());
             path.clone_from(&child.path);
-        }
-        if path != entry.path {
-            self.heads.insert(path.clone(), entry.path.clone());
         }
         let label = EntryName::new(label, &path);
         (path, label)
@@ -542,7 +544,7 @@ impl Project {
             for ancestor in
                 paths::parents(path).take_while(|ancestor| paths::within(ancestor, head))
             {
-                self.expanded.insert(ancestor.to_owned());
+                self.expanded.entry(ancestor.to_owned()).or_default();
                 depth += 1;
             }
         }
@@ -554,14 +556,14 @@ impl Project {
     pub fn expand(&mut self, path: &str, load: &mut Loader) {
         // The session folder row never folds, like Zed's worktree root.
         if path.is_empty() {
-            self.expanded.insert(String::new());
+            self.mark_open(String::new());
             return;
         }
         let depth = self.open_folded_ancestors(path);
         let mut path = path.to_owned();
         // fold can follow CHAIN edges, so the row can contain CHAIN + 1 folders.
         for depth in depth..=CHAIN {
-            self.expanded.insert(path.clone());
+            self.mark_open(path.clone());
             // A folder that failed to list before gets another try.
             if matches!(self.listings.get(&path), Some(Failed)) {
                 self.listings.remove(&path);
@@ -571,7 +573,8 @@ impl Project {
             }
             let (listing, pending) = self.listing(&path, load);
             if pending {
-                self.opening_chains.insert(path, CHAIN - depth);
+                let remaining = u8::try_from(CHAIN - depth).expect("fold limit fits in u8");
+                self.expanded.insert(path, Some(remaining));
                 break;
             }
             match listing.as_deref().and_then(Listing::single_folder) {
@@ -584,11 +587,9 @@ impl Project {
     /// Collapses a row with the folders folded into it.
     pub fn collapse(&mut self, path: &str) {
         self.stop_overlapping_expansion(path);
-        let head = self.heads.get(path).map_or(path, String::as_str);
-        self.opening_chains
-            .retain(|open, _| !paths::within(open, head));
+        let head = self.heads.get(path).map_or(path, AsRef::as_ref);
+        Self::cancel_folds(&mut self.expanded, head);
         let mut open = path;
-        // Only the path and its ancestors can be part of this folded row.
         while paths::within(open, head) {
             self.expanded.remove(open);
             if open == head {
@@ -598,15 +599,48 @@ impl Project {
         }
     }
 
+    // Only descendants of the head need cancellation. Keep their expanded
+    // state and do not scan unrelated folders when closing one small branch.
+    fn cancel_folds(expanded: &mut BTreeMap<String, Option<u8>>, head: &str) {
+        use std::ops::Bound::{Included, Unbounded};
+        if head.is_empty() {
+            expanded
+                .values_mut()
+                .for_each(|remaining| *remaining = None);
+            return;
+        }
+        if let Some(remaining) = expanded.get_mut(head) {
+            *remaining = None;
+        }
+        let prefix = format!("{head}/");
+        for (key, remaining) in expanded.range_mut::<str, _>((Included(prefix.as_str()), Unbounded))
+        {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            *remaining = None;
+        }
+    }
+
     pub fn is_expanded(&self, path: &str) -> bool {
-        self.expanded.contains(path)
+        self.expanded.contains_key(path)
+    }
+
+    fn mark_open(&mut self, path: String) {
+        // Reopening or revealing must not overwrite a continuation in flight.
+        self.expanded.entry(path).or_default();
+    }
+
+    #[cfg(test)]
+    fn open_paths(&self) -> HashSet<String> {
+        self.expanded.keys().cloned().collect()
     }
 
     /// Opens every folder above `path`.
     pub fn reveal(&mut self, path: &str) {
         for folder in paths::parents(path) {
-            if !self.expanded.contains(folder) {
-                self.expanded.insert(folder.to_owned());
+            if !self.expanded.contains_key(folder) {
+                self.mark_open(folder.to_owned());
             }
         }
     }
@@ -642,7 +676,7 @@ impl Project {
                         .map(|path| (path.to_owned(), depth + 1)),
                 );
             }
-            self.expanded.insert(folder);
+            self.mark_open(folder);
         }
         if pending {
             self.expanding_subtree = Some(path);
@@ -662,26 +696,33 @@ impl Project {
     /// Forget this subtree's expanded state without closing the session root.
     pub fn clear_expanded_subtree(&mut self, path: &str) {
         self.stop_overlapping_expansion(path);
-        self.expanded
-            .retain(|open| open.is_empty() || !paths::within(open, path));
-        self.opening_chains
-            .retain(|open, _| !paths::within(open, path));
+        self.expanded.retain(|open, remaining| {
+            if !paths::within(open, path) {
+                return true;
+            }
+            // Collapse-all retains the root, not its pending continuation.
+            *remaining = None;
+            open.is_empty()
+        });
     }
 
     /// Keeps the open state of folders renamed from `from` to `to`.
     pub fn moved(&mut self, from: &str, to: &str) {
         self.stop_overlapping_expansion(from);
-        self.opening_chains
-            .retain(|open, _| !paths::within(open, from));
         let mut moved = Vec::new();
-        self.expanded.retain(|open| {
-            let Some(destination) = paths::moved(open, from, to) else {
-                return true;
-            };
-            moved.push(destination);
-            false
+        self.expanded.retain(|open, remaining| {
+            if let Some(destination) = paths::moved(open, from, to) {
+                moved.push(destination);
+                return false;
+            }
+            if from.is_empty() {
+                *remaining = None;
+            }
+            true
         });
-        self.expanded.extend(moved);
+        for destination in moved {
+            self.mark_open(destination);
+        }
     }
 
     /// Drops open folders that vanished from a complete listing of their parent.
@@ -698,7 +739,7 @@ impl Project {
         const MANY: usize = 16;
         let mut shared = HashMap::new();
         if self.expanded.len() >= MANY {
-            for open in self.expanded.iter().filter(|open| !open.is_empty()) {
+            for open in self.expanded.keys().filter(|open| !open.is_empty()) {
                 if let Some((parent, listing)) = complete(paths::parent(open))
                     && listing.entries.len() >= MANY
                 {
@@ -711,7 +752,7 @@ impl Project {
         for (&parent, &(listing, count)) in &shared {
             let mut remaining = count;
             for path in listing.folders() {
-                if self.expanded.contains(path)
+                if self.expanded.contains_key(path)
                     && paths::parent(path) == parent
                     && listed.insert(path)
                 {
@@ -722,7 +763,7 @@ impl Project {
                 }
             }
         }
-        self.expanded.retain(|open| {
+        self.expanded.retain(|open, _| {
             let parent = paths::parent(open);
             open.is_empty()
                 || if shared.contains_key(parent) {
@@ -732,8 +773,6 @@ impl Project {
                         .is_none_or(|(_, listing)| listing.folders().any(|path| path == open))
                 }
         });
-        self.opening_chains
-            .retain(|path, _| self.expanded.contains(path));
     }
 
     /// Whether `path` is still listed (or its parent is unknown).

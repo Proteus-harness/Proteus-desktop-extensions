@@ -190,7 +190,12 @@ impl Host {
     pub(super) fn view_session_key(&self, view: &str) -> &Option<String> {
         self.routes
             .get(view)
-            .and_then(|route| self.contexts.get(&route.context))
+            .map_or(&self.session, |route| self.route_session_key(route))
+    }
+
+    pub(super) fn route_session_key(&self, route: &super::ViewRoute) -> &Option<String> {
+        self.contexts
+            .get(&route.context)
             .map_or(&self.session, |scope| &scope.session)
     }
 

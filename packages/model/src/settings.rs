@@ -103,8 +103,8 @@ pub(super) fn model_menu<'a>(
     if options.is_empty() {
         return None;
     }
-    let owner = config(selection.host)
-        .at("model")
+    let owner = selection
+        .confirmed
         .opt_str("provider")
         .filter(|id| !id.is_empty());
     Some(ModelMenu::Legacy(LegacyMenu {
@@ -262,6 +262,7 @@ impl SelectedModel<'_> {
 pub(super) struct ModelSelection<'a> {
     pub current: Option<SelectedModel<'a>>,
     pub host: &'a Host,
+    confirmed: &'a Value,
     input: ModelInput<'a>,
 }
 
@@ -285,19 +286,25 @@ impl<'a> ModelSelection<'a> {
     }
 }
 
+impl<'a> ModelInput<'a> {
+    fn value(&self) -> Option<&'a Value> {
+        match *self {
+            Self::Confirmed(control) => control?.get("value"),
+            Self::Pending(value) => Some(value),
+        }
+    }
+}
+
 pub(super) fn model_selection(host: &Host) -> ModelSelection<'_> {
-    let (chosen, input) = if let Some(value) = host.pending_setting("model") {
-        (Some(value), ModelInput::Pending(value))
-    } else {
-        let control = host.setting("model");
-        (
-            control.and_then(|row| row.get("value")),
-            ModelInput::Confirmed(control),
-        )
+    let input = match host.pending_setting("model") {
+        Some(value) => ModelInput::Pending(value),
+        None => ModelInput::Confirmed(host.setting("model")),
     };
+    let confirmed = config(host).at("model");
     ModelSelection {
         host,
-        current: selected_from(chosen, config(host).at("model")),
+        current: selected_from(input.value(), confirmed),
+        confirmed,
         input,
     }
 }
@@ -325,13 +332,10 @@ pub fn catalog_efforts<'a>(
     model: &SelectedModel<'_>,
 ) -> Option<CatalogEfforts<'a>> {
     let provider = model.provider?;
-    find_efforts(model_catalog(host), provider, model.name)
-}
-
-fn find_efforts<'a>(rows: &'a [Value], provider: &str, name: &str) -> Option<CatalogEfforts<'a>> {
-    rows.iter()
+    model_catalog(host)
+        .iter()
         .find(|entry| {
-            entry.opt_str("provider") == Some(provider) && entry.opt_str("name") == Some(name)
+            entry.opt_str("provider") == Some(provider) && entry.opt_str("name") == Some(model.name)
         })
         .map(CatalogEfforts)
 }
@@ -413,15 +417,19 @@ impl<'a> CatalogEfforts<'a> {
     }
 }
 
-/// A fallback is only addressable with a confirmed provider and model.
-pub(super) struct FallbackTarget<'a> {
+/// Only a confirmed, provider-qualified route can own an automatic effort.
+pub(super) struct FallbackEffort<'a> {
     pub provider: &'a str,
     pub name: &'a str,
-    config: &'a Value,
+    pub effort: &'a str,
 }
 
-/// An automatic request has no target until the session is idle and unblocked.
-pub(super) fn fallback_target(host: &Host) -> Option<FallbackTarget<'_>> {
+pub(super) fn fallback_effort<'a>(
+    selection: &ModelSelection<'a>,
+    control: &'a Value,
+    previous: Option<&(String, String)>,
+) -> Option<FallbackEffort<'a>> {
+    let host = selection.host;
     let state = host.state.as_ref()?;
     // A connected draft has no activity entry until its first turn.
     if !state.bool("connected")
@@ -429,76 +437,55 @@ pub(super) fn fallback_target(host: &Host) -> Option<FallbackTarget<'_>> {
             .at("activity")
             .opt_str("status")
             .is_some_and(|status| status != "idle")
-        || host.pending_setting("model").is_some()
+        || selection.pending()
         || host.pending_setting("reasoning_effort").is_some()
     {
         return None;
     }
-    // Pending values were vetoed above. Read only this snapshot's saved select.
-    let config = state.at("config");
-    let saved = host.setting("model").and_then(|row| row.get("value"));
-    let current = selected_from(saved, config.at("model"))?;
-    Some(FallbackTarget {
-        provider: current.provider?,
-        name: current.name,
-        config,
-    })
-}
-
-impl FallbackTarget<'_> {
-    /// The per-view deduplication check runs before the first catalog lookup.
-    pub(super) fn effort<'a>(&self, options: &'a [Value]) -> Option<&'a str> {
-        find_efforts(self.config.list("model_options"), self.provider, self.name)?
-            .fallback(|| options.iter().filter_map(|option| option.opt_str("value")))
+    let model = selection.current.as_ref()?;
+    let provider = model.provider?;
+    // Skip repeated attempts before touching the catalog or the offered levels.
+    if previous.is_some_and(|(p, name)| model.matches(p, name)) {
+        return None;
     }
+    let effort = catalog_efforts(host, model)?.fallback(|| {
+        control
+            .list("options")
+            .iter()
+            .filter_map(|option| option.opt_str("value"))
+    })?;
+    Some(FallbackEffort {
+        provider,
+        name: model.name,
+        effort,
+    })
 }
 
 pub(super) fn changed_model_value<'a>(host: &Host, click: &'a Value) -> Option<&'a Value> {
-    // Both the saved value and the legacy offers belong to the same select.
-    // A pending qualified switch can decide its command without finding it.
-    let control = std::cell::LazyCell::new(|| host.setting("model"));
-    let session = || {
-        let effective = host
-            .pending_setting("model")
-            .or_else(|| control.and_then(|control| control.get("value")));
-        (effective, config(host).at("model"))
-    };
-    model_command(click, session, |name| {
-        control.is_some_and(|control| {
-            control
-                .list("options")
-                .iter()
-                .any(|option| option.opt_str("value") == Some(name))
-        })
-    })
-}
-
-/// Choose the wire form, without mutating state or allocating a command.
-/// Only a same-provider, unambiguous legacy switch needs the advertised names.
-fn model_command<'a, 's>(
-    click: &'a Value,
-    session: impl FnOnce() -> (Option<&'s Value>, &'s Value),
-    advertised: impl FnOnce(&str) -> bool,
-) -> Option<&'a Value> {
     // Reject an unaddressable click before looking up any session state.
     let (name, provider) = match click {
         Value::String(_) => (click, None),
         _ => (click.get("model")?, Some(click.opt_str("provider")?)),
     };
     let model = name.as_str()?;
-    let (effective, confirmed) = session();
-    let selected = selected_from(effective, confirmed);
+    // Resolve the click against the same model and offers as the picker.
+    let selection = model_selection(host);
+    let current = selection.current.as_ref();
     let Some(provider) = provider else {
-        return (selected.map(|route| route.name) != Some(model)).then_some(click);
+        return (current.map(|route| route.name) != Some(model)).then_some(click);
     };
-    if selected.is_some_and(|route| route.matches(provider, model)) {
+    if current.is_some_and(|route| route.matches(provider, model)) {
         return None;
     }
     // A queued qualified request can switch away before this command runs.
     Some(
-        if confirmed.opt_str("provider") == Some(provider)
-            && !effective.is_some_and(Value::is_object)
-            && advertised(model)
+        if selection.confirmed.opt_str("provider") == Some(provider)
+            && !selection.input.value().is_some_and(Value::is_object)
+            && selection.legacy_options().is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option.opt_str("value") == Some(model))
+            })
         {
             name
         } else {
@@ -513,77 +500,65 @@ mod command_tests {
     use proteus_extension::json;
 
     #[test]
-    fn legacy_admission_is_lazy_and_the_command_borrows_the_source() {
-        let current = json!({"provider": "a", "name": "old"});
-        let qualified = json!({"provider": "a", "model": "new", "vendor": [1, 2]});
+    fn legacy_command_borrows_the_click_and_respects_the_effective_route() {
+        let mut host = Host::default();
+        host.session = Some("fixture".into());
+        host.features.insert("session.settings.v1".into());
+        host.state = Some(json!({"config":{
+            "model":{"provider":"a","name":"old"},
+            "session_settings":[{"id":"model","control":{
+                "type":"select","value":"old","options":[{"value":"new"}]
+            }}]
+        }}));
+        let qualified = json!({"provider":"a","model":"new","vendor":[1,2]});
         let bare = json!("new");
-        let table = |_: &str| -> bool { panic!("this route must not consult the legacy selector") };
-        assert!(
-            model_command(
-                &json!({"model":"bad"}),
-                || panic!("invalid click read the session"),
-                table
-            )
-            .is_none()
-        );
-        assert!(model_command(&qualified, || (Some(&qualified), &current), table).is_none());
+        let missing = json!({"provider":"a","model":"missing"});
+        let command = |host: &Host| changed_model_value(host, &qualified).unwrap();
+        assert!(changed_model_value(&host, &json!({"model":"bad"})).is_none());
         assert!(std::ptr::eq(
-            model_command(&bare, || (None, &current), table).unwrap(),
+            changed_model_value(&host, &bare).unwrap(),
             &bare
         ));
-        let queued = json!({"provider": "b", "model": "different"});
         assert!(std::ptr::eq(
-            model_command(&qualified, || (Some(&queued), &current), table).unwrap(),
-            &qualified
+            changed_model_value(&host, &missing).unwrap(),
+            &missing
         ));
-        assert!(std::ptr::eq(
-            model_command(&qualified, || (None, &current), |name| name == "new").unwrap(),
-            &qualified["model"]
-        ));
-        assert!(std::ptr::eq(
-            model_command(&qualified, || (None, &current), |_| false).unwrap(),
-            &qualified
-        ));
+        assert!(std::ptr::eq(command(&host), &qualified["model"]));
+        host.set_session("model", qualified.clone()).unwrap();
+        assert!(changed_model_value(&host, &qualified).is_none());
+        host.set_session("model", json!({"provider":"b","model":"different"}))
+            .unwrap();
+        assert!(std::ptr::eq(command(&host), &qualified));
+        host.set_session("model", Value::Null).unwrap();
+        assert!(std::ptr::eq(command(&host), &qualified["model"]));
     }
 }
 
-fn effort_id(option: &Value) -> Option<&str> {
-    option.opt_str("value").filter(|&id| id != DEFAULT)
-}
-
-/// All choices for one click come from the same admitted effort control.
-/// A model switch suppresses this selector until the new controls arrive.
-#[derive(Clone, Copy)]
-pub(super) struct Efforts<'a>(Option<&'a Value>);
-
-pub(super) fn efforts(host: &Host) -> Efforts<'_> {
-    Efforts(if host.pending_setting("model").is_some() {
-        None
-    } else {
-        host.setting("reasoning_effort")
+// The badge needs just the first matching label, not a set of all step IDs.
+fn effort_options(control: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    control.list("options").iter().filter_map(|option| {
+        let id = option.opt_str("value")?;
+        (id != DEFAULT).then_some((id, option))
     })
 }
 
-impl<'a> Efforts<'a> {
-    pub fn options(self) -> impl Iterator<Item = (&'a str, &'a Value)> {
-        let options = self.0.map(|control| control.list("options")).unwrap_or(&[]);
-        options
-            .iter()
-            .filter_map(|option| Some((effort_id(option)?, option)))
+/// A step index and its saved value always belong to one admitted control.
+/// Keep the first option per ID in display order, never the previous model's steps.
+pub(super) fn efforts(host: &Host) -> Option<(&Value, impl Iterator<Item = (&str, &Value)>)> {
+    if host.pending_setting("model").is_some() {
+        return None;
     }
-
-    pub fn unique(self) -> impl Iterator<Item = (&'a str, &'a Value)> {
-        let mut seen = BTreeSet::new();
-        self.options().filter(move |(id, _)| seen.insert(*id))
-    }
+    let control = host.setting("reasoning_effort")?;
+    let mut seen = BTreeSet::new();
+    let steps = effort_options(control).filter(move |(id, _)| seen.insert(*id));
+    Some((control, steps))
 }
 
 // Resolve the wire index before consulting any session state.
 fn effort_pick<'a>(host: &'a Host, step: &Value) -> Option<(&'a Value, &'a Value)> {
     let index = usize::try_from(step.as_u64()?).ok()?;
-    let source = efforts(host);
-    let control = source.0?;
-    let option = source.unique().nth(index)?;
+    let (control, mut choices) = efforts(host)?;
+    let option = choices.nth(index)?;
     Some((control, option.1.at("value")))
 }
 
@@ -647,9 +622,7 @@ pub(super) fn adjustable_stepper<'a>(
     host: &'a Host,
     model: Option<&'a SelectedModel<'a>>,
 ) -> Option<impl FnOnce() -> (Vec<Value>, EffortSelection) + 'a> {
-    let source = efforts(host);
-    let control = source.0?;
-    let mut choices = source.unique();
+    let (control, mut choices) = efforts(host)?;
     let head = [choices.next()?, choices.next()?];
     // Rendering the picker only needs the fact that a stepper exists. Read
     // its selected value and build its labels only for the summary.
@@ -726,9 +699,11 @@ impl<'a> ModelSelection<'a> {
         });
         match current_effort(host, Some(model), value)? {
             EffortSource::Provider(name) => Some(name),
-            EffortSource::Session(id) => Efforts(*control)
-                .options()
-                .find_map(|(key, option)| (key == id).then(|| option.str("name")))
+            EffortSource::Session(id) => control
+                .and_then(|row| {
+                    effort_options(row)
+                        .find_map(|(key, option)| (key == id).then(|| option.str("name")))
+                })
                 .or_else(|| id.strip_prefix("effort:")),
         }
     }
@@ -750,19 +725,22 @@ impl ExtraSelect<'_> {
     }
 }
 
+// The badge, popup and action must agree on the rows that have an address.
+// A missing or non-string ID is not a setting whose ID is the empty string.
+fn addressed_selects(host: &Host) -> impl Iterator<Item = (&str, &Value)> {
+    host.iter_session_settings()
+        .filter_map(|row| Some((row.opt_str("id")?, row)))
+}
+
 /// Duplicate selects keep their own labels and options but use the first value
 /// for their ID. An unconfirmed write (including null) shadows that value.
 pub(super) fn extra_selects(host: &Host) -> Option<impl Iterator<Item = ExtraSelect<'_>>> {
-    let mut rows = host
-        .iter_session_settings()
-        .filter_map(|row| {
-            let id = row.opt_str("id")?;
-            extra_id(id).then_some((id, row))
-        })
+    let mut rows = addressed_selects(host)
+        .filter(|(id, _)| extra_id(id))
         .peekable();
     // Checking availability does not resolve a value or inspect its options.
     rows.peek()?;
-    let mut first = None;
+    let mut first = HashMap::new();
     Some(std::iter::from_fn(move || {
         let (id, row) = rows.next()?;
         let control = row.at("control");
@@ -771,17 +749,10 @@ pub(super) fn extra_selects(host: &Host) -> Option<impl Iterator<Item = ExtraSel
                 .unwrap_or_else(|| control.at("value"))
         };
         let selected = if rows.peek().is_some() {
-            *first
-                .get_or_insert_with(HashMap::new)
-                .entry(id)
-                .or_insert_with(effective)
+            *first.entry(id).or_insert_with(effective)
         } else {
-            // No later row can use a new key. With one row no map is constructed.
-            first
-                .as_ref()
-                .and_then(|cache| cache.get(id))
-                .copied()
-                .unwrap_or_else(effective)
+            // The last key need not be stored. A single row allocates no table.
+            first.get(id).copied().unwrap_or_else(effective)
         };
         Some(ExtraSelect {
             id,
@@ -802,10 +773,7 @@ pub(super) fn has_badge_source(selection: &ModelSelection<'_>) -> bool {
     let host = selection.host;
     let model_pending = selection.pending();
     let mut effort = None;
-    for row in host.iter_session_settings() {
-        let Some(id) = row.opt_str("id") else {
-            continue;
-        };
+    for (id, row) in addressed_selects(host) {
         if id == "model" || extra_id(id) {
             return true;
         }
@@ -815,12 +783,8 @@ pub(super) fn has_badge_source(selection: &ModelSelection<'_>) -> bool {
     }
     // Do not inspect a possibly large list of effort choices if another
     // control already makes the badge visible.
-    effort.is_some_and(|control| {
-        control
-            .list("options")
-            .iter()
-            .any(|row| effort_id(row).is_some())
-    }) || grouped_routes(host, None).is_some()
+    effort.is_some_and(|control| effort_options(control).next().is_some())
+        || grouped_routes(host, None).is_some()
 }
 
 pub(super) fn mode_id(id: &str) -> bool {
@@ -835,9 +799,7 @@ fn extra_id(id: &str) -> bool {
 pub fn can_change_extra(host: &Host, id: &str) -> bool {
     extra_id(id)
         && host.pending_setting("model").is_none()
-        && host
-            .iter_session_settings()
-            .any(|row| row.opt_str("id") == Some(id))
+        && addressed_selects(host).any(|(key, _)| key == id)
 }
 
 #[cfg(test)]

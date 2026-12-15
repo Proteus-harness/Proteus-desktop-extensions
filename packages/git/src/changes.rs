@@ -3,8 +3,7 @@
 use crate::{
     Git,
     cache::{WorkingDiff, encoded_bytes},
-    document::diff_info,
-    widgets::icon_button,
+    widgets::{diff_info, file_header, icon_button},
 };
 use proteus_extension::ui::{Node, button, diff_owned, muted, note, row, spacer, text};
 use proteus_extension::{Host, HttpPending, Result, Value, ValueExt, json};
@@ -14,6 +13,14 @@ const FILES: usize = 40;
 const BYTES: usize = 4 * 1024 * 1024;
 const PREFETCH: usize = 4;
 const INCOMPLETE: &str = "Список изменений неполный.";
+
+// Reserve the same framing and escaped header for loading and ready rows.
+fn fit_header(left: usize, header: impl FnOnce() -> Value) -> Option<(Value, usize)> {
+    let left = left.checked_sub(32)?;
+    let info = header();
+    let bytes = encoded_bytes(&info, left)?;
+    Some((info, left - bytes))
+}
 
 struct Part {
     diff: Rc<WorkingDiff>,
@@ -122,10 +129,10 @@ impl Page {
                     WorkingDiff::shared(json!({"path":entry.str("path"),"kind":"unavailable"}))
                 }
             };
-            let Some(remaining) = self.remaining().checked_sub(32).and_then(|left| {
-                let left = left - encoded_bytes(&diff_info(diff.data(), Some(entry)), left)?;
-                Some(left - diff.encoded_patch_bytes(left)?)
-            }) else {
+            let header = || diff_info(diff.data(), Some(entry));
+            let remaining = fit_header(self.remaining(), header)
+                .and_then(|(_, left)| Some(left - diff.encoded_patch_bytes(left)?));
+            let Some(remaining) = remaining else {
                 // A single patch can exceed the escaped wire budget. Leave
                 // an explicit note and preserve access to the following files.
                 self.limited = true;
@@ -196,14 +203,11 @@ impl Page {
             // and paths survive subsequent redraws, including folded cards.
             let mut left = self.remaining();
             for entry in &entries[self.start + self.parts.len()..self.boundary(entries.len())] {
-                let info = json!({"path":entry.str("path"),"status":entry.str("status"),"message":"Загрузка…"});
-                let Some(cost) = left
-                    .checked_sub(32)
-                    .and_then(|limit| encoded_bytes(&info, limit))
-                else {
+                let loading = || file_header(entry.str("path"), entry, Some("Загрузка…"));
+                let Some((info, remaining)) = fit_header(left, loading) else {
                     break;
                 };
-                left -= cost + 32;
+                left = remaining;
                 files.push(info);
             }
         }

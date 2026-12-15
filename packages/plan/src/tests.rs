@@ -65,13 +65,13 @@ fn user() -> Value {
 }
 
 fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
-    let mut selection = model::CurrentTool::default();
-    let turn = selection.find(entries, 0, running);
+    let selection = model::CurrentTool::default();
+    let turn = selection.find(entries, running);
     let popup = turn.snapshot();
     // Start a second selection with the badge so the two readers do not
     // prove each other right by reusing the same cached progress.
-    let mut other = model::CurrentTool::default();
-    let badge = other.find(entries, 0, running);
+    let other = model::CurrentTool::default();
+    let badge = other.find(entries, running);
     let summary = badge.summary();
     assert_eq!(summary, popup.as_ref().map(Snapshot::summary));
     assert_eq!(turn.summary(), summary);
@@ -81,48 +81,62 @@ fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
 
 #[test]
 fn shared_current_tool_rechecks_the_turn_boundary_and_running_eligibility() {
-    let mut selection = model::CurrentTool::default();
+    let mut mounted = MountedEntries::default();
     let mut draft = plan("draft", "pending");
     draft["tool"]["status"] = json!("running");
-    let mut entries = vec![user(), plan("saved", "pending"), draft];
-    let mut selected = |entries: &[Value], epoch, running| {
-        selection
-            .find(entries, epoch, running)
+    let mut rows = vec![user(), plan("saved", "pending"), draft];
+    let mut label = |rows: &mut [Value], epoch, running| {
+        mounted.prepare(1, epoch, rows);
+        mounted
+            .current
+            .find(rows, running)
             .snapshot()
             .map(|plan| plan.steps.into_iter().next().unwrap().text.into_owned())
     };
-    assert_eq!(selected(&entries, 1, true).as_deref(), Some("draft"));
-    assert_eq!(selected(&entries, 1, false).as_deref(), Some("saved"));
-    entries[1] = user();
-    assert_eq!(selected(&entries, 2, false), None);
-    entries[1] = plan("replacement", "in_progress");
-    assert_eq!(selected(&entries, 3, false).as_deref(), Some("replacement"));
+    assert_eq!(label(&mut rows, 1, true).as_deref(), Some("draft"));
+    assert_eq!(label(&mut rows, 1, false).as_deref(), Some("saved"));
+    assert_eq!(label(&mut rows, 1, true).as_deref(), Some("draft"));
+    rows[1] = user();
+    assert_eq!(label(&mut rows, 2, false), None);
+    rows[1] = plan("replacement", "in_progress");
+    assert_eq!(label(&mut rows, 3, false).as_deref(), Some("replacement"));
+
+    // Settled first: skip all drafts, but retain the newest for a live view.
+    rows.push(plan("latest", "pending"));
+    rows[3]["tool"]["status"] = json!("running");
+    assert_eq!(label(&mut rows, 4, false).as_deref(), Some("replacement"));
+    assert_eq!(label(&mut rows, 4, true).as_deref(), Some("latest"));
+    rows[2] = user();
+    assert_eq!(label(&mut rows, 5, true).as_deref(), Some("latest"));
+    assert_eq!(label(&mut rows, 5, false), None);
 }
 
 #[test]
 fn current_badge_counts_follow_the_selected_row_and_revision() {
-    let mut selection = model::CurrentTool::default();
+    let mut mounted = MountedEntries::default();
     let mut draft = call(json!(
         r#"{"plan":[{"step":"done","status":"completed"},{"step":"next","status":"pending"}]}"#
     ));
     draft["tool"]["status"] = json!("running");
     let mut entries = [plan("saved", "pending"), draft];
     for _ in 0..2 {
+        mounted.prepare(1, 1, &mut entries);
         assert_eq!(
-            selection.find(&entries, 1, true).summary().as_deref(),
+            mounted.current.find(&entries, true).summary().as_deref(),
             Some("План 1/2")
         );
         assert_eq!(
-            selection.find(&entries, 1, false).summary().as_deref(),
+            mounted.current.find(&entries, false).summary().as_deref(),
             Some("План 0/1")
         );
     }
     entries[1] = plan("replacement", "completed");
+    mounted.prepare(1, 2, &mut entries);
     assert_eq!(
-        selection.find(&entries, 2, true).summary().as_deref(),
+        mounted.current.find(&entries, true).summary().as_deref(),
         Some("План 1/1")
     );
-    assert_eq!(selection.find(&entries, 2, false).summary(), None);
+    assert_eq!(mounted.current.find(&entries, false).summary(), None);
 }
 
 #[test]
@@ -467,27 +481,27 @@ fn idle_execution_does_not_keep_an_unchanged_running_plan_row() {
 
 #[test]
 fn live_plan_replacements_release_shadowed_inputs_without_losing_previous_turns() {
-    let mut extension = Plan::default();
+    let mut mounted = MountedEntries::default();
     let mut rows = vec![user(), plan("previous", "pending"), user()];
-    extension.compact_inputs(1, 1, &mut rows);
+    mounted.prepare(1, 1, &mut rows);
     let mut live = plan("draft", "pending");
     live["tool"]["status"] = json!("running");
     rows.push(live.clone());
-    extension.compact_inputs(1, 2, &mut rows);
+    mounted.prepare(1, 2, &mut rows);
     assert_eq!(rows[3], live);
     live["tool"]["effective_args"] = json!({"plan":[{"step":"resolved","status":"pending"}]});
     for (epoch, status) in [(3, "running"), (4, "done")] {
         live["tool"]["status"] = json!(status);
         rows[3] = live.clone();
-        extension.compact_inputs(1, epoch, &mut rows);
+        mounted.prepare(1, epoch, &mut rows);
         assert_eq!(rows[3]["tool"]["args"], Value::Null);
         assert_eq!(current(&rows, true).unwrap().steps[0].text, "resolved");
     }
     rows.truncate(2);
-    extension.compact_inputs(1, 5, &mut rows);
+    mounted.prepare(1, 5, &mut rows);
     assert_eq!(current(&rows, false).unwrap().steps[0].text, "previous");
     rows.clear();
-    extension.compact_inputs(1, 6, &mut rows);
+    mounted.prepare(1, 6, &mut rows);
     assert!(current(&rows, true).is_none());
 }
 
