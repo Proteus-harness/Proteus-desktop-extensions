@@ -89,7 +89,7 @@ pub(super) fn render_selected(
     if !has_summary || *models_open {
         let mut rows = if let Some(menu) = menu {
             let chooser = match menu {
-                ModelMenu::Grouped(routes) => grouped_models(routes),
+                ModelMenu::Grouped(routes) => grouped_models(host, routes),
                 ModelMenu::Legacy(menu) => {
                     let switching = menu.switching_routes();
                     let (common, choices) = menu.choices();
@@ -144,8 +144,8 @@ pub(super) fn render_selected(
     rows.extend(catalog_notice);
     if pending {
         if style.state
-            && let Some((labels, index)) =
-                selected.and_then(|model| settings::catalog_efforts(host, model)?.preview())
+            && let Some((labels, index)) = selected
+                .and_then(|model| settings::catalog_efforts(host, model)?.preview(host, model))
         {
             rows.push(steps(style, labels, index).with("disabled", true));
         }
@@ -161,7 +161,18 @@ pub(super) fn render_selected(
             }
             settings::EffortSelection::Unselected => None,
         };
-        rows.push(steps(style, labels, shown));
+        if let [label] = labels.as_slice() {
+            rows.push(
+                button(
+                    &format!("Effort · {}", label.as_str().unwrap_or_default()),
+                    "effort",
+                )
+                .with("value", 0)
+                .with("disabled", shown.is_some()),
+            );
+        } else {
+            rows.push(steps(style, labels, shown));
+        }
     }
     rows.extend(extra.take().into_iter().flatten());
     Page::Summary.frame(layout, rows)
@@ -242,7 +253,10 @@ fn provider_title(provider: &str) -> &str {
     }
 }
 
-fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -> Value {
+fn grouped_models<'a>(
+    host: &Host,
+    routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>,
+) -> Value {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut count = 0;
     for (provider, route) in routes {
@@ -259,7 +273,8 @@ fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -
     // providers share a friendly name, show their actual IDs instead.
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
-    while let Some(((title, provider), choices)) = groups.next() {
+    while let Some(((title, provider), mut choices)) = groups.next() {
+        settings::order(host, provider, &mut choices, |route| route.name);
         let collision =
             previous == Some(title) || groups.peek().is_some_and(|((next, _), _)| *next == title);
         let group = if collision { provider } else { title };

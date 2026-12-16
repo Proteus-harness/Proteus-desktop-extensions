@@ -48,6 +48,38 @@ pub(super) fn model_catalog(host: &Host) -> &[Value] {
     config(host).list("model_options")
 }
 
+// Window-local presentation only. Never mutate a catalog or a session setting:
+// the same session can appear in two windows with different preferences.
+fn picker<'a>(host: &'a Host, provider: &str) -> &'a Value {
+    host.preferences()
+        .get("picker")
+        .and_then(|all| all.get(provider))
+        .unwrap_or(&Value::Null)
+}
+
+fn visible(prefs: &Value, name: &str) -> bool {
+    !prefs.list("hidden").iter().any(|id| id == name)
+}
+
+pub(super) fn order<T>(host: &Host, provider: &str, items: &mut [T], name: impl Fn(&T) -> &str) {
+    let ids = picker(host, provider).list("order");
+    if ids.is_empty() {
+        return;
+    }
+    let rank: HashMap<_, _> = ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| Some((id.as_str()?, i)))
+        .collect();
+    items.sort_by_key(|row| rank.get(name(row)).copied().unwrap_or(usize::MAX));
+}
+
+fn hidden_efforts<'a>(host: &'a Host, model: &SelectedModel<'_>) -> &'a [Value] {
+    model.provider.map_or(&[], |provider| {
+        picker(host, provider).at("hidden_efforts").list(model.name)
+    })
+}
+
 pub fn grouped_routes<'a>(
     host: &'a Host,
     selected: Option<&'a SelectedModel<'a>>,
@@ -75,7 +107,11 @@ pub fn grouped_routes<'a>(
     // consumes the catalog; retain the first visible row in its original order.
     routes.peek()?;
     let mut seen = BTreeSet::new();
-    Some(routes.filter(move |(provider, route)| seen.insert((*provider, route.name))))
+    // An empty user-filtered list is still authoritative. Falling back to
+    // the unfiltered legacy select would bring back every hidden model.
+    Some(routes.filter(move |(provider, route)| {
+        visible(picker(host, provider), route.name) && seen.insert((*provider, route.name))
+    }))
 }
 
 /// A model menu has one source. Fall back to the session select only if the
@@ -97,6 +133,8 @@ pub(super) fn model_menu<'a>(
     selection: &'a ModelSelection<'a>,
 ) -> Option<ModelMenu<'a, impl Iterator<Item = (&'a str, ModelRoute<'a>)>>> {
     if let Some(routes) = grouped_routes(selection.host, selection.current.as_ref()) {
+        let mut routes = routes.peekable();
+        routes.peek()?;
         return Some(ModelMenu::Grouped(routes));
     }
     let options = selection.legacy_options()?;
@@ -107,6 +145,14 @@ pub(super) fn model_menu<'a>(
         .confirmed
         .opt_str("provider")
         .filter(|id| !id.is_empty());
+    if let Some(provider) = owner {
+        let prefs = picker(selection.host, provider);
+        if !prefs.list("hidden").is_empty()
+            && options.iter().all(|o| !visible(prefs, o.str("value")))
+        {
+            return None;
+        }
+    }
     Some(ModelMenu::Legacy(LegacyMenu {
         owner,
         selection,
@@ -153,7 +199,15 @@ impl<'a> LegacyMenu<'a> {
                 providers = first_providers(catalog, options);
             }
         }
-        let choices = options.iter().map(move |option| {
+        let mut rows = options.iter().collect::<Vec<_>>();
+        if let Some(provider) = self.owner {
+            let prefs = picker(self.selection.host, provider);
+            rows.retain(|option| visible(prefs, option.str("value")));
+            order(self.selection.host, provider, &mut rows, |option| {
+                option.str("value")
+            });
+        }
+        let choices = rows.into_iter().map(move |option| {
             let value = option.at("value");
             let name = option.str("name");
             let label = match providers.get(value).copied().flatten() {
@@ -351,13 +405,18 @@ pub fn catalog_efforts<'a>(
 
 impl<'a> CatalogEfforts<'a> {
     /// Only a choice between distinct advertised efforts needs a preview.
-    pub fn preview(&self) -> Option<(Vec<Value>, Option<usize>)> {
+    pub fn preview(
+        &self,
+        host: &Host,
+        model: &SelectedModel<'_>,
+    ) -> Option<(Vec<Value>, Option<usize>)> {
+        let hidden = hidden_efforts(host, model);
         let mut names = self
             .0
             .list("reasoning_efforts")
             .iter()
             .filter_map(|label| Some((label.as_str()?, label)))
-            .filter(|(name, _)| !name.is_empty());
+            .filter(|(name, _)| !name.is_empty() && !hidden.iter().any(|id| id == *name));
         let first = names.next()?;
         let second = names.by_ref().find(|(name, _)| *name != first.0)?;
         let mut seen = BTreeSet::from([first.0, second.0]);
@@ -547,7 +606,15 @@ pub(super) fn efforts(host: &Host) -> Option<(&Value, impl Iterator<Item = (&str
     }
     let control = host.setting("reasoning_effort")?;
     let mut seen = BTreeSet::new();
-    let steps = effort_options(control).filter(move |(id, _)| seen.insert(*id));
+    let selection = model_selection(host);
+    let hidden = selection
+        .current
+        .as_ref()
+        .map_or(&[][..], |m| hidden_efforts(host, m));
+    let steps = effort_options(control).filter(move |(id, _)| {
+        let name = id.strip_prefix("effort:").unwrap_or(id);
+        !hidden.iter().any(|item| item == name) && seen.insert(*id)
+    });
     Some((control, steps))
 }
 
@@ -613,21 +680,27 @@ fn step_labels<'a>(
     (labels.into_iter().cloned().collect(), index)
 }
 
-/// Only two distinct actions make a visible stepper. Preserve the full sequence
+/// A single remaining choice renders as a button. Preserve the full sequence
 /// (including the first two) in exactly the order used by action indices.
 pub(super) fn adjustable_stepper<'a>(
     host: &'a Host,
     model: Option<&'a SelectedModel<'a>>,
 ) -> Option<impl FnOnce() -> (Vec<Value>, EffortSelection) + 'a> {
     let (control, mut choices) = efforts(host)?;
-    let head = [choices.next()?, choices.next()?];
+    let first = choices.next()?;
+    let second = choices.next();
+    // A filtered list with one remaining level needs an actionable button,
+    // even if the active effort is now hidden. Naturally fixed models do not.
+    if second.is_none() && hidden_efforts(host, model?).is_empty() {
+        return None;
+    }
     // Rendering the picker only needs the fact that a stepper exists. Read
     // its selected value and build its labels only for the summary.
     Some(move || {
         let value = displayed_effort(host, model, || control.get("value"));
         let source = current_effort(host, model, value);
-        let labels = head
-            .into_iter()
+        let labels = std::iter::once(first)
+            .chain(second)
             .chain(choices)
             .map(|(id, option)| (id, option.at("name")));
         let (labels, index) = step_labels(labels, |id| match &source {
