@@ -171,15 +171,17 @@ test('one worker handles multiple wire requests and exits when its pipe closes',
   child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
   child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
   const exited = once(child, 'exit');
-  child.stdin.end([
-    JSON.stringify({ source: flowchart, theme }),
-    JSON.stringify({ source: 'sequenceDiagram\n A->>B: done', theme }),
-    JSON.stringify({ source: 'unsupported', theme }),
-  ].join('\n') + '\n');
+  const diagrams = [
+    { source: flowchart, theme },
+    { source: 'sequenceDiagram\n A->>B: done', theme },
+  ];
+  child.stdin.end([...diagrams, { source: 'unsupported', theme }]
+    .map(request => JSON.stringify(request)).join('\n') + '\n');
   assert.equal((await exited)[0], 0);
   const replies = output.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(replies.length, 3);
-  assert.deepEqual(replies.map(reply => reply.ok), [true, true, false]);
+  assert.deepEqual(replies.slice(0, 2), diagrams.map(request => ({ ok: true, ...renderDiagram(request) })));
+  assert.equal(replies[2].ok, false);
   assert.equal(errors, '');
 });
 

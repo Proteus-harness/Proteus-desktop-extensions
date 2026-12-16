@@ -9,7 +9,7 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
-use crate::model::{self, Counts, FileRow, Group, Staging};
+use crate::model::{self, CollapsedSections, Counts, FileRow, Group, Staging};
 use crate::widgets::{danger, file_status, stage_action};
 use crate::{Git, branch_name, history};
 
@@ -76,7 +76,7 @@ fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Valu
 pub fn change_rows<'a>(
     entries: &'a [Value],
     group: Group,
-    collapsed: &std::collections::HashSet<&'static str>,
+    collapsed: &CollapsedSections,
     selected: Option<&str>,
 ) -> (Vec<Value>, Counts<'a>) {
     fn checked(staging: Staging) -> Value {
@@ -88,7 +88,7 @@ pub fn change_rows<'a>(
     }
 
     let (counts, sections) =
-        model::panel_sections(entries, group, |section| !collapsed.contains(section.key()));
+        model::panel_sections(entries, group, |section| !collapsed[section.index()]);
     let mut rows = Vec::new();
     for bucket in sections {
         let (key, title) = bucket.section.heading();

@@ -28,13 +28,21 @@ impl Body<'_> {
     }
 }
 
+/// A prose cut also ends a run of zero or more routed blocks. Record its
+/// rank while visiting root nodes, not by comparing byte ranges at render time.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SectionEnd {
+    pub offset: usize,
+    pub blocks: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Parsed<'a> {
     pub blocks: Vec<Fence<'a>>,
     pub definitions: String,
     pub retained_end: usize,
     pub retained_definitions: usize,
-    pub prose_breaks: Vec<usize>,
+    pub prose_breaks: Vec<SectionEnd>,
     // One witness is sufficient to invalidate a prefix when splitting resumes.
     pub deferred_cut: Option<usize>,
     pub prose_at_start: bool,
@@ -134,7 +142,10 @@ pub(super) fn parse<'a>(
                 parsed.deferred_cut = Some(cut);
             } else {
                 parsed.retain_through(cut);
-                parsed.prose_breaks.push(cut);
+                parsed.prose_breaks.push(SectionEnd {
+                    offset: cut,
+                    blocks: parsed.blocks.len(),
+                });
                 start = cut;
             }
         }
@@ -413,9 +424,24 @@ mod routing_tests {
         let second = source.find("e\n\n").unwrap();
         for (budget, expected) in [(0, vec![]), (1, vec![first]), (2, vec![first, second])] {
             let parsed = parse(&source, budget, &languages, false);
+            let expected: Vec<_> = expected
+                .into_iter()
+                .enumerate()
+                .map(|(blocks, offset)| SectionEnd { blocks, offset })
+                .collect();
             assert_eq!(parsed.prose_breaks, expected);
             assert_eq!(parsed.blocks.len(), 2);
         }
+    }
+
+    #[test]
+    fn adjacent_prose_cuts_can_share_the_same_block_rank() {
+        let p = "a".repeat(PROSE_SECTION_BYTES);
+        let code = "~~~rust\nx\n~~~\n\n";
+        let source = format!("{p}\n\n{p}\n\nnext\n\n{code}{code}{p}\n\ntail");
+        let parsed = parse(&source, 128, &RenderLanguages::new(&[]), false);
+        let ranks: Vec<_> = parsed.prose_breaks.iter().map(|cut| cut.blocks).collect();
+        assert_eq!(ranks, [0, 0, 2]);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::vec::IntoIter;
 
 use super::{RenderLanguages, fences, inlines};
-use proteus_extension::{Result, Value, json, ui, ui::Node as _};
+use proteus_extension::{Content, Result, Value, json, ui, ui::Node as _};
 
 const MAX_PROSE_SECTIONS: usize = 128;
 
@@ -57,18 +57,56 @@ enum Segment {
         id: ProseId,
         // None only when the immutable HTML node already contains the exact
         // authored bytes as a paragraph and cannot depend on reference definitions.
-        source: Option<String>,
+        source: Option<ProseText>,
         node: Option<Arc<Value>>,
     },
     // A code fence or child surface already owns its ID in the widget.
     Widget(Arc<Value>),
 }
 
+// Only a whole-document segment shares the existing input. A tiny
+// fragment must not pin a large preceding file or fenced code block.
+enum ProseText {
+    Fragment(String),
+    Whole(Arc<Content>),
+}
+
+impl ProseText {
+    fn new(input: &Arc<Content>, source: &str) -> Self {
+        if source.len() == input.source.len() {
+            Self::Whole(input.clone())
+        } else {
+            Self::Fragment(source.to_owned())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Fragment(text) => text,
+            Self::Whole(input) => &input.source,
+        }
+    }
+}
+
 impl Segment {
+    fn use_input(&mut self, input: &Arc<Content>, text: &str) {
+        if let Self::Prose {
+            source: Some(cached),
+            ..
+        } = self
+            && (matches!(cached, ProseText::Whole(_)) || text.len() == input.source.len())
+        {
+            // The rendered node still matches; the input may be a new
+            // revision or the same text at the start of a fenced document.
+            *cached = ProseText::new(input, text);
+        }
+    }
+
     fn prose_source(&self) -> Option<&str> {
         match self {
             Self::Prose { source, node, .. } => source
-                .as_deref()
+                .as_ref()
+                .map(ProseText::as_str)
                 .or_else(|| node.as_deref().and_then(paragraph_body)),
             Self::Widget(_) => None,
         }
@@ -147,18 +185,20 @@ impl Definitions {
 impl Document {
     #[cfg(test)]
     pub fn render(&mut self, source: &str, languages: &[String]) -> Result<Value> {
-        let root = self.render_shared(source, languages.iter().map(String::as_str))?;
+        let input = test_input(source);
+        let root = self.render_shared(&input, languages.iter().map(String::as_str))?;
         Ok(serde_json::to_value(root)?)
     }
 
     pub fn render_shared<'a>(
         &mut self,
-        source: &str,
+        input: &Arc<Content>,
         languages: impl Iterator<Item = &'a str> + Clone,
     ) -> Result<ui::SharedColumn> {
+        let source = input.source.as_str();
         // The entire source was already classified as prose, with no routed
         // block. Only its inline math slots depend on a registered renderer.
-        if let [segment] = self.segments.as_slice()
+        if let [segment] = self.segments.as_mut_slice()
             && segment.prose_source() == Some(source)
             && RenderLanguages::math_renderer(self.languages.iter().map(String::as_str))
                 == RenderLanguages::math_renderer(languages.clone())
@@ -167,6 +207,7 @@ impl Document {
             {
                 self.parsed_bytes = 0;
             }
+            segment.use_input(input, source);
             return Ok(self.root());
         }
         // The parse path needs frequent lookups; cache hits don't build this list.
@@ -268,9 +309,9 @@ impl Document {
                     source: Some(source),
                     node,
                 } = piece
-                    && reads_definitions(source)
+                    && reads_definitions(source.as_str())
                 {
-                    let prose = definitions.for_prose(source);
+                    let prose = definitions.for_prose(source.as_str());
                     *node = inlines::render(&id.widget_id(), prose, policy.math)?;
                 }
             }
@@ -286,55 +327,62 @@ impl Document {
             self.parsed_bytes = source.len() - boundary;
         }
         let mut inside_prose = prefix.inside_prose;
-        let mut cuts = parsed
-            .prose_breaks
-            .into_iter()
-            .map(|cut| cut + boundary)
-            .peekable();
         let mut render_prose = |blocks, start, end, inside_prose| {
             segment(
                 &mut old,
                 ProseId::new(blocks, start, inside_prose),
                 &source[start..end],
+                input,
                 &mut definitions,
                 policy.math,
             )
         };
-        for block in parsed.blocks.into_iter().map(Some).chain([None]) {
-            let begin = block
-                .as_ref()
-                .map_or(source.len(), |block| boundary + block.range.start);
-            while let Some(cut) = cuts.next_if(|cut| *cut < begin) {
-                pieces.push(render_prose(blocks, start, cut, inside_prose)?);
-                start = cut;
-                inside_prose = true;
-                prefix.prose_sections += 1;
-                prefix.advance(cut, pieces.len(), blocks, inside_prose);
-            }
-            if start < begin || (block.is_none() && pieces.is_empty()) {
-                pieces.push(render_prose(blocks, start, begin, inside_prose)?);
-            }
-            let Some(block) = block else { break };
-            let end = boundary + block.range.end;
-            let index = ordinal + block.ordinal;
-            let id = format!("code-{index}");
-            let node = match block.body {
-                fences::Body::Code(source) => {
-                    let source = source.into_owned();
-                    json!({"type":"code"})
-                        .with("id", id)
-                        // Preserve compact storage for owned parser output.
-                        .with("text", String::from(source.into_boxed_str()))
-                        .with("language", block.language)
-                        .with("embedded", true)
+        let mut pending = parsed.blocks.into_iter();
+        let tail = fences::SectionEnd {
+            offset: source.len() - boundary,
+            blocks: pending.len(),
+        };
+        prefix.prose_sections += parsed.prose_breaks.len();
+        let mut emitted = 0;
+        for section in parsed.prose_breaks.into_iter().chain([tail]) {
+            // Ordinals can skip an unfinished formula; the parser's rank
+            // counts only blocks that actually produced a widget.
+            for block in pending.by_ref().take(section.blocks - emitted) {
+                let begin = boundary + block.range.start;
+                if start < begin {
+                    pieces.push(render_prose(blocks, start, begin, inside_prose)?);
                 }
-                fences::Body::Child(source) => ui::content(&id, &block.language, source),
-            };
-            pieces.push(Segment::Widget(Arc::new(node)));
+                let end = boundary + block.range.end;
+                let index = ordinal + block.ordinal;
+                let id = format!("code-{index}");
+                let node = match block.body {
+                    fences::Body::Code(source) => {
+                        let source = source.into_owned();
+                        json!({"type":"code"})
+                            .with("id", id)
+                            // Preserve compact storage for owned parser output.
+                            .with("text", String::from(source.into_boxed_str()))
+                            .with("language", block.language)
+                            .with("embedded", true)
+                    }
+                    fences::Body::Child(source) => ui::content(&id, &block.language, source),
+                };
+                pieces.push(Segment::Widget(Arc::new(node)));
+                start = end;
+                blocks = index + 1;
+                inside_prose = false;
+                if block.range.end == parsed.retained_end {
+                    prefix.advance(end, pieces.len(), blocks, inside_prose);
+                }
+            }
+            emitted = section.blocks;
+            let end = boundary + section.offset;
+            if start < end || pieces.is_empty() {
+                pieces.push(render_prose(blocks, start, end, inside_prose)?);
+            }
             start = end;
-            blocks = index + 1;
-            inside_prose = false;
-            if block.range.end == parsed.retained_end {
+            inside_prose = true;
+            if section.offset == parsed.retained_end && end < source.len() {
                 prefix.advance(end, pieces.len(), blocks, inside_prose);
             }
         }
@@ -402,6 +450,7 @@ fn segment(
     old: &mut IntoIter<Segment>,
     id: ProseId,
     source: &str,
+    input: &Arc<Content>,
     definitions: &mut Definitions,
     math_language: Option<&str>,
 ) -> Result<Segment> {
@@ -412,9 +461,10 @@ fn segment(
             && *key >= id
         {
             if *key == id
-                && let Some(previous) = old.next()
+                && let Some(mut previous) = old.next()
                 && previous.prose_source() == Some(source)
             {
+                previous.use_input(input, source);
                 return Ok(previous);
             }
             break;
@@ -427,8 +477,18 @@ fn segment(
         node.as_deref().and_then(paragraph_body) == Some(source) && !reads_definitions(source);
     Ok(Segment::Prose {
         id,
-        source: (!verbatim).then(|| source.to_owned()),
+        source: (!verbatim).then(|| ProseText::new(input, source)),
         node,
+    })
+}
+
+#[cfg(test)]
+fn test_input(source: &str) -> Arc<Content> {
+    Arc::new(Content {
+        language: "text/markdown".into(),
+        source: source.to_owned(),
+        context: Value::Null,
+        source_revision: None,
     })
 }
 
@@ -482,6 +542,62 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn full_prose_shares_exact_input_and_releases_replaced_metadata() {
+        let source = format!("**Привет** {}", "аб & Ж ".repeat(73_000));
+        let mut doc = Document::default();
+        let first = test_input(&source);
+        let original = Arc::downgrade(&first);
+        doc.render_shared(&first, std::iter::empty()).unwrap();
+        let [segment] = doc.segments.as_slice() else {
+            panic!("one synthetic paragraph");
+        };
+        let cached = segment.prose_source().expect("original markup is retained");
+        assert_eq!(cached.len(), source.len());
+        assert_eq!(cached.as_ptr(), first.source.as_ptr());
+        let root = Arc::clone(segment.node().unwrap());
+        drop(first);
+
+        let mut refresh = test_input(&source);
+        Arc::get_mut(&mut refresh).unwrap().context = json!({"fixture":"updated metadata"});
+        doc.render_shared(&refresh, std::iter::empty()).unwrap();
+        assert!(original.upgrade().is_none());
+        assert_eq!(doc.parsed_bytes, 0);
+        assert_eq!(
+            doc.segments[0].prose_source().unwrap().as_ptr(),
+            refresh.source.as_ptr()
+        );
+        assert!(Arc::ptr_eq(doc.segments[0].node().unwrap(), &root));
+
+        let fenced = test_input(&format!(
+            "{source}
+
+```text
+example
+```
+"
+        ));
+        let old = Arc::downgrade(&refresh);
+        drop(refresh);
+        doc.render_shared(&fenced, std::iter::empty()).unwrap();
+        assert!(
+            old.upgrade().is_none(),
+            "a fragment cannot keep a previous document alive"
+        );
+        assert_eq!(
+            Arc::strong_count(&fenced),
+            1,
+            "a fragment cannot pin the whole replacement"
+        );
+        assert!(matches!(
+            doc.segments[0],
+            Segment::Prose {
+                source: Some(ProseText::Fragment(_)),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -734,14 +850,14 @@ mod tests {
         assert_eq!(first["children"][0]["inlines"].as_array().unwrap().len(), 3);
         assert_eq!(first["children"][0]["inlines"][0]["source"], "x");
         assert_eq!(first["children"][0]["inlines"][1]["source"], "y");
-        let retained_source = document.segments[0].prose_source().unwrap().as_ptr();
+        let retained_node = Arc::clone(document.segments[0].node().unwrap());
         for _ in 0..3 {
             assert_eq!(document.render(source, &enabled).unwrap(), first);
             assert_eq!(document.parsed_bytes, 0);
-            assert_eq!(
-                document.segments[0].prose_source().unwrap().as_ptr(),
-                retained_source
-            );
+            assert!(Arc::ptr_eq(
+                document.segments[0].node().unwrap(),
+                &retained_node
+            ));
         }
         let without_provider = document.render(source, &disabled).unwrap();
         assert_eq!(document.parsed_bytes, source.len());

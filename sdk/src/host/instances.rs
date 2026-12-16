@@ -75,3 +75,48 @@ impl<E: Extension + Default> Extension for Instances<E> {
         self.with_host(host, |extension, host| extension.closed(host, view));
     }
 }
+
+#[cfg(test)]
+mod fresh_session_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Used(bool);
+
+    impl Extension for Used {
+        fn render(&mut self, _: &mut Host, _: &str, _: Surface, _: Option<&str>) -> Result {
+            self.0 = true;
+            Ok(())
+        }
+
+        fn session_changed(&mut self, _: &mut Host) {
+            assert!(!self.0, "a fresh route must use a new instance");
+        }
+    }
+
+    #[test]
+    fn fresh_session_dispatch_does_not_reset_a_parked_sibling() {
+        let mut host = Host::default();
+        let mut instances = Instances::new(Used::default());
+        for (kind, window, session, view) in [
+            ("context", "left", "/a", ""),
+            ("render", "left", "/a", "left"),
+            ("context", "right", "/a", ""),
+            ("render", "right", "/a", "right"),
+            ("context", "left", "/b", ""),
+            ("render", "left", "/b", "left"),
+            ("context", "left", "/a", ""),
+            ("render", "left", "/a", "left"),
+        ] {
+            host.handle(
+                &mut instances,
+                json!({"type": kind, "context": window, "session_dir": session,
+                    "view": view, "surface": "panel"}),
+            )
+            .unwrap();
+            instances.prune(&host);
+        }
+        assert!(instances.sessions[&Some("/a".to_owned())].0);
+        assert!(!instances.sessions.contains_key(&Some("/b".to_owned())));
+    }
+}

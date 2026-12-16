@@ -164,7 +164,7 @@ fn catalog_yields_one_visible_offer_per_provider_and_model() {
             "hidden first",
         ),
     ] {
-        let rows: Vec<_> = settings::grouped_routes(&host, selected.as_ref())
+        let rows: Vec<_> = settings::grouped_routes((&host).into(), selected.as_ref())
             .unwrap()
             .map(|(provider, route)| (provider, route.name, route.label()))
             .collect();
@@ -282,7 +282,7 @@ fn a_visible_stepper_needs_two_ids_and_preserves_the_action_order() {
     ] {
         let host =
             host(json!({"session_settings":[select("reasoning_effort","_default",&offers)]}));
-        let visible = settings::adjustable_stepper(&host, None).map(|build| {
+        let visible = settings::adjustable_stepper((&host).into(), None).map(|build| {
             (0..build().0.len())
                 .map(|i| {
                     settings::effort_choice(&host, &json!(i))
@@ -357,7 +357,10 @@ fn preview_choices_are_owned_by_the_view_and_discarded_on_close() {
 
     fn label(model: &mut Model, view: &str) -> String {
         let (sample, _) = model.view(view).preview(true);
-        badge(sample).0.str("text").to_owned()
+        selected_badge(settings::model_selection(sample))
+            .0
+            .str("text")
+            .to_owned()
     }
 
     let mut model = Model::default();
@@ -410,7 +413,7 @@ fn badge_applies_minimum_when_the_provider_has_no_default() {
     assert_eq!(steps(&popup::render(&host, false))["selected"], 0);
 
     let high = {
-        let (_, mut choices) = settings::efforts(&host).unwrap();
+        let (_, mut choices) = settings::efforts((&host).into()).unwrap();
         choices.position(|(id, _)| id == "effort:high").unwrap()
     };
     extension
@@ -763,11 +766,11 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
             {"value": "effort:high", "name": "Custom"}
         ]}
     }]}));
-    let (_, choices) = settings::efforts(&host).unwrap();
+    let (_, choices) = settings::efforts((&host).into()).unwrap();
     let efforts: Vec<_> = choices.collect();
     assert_eq!(efforts.len(), 2);
     let model = settings::model_selection(&host);
-    let build = settings::adjustable_stepper(&host, model.current.as_ref()).unwrap();
+    let build = settings::adjustable_stepper((&host).into(), model.current.as_ref()).unwrap();
     assert_eq!(build().1, settings::EffortSelection::Selected(1));
 }
 
@@ -1086,7 +1089,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
     }));
     host.features.insert(STEPS_STATE.into());
     let model = settings::model_selection(&host);
-    let build = settings::adjustable_stepper(&host, model.current.as_ref()).unwrap();
+    let build = settings::adjustable_stepper((&host).into(), model.current.as_ref()).unwrap();
     assert_eq!(build().1, settings::EffortSelection::Selected(1));
     host.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
         json!("effort:high");
@@ -1099,7 +1102,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
             &json!({"provider": "openai_codex", "model": "shared"}),
         )
         .unwrap();
-    assert!(settings::efforts(&host).is_none());
+    assert!(settings::efforts((&host).into()).is_none());
     let (face, lines, hidden) = badge(&host);
     assert_eq!(face["text"], "shared · medium");
     assert!(lines.iter().any(|line| line == "По умолчанию: medium"));
@@ -1254,7 +1257,7 @@ fn extra_rows_keep_visible_selects_and_efforts_borrow_only_first_unique_rows() {
         {"id":"tone","control":{"type":"select","value":"dry","options":[]}}
     ]}));
     let raw = settings::config(&host).list("session_settings");
-    let (_, choices) = settings::efforts(&host).unwrap();
+    let (_, choices) = settings::efforts((&host).into()).unwrap();
     let efforts: Vec<_> = choices.collect();
     let options = raw[0].at("control").list("options");
     assert_eq!(efforts.len(), 2);

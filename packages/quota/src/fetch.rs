@@ -1,32 +1,17 @@
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use proteus_extension::{Host, Result, Value, anyhow};
 
+#[path = "../../../sdk/src/host/http_worker.rs"]
+mod http_worker;
+use http_worker::Slot;
+
 pub const POLL: Duration = Duration::from_millis(50);
 const LIMIT: usize = 4;
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-
-struct Slot;
-
-impl Slot {
-    fn try_acquire() -> Option<Self> {
-        IN_FLIGHT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < LIMIT).then_some(count + 1)
-            })
-            .ok()
-            .map(|_| Self)
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 /// Freshness begins when the worker finishes, even if no quota view is mounted.
 pub(super) struct Reply {
@@ -101,24 +86,18 @@ impl Pending {
 }
 
 pub fn start(host: &Host) -> Result<Option<Pending>> {
-    let Some(slot) = Slot::try_acquire() else {
+    let Some(slot) = Slot::claim(&IN_FLIGHT, LIMIT) else {
         return Ok(None);
     };
     let request = host.prepare_get("/model/quota")?;
-    let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("quota-http".into())
-        .spawn(move || {
-            let result = Reply::new(request());
-            drop(slot);
-            let _ = sender.send(result);
-        })?;
+    let receiver = slot.spawn("quota-http", None, move || Reply::new(request()))?;
     Ok(Some(Pending::new(receiver)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     fn request() -> (mpsc::SyncSender<Reply>, Pending) {
         let (send, receiver) = mpsc::sync_channel(1);

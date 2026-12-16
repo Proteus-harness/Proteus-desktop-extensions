@@ -282,3 +282,23 @@ fn named_containers_do_not_synthesize_unwritten_empty_children() {
         );
     }
 }
+
+#[test]
+fn graph_errors_precede_property_errors_but_field_errors_stay_in_document_order() {
+    let mut input = json!({"root":"r","elements":{
+        "r":{"type":"Stack","props":{"gap":"bad"},"children":["a","b"]},
+        "a":{"type":"Metric","props":{"value":false}}
+    }});
+    let error = |value: &Value| {
+        render_json(&value.to_string(), false)
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(error(&input), r#"unknown or repeated element "b""#);
+    input["elements"]["b"] = json!({"type":"Text","props":{}});
+    assert_eq!(error(&input), "unsupported gap");
+    input["elements"]["r"]["props"] = json!({});
+    assert_eq!(error(&input), "label must be a string");
+    input["elements"]["orphan"] = json!({});
+    assert_eq!(error(&input), "some elements are unreachable from the root");
+}

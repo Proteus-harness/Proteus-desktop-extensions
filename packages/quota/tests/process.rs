@@ -799,3 +799,54 @@ fn active_quota_model_belongs_to_its_sdk_instance_not_the_last_window() {
     );
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn obsolete_quota_workers_stay_bounded_until_their_requests_finish() {
+    let (origin, requests) = controlled_server();
+    let mut process = Process::start(&origin);
+    process.send(json!({
+        "type":"render","context":"fixture","view":"badge","surface":"badge","session_dir":"/a"
+    }));
+    let mut old = vec![requests.recv_timeout(Duration::from_secs(2)).unwrap()];
+    let select = |name| {
+        json!({"type":"session_update","context":"fixture","session_dir":"/a",
+            "update":{"type":"state","state":{"config":{"model":{"provider":"fixture","name":name}}}}})
+    };
+    for name in ["one", "two", "three"] {
+        process.send(select(name));
+        old.push(requests.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    process.send(select("current"));
+    // Use ordered input to confirm the worker has consumed this latest model
+    // before verifying that it cannot exceed the four live HTTP requests.
+    process.send(json!({
+        "type":"render","context":"fixture","view":"barrier","surface":"page","session_dir":"/a"
+    }));
+    process.badge(|frame| frame["type"] == "view" && frame["view"] == "barrier");
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_millis(180)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    reply(old.pop().unwrap(), 63);
+    let current = requests
+        .recv_timeout(Duration::from_secs(2))
+        .expect("a free slot wakes the latest model");
+    reply(current, 20);
+    process.badge(|frame| frame["face"]["percent"].as_f64() == Some(80.));
+    for request in old {
+        reply(request, 63);
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    process.send(json!({
+        "type":"render","context":"fixture","view":"badge","surface":"badge","session_dir":"/a"
+    }));
+    let shown = process.badge(|frame| frame["face"]["type"] == "ring");
+    assert_eq!(shown["face"]["percent"].as_f64(), Some(80.));
+    assert!(
+        process
+            .messages
+            .try_iter()
+            .all(|frame| { frame["face"]["percent"].as_f64() != Some(37.) })
+    );
+}

@@ -4,7 +4,6 @@ mod recent;
 mod view;
 
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,7 +11,9 @@ use describe::{BadgeSummary, describe, remaining_number};
 use proteus_extension::ui::{
     Node as _, badge_preview_with, checkbox, metric_badge, setting_reset, setting_row, stack,
 };
-use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
+use proteus_extension::{
+    Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, bail, json, run,
+};
 
 const REFRESH: Duration = Duration::from_secs(60);
 const HIDE_BY_DEFAULT: bool = false;
@@ -23,7 +24,7 @@ const PREVIEW_TIME: f64 = 1803978000.;
 #[derive(Default)]
 struct Quota {
     // Only badges and popups can publish a completed quota request.
-    live_views: HashSet<String>,
+    live_views: ViewReaders,
     // The SDK owns the session. An active session can have a null model.
     active_config: Option<Rc<Value>>,
     response: Option<std::result::Result<Rc<Value>, String>>,
@@ -121,7 +122,7 @@ impl Extension for Quota {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // A view ID can change surface without a close callback.
         if !live_surface(surface) {
-            self.live_views.remove(view);
+            self.live_views.release(view);
         }
         let hide_zero = hide_zero_credits(host);
         if surface == Surface::Preview {
@@ -171,9 +172,7 @@ impl Extension for Quota {
                 self.active_config = Some(Rc::new(config.clone()));
             }
         }
-        if !self.live_views.contains(view) {
-            self.live_views.insert(view.to_owned());
-        }
+        self.live_views.acquire(host, view);
         self.refresh(host);
         let reading = self.reading();
         let popup = |children| stack(children).with("gap", "small");
@@ -202,7 +201,7 @@ impl Extension for Quota {
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
-        self.live_views.remove(view);
+        self.live_views.release(view);
     }
 
     fn event(&mut self, host: &mut Host, event: &str) {

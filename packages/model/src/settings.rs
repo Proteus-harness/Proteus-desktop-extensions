@@ -14,6 +14,53 @@ pub fn config(host: &Host) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
+/// The example projects only its own data, never the session command host.
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Live(&'a Host),
+    Example { config: &'a Value, grouped: bool },
+}
+
+impl<'a> Source<'a> {
+    pub(super) fn live(self) -> Option<&'a Host> {
+        match self {
+            Self::Live(host) => Some(host),
+            Self::Example { .. } => None,
+        }
+    }
+
+    pub(super) fn config(self) -> &'a Value {
+        match self {
+            Self::Live(host) => config(host),
+            Self::Example { config, .. } => config,
+        }
+    }
+
+    pub(super) fn has_feature(self, feature: &str) -> bool {
+        match self {
+            Self::Live(host) => host.has_feature(feature),
+            Self::Example { grouped, .. } => grouped && feature == GROUPED_PICKER,
+        }
+    }
+
+    fn setting(self, id: &str) -> Option<&'a Value> {
+        match self {
+            Self::Live(host) => host.setting(id),
+            Self::Example { config, .. } => config.at("controls").get(id),
+        }
+    }
+
+    fn pending_setting(self, id: &str) -> Option<&'a Value> {
+        self.live()?.pending_setting(id)
+    }
+}
+
+impl<'a> From<&'a Host> for Source<'a> {
+    fn from(host: &'a Host) -> Self {
+        Self::Live(host)
+    }
+}
+
 /// One admitted picker choice. The catalog decides identity and visibility together.
 pub struct ModelRoute<'a> {
     pub name: &'a str,
@@ -44,15 +91,16 @@ pub(super) fn release_descriptions(options: Option<&mut Value>) {
     }
 }
 
-pub(super) fn model_catalog(host: &Host) -> &[Value] {
-    config(host).list("model_options")
+fn model_catalog(source: Source<'_>) -> &[Value] {
+    source.config().list("model_options")
 }
 
 // Window-local presentation only. Never mutate a catalog or a session setting:
 // the same session can appear in two windows with different preferences.
-fn picker<'a>(host: &'a Host, provider: &str) -> &'a Value {
-    host.preferences()
-        .get("picker")
+fn picker<'a>(source: Source<'a>, provider: &str) -> &'a Value {
+    source
+        .live()
+        .and_then(|host| host.preferences().get("picker"))
         .and_then(|all| all.get(provider))
         .unwrap_or(&Value::Null)
 }
@@ -61,8 +109,13 @@ fn visible(prefs: &Value, name: &str) -> bool {
     !prefs.list("hidden").iter().any(|id| id == name)
 }
 
-pub(super) fn order<T>(host: &Host, provider: &str, items: &mut [T], name: impl Fn(&T) -> &str) {
-    let ids = picker(host, provider).list("order");
+pub(super) fn order<T>(
+    source: Source<'_>,
+    provider: &str,
+    items: &mut [T],
+    name: impl Fn(&T) -> &str,
+) {
+    let ids = picker(source, provider).list("order");
     if ids.is_empty() {
         return;
     }
@@ -74,20 +127,22 @@ pub(super) fn order<T>(host: &Host, provider: &str, items: &mut [T], name: impl 
     items.sort_by_key(|row| rank.get(name(row)).copied().unwrap_or(usize::MAX));
 }
 
-fn hidden_efforts<'a>(host: &'a Host, model: &SelectedModel<'_>) -> &'a [Value] {
+fn hidden_efforts<'a>(source: Source<'a>, model: &SelectedModel<'_>) -> &'a [Value] {
     model.provider.map_or(&[], |provider| {
-        picker(host, provider).at("hidden_efforts").list(model.name)
+        picker(source, provider)
+            .at("hidden_efforts")
+            .list(model.name)
     })
 }
 
 pub fn grouped_routes<'a>(
-    host: &'a Host,
+    source: Source<'a>,
     selected: Option<&'a SelectedModel<'a>>,
 ) -> Option<impl Iterator<Item = (&'a str, ModelRoute<'a>)>> {
-    if !host.has_feature(GROUPED_PICKER) {
+    if !source.has_feature(GROUPED_PICKER) {
         return None;
     }
-    let mut routes = model_catalog(host)
+    let mut routes = model_catalog(source)
         .iter()
         .filter_map(move |entry| {
             let provider = entry.opt_str("provider").filter(|id| !id.is_empty())?;
@@ -110,7 +165,7 @@ pub fn grouped_routes<'a>(
     // An empty user-filtered list is still authoritative. Falling back to
     // the unfiltered legacy select would bring back every hidden model.
     Some(routes.filter(move |(provider, route)| {
-        visible(picker(host, provider), route.name) && seen.insert((*provider, route.name))
+        visible(picker(source, provider), route.name) && seen.insert((*provider, route.name))
     }))
 }
 
@@ -132,7 +187,7 @@ pub(super) struct LegacyMenu<'a> {
 pub(super) fn model_menu<'a>(
     selection: &'a ModelSelection<'a>,
 ) -> Option<ModelMenu<'a, impl Iterator<Item = (&'a str, ModelRoute<'a>)>>> {
-    if let Some(routes) = grouped_routes(selection.host, selection.current.as_ref()) {
+    if let Some(routes) = grouped_routes(selection.source, selection.current.as_ref()) {
         let mut routes = routes.peekable();
         routes.peek()?;
         return Some(ModelMenu::Grouped(routes));
@@ -146,7 +201,7 @@ pub(super) fn model_menu<'a>(
         .opt_str("provider")
         .filter(|id| !id.is_empty());
     if let Some(provider) = owner {
-        let prefs = picker(selection.host, provider);
+        let prefs = picker(selection.source, provider);
         if !prefs.list("hidden").is_empty()
             && options.iter().all(|o| !visible(prefs, o.str("value")))
         {
@@ -190,7 +245,7 @@ impl<'a> LegacyMenu<'a> {
         let mut common = self.owner;
         let mut providers = HashMap::new();
         if common.is_none() {
-            let catalog = model_catalog(self.selection.host);
+            let catalog = model_catalog(self.selection.source);
             common = catalog
                 .first()
                 .map(|item| item.str("provider"))
@@ -201,9 +256,9 @@ impl<'a> LegacyMenu<'a> {
         }
         let mut rows = options.iter().collect::<Vec<_>>();
         if let Some(provider) = self.owner {
-            let prefs = picker(self.selection.host, provider);
+            let prefs = picker(self.selection.source, provider);
             rows.retain(|option| visible(prefs, option.str("value")));
-            order(self.selection.host, provider, &mut rows, |option| {
+            order(self.selection.source, provider, &mut rows, |option| {
                 option.str("value")
             });
         }
@@ -295,8 +350,9 @@ pub fn catalog_problem_title(has_choices: bool) -> &'static str {
     }
 }
 
-pub fn catalog_error(host: &Host) -> Option<&str> {
-    config(host)
+pub fn catalog_error(source: Source<'_>) -> Option<&str> {
+    source
+        .config()
         .opt_str("model_catalog_error")
         .filter(|error| !error.trim().is_empty())
 }
@@ -315,7 +371,7 @@ impl SelectedModel<'_> {
 /// A confirmed value and the legacy offers come from one saved select.
 pub(super) struct ModelSelection<'a> {
     pub current: Option<SelectedModel<'a>>,
-    pub host: &'a Host,
+    pub source: Source<'a>,
     confirmed: &'a Value,
     input: ModelInput<'a>,
     pub queued: bool,
@@ -335,7 +391,7 @@ impl<'a> ModelSelection<'a> {
     pub fn legacy_options(&self) -> Option<&'a [Value]> {
         let control = match self.input {
             ModelInput::Confirmed(control) => control,
-            ModelInput::Pending(_) => self.host.setting("model"),
+            ModelInput::Pending(_) => self.source.setting("model"),
         }?;
         Some(control.list("options"))
     }
@@ -350,21 +406,22 @@ impl<'a> ModelInput<'a> {
     }
 }
 
-pub(super) fn model_selection(host: &Host) -> ModelSelection<'_> {
-    selection_with_queue(host, None)
+pub(super) fn model_selection<'a>(source: impl Into<Source<'a>>) -> ModelSelection<'a> {
+    selection_with_queue(source, None)
 }
 
 pub(super) fn selection_with_queue<'a>(
-    host: &'a Host,
+    source: impl Into<Source<'a>>,
     queued: Option<&'a Value>,
 ) -> ModelSelection<'a> {
-    let input = match queued.or_else(|| host.pending_setting("model")) {
+    let source = source.into();
+    let input = match queued.or_else(|| source.pending_setting("model")) {
         Some(value) => ModelInput::Pending(value),
-        None => ModelInput::Confirmed(host.setting("model")),
+        None => ModelInput::Confirmed(source.setting("model")),
     };
-    let confirmed = config(host).at("model");
+    let confirmed = source.config().at("model");
     ModelSelection {
-        host,
+        source,
         queued: queued.is_some(),
         current: selected_from(input.value(), confirmed),
         confirmed,
@@ -391,11 +448,11 @@ pub struct CatalogEfforts<'a>(&'a Value);
 /// A pending switch can only preview the target's advertised capabilities.
 /// Core may apply an explicit effort from that provider's profile on success.
 pub fn catalog_efforts<'a>(
-    host: &'a Host,
+    source: impl Into<Source<'a>>,
     model: &SelectedModel<'_>,
 ) -> Option<CatalogEfforts<'a>> {
     let provider = model.provider?;
-    model_catalog(host)
+    model_catalog(source.into())
         .iter()
         .find(|entry| {
             entry.opt_str("provider") == Some(provider) && entry.opt_str("name") == Some(model.name)
@@ -407,10 +464,10 @@ impl<'a> CatalogEfforts<'a> {
     /// Only a choice between distinct advertised efforts needs a preview.
     pub fn preview(
         &self,
-        host: &Host,
+        source: Source<'_>,
         model: &SelectedModel<'_>,
     ) -> Option<(Vec<Value>, Option<usize>)> {
-        let hidden = hidden_efforts(host, model);
+        let hidden = hidden_efforts(source, model);
         let mut names = self
             .0
             .list("reasoning_efforts")
@@ -497,7 +554,7 @@ pub(super) fn fallback_effort<'a>(
     control: &'a Value,
     previous: Option<&(String, String)>,
 ) -> Option<FallbackEffort<'a>> {
-    let host = selection.host;
+    let host = selection.source.live()?;
     let state = host.state.as_ref()?;
     // A connected draft has no activity entry until its first turn.
     if !state.bool("connected")
@@ -600,17 +657,19 @@ fn effort_options(control: &Value) -> impl Iterator<Item = (&str, &Value)> {
 
 /// A step index and its saved value always belong to one admitted control.
 /// Keep the first option per ID in display order, never the previous model's steps.
-pub(super) fn efforts(host: &Host) -> Option<(&Value, impl Iterator<Item = (&str, &Value)>)> {
-    if host.pending_setting("model").is_some() {
+pub(super) fn efforts(
+    source: Source<'_>,
+) -> Option<(&Value, impl Iterator<Item = (&str, &Value)>)> {
+    if source.pending_setting("model").is_some() {
         return None;
     }
-    let control = host.setting("reasoning_effort")?;
+    let control = source.setting("reasoning_effort")?;
     let mut seen = BTreeSet::new();
-    let selection = model_selection(host);
+    let selection = model_selection(source);
     let hidden = selection
         .current
         .as_ref()
-        .map_or(&[][..], |m| hidden_efforts(host, m));
+        .map_or(&[][..], |m| hidden_efforts(source, m));
     let steps = effort_options(control).filter(move |(id, _)| {
         let name = id.strip_prefix("effort:").unwrap_or(id);
         !hidden.iter().any(|item| item == name) && seen.insert(*id)
@@ -619,16 +678,16 @@ pub(super) fn efforts(host: &Host) -> Option<(&Value, impl Iterator<Item = (&str
 }
 
 // Resolve the wire index before consulting any session state.
-fn effort_pick<'a>(host: &'a Host, step: &Value) -> Option<(&'a Value, &'a Value)> {
+fn effort_pick<'a>(source: Source<'a>, step: &Value) -> Option<(&'a Value, &'a Value)> {
     let index = usize::try_from(step.as_u64()?).ok()?;
-    let (control, mut choices) = efforts(host)?;
+    let (control, mut choices) = efforts(source)?;
     let option = choices.nth(index)?;
     Some((control, option.1.at("value")))
 }
 
 /// Only live actions suppress a repeated value; previews can locally reset a step.
 pub(super) fn changed_effort_value<'a>(host: &'a Host, step: &Value) -> Option<&'a Value> {
-    let (control, choice) = effort_pick(host, step)?;
+    let (control, choice) = effort_pick(Source::Live(host), step)?;
     let effective = host
         .pending_setting("reasoning_effort")
         .unwrap_or_else(|| control.at("value"));
@@ -638,11 +697,11 @@ pub(super) fn changed_effort_value<'a>(host: &'a Host, step: &Value) -> Option<&
 /// An in-flight default is scoped to its model and cannot override a
 /// later confirmed choice. A plain pending edit still shadows the control.
 fn displayed_effort<'a>(
-    host: &'a Host,
+    source: Source<'a>,
     model: Option<&SelectedModel<'_>>,
     saved: impl FnOnce() -> Option<&'a Value>,
 ) -> Option<&'a Value> {
-    let Some(pending) = host.pending_setting("reasoning_effort") else {
+    let Some(pending) = source.pending_setting("reasoning_effort") else {
         return saved();
     };
     let Some(target) = pending
@@ -683,22 +742,22 @@ fn step_labels<'a>(
 /// A single remaining choice renders as a button. Preserve the full sequence
 /// (including the first two) in exactly the order used by action indices.
 pub(super) fn adjustable_stepper<'a>(
-    host: &'a Host,
+    source: Source<'a>,
     model: Option<&'a SelectedModel<'a>>,
 ) -> Option<impl FnOnce() -> (Vec<Value>, EffortSelection) + 'a> {
-    let (control, mut choices) = efforts(host)?;
+    let (control, mut choices) = efforts(source)?;
     let first = choices.next()?;
     let second = choices.next();
     // A filtered list with one remaining level needs an actionable button,
     // even if the active effort is now hidden. Naturally fixed models do not.
-    if second.is_none() && hidden_efforts(host, model?).is_empty() {
+    if second.is_none() && hidden_efforts(source, model?).is_empty() {
         return None;
     }
     // Rendering the picker only needs the fact that a stepper exists. Read
     // its selected value and build its labels only for the summary.
     Some(move || {
-        let value = displayed_effort(host, model, || control.get("value"));
-        let source = current_effort(host, model, value);
+        let value = displayed_effort(source, model, || control.get("value"));
+        let source = current_effort(source, model, value);
         let labels = std::iter::once(first)
             .chain(second)
             .chain(choices)
@@ -718,8 +777,8 @@ pub(super) fn adjustable_stepper<'a>(
 }
 
 /// Both live and demo step indices address the same distinct values in display order.
-pub fn effort_choice<'a>(host: &'a Host, step: &Value) -> Option<&'a Value> {
-    effort_pick(host, step).map(|(_, choice)| choice)
+pub fn effort_choice<'a>(source: impl Into<Source<'a>>, step: &Value) -> Option<&'a Value> {
+    effort_pick(source.into(), step).map(|(_, choice)| choice)
 }
 
 /// A session setting is a complete control ID; a provider default is an unprefixed name.
@@ -729,7 +788,7 @@ enum EffortSource<'a> {
 }
 
 fn current_effort<'a>(
-    host: &'a Host,
+    source: Source<'a>,
     model: Option<&SelectedModel<'_>>,
     value: Option<&'a Value>,
 ) -> Option<EffortSource<'a>> {
@@ -738,7 +797,7 @@ fn current_effort<'a>(
         .filter(|value| *value != DEFAULT)
         .map(EffortSource::Session)
         .or_else(|| {
-            catalog_efforts(host, model?)?
+            catalog_efforts(source, model?)?
                 .default()
                 .map(EffortSource::Provider)
         })
@@ -756,18 +815,18 @@ impl<'a> ModelSelection<'a> {
     /// A badge describes one selection. Until a switch is confirmed, it may
     /// show only the target catalog's default, never the old session control.
     pub(super) fn badge_effort(&self) -> Option<&'a str> {
-        let host = self.host;
+        let source = self.source;
         let model = self.current.as_ref()?;
         if self.pending() {
-            return catalog_efforts(host, model)?.default();
+            return catalog_efforts(source, model)?.default();
         }
         // A pending value shadows the saved value; only its display label may need
         // the select. Otherwise use the very same control for its value and label.
-        let control = std::cell::LazyCell::new(|| host.setting("reasoning_effort"));
-        let value = displayed_effort(host, Some(model), || {
+        let control = std::cell::LazyCell::new(|| source.setting("reasoning_effort"));
+        let value = displayed_effort(source, Some(model), || {
             control.and_then(|row| row.get("value"))
         });
-        match current_effort(host, Some(model), value)? {
+        match current_effort(source, Some(model), value)? {
             EffortSource::Provider(name) => Some(name),
             EffortSource::Session(id) => control
                 .and_then(|row| {
@@ -829,10 +888,10 @@ pub(super) fn has_badge_source(selection: &ModelSelection<'_>) -> bool {
     if matches!(selection.input, ModelInput::Confirmed(Some(_))) {
         return true;
     }
-    let host = selection.host;
+    let source = selection.source;
     let model_pending = selection.pending();
     let mut effort = None;
-    for (id, row) in addressed_selects(host) {
+    for (id, row) in source.live().into_iter().flat_map(addressed_selects) {
         if id == "model" || extra_id(id) {
             return true;
         }
@@ -843,7 +902,7 @@ pub(super) fn has_badge_source(selection: &ModelSelection<'_>) -> bool {
     // Do not inspect a possibly large list of effort choices if another
     // control already makes the badge visible.
     effort.is_some_and(|control| effort_options(control).next().is_some())
-        || grouped_routes(host, None).is_some()
+        || grouped_routes(source, None).is_some()
 }
 
 pub(super) fn mode_id(id: &str) -> bool {

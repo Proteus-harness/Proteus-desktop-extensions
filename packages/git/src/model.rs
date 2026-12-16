@@ -5,9 +5,7 @@
 use proteus_extension::{Value, ValueExt};
 
 const DIFF: &str = " · diff";
-const CHANGES: &str = "Все изменения";
 const COMMIT: &str = "Коммит ";
-const GRAPH: &str = "Граф коммитов";
 
 /// Arguments double as tab titles (`document.label` is `{filename}`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +17,9 @@ pub enum Document<'a> {
 }
 
 impl<'a> Document<'a> {
+    pub(super) const CHANGES_ARGUMENT: &'static str = "Все изменения";
+    pub(super) const GRAPH_ARGUMENT: &'static str = "Граф коммитов";
+
     pub fn parse(argument: &'a str) -> Self {
         if let Some(path) = argument.strip_suffix(DIFF) {
             return Self::Diff(path);
@@ -30,8 +31,8 @@ impl<'a> Document<'a> {
             return Self::Commit(hash);
         }
         match argument {
-            CHANGES => Self::Changes,
-            GRAPH => Self::Graph,
+            Self::CHANGES_ARGUMENT => Self::Changes,
+            Self::GRAPH_ARGUMENT => Self::Graph,
             path => Self::Diff(path),
         }
     }
@@ -44,13 +45,8 @@ impl<'a> Document<'a> {
         format!("{COMMIT}{short}")
     }
 
-    pub fn argument(&self) -> String {
-        match self {
-            Self::Diff(path) => format!("{path}{DIFF}"),
-            Self::Changes => CHANGES.to_owned(),
-            Self::Commit(hash) => Self::commit_argument(hash),
-            Self::Graph => GRAPH.to_owned(),
-        }
+    pub(super) fn diff_argument(path: &str) -> String {
+        format!("{path}{DIFF}")
     }
 }
 
@@ -71,6 +67,9 @@ pub enum Section {
     Staged,
     Unstaged,
 }
+
+// Five known sections; their wire spelling is not retained as panel state.
+pub(super) type CollapsedSections = [bool; Section::ALL.len()];
 
 impl Section {
     pub const ALL: [Section; 5] = [
@@ -97,6 +96,10 @@ impl Section {
 
     pub fn parse(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|section| section.key() == key)
+    }
+
+    pub(super) fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -213,25 +216,21 @@ impl Group {
         }
     }
 
-    /// Membership in the corresponding slots of section_order.
-    fn membership(self, entry: &Value) -> [bool; 3] {
-        self.membership_for(entry.str("status"), || {
-            (entry.at("staged").truthy(), entry.at("unstaged").truthy())
-        })
-    }
-
-    fn membership_for(self, status: &str, flags: impl FnOnce() -> (bool, bool)) -> [bool; 3] {
+    // Partial changes can belong to two sections. Membership names the
+    // sections directly; section_order is solely the visual order.
+    fn members(self, status: &str, flags: impl FnOnce() -> (bool, bool)) -> [Option<Section>; 2] {
+        use Section::*;
         if status == "conflict" {
-            return [true, false, false];
+            return [Some(Conflicts), None];
         }
         match self {
-            Self::Status => {
-                let new = created_status(status);
-                [false, !new, new]
-            }
+            Self::Status => [
+                Some(if created_status(status) { New } else { Tracked }),
+                None,
+            ],
             Self::Staging => {
                 let (staged, unstaged) = flags();
-                [false, staged, unstaged]
+                [staged.then_some(Staged), unstaged.then_some(Unstaged)]
             }
         }
     }
@@ -266,11 +265,9 @@ pub fn panel_sections(
     });
     // The panel controls and tree use the same decoded row flags.
     let summary = Counts::scan_with(entries, |entry, status, staged, unstaged| {
-        for (bucket, member) in buckets
-            .iter_mut()
-            .zip(group.membership_for(status, || (staged, unstaged)))
-        {
-            if !member {
+        let sections = group.members(status, || (staged, unstaged));
+        for bucket in &mut buckets {
+            if !sections.contains(&Some(bucket.section)) {
                 continue;
             }
             if !matches!(bucket.section, Section::Staged | Section::Unstaged)
@@ -310,16 +307,18 @@ fn section_items(
     group: Group,
     section: Section,
 ) -> impl Iterator<Item = &Value> + Clone {
-    group
-        .section_order()
-        .into_iter()
-        .position(|key| key == section)
-        .into_iter()
-        .flat_map(move |index| {
-            entries
-                .iter()
-                .filter(move |entry| group.membership(entry)[index])
-        })
+    let entries = if group.section_order().contains(&section) {
+        entries
+    } else {
+        &[]
+    };
+    entries.iter().filter(move |entry| {
+        group
+            .members(entry.str("status"), || {
+                (entry.at("staged").truthy(), entry.at("unstaged").truthy())
+            })
+            .contains(&Some(section))
+    })
 }
 
 /// Keep only the output paths. Fixed staging headers already determine the
@@ -479,29 +478,26 @@ mod tests {
 
     #[test]
     fn arguments_round_trip_and_read_as_titles() {
-        for document in [
-            Document::Diff("src/a.rs"),
-            Document::Changes,
-            Document::Commit("abc1234"),
-            Document::Graph,
+        for (path, title) in [
+            ("src/a.rs", "src/a.rs · diff"),
+            ("src/λ.rs", "src/λ.rs · diff"),
         ] {
-            assert_eq!(Document::parse(&document.argument()), document);
+            assert_eq!(Document::diff_argument(path), title);
+            assert_eq!(Document::parse(title), Document::Diff(path));
         }
+        for (hash, title) in [("Ff00", "Коммит Ff00"), ("abc1234", "Коммит abc1234")] {
+            assert_eq!(Document::commit_argument(hash), title);
+            assert_eq!(Document::parse(title), Document::Commit(hash));
+        }
+        assert_eq!(Document::CHANGES_ARGUMENT, "Все изменения");
+        assert_eq!(
+            Document::parse(Document::CHANGES_ARGUMENT),
+            Document::Changes
+        );
+        assert_eq!(Document::GRAPH_ARGUMENT, "Граф коммитов");
+        assert_eq!(Document::parse(Document::GRAPH_ARGUMENT), Document::Graph);
         assert_eq!(Document::parse("sample.py"), Document::Diff("sample.py"));
         assert_eq!(Document::parse("Коммит xyz"), Document::Diff("Коммит xyz"));
-    }
-
-    #[test]
-    fn document_arguments_keep_exact_titles_precedence_and_hash_bounds() {
-        for (document, argument) in [
-            (Document::Diff("src/λ.rs"), "src/λ.rs · diff"),
-            (Document::Changes, "Все изменения"),
-            (Document::Commit("Ff00"), "Коммит Ff00"),
-            (Document::Graph, "Граф коммитов"),
-        ] {
-            assert_eq!(document.argument(), argument);
-            assert_eq!(Document::parse(argument), document);
-        }
         let raw = "Коммит Ff00";
         assert_eq!(
             Document::parse(&format!("{raw} · diff")),

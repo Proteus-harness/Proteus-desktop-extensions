@@ -1,124 +1,12 @@
 //! Exercises the real protocol loop with an explicitly gated local API.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+#[path = "../../../tests/support/gated_extension.rs"]
+mod gated_extension;
 
-use proteus_extension::{Value, json};
+use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(4);
-
-type Request = (String, TcpStream);
-
-struct Fixture {
-    child: Child,
-    input: ChildStdin,
-    frames: Receiver<Value>,
-    requests: Receiver<Request>,
-}
-
-impl Fixture {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let (arrived, requests) = mpsc::channel();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let stream = stream.unwrap();
-                stream.set_read_timeout(Some(WAIT)).unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap().to_owned();
-                loop {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                if arrived.send((path, reader.into_inner())).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let mut child = Command::new(env!("CARGO_BIN_EXE_usage"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let output = child.stdout.take().unwrap();
-        let (sender, frames) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if sender.send(line.parse().unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let input = child.stdin.take().unwrap();
-        let mut fixture = Self {
-            child,
-            input,
-            frames,
-            requests,
-        };
-        fixture.send(json!({"type":"hello", "protocol":1, "workspace":"/fixture",
-            "server":{"origin":origin, "token":"fixture"}}));
-        fixture
-    }
-
-    fn send(&mut self, frame: Value) {
-        writeln!(self.input, "{frame}").unwrap();
-    }
-
-    fn render(&mut self, view: &str, surface: &str, session: &str) {
-        self.send(json!({"type":"render", "context":"window", "view":view,
-            "surface":surface, "session_dir":session}));
-    }
-
-    fn request(&self, expected: &str) -> TcpStream {
-        let (path, stream) = self.requests.recv_timeout(WAIT).expect("API request");
-        assert_eq!(path, expected);
-        stream
-    }
-
-    fn read(&self, mut matches: impl FnMut(&Value) -> bool) -> Value {
-        let end = Instant::now() + WAIT;
-        loop {
-            let frame = self
-                .frames
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .expect("extension frame");
-            if matches(&frame) {
-                return frame;
-            }
-        }
-    }
-
-    fn no_request(&self, wait: Duration) {
-        assert!(matches!(
-            self.requests.recv_timeout(wait),
-            Err(RecvTimeoutError::Timeout)
-        ));
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn reply(mut stream: TcpStream, status: &str, body: &str) {
-    write!(stream,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()).unwrap();
-}
+use gated_extension::{Fixture, reply};
+use proteus_extension::json;
 
 fn ledger(input: u32) -> String {
     json!({"requests":[{"usage":{"input_tokens":input}}]}).to_string()
@@ -126,7 +14,7 @@ fn ledger(input: u32) -> String {
 
 #[test]
 fn switching_sessions_cancels_the_previous_ledger_without_holding_the_input_loop() {
-    let mut ext = Fixture::start();
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
     ext.render("slot", "popup", "/a");
     let old = ext.request("/usage?session_dir=%2Fa");
     ext.read(|frame| frame["view"] == "slot" && frame.to_string().contains("Вход —"));
@@ -147,7 +35,7 @@ fn switching_sessions_cancels_the_previous_ledger_without_holding_the_input_loop
 
 #[test]
 fn malformed_usage_keeps_confirmed_totals_and_limits_retries() {
-    let mut ext = Fixture::start();
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
     ext.render("usage", "popup", "/a");
     reply(
         ext.request("/usage?session_dir=%2Fa"),

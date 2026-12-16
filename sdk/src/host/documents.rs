@@ -24,7 +24,7 @@ impl Host {
     pub fn open_document(&self, argument: &str, preview: bool, focus: bool) {
         self.send_ref(&Command::OpenDocument {
             context: self.current_context.as_deref(),
-            view: self.current_view.as_deref(),
+            view: self.current_view(),
             argument,
             preview,
             focus,
@@ -72,7 +72,7 @@ impl Host {
             return Ok(());
         }
         let mut target = None;
-        for (view, route) in &mut self.routes {
+        for route in self.routes.values_mut() {
             if route.surface != Some(Surface::Document)
                 || route.argument.as_deref().map(String::as_str) != Some(from)
             {
@@ -87,7 +87,7 @@ impl Host {
                     target.get_or_insert_with(|| Arc::new(to.to_owned())),
                 ));
                 // The next render already sees the new argument; discard the old root here.
-                self.shown.remove(view.as_ref());
+                route.publication = Publication::default();
             }
         }
         if self.active_document.as_ref().and_then(Value::as_str) == Some(from) {
@@ -159,7 +159,7 @@ mod tests {
         let mut host = Host::default();
         host.session = Some("/one".into());
         host.current_context = Some("observer".into());
-        host.current_view = Some("observer.panel".into());
+        host.callback = Some(Callback::Addressed("observer.panel".into()));
         for (context, session) in [("owner", "/one"), ("unrelated", "/two")] {
             host.contexts.insert(
                 context.into(),

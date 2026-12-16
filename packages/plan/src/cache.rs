@@ -2,12 +2,12 @@
 //! No polling, raw tool retention, transcript copy, or history traversal.
 
 use std::borrow::Cow;
-use std::collections::{HashSet, hash_map::DefaultHasher};
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Weak};
 
-use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
+use proteus_extension::{ApiError, Host, Result, Value, ValueExt, ViewReaders};
 
 use crate::model::{Snapshot, accepted_plan_update, args_key};
 
@@ -147,13 +147,13 @@ pub(super) struct CachedPlan {
 
 #[derive(Default)]
 pub struct Cache {
-    views: HashSet<String>,
+    views: ViewReaders,
     attempt: Option<Attempt>,
 }
 
 impl Cache {
     pub fn release(&mut self, view: &str) {
-        if self.views.remove(view) && self.views.is_empty() {
+        if self.views.release(view) {
             self.clear();
         }
     }
@@ -169,9 +169,7 @@ impl Cache {
 
     /// Only visible whole-session surfaces keep the shared attempt resident.
     pub(super) fn read_mounted(&mut self, host: &Host, view: &str) -> Lookup<'_> {
-        if !self.views.contains(view) {
-            self.views.insert(view.to_owned());
-        }
+        self.views.acquire(host, view);
         let event_epoch = host.session_event_epoch();
         // Plan never mutates Host state/entries. The SDK advances the epoch
         // before every input that can change this projection. Context switches

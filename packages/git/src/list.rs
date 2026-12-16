@@ -23,22 +23,17 @@ impl Git {
         entries: &[Value],
     ) {
         if let Some(section) = identity.strip_prefix("section:").and_then(Section::parse) {
-            let key = section.key();
-            let open = match event {
+            let collapsed = &mut self.collapsed[section.index()];
+            *collapsed = match event {
                 "check" => {
                     let (unstage, paths) = model::section_paths(entries, self.group, section);
                     return self.change_staging(host, unstage, &paths);
                 }
-                "expand" => true,
-                "collapse" => false,
-                "select" | "open" => self.collapsed.contains(key),
+                "expand" => false,
+                "collapse" => true,
+                "select" | "open" => !*collapsed,
                 _ => return,
             };
-            if open {
-                self.collapsed.remove(key);
-            } else {
-                self.collapsed.insert(key);
-            }
             return;
         }
         let (row, path) = FileRow::parse(identity);
@@ -53,7 +48,7 @@ impl Git {
                 &[path],
             ),
             "select" | "preview" | "open" => {
-                let argument = Document::Diff(path).argument();
+                let argument = Document::diff_argument(path);
                 host.browse_document(&argument, event);
             }
             _ => {}

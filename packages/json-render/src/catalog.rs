@@ -22,14 +22,29 @@ pub(super) fn check_source(source: &str) -> Result<()> {
 pub(super) fn render_json(source: &str, table_filters: bool) -> Result<Value> {
     check_source(source)?;
     let document = serde_json::from_str(source).context("invalid json-render source")?;
-    let (mut root, named_elements) = element_tree::resolve(document)?;
+    render_document(document, table_filters)
+}
+
+fn render_document(document: Value, table_filters: bool) -> Result<Value> {
+    let (mut root, elements) = element_tree::open(document)?;
     let mut validation = Validation {
         count: 0,
         table_filters,
-        named_elements,
+        elements,
+        property_error: None,
     };
     check(&mut root, 0, &mut validation)?;
-    Ok(root)
+    if validation
+        .elements
+        .as_ref()
+        .is_some_and(|map| !map.is_empty())
+    {
+        bail!("some elements are unreachable from the root");
+    }
+    match validation.property_error {
+        Some(error) => Err(error),
+        None => Ok(root),
+    }
 }
 
 // The package only chooses the preferred viewport. SVG validation,
@@ -117,7 +132,8 @@ fn tone(map: &Map<String, Value>) -> Result<()> {
 struct Validation {
     count: usize,
     table_filters: bool,
-    named_elements: bool,
+    elements: Option<Map<String, Value>>,
+    property_error: Option<anyhow::Error>,
 }
 
 impl Validation {
@@ -125,8 +141,8 @@ impl Validation {
     fn display_string(&self, value: &mut Value) -> bool {
         let text = match value {
             Value::String(_) => return true,
-            Value::Number(number) if self.named_elements => number.to_string(),
-            Value::Bool(boolean) if self.named_elements => boolean.to_string(),
+            Value::Number(number) if self.elements.is_some() => number.to_string(),
+            Value::Bool(boolean) if self.elements.is_some() => boolean.to_string(),
             _ => return false,
         };
         *value = Value::String(text);
@@ -181,33 +197,85 @@ impl WidgetKind {
     }
 }
 
+fn check_depth(depth: usize) -> Result<()> {
+    anyhow::ensure!(
+        depth <= MAX_DEPTH,
+        "visualization exceeds {MAX_DEPTH} levels"
+    );
+    Ok(())
+}
+
 fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result<()> {
-    if depth > MAX_DEPTH {
-        bail!("visualization exceeds {MAX_DEPTH} levels");
-    }
-    validation.count += 1;
-    if validation.count > MAX_NODES {
-        bail!("visualization exceeds {MAX_NODES} widgets");
-    }
+    let (kind, labels) = if let Some(elements) = &mut validation.elements {
+        element_tree::unpack(value, elements, depth)?
+    } else {
+        check_depth(depth)?;
+        validation.count += 1;
+        if validation.count > MAX_NODES {
+            bail!("visualization exceeds {MAX_NODES} widgets");
+        }
+        let spelling = value
+            .get("type")
+            .and_then(Value::as_str)
+            .context("catalog entry needs a string type")?;
+        (WidgetKind::parse(spelling, false)?.0, Vec::new())
+    };
     let map = value
         .as_object_mut()
         .context("catalog entry needs a string type")?;
-    let kind = map
-        .get("type")
-        .and_then(Value::as_str)
-        .context("catalog entry needs a string type")?;
-    let (kind, _) = WidgetKind::parse(kind, false)?;
+    // The graph error must win over the first invalid field, even in an earlier sibling.
+    if validation.property_error.is_none()
+        && let Err(error) = properties(kind, map, validation)
+    {
+        if validation.elements.is_none() {
+            return Err(error);
+        }
+        validation.property_error = Some(error);
+    }
+    match kind {
+        WidgetKind::Stack | WidgetKind::Card => children(map, depth, validation)?,
+        WidgetKind::Tabs => {
+            let mut labels = labels.into_iter();
+            for tab in array(map, "tabs")? {
+                if let Some(label) = labels.next() {
+                    if !label.is_string() {
+                        bail!("tab label must be a string");
+                    }
+                    *tab = Value::Object(Map::from_iter([
+                        ("label".into(), label),
+                        ("children".into(), Value::Array(vec![tab.take()])),
+                    ]));
+                }
+                let tab = object(tab, &["label", "count", "children"])?;
+                string(tab, "label")?;
+                if tab
+                    .get("count")
+                    .is_some_and(|v| !v.is_null() && !v.is_u64())
+                {
+                    bail!("tab count must be a non-negative integer or null");
+                }
+                children(tab, depth, validation)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn properties(
+    kind: WidgetKind,
+    map: &mut Map<String, Value>,
+    validation: &Validation,
+) -> Result<()> {
     match kind {
         WidgetKind::Stack => {
             validate_fields(map, &["type", "direction", "gap", "children"])?;
             choice(map, "direction", &["column", "row"])?;
             choice(map, "gap", &["none", "small", "medium", "large"])?;
-            children(map, depth, validation)?;
         }
         WidgetKind::Card => {
             validate_fields(map, &["type", "title", "children"])?;
             optional_string(map, "title")?;
-            children(map, depth, validation)?;
         }
         WidgetKind::Text => {
             validate_fields(
@@ -267,20 +335,7 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
                 tone(bar)?;
             }
         }
-        WidgetKind::Tabs => {
-            validate_fields(map, &["type", "tabs"])?;
-            for tab in array(map, "tabs")? {
-                let tab = object(tab, &["label", "count", "children"])?;
-                string(tab, "label")?;
-                if tab
-                    .get("count")
-                    .is_some_and(|v| !v.is_null() && !v.is_u64())
-                {
-                    bail!("tab count must be a non-negative integer or null");
-                }
-                children(tab, depth, validation)?;
-            }
-        }
+        WidgetKind::Tabs => validate_fields(map, &["type", "tabs"])?,
         WidgetKind::Svg => {
             validate_fields(map, &["type", "source", "width", "height"])?;
             if string(map, "source")?.trim().is_empty() {

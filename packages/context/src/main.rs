@@ -1,15 +1,14 @@
 mod view;
 mod window;
 
-use std::collections::HashSet;
 use std::io;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{Node, badge_preview_with, button, loading, metric_badge, muted, row};
 use proteus_extension::{
-    ApiError, Extension, Host, HttpPending, Result, Surface, Value, ValueExt, bail, json, run,
-    tokens,
+    ApiError, Extension, Host, HttpPending, Result, Surface, Value, ValueExt, ViewReaders, bail,
+    json, run, tokens,
 };
 
 const CONTEXT_STATE: &str = "context";
@@ -24,7 +23,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 struct Context {
     /// The SDK owns one instance per session. A popup or a retry lives only
     /// while at least one view shows it.
-    popups: HashSet<String>,
+    popups: ViewReaders,
     read: Option<PopupRead>,
 }
 
@@ -187,7 +186,7 @@ impl Context {
     }
 
     fn release_popup(&mut self, host: &Host, view: &str) {
-        if self.popups.remove(view) && self.popups.is_empty() {
+        if self.popups.release(view) {
             self.invalidate(host, true);
         }
     }
@@ -197,9 +196,7 @@ impl Context {
             self.release_popup(host, view);
             return Arc::new(muted("Сессия не открыта."));
         }
-        if !self.popups.contains(view) {
-            self.popups.insert(view.into());
-        }
+        self.popups.acquire(host, view);
         let origin = host.server.as_ref().map(|server| &server.origin);
         let usage = context_hint(host);
         if self

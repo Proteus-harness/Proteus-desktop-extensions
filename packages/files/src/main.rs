@@ -104,11 +104,6 @@ impl Extension for Files {
         true
     }
 
-    fn session_changed(&mut self, _: &mut Host) {
-        // An addressed render can switch sessions before session_opened.
-        *self = Self::default();
-    }
-
     fn event(&mut self, host: &mut Host, event: &str) {
         if event == "navigation_changed"
             && let Some(document) = host

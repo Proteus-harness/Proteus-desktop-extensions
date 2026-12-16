@@ -100,11 +100,13 @@ impl Host {
             shown: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
-        let previous_view = self.current_view.clone();
-        let previous_rendering = std::mem::take(&mut self.inside_render);
-        let result = guard(|| self.handle_message(extension, message));
-        self.current_view = previous_view;
-        self.inside_render = previous_rendering;
+        let addressed = self
+            .callback
+            .as_ref()
+            .map(|callback| Callback::Addressed(Arc::clone(callback.view())));
+        let result = self.with_callback(addressed, |host| {
+            guard(|| host.handle_message(extension, "render", message))
+        });
         let request = self
             .content_requests
             .active

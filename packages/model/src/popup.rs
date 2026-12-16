@@ -51,22 +51,22 @@ pub(super) fn render_selected(
     models_open: &mut bool,
     style: StepStyle,
 ) -> Value {
-    let host = selection.host;
-    let layout = host.has_feature(POPUP_LAYOUT);
+    let source = selection.source;
+    let layout = source.has_feature(POPUP_LAYOUT);
     let selected = selection.current.as_ref();
     let pending = selection.pending();
     let selected_name = selected.map(|model| model.name);
     let name = selected_name.unwrap_or("Model");
     let menu = settings::model_menu(selection);
     let can_choose_model = menu.is_some();
-    let error = settings::catalog_error(host);
+    let error = settings::catalog_error(source);
     // A pending switch owns a read-only preview, never the old model's controls.
     let efforts = if pending {
         None
     } else {
-        settings::adjustable_stepper(host, selected)
+        settings::adjustable_stepper(source, selected)
     };
-    let mut extra = std::cell::LazyCell::new(|| settings::extra_rows(host));
+    let mut extra = std::cell::LazyCell::new(|| source.live().and_then(settings::extra_rows));
     let has_summary = pending || efforts.is_some() || extra.is_some();
     // A child picker belongs to this summary. A snapshot that removes
     // either page also retires the request, including for Escape/back.
@@ -89,7 +89,7 @@ pub(super) fn render_selected(
     if !has_summary || *models_open {
         let mut rows = if let Some(menu) = menu {
             let chooser = match menu {
-                ModelMenu::Grouped(routes) => grouped_models(host, routes),
+                ModelMenu::Grouped(routes) => grouped_models(source, routes),
                 ModelMenu::Legacy(menu) => {
                     let switching = menu.switching_routes();
                     let (common, choices) = menu.choices();
@@ -134,7 +134,7 @@ pub(super) fn render_selected(
     }];
     let mut rows = vec![row(header)];
     if let Some(provider) = selected.and_then(|m| m.provider)
-        && host.has_feature(settings::GROUPED_PICKER)
+        && source.has_feature(settings::GROUPED_PICKER)
     {
         rows.push(muted(provider));
     }
@@ -145,7 +145,7 @@ pub(super) fn render_selected(
     if pending {
         if style.state
             && let Some((labels, index)) = selected
-                .and_then(|model| settings::catalog_efforts(host, model)?.preview(host, model))
+                .and_then(|model| settings::catalog_efforts(source, model)?.preview(source, model))
         {
             rows.push(steps(style, labels, index).with("disabled", true));
         }
@@ -254,7 +254,7 @@ fn provider_title(provider: &str) -> &str {
 }
 
 fn grouped_models<'a>(
-    host: &Host,
+    source: settings::Source<'_>,
     routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>,
 ) -> Value {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -274,7 +274,7 @@ fn grouped_models<'a>(
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
     while let Some(((title, provider), mut choices)) = groups.next() {
-        settings::order(host, provider, &mut choices, |route| route.name);
+        settings::order(source, provider, &mut choices, |route| route.name);
         let collision =
             previous == Some(title) || groups.peek().is_some_and(|((next, _), _)| *next == title);
         let group = if collision { provider } else { title };

@@ -1,14 +1,11 @@
 mod badge;
 mod report;
 
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{Node, row, text};
 use proteus_extension::{
-    Extension, Host, HttpPending, Result, Surface, Value, ValueExt, exact, run,
+    Extension, Host, HttpPending, Result, Surface, Value, ValueExt, ViewReaders, exact, run,
 };
 
 const POLL: Duration = Duration::from_secs(5);
@@ -16,7 +13,7 @@ const TITLE: &str = "Объём сессии";
 
 #[derive(Default)]
 struct Usage {
-    views: HashSet<String>,
+    views: ViewReaders,
     origin: Option<String>,
     wake: Option<Wake>,
     // Only derived totals survive a read; a cache miss need not erase them.
@@ -40,7 +37,7 @@ impl Usage {
     }
 
     fn release_view(&mut self, host: &Host, view: &str) {
-        if self.views.remove(view) && self.views.is_empty() {
+        if self.views.release(view) {
             self.reset(host, None);
         }
     }
@@ -50,9 +47,7 @@ impl Usage {
             self.release_view(host, view);
             return None;
         }
-        if !self.views.contains(view) {
-            self.views.insert(view.to_owned());
-        }
+        self.views.acquire(host, view);
         let origin = host.server.as_ref().map(|server| &server.origin);
         if self.origin.as_ref() != origin {
             self.reset(host, origin);

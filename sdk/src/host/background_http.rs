@@ -11,6 +11,10 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "http_worker.rs"]
+mod http_worker;
+use http_worker::Slot;
+
 use super::{ApiError, Host};
 use crate::{Result, anyhow, value::EncodedByteBudget};
 
@@ -19,23 +23,6 @@ const MAX_IN_FLIGHT: usize = 4;
 const MAX_READS: usize = 32;
 const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-
-struct Slot;
-impl Slot {
-    fn acquire() -> Option<Self> {
-        IN_FLIGHT
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                (used < MAX_IN_FLIGHT).then_some(used + 1)
-            })
-            .ok()
-            .map(|_| Self)
-    }
-}
-impl Drop for Slot {
-    fn drop(&mut self) {
-        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 pub struct PendingHttp(Transfer<Value>);
 
@@ -52,23 +39,11 @@ struct Transfer<T> {
 
 impl<T: Send + 'static> Transfer<T> {
     fn start(request: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Option<Self>> {
-        let Some(slot) = Slot::acquire() else {
+        let Some(slot) = Slot::claim(&IN_FLIGHT, MAX_IN_FLIGHT) else {
             return Ok(None);
         };
-        let (sender, response) = mpsc::sync_channel(1);
         let discarded = Arc::new(AtomicBool::new(false));
-        let canceled = discarded.clone();
-        std::thread::Builder::new()
-            .name("extension-http".into())
-            .spawn(move || {
-                let _slot = slot;
-                if !canceled.load(Ordering::Acquire) {
-                    let result = request();
-                    if !canceled.load(Ordering::Acquire) {
-                        let _ = sender.send(result);
-                    }
-                }
-            })?;
+        let response = slot.spawn("extension-http", Some(discarded.clone()), request)?;
         Ok(Some(Self {
             response,
             discarded,
@@ -154,12 +129,25 @@ struct Signal {
 }
 type Wake = Arc<Signal>;
 
+fn subscribe(waiting_views: &mut BTreeMap<Arc<str>, Vec<Wake>>, host: &Host, wake: &Wake) {
+    match host.rendering_address() {
+        Some(view) if host.surface(view) != Some(crate::Surface::Preview) => {
+            let waits = waiting_views.entry(Arc::clone(view)).or_default();
+            if !waits.iter().any(|wait| Arc::ptr_eq(wait, wake)) {
+                waits.push(Arc::clone(wake));
+            }
+        }
+        None => wake.without_view.store(true, Ordering::Relaxed),
+        Some(_) => {}
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Reads {
     requests: HashMap<ReadKey, ReadEntry>,
     retry: Option<Wake>,
     first_expiry: Option<Instant>,
-    waiting_views: BTreeMap<String, Vec<Wake>>,
+    waiting_views: BTreeMap<Arc<str>, Vec<Wake>>,
 }
 
 impl Reads {
@@ -219,7 +207,7 @@ impl Reads {
     pub(super) fn tick(
         &mut self,
         live: impl Fn(Option<&str>, Option<&str>) -> bool,
-    ) -> Option<(Vec<String>, bool)> {
+    ) -> Option<(Vec<Arc<str>>, bool)> {
         let now = Instant::now();
         let mut retained_bytes = 0;
         self.requests.retain(|key, entry| {
@@ -296,16 +284,6 @@ impl Reads {
                 .map(|(key, value)| ((*key).into(), (*value).into()))
                 .collect(),
         };
-        let mut subscribe = |wake: &Wake| match host.rendering_view() {
-            Some(view) if host.surface(view) != Some(crate::Surface::Preview) => {
-                let waits = self.waiting_views.entry(view.to_owned()).or_default();
-                if !waits.iter().any(|w| Arc::ptr_eq(w, wake)) {
-                    waits.push(Arc::clone(wake));
-                }
-            }
-            None => wake.without_view.store(true, Ordering::Relaxed),
-            Some(_) => {}
-        };
         match self.requests.get(&key) {
             Some(ReadEntry::Cached {
                 deadline, result, ..
@@ -319,7 +297,7 @@ impl Reads {
                 };
             }
             Some(ReadEntry::Pending(_, wake)) => {
-                subscribe(wake);
+                subscribe(&mut self.waiting_views, host, wake);
                 return Err(HttpPending.into());
             }
             _ => {}
@@ -332,10 +310,11 @@ impl Reads {
             }
         {
             let wake = Wake::default();
-            subscribe(&wake);
+            subscribe(&mut self.waiting_views, host, &wake);
             self.requests.insert(key, ReadEntry::Pending(pending, wake));
         } else {
-            subscribe(self.retry.get_or_insert_with(Wake::default));
+            let retry = self.retry.get_or_insert_with(Wake::default);
+            subscribe(&mut self.waiting_views, host, retry);
         }
         Err(HttpPending.into())
     }
@@ -533,6 +512,40 @@ mod tests {
     }
 
     #[test]
+    fn a_render_waiter_shares_the_route_address_until_delivery() {
+        use super::super::Callback;
+        use crate::Surface;
+
+        let mut host = Host::default();
+        host.fixture_view("ordinary panel", Surface::Panel);
+        host.fixture_view("preview", Surface::Preview);
+        let id = host.view_address("ordinary panel");
+        let preview = host.view_address("preview");
+        let mut reads = Reads::default();
+        let wake = Wake::default();
+        host.with_callback(Some(Callback::Render(id.clone())), |host| {
+            subscribe(&mut reads.waiting_views, host, &wake);
+            subscribe(&mut reads.waiting_views, host, &wake);
+        });
+        let (registered, waits) = reads.waiting_views.get_key_value(id.as_ref()).unwrap();
+        assert!(Arc::ptr_eq(registered, &id));
+        assert_eq!(waits.len(), 1);
+
+        host.with_callback(Some(Callback::Render(preview)), |host| {
+            subscribe(&mut reads.waiting_views, host, &wake);
+        });
+        assert!(!reads.waiting_views.contains_key("preview"));
+        assert!(!wake.without_view.load(Ordering::Relaxed));
+
+        reads.retry = Some(wake);
+        let (ready, unscoped) = reads.tick(|_, _| true).unwrap();
+        assert!(!unscoped);
+        assert_eq!(ready.len(), 1);
+        assert!(Arc::ptr_eq(&ready[0], &id));
+        assert!(reads.waiting_views.is_empty());
+    }
+
+    #[test]
     fn only_current_subscribers_wake_once_when_a_shared_read_completes() {
         let mut reads = Reads::default();
         let shared = Wake::default();
@@ -550,13 +563,13 @@ mod tests {
         assert!(reads.tick(|_, _| true).is_none());
         reads.retry = Some(shared);
         let (views, poll) = reads.tick(|_, _| true).unwrap();
-        assert_eq!(views, ["first", "second"]);
+        assert!(views.iter().map(Arc::as_ref).eq(["first", "second"]));
         assert!(!poll);
         assert!(reads.tick(|_, _| true).is_none());
         other.without_view.store(true, Ordering::Relaxed);
         reads.retry = Some(other);
         let (views, poll) = reads.tick(|_, _| true).unwrap();
-        assert_eq!(views, ["rebound"]);
+        assert!(views.iter().map(Arc::as_ref).eq(["rebound"]));
         assert!(poll);
     }
 

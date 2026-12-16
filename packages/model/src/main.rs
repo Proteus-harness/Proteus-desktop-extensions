@@ -72,7 +72,7 @@ impl Model {
         view: &str,
         selection: &settings::ModelSelection<'a>,
     ) -> Option<settings::FallbackEffort<'a>> {
-        let host = selection.host;
+        let host = selection.source.live()?;
         let writable = host.session.is_some() && host.has_feature("session.settings.v1");
         let previous = self
             .views
@@ -148,7 +148,7 @@ impl Extension for Model {
         if !matches!(surface, Surface::Preview | Surface::Popup) {
             self.update_view(view, ModelView::clear_navigation);
             if surface == Surface::Badge {
-                let mut selection = settings::model_selection(host);
+                let mut selection = settings::model_selection(&*host);
                 if self.queued.is_none()
                     && let Some(target) = self.fallback(view, &selection)
                 {
@@ -160,10 +160,10 @@ impl Extension for Model {
                     host.set_session("reasoning_effort", update)?;
                     self.view(view).fallback_attempt = Some(Box::new(key));
                     // Only a successful write changed the host's pending settings.
-                    selection = settings::model_selection(host);
+                    selection = settings::model_selection(&*host);
                 }
                 if self.queued.is_some() {
-                    selection = settings::selection_with_queue(host, self.queued.as_ref());
+                    selection = settings::selection_with_queue(&*host, self.queued.as_ref());
                 }
                 let (face, lines, hidden) = selected_badge(selection);
                 host.send_badge(view, "Model и Reasoning", lines, Some(face), hidden);
@@ -182,7 +182,7 @@ impl Extension for Model {
                 .preview(host.has_feature(GROUPED_PICKER))
         } else {
             (
-                &*host,
+                settings::Source::Live(host),
                 self.views.get_mut(view).map_or(&mut home, ModelView::live),
             )
         };
@@ -284,16 +284,16 @@ fn badge(host: &Host) -> (Value, Vec<String>, bool) {
 }
 
 fn selected_badge(selection: settings::ModelSelection<'_>) -> (Value, Vec<String>, bool) {
-    let host = selection.host;
+    let source = selection.source;
     let pending = selection.pending();
     let selected = selection.current.as_ref();
-    let catalog_notice = settings::catalog_error(host)
+    let catalog_notice = settings::catalog_error(source)
         .map(|_| settings::catalog_problem_title(settings::model_menu(&selection).is_some()));
     let error = catalog_notice.is_some();
     let hidden = selected.is_none() && !error && !settings::has_badge_source(&selection);
     let effort = selection.badge_effort();
     let text = badge_label(selected.map(|model| model.name), effort);
-    let mut lines = vec![format!("Профиль {}", settings::config(host).str("profile"))];
+    let mut lines = vec![format!("Профиль {}", source.config().str("profile"))];
     if pending {
         lines.push(
             if selection.queued {

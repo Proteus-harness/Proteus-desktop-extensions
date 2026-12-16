@@ -24,6 +24,38 @@ pub(super) enum Shown {
     Fill(Fill<Vec<Arc<Value>>>),
 }
 
+/// Only a retained root owns an allocation. Most Content views record
+/// delivery without pinning the renderer's widgets, and updates to a
+/// retained root reuse its slot.
+#[derive(Default)]
+pub(super) enum Publication {
+    #[default]
+    Unpublished,
+    Released,
+    Retained(Box<Shown>),
+}
+
+impl Publication {
+    pub(super) fn was_shown(&self) -> bool {
+        !matches!(self, Self::Unpublished)
+    }
+
+    fn root(&self) -> Option<&Shown> {
+        match self {
+            Self::Retained(root) => Some(root),
+            _ => None,
+        }
+    }
+
+    fn replace(&mut self, root: Option<Shown>) {
+        match (self, root) {
+            (Self::Retained(previous), Some(next)) => **previous = next,
+            (slot, Some(next)) => *slot = Self::Retained(Box::new(next)),
+            (slot, None) => *slot = Self::Released,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "view")]
 struct View<'a> {
@@ -106,14 +138,22 @@ impl Host {
             content_render: self.content_render_enabled(view).then_some(delivery),
             keys,
         });
-        let keep = matches!(on_content, OnContent::Retain)
-            || self.surface(view) != Some(crate::Surface::Content);
-        let root = keep.then_some(root);
-        if let Some(previous) = self.shown.get_mut(view) {
+        if let Some(route) = self.routes.get_mut(view) {
+            let keep = matches!(on_content, OnContent::Retain)
+                || route.surface != Some(crate::Surface::Content);
+            route.publication.replace(keep.then_some(root));
+        } else if let Some(previous) = self.unbound_roots.get_mut(view) {
             *previous = root;
         } else {
-            self.shown.insert(view.to_owned(), root);
+            self.unbound_roots.insert(view.to_owned(), root);
         }
+    }
+
+    pub(super) fn last_root(&self, view: &str) -> Option<&Shown> {
+        self.routes.get(view).map_or_else(
+            || self.unbound_roots.get(view),
+            |route| route.publication.root(),
+        )
     }
 
     pub(super) fn failed(&self, view: &str, error: &str) {
@@ -126,7 +166,7 @@ impl Host {
             text(error).with("tone", "danger"),
             button("Повторить", "refresh").with("icon", "refresh-cw"),
         ]));
-        let children: &[&Shown] = match self.shown.get(view).and_then(Option::as_ref) {
+        let children: &[&Shown] = match self.last_root(view) {
             Some(previous) => &[&notice, previous],
             None => &[&notice],
         };
@@ -152,7 +192,7 @@ mod tests {
         host.fixture_view("v", Surface::Content);
         host.show("v", ui::text("rendered content"));
         assert!(host.is_shown("v"));
-        assert!(host.shown["v"].is_none());
+        assert!(host.last_root("v").is_none());
         host.failed("v", "replacement failed");
         assert_eq!(host.sent.borrow().last().unwrap()["type"], "content_error");
 
@@ -313,5 +353,74 @@ mod tests {
 
         host.show("figure", ui::text("replacement"));
         assert!(cached.upgrade().is_none());
+    }
+
+    #[test]
+    fn unbound_output_moves_into_the_first_route_without_admitting_it_early() {
+        #[derive(Default)]
+        struct Probe {
+            close_saw_root: bool,
+        }
+        impl Extension for Probe {
+            fn render(
+                &mut self,
+                _host: &mut Host,
+                _view: &str,
+                _surface: Surface,
+                _argument: Option<&str>,
+            ) -> crate::Result {
+                anyhow::bail!("first render unavailable")
+            }
+            fn closed(&mut self, host: &mut Host, view: &str) {
+                self.close_saw_root = host.is_shown(view);
+            }
+        }
+
+        let mut host = Host::default();
+        let mut extension = Probe::default();
+        let shared = Arc::new(ui::text("unbound"));
+        let weak = Arc::downgrade(&shared);
+        host.show_shared_root("panel", shared);
+        assert!(host.is_shown("panel"));
+        assert!(host.surface("panel").is_none());
+        assert!(
+            host.handle(&mut extension, json!({"type":"close","view":"panel"}))
+                .is_err()
+        );
+        assert!(
+            host.handle(&mut extension, json!({"type":"action","view":"panel"}))
+                .is_err()
+        );
+        let open = json!({"type":"render","context":"w","view":"panel","surface":"panel"});
+        host.handle(&mut extension, open.clone()).unwrap();
+        assert_eq!(
+            host.sent.borrow().last().unwrap()["root"]["children"][1],
+            ui::text("unbound")
+        );
+        assert!(host.unbound_roots.is_empty());
+        assert!(weak.upgrade().is_some());
+        host.handle(&mut extension, json!({"type":"close","view":"panel"}))
+            .unwrap();
+        assert!(extension.close_saw_root);
+        assert!(!host.is_shown("panel"));
+        assert!(weak.upgrade().is_none());
+        host.handle(&mut extension, open).unwrap();
+        assert_eq!(
+            host.sent.borrow().last().unwrap()["root"]["children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn retaining_replacement_reuses_the_publication_slot() {
+        let mut host = Host::default();
+        host.fixture_view("panel", Surface::Panel);
+        host.show("panel", ui::text("first"));
+        let address = host.last_root("panel").unwrap() as *const Shown;
+        host.show("panel", ui::text("second"));
+        assert_eq!(host.last_root("panel").unwrap() as *const Shown, address);
     }
 }
