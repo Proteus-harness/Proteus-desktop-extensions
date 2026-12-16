@@ -2,6 +2,8 @@
 //! What the panel knows about `/workspace/changes`: sections, counts, the
 //! commit message suggestion and the state of the commit button.
 
+use std::borrow::Cow;
+
 use proteus_extension::{Value, ValueExt};
 
 const DIFF: &str = " · diff";
@@ -201,11 +203,6 @@ pub(super) fn line_counts(file: &Value) -> Option<(u64, u64)> {
 
 pub fn name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
-}
-
-/// Folder of a path, empty at the top.
-pub fn parent(path: &str) -> &str {
-    path.rfind('/').map_or("", |index| &path[..index])
 }
 
 impl Group {
@@ -422,53 +419,69 @@ impl<'a> Counts<'a> {
     }
 }
 
-/// The message a commit uses: the typed text or, when nothing is typed, the suggestion.
-fn message<'a>(typed: &'a str, suggestion: Option<&'a str>) -> Option<&'a str> {
-    if !typed.trim().is_empty() {
-        Some(typed)
-    } else if typed.is_empty() {
-        suggestion
-    } else {
-        None
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum AmendDraft {
+    #[default]
+    Off,
+    Authored,
+    LegacyPrefill,
+    Loading,
+    Ready,
+    Unavailable,
+}
+
+impl AmendDraft {
+    pub(super) fn wait(self) -> Option<&'static str> {
+        match self {
+            Self::Loading => Some("Загрузка исходного сообщения коммита…"),
+            Self::Unavailable => Some("Введите сообщение или выберите Amend заново"),
+            _ => None,
+        }
     }
 }
 
 /// Height of the commit editor in lines, Zed's `MAX_PANEL_EDITOR_LINES`.
 pub const EDITOR_LINES: usize = 6;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct CommitButton<'a> {
-    pub label: &'static str,
-    /// Text submitted by an enabled button, or the reason it is disabled.
-    pub message: Result<&'a str, &'static str>,
-    /// Stage tracked changes first: nothing is in the index.
-    pub all_tracked: bool,
-}
-
-pub fn commit_button<'a>(
-    counts: Counts<'_>,
-    amend: bool,
-    typed: &'a str,
-    suggestion: Option<&'a str>,
-) -> CommitButton<'a> {
-    let label = match (amend, counts.staged > 0, counts.tracked > 0) {
+pub(super) fn commit_label(counts: Counts<'_>, amend: bool) -> &'static str {
+    match (amend, counts.staged > 0, counts.tracked > 0) {
         (true, false, true) => "Amend Tracked",
         (true, ..) => "Amend",
         (false, true, _) => "Commit",
         (false, false, _) => "Commit Tracked",
-    };
-    let message = if counts.has_unstaged_conflict {
-        Err("Сначала разрешите конфликты")
-    } else if counts.staged == 0 && counts.tracked == 0 && !amend {
-        Err("Нет изменений для коммита")
-    } else {
-        message(typed, suggestion).ok_or("Нет сообщения коммита")
-    };
-    CommitButton {
-        label,
-        message,
-        all_tracked: counts.staged == 0 && counts.tracked > 0,
     }
+}
+
+/// Both the button and submission agree on readiness and error priority.
+/// Wait for Amend before reading worktree rows, and build a suggestion only
+/// if an empty draft can actually commit. The panel may already have its hint.
+pub(super) fn commit_request<'a>(
+    counts: impl FnOnce() -> Counts<'a>,
+    draft: AmendDraft,
+    typed: &'a str,
+    suggestion: impl FnOnce(Counts<'a>) -> Option<Cow<'a, str>>,
+) -> Result<(Cow<'a, str>, bool), &'static str> {
+    if let Some(reason) = draft.wait() {
+        return Err(reason);
+    }
+    let counts = counts();
+    if counts.has_unstaged_conflict {
+        return Err("Сначала разрешите конфликты");
+    }
+    if counts.staged == 0 && counts.tracked == 0 && draft == AmendDraft::Off {
+        return Err("Нет изменений для коммита");
+    }
+    let message = if !typed.trim().is_empty() {
+        Some(Cow::Borrowed(typed))
+    } else if typed.is_empty() {
+        suggestion(counts)
+    } else {
+        None
+    };
+    Ok((
+        message.ok_or("Нет сообщения коммита")?,
+        counts.staged == 0 && counts.tracked > 0,
+    ))
 }
 
 #[cfg(test)]
@@ -679,10 +692,18 @@ mod tests {
             entry("b", "modified", None, Some("modified")),
         ];
         assert_eq!(Counts::scan(&many).suggestion(), None);
-        let proposed = Counts::scan(&created).suggestion();
-        assert_eq!(message("", proposed.as_deref()), Some("Создать n.rs"));
-        assert_eq!(message("  ", proposed.as_deref()), None);
-        assert_eq!(message("Fix", None), Some("Fix"));
+        let proposed = Counts::scan(&created);
+        let request = |typed| {
+            commit_request(
+                || proposed,
+                AmendDraft::Off,
+                typed,
+                |counts| counts.suggestion().map(Cow::Owned),
+            )
+        };
+        assert_eq!(request("").unwrap().0, "Создать n.rs");
+        assert_eq!(request("  ").unwrap_err(), "Нет сообщения коммита");
+        assert_eq!(request("Fix").unwrap().0, "Fix");
     }
 
     #[test]
@@ -716,33 +737,41 @@ mod tests {
     fn commit_button_explains_why_it_is_disabled() {
         let entries = sample();
         let counts = Counts::scan(&entries);
+        let request = |counts, draft, text| commit_request(|| counts, draft, text, |_| None);
         assert_eq!(
-            commit_button(counts, false, "Fix", None).message.err(),
-            Some("Сначала разрешите конфликты")
+            request(counts, AmendDraft::Off, "Fix").unwrap_err(),
+            "Сначала разрешите конфликты"
         );
         let entries = [entry("a", "modified", None, Some("modified"))];
         let tracked = Counts::scan(&entries);
-        let button = commit_button(tracked, false, "Fix", None);
+        assert_eq!(commit_label(tracked, false), "Commit Tracked");
         assert_eq!(
-            (button.label, button.message.err(), button.all_tracked),
-            ("Commit Tracked", None, true)
+            request(tracked, AmendDraft::Off, "Fix").unwrap(),
+            ("Fix".into(), true)
         );
         assert_eq!(
-            commit_button(tracked, false, "", None).message.err(),
-            Some("Нет сообщения коммита")
+            request(tracked, AmendDraft::Off, "").unwrap_err(),
+            "Нет сообщения коммита"
         );
-        assert_eq!(
-            commit_button(tracked, true, "Fix", None).label,
-            "Amend Tracked"
-        );
+        assert_eq!(commit_label(tracked, true), "Amend Tracked");
         let empty = Counts::default();
         assert_eq!(
-            commit_button(empty, false, "Fix", None).message.err(),
-            Some("Нет изменений для коммита")
+            request(empty, AmendDraft::Off, "Fix").unwrap_err(),
+            "Нет изменений для коммита"
         );
-        assert_eq!(commit_button(empty, true, "Fix", None).message.err(), None);
+        assert_eq!(
+            request(empty, AmendDraft::Authored, "Fix").unwrap(),
+            ("Fix".into(), false)
+        );
         let entries = [entry("a", "modified", Some("modified"), None)];
         let staged = Counts::scan(&entries);
-        assert_eq!(commit_button(staged, false, "Fix", None).label, "Commit");
+        assert_eq!(commit_label(staged, false), "Commit");
+        for draft in [AmendDraft::Loading, AmendDraft::Unavailable] {
+            assert_eq!(
+                commit_request(|| panic!("wait precedes scan"), draft, "Fix", |_| None)
+                    .unwrap_err(),
+                draft.wait().unwrap()
+            );
+        }
     }
 }

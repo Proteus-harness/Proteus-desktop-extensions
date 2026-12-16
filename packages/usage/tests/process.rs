@@ -67,7 +67,7 @@ fn malformed_usage_keeps_confirmed_totals_and_limits_retries() {
 
 #[test]
 fn visible_totals_advance_without_waiting_for_run_settled() {
-    let mut ext = Fixture::start();
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
     ext.render("usage", "popup", "/a");
     let path = "/usage?session_dir=%2Fa";
     reply(ext.request(path), "200 OK", &ledger(15));

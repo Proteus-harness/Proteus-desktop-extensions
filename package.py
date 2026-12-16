@@ -127,6 +127,11 @@ def assemble(destination, build=True):
         os.replace(staged, destination)
 
 
+def _matches_command(manifest, program):
+    return (isinstance(command := manifest.get("command"), list) and bool(command)
+            and command[0] == program and all(isinstance(arg, str) for arg in command))
+
+
 def selected_package(name):
     """Validate a single shipped package before invoking Cargo or writing files."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", name):
@@ -144,10 +149,7 @@ def selected_package(name):
         raise SystemExit(f"{name}: invalid extension.json: {error}") from error
     if not isinstance(manifest, dict) or manifest.get("id") != name:
         raise SystemExit(f"{name}: manifest id must equal the package folder")
-    command = manifest.get("command")
-    if (not isinstance(command, list) or not command
-            or not all(isinstance(argument, str) for argument in command)
-            or command[0] != f"bin/{name}"):
+    if not _matches_command(manifest, f"bin/{name}"):
         raise SystemExit(f"{name}: expected command bin/{name}")
     if not any(path.is_file() for path in package.glob("LICENSE*")):
         raise SystemExit(f"{name}: no LICENSE-GPL or LICENSE-APACHE")
@@ -443,10 +445,7 @@ def selected_install(artifacts, root, desktop):
                 staged = stage_package(directory, package, artifact)
                 program = artifact[1]
                 manifest = check_compatibility(staged, desktop)
-                command = manifest.get("command")
-                if (not isinstance(command, list) or not command or command[0] != program
-                        or not all(isinstance(argument, str) for argument in command)
-                        or not os.access(staged / program, os.X_OK)):
+                if not _matches_command(manifest, program) or not os.access(staged / program, os.X_OK):
                     raise ValueError(f"{package.name}: expected executable {program}")
                 staged_packages.append((staged, root / package.name))
             try:

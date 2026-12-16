@@ -140,14 +140,8 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     if unescaped_dollars(source).nth(1).is_none() {
         return Ok(None);
     }
-    if let Some(body) = source.strip_prefix('$').and_then(|s| s.strip_suffix('$')) {
-        if !body.is_empty()
-            && !body.starts_with(char::is_whitespace)
-            && !body.ends_with(char::is_whitespace)
-            && !body.contains(['$', '\r', '\n'])
-        {
-            return Ok(Some(Cow::Borrowed(source)));
-        }
+    if inline_body(source).is_some_and(|body| !body.contains(['$', '\r', '\n'])) {
+        return Ok(Some(Cow::Borrowed(source)));
     }
     let root = markdown::to_mdast(source, &markdown::ParseOptions::gfm())
         .map_err(|error| anyhow!("{error}"))?;
@@ -228,22 +222,22 @@ fn compile(source: &str) -> Result<String> {
         .map_err(|error| anyhow!("{error}"))
 }
 
+// The borrowed fast path and parser spans agree on what can border a formula.
+// Interior dollar policy still depends on whether parsing established the span.
+fn inline_body(source: &str) -> Option<&str> {
+    let body = source.strip_prefix('$')?.strip_suffix('$')?;
+    let edge = |c: char| c != '$' && !c.is_whitespace();
+    (body.starts_with(edge) && body.ends_with(edge)).then_some(body)
+}
+
 fn math_span(math: &InlineMath, source: &str) -> Option<Math> {
     let position = math.position.as_ref()?;
     let range = position.start.offset..position.end.offset;
     // Single-dollar inline syntax only; display blocks are routed separately.
     // Trim guards avoid swallowing "$100 and $20".
-    let body = source
-        .get(range.clone())?
-        .strip_prefix('$')?
-        .strip_suffix('$')?;
+    let body = inline_body(source.get(range.clone())?)?;
     if math.value.len() > MAX_SOURCE
-        || body.is_empty()
         || body.len() > MAX_SOURCE
-        || body.starts_with('$')
-        || body.ends_with('$')
-        || body.starts_with(char::is_whitespace)
-        || body.ends_with(char::is_whitespace)
         || body.contains(['\r', '\n'])
         || source[range.end..].starts_with(|c: char| c.is_ascii_digit())
     {

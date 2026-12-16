@@ -233,8 +233,7 @@ impl PopupRead {
         {
             return Arc::clone(root);
         }
-        let mut route = *compact;
-        match Self::snapshot(host, &mut route) {
+        match Self::snapshot(host, compact) {
             Ok(snapshot) => {
                 // Once projected, this session's views only need the root.
                 host.invalidate_http_reads();
@@ -246,7 +245,6 @@ impl PopupRead {
                 root
             }
             Err(error) if error.is::<HttpPending>() => {
-                *compact = route;
                 *retry = None;
                 static LOADING: LazyLock<Arc<Value>> =
                     LazyLock::new(|| Arc::new(loading("Загрузка контекста…")));
@@ -258,7 +256,6 @@ impl PopupRead {
                     button("Повторить", "refresh").with("icon", "refresh-cw"),
                 ]));
                 let failed = (Arc::clone(&root), Instant::now() + RETRY_DELAY);
-                *compact = route;
                 *retry = Some(failed);
                 root
             }

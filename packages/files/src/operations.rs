@@ -19,24 +19,23 @@ pub(super) enum Mutation {
 }
 
 impl Files {
-    pub fn operation(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) {
+    pub(super) fn operation(&mut self, host: &Host, view: &str, action: &str, value: &Value) {
         let path = value
             .as_str()
             .or_else(|| value.opt_str("value"))
             .unwrap_or("");
         let typed = value.str("text");
-        let result = match action {
-            "copy" => {
-                host.clipboard(path);
-                Ok(())
-            }
-            "diff" => {
-                self.open_pinned(host, path.to_owned(), "diff");
-                Ok(())
-            }
+        match action {
+            "copy" => host.clipboard(path),
+            "diff" => self.open_pinned(host, path.to_owned(), "diff"),
             "new-file" | "new-folder" => self.create(host, path, typed, action == "new-file", view),
             "rename" => self.rename(host, path, typed),
-            "delete" => self.delete(host, path),
+            "delete" if !path.is_empty() => self.write(
+                host,
+                "/workspace/delete",
+                [("paths", json!([path]))],
+                Mutation::Delete(path.to_owned()),
+            ),
             "restore" => self.write(
                 host,
                 "/workspace/discard",
@@ -55,18 +54,9 @@ impl Files {
                     Mutation::Refresh,
                 )
             }
-            "expand-all" => {
-                self.project.expand_all(path, &mut workspace_listing(host));
-                Ok(())
-            }
-            "collapse-all" => {
-                self.project.clear_expanded_subtree(path);
-                Ok(())
-            }
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            self.error = Some(error.to_string());
+            "expand-all" => self.project.expand_all(path, &mut workspace_listing(host)),
+            "collapse-all" => self.project.clear_expanded_subtree(path),
+            _ => {}
         }
     }
 
@@ -97,19 +87,20 @@ impl Files {
         endpoint: &str,
         fields: impl IntoIterator<Item = (&'static str, Value)>,
         mutation: Mutation,
-    ) -> Result {
+    ) {
         if self.mutation.is_some() {
-            proteus_extension::bail!("Дождитесь завершения текущей операции с файлами.");
+            self.error = Some("Дождитесь завершения текущей операции с файлами.".into());
+            return;
         }
         let payload = Value::from_iter(
             [("session_dir", json!(host.session))]
                 .into_iter()
                 .chain(fields),
         );
-        let request =
-            host.background_post(endpoint, payload, std::time::Duration::from_secs(15))?;
-        self.mutation = Some((request, mutation));
-        Ok(())
+        match host.background_post(endpoint, payload, std::time::Duration::from_secs(15)) {
+            Ok(request) => self.mutation = Some((request, mutation)),
+            Err(error) => self.error = Some(error.to_string()),
+        }
     }
 
     /// The write is session-wide; only its optional navigation belongs to a panel.
@@ -135,8 +126,8 @@ impl Files {
             return;
         }
         host.invalidate_http_reads();
-        self.changed();
-        self.documents.clear();
+        self.project.clear_listings();
+        self.invalidate_file_reads();
         self.error = None;
         match mutation {
             Mutation::Refresh => {}
@@ -174,10 +165,10 @@ impl Files {
         }
     }
 
-    fn create(&mut self, host: &Host, folder: &str, typed: &str, file: bool, view: &str) -> Result {
+    fn create(&mut self, host: &Host, folder: &str, typed: &str, file: bool, view: &str) {
         let Some(path) = paths::join(folder, typed) else {
             self.error = Some("Введите имя внутри папки.".to_owned());
-            return Ok(());
+            return;
         };
         let kind = if file { "file" } else { "directory" };
         self.write(
@@ -191,16 +182,17 @@ impl Files {
         )
     }
 
-    fn rename(&mut self, host: &mut Host, from: &str, typed: &str) -> Result {
+    fn rename(&mut self, host: &Host, from: &str, typed: &str) {
         let Some(to) = paths::join(paths::parent(from), typed) else {
             self.error = Some("Введите новое имя.".to_owned());
-            return Ok(());
+            return;
         };
         if to == from {
-            return Ok(());
+            return;
         }
         if !host.has_feature("documents.retarget.v1") {
-            proteus_extension::bail!("Клиент не поддерживает переименование открытых документов");
+            self.error = Some("Клиент не поддерживает переименование открытых документов".into());
+            return;
         }
         self.write(
             host,
@@ -243,18 +235,6 @@ impl Files {
         });
         self.modes.extend(moved_modes);
         changes
-    }
-
-    fn delete(&mut self, host: &Host, path: &str) -> Result {
-        if path.is_empty() {
-            return Ok(());
-        }
-        self.write(
-            host,
-            "/workspace/delete",
-            [("paths", json!([path]))],
-            Mutation::Delete(path.to_owned()),
-        )
     }
 }
 

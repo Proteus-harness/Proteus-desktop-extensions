@@ -127,31 +127,30 @@ impl LogEntry {
             Some(label) if hash.starts_with(label) => ShortHash::Prefix(label.len()),
             label => ShortHash::Label(label.unwrap_or_default().into()),
         };
-        let github_user_id = github_id(entry.str("email"));
+        let email = entry.str("email");
         Self {
             hash,
             short,
-            github_user_id,
+            github_user_id: github_id(email),
             author: entry.str("author").into(),
-            email: if graph {
-                entry.str("email").into()
-            } else {
-                Box::default()
-            },
+            email: if graph { email } else { "" }.into(),
             summary: entry.str("summary").into(),
             parents: Parents::from_values(entry.list("parents"), graph),
             refs: entry
                 .list("refs")
                 .iter()
-                .filter(|chip| graph || chip.str("kind") == "tag")
-                .map(|chip| LogRef {
-                    kind: match chip.str("kind") {
+                .filter_map(|chip| {
+                    let kind = match chip.str("kind") {
+                        "tag" => RefKind::Tag,
+                        _ if !graph => return None,
                         "head" => RefKind::Head,
                         "branch" => RefKind::Branch,
-                        "tag" => RefKind::Tag,
                         _ => RefKind::Other,
-                    },
-                    name: chip.str("name").into(),
+                    };
+                    Some(LogRef {
+                        name: chip.str("name").into(),
+                        kind,
+                    })
                 })
                 .collect(),
             time: entry.f64("time"),
