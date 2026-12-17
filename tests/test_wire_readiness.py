@@ -90,6 +90,11 @@ for line in sys.stdin:
         ])
         self.assertEqual(reads, [manifest])
 
+        with (patch.object(wire, "TEST_WIRE", self.root / "wire"),
+              patch.dict(wire.os.environ, {"HOME": str(self.root)}, clear=True),
+              patch.object(wire.http.server, "ThreadingHTTPServer")):
+            self.assertEqual(wire.exercise(self.packages, keep_wire=False), 3)
+
     def test_cli_wire_without_build_is_read_only(self):
         with patch.object(wire, "exercise", return_value=[{"type": "fixture"}]) as exercise, patch.object(wire.subprocess, "run") as build, contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(wire.main(["--wire", "--packages", str(self.packages)]), 0)
@@ -101,7 +106,7 @@ for line in sys.stdin:
         builder = self.root / "package.py"
         builder.write_text("# fake builder; never executed\n")
         events = []
-        with patch.object(wire.subprocess, "run", side_effect=lambda *args, **kwargs: events.append("build")) as build, patch.object(wire, "exercise", side_effect=lambda *_: events.append("exercise") or []), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(wire.subprocess, "run", side_effect=lambda *args, **kwargs: events.append("build")) as build, patch.object(wire, "exercise", side_effect=lambda *_, **options: events.append("exercise") or 0), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(wire.main(["--build", "--packages", str(self.packages)]), 0)
             self.assertEqual(events, ["build", "exercise"])
             self.assertEqual(build.call_args.args[0], [wire.sys.executable, str(builder), "--dev"])

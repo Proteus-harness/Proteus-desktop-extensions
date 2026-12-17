@@ -18,6 +18,8 @@ import threading
 import time
 import urllib.parse
 
+from _wire_frames import read_frames
+
 PACKAGES = Path(__file__).resolve().parents[1] / "packages"
 TEST_WIRE = PACKAGES.parent / "build" / "test-wire"
 BADGE_PREVIEW_FIXTURES = {"context", "git", "mode", "model", "quota", "tps"}
@@ -319,10 +321,10 @@ class Process:
         self.wire=[]
         self.visual_revision=0
         self.visual_values={}
+        self.reader_failure = None
+        self.reported_reader_failure = False
         def read():
-            for line in self.process.stdout:
-                message=json.loads(line);self.wire.append(message);self.messages.put(message)
-            self.messages.put(None)
+            self.reader_failure = read_frames(self.process.stdout, self.messages, self.wire)
         self.reader=threading.Thread(target=read,daemon=True);self.reader.start()
         self.send({"type":"hello",**contract,"workspace":"" if preview else "/workspace",
                    "server":{"origin":origin,"token":"" if preview else "fixture"}})
@@ -357,6 +359,8 @@ class Process:
                 message = self.messages.get(timeout=remaining)
             except queue.Empty as error:
                 raise AssertionError(f"{self.manifest['id']}: timed out waiting for an extension response") from error
+            if isinstance(message, ValueError):
+                self._fail_reader(message)
             if message is None: raise AssertionError("Extension exited: "+self.process.stderr.read())
             if message.get("type")=="view" and message["root"].get("tone")=="danger":
                 raise AssertionError(f"{self.manifest['id']}: {message['root']}")
@@ -398,6 +402,10 @@ class Process:
     def action(self,view,action,value,sequence=1):
         self.send({"type":"action","view":view,"action":action,"value":value,"sequence":sequence})
 
+    def _fail_reader(self, error):
+        self.reported_reader_failure = True
+        raise AssertionError(f"{self.manifest['id']}: extension emitted an invalid NDJSON frame") from error
+
     def close(self):
         try:
             self.process.stdin.close()
@@ -411,6 +419,8 @@ class Process:
             self.process.stdout.close();self.process.stderr.close()
             self.temporary.cleanup()
         if self.process.returncode or error: raise AssertionError(f"{self.manifest['id']}: {error}")
+        if self.reader_failure is not None and not self.reported_reader_failure:
+            self._fail_reader(self.reader_failure)
 
 
 def exercise_plan(process, server):
@@ -909,7 +919,7 @@ def api_server():
             thread.join()
 
 
-def exercise(packages=PACKAGES):
+def exercise(packages=PACKAGES, *, keep_wire=True):
     def file_rows(message):
         if message["type"] != "view" or message.get("view") != "panel":
             return []
@@ -931,7 +941,16 @@ def exercise(packages=PACKAGES):
             row["id"] == "src/lib/mod.rs" for row in file_rows(response)))
 
     prepared = require_ready(packages)
-    wire=[]
+    wire = [] if keep_wire else None
+    frame_count = 0
+
+    def record(frames):
+        nonlocal frame_count
+        if wire is None:
+            frame_count += len(frames)
+        else:
+            wire.extend(frames)
+
     with api_server() as server:
         for package, manifest in prepared:
             read_start=len(READS)
@@ -1277,7 +1296,7 @@ def exercise(packages=PACKAGES):
                         if argument=="Граф коммитов": assert '"to": 1' in json.dumps(document),document
             finally:
                 process.close()
-                wire.extend(process.wire)
+                record(process.wire)
             if "preview" in process.manifest["surfaces"]:
                 # A separate process matches the on-demand host lifecycle and
                 # has no token, active session, snapshots or subscription events.
@@ -1297,10 +1316,10 @@ def exercise(packages=PACKAGES):
                     preview.send({"type":"close","view":"preview"})
                 finally:
                     preview.close()
-                    wire.extend(preview.wire)
+                    record(preview.wire)
                 assert len(READS)==reads and len(WRITES)==writes, preview.wire
                 assert not any(message["type"] in ("set_session","open_document") for message in preview.wire), preview.wire
-    return wire
+    return frame_count if wire is None else wire
 
 
 def main(args=None):
@@ -1314,13 +1333,13 @@ def main(args=None):
         if not builder.is_file():
             raise SystemExit(f"Cannot build packages: missing {builder}")
         subprocess.run([sys.executable, str(builder), "--dev"], check=True)
-    messages = exercise(options.packages)
     if options.wire:
-        for message in messages:
+        for message in exercise(options.packages):
             print(json.dumps(message, ensure_ascii=False))
     else:
+        frame_count = exercise(options.packages, keep_wire=False)
         count = sum(1 for package in options.packages.iterdir() if (package / "extension.json").exists())
-        print(f"{count} packages: {len(messages)} real protocol messages checked")
+        print(f"{count} packages: {frame_count} real protocol messages checked")
     return 0
 
 

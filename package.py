@@ -104,9 +104,22 @@ def stage_package(root, source, artifact):
     return destination
 
 
+def read_manifest(package):
+    try:
+        return json.loads((package / "extension.json").read_text())
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"{package.name}: invalid extension.json: {error}") from error
+
+
 def stage_packages(root, artifacts):
     """Finish the entire batch before publishing the bundle or its first ZIP."""
-    return [stage_package(root, source, artifact) for source, artifact in artifacts.items()]
+    staged = []
+    for source, artifact in artifacts.items():
+        package = stage_package(root, source, artifact)
+        if artifact is not None and not _matches_command(read_manifest(package), artifact[1]):
+            raise SystemExit(f"{package.name}: expected command {artifact[1]}")
+        staged.append(package)
+    return staged
 
 
 def assemble(destination, build=True):
@@ -128,7 +141,8 @@ def assemble(destination, build=True):
 
 
 def _matches_command(manifest, program):
-    return (isinstance(command := manifest.get("command"), list) and bool(command)
+    command = manifest.get("command") if isinstance(manifest, dict) else None
+    return (isinstance(command, list) and bool(command)
             and command[0] == program and all(isinstance(arg, str) for arg in command))
 
 
@@ -143,10 +157,7 @@ def selected_package(name):
         path = package / filename
         if path.is_symlink() or not path.is_file():
             raise SystemExit(f"{name}: missing regular {filename}")
-    try:
-        manifest = json.loads((package / "extension.json").read_text())
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"{name}: invalid extension.json: {error}") from error
+    manifest = read_manifest(package)
     if not isinstance(manifest, dict) or manifest.get("id") != name:
         raise SystemExit(f"{name}: manifest id must equal the package folder")
     if not _matches_command(manifest, f"bin/{name}"):
@@ -331,12 +342,9 @@ def ready_desktop(base):
 
 
 def check_compatibility(package, desktop):
-    try:
-        manifest = json.loads((package / "extension.json").read_text())
-        if not isinstance(manifest, dict) or manifest.get("id") != package.name:
-            raise ValueError("manifest id must equal the package folder")
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"{package.name}: invalid extension.json: {error}") from error
+    manifest = read_manifest(package)
+    if not isinstance(manifest, dict) or manifest.get("id") != package.name:
+        raise SystemExit(f"{package.name}: invalid extension.json: manifest id must equal the package folder")
     protocol, features = desktop
     if type(manifest.get("protocol")) is not int or manifest["protocol"] != protocol:
         raise SystemExit(f"{package.name}: extension protocol {manifest.get('protocol')!r} "

@@ -46,7 +46,7 @@ impl SessionContext {
 // Both parked SDK state and package instances use the same live window
 // membership. The ordinary one-window path needs neither a set nor owned IDs.
 pub(super) fn retain_live_sessions<T>(
-    contexts: &HashMap<String, Scope>,
+    contexts: &HashMap<Arc<str>, Scope>,
     sessions: &mut HashMap<Option<String>, T>,
 ) {
     if sessions.is_empty() {
@@ -85,15 +85,17 @@ impl Host {
         fresh
     }
 
-    // Borrow incoming IDs for the fast path. A routed view may already own
-    // its window ID; move that allocation into current_context on a switch.
-    pub(super) fn activate_context(&mut self, context: impl AsRef<str> + Into<String>) {
-        if self.current_context.as_deref() != Some(context.as_ref()) {
-            self.switch_context(context.into());
+    pub(super) fn activate_context(&mut self, context: &str) {
+        if self.current_context.as_deref() != Some(context) {
+            let id = self
+                .contexts
+                .get_key_value(context)
+                .map_or_else(|| Arc::from(context), |(id, _)| Arc::clone(id));
+            self.switch_context(id);
         }
     }
 
-    fn switch_context(&mut self, context: String) {
+    fn switch_context(&mut self, context: Arc<str>) {
         if let Some(previous) = self
             .current_context
             .as_ref()
@@ -139,23 +141,28 @@ impl Host {
             .opt_str("context")
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow!("{kind}.context is required"))?;
-        if kind == "command_result" && !self.contexts.contains_key(context) {
-            // A command can finish after its originating surface moved
-            // and the source context closed. Reuse the live session route;
-            // never resurrect a window just to acknowledge an old command.
+        if let Some((id, _)) = self.contexts.get_key_value(context) {
+            if self.current_context.as_deref() != Some(context) {
+                self.switch_context(Arc::clone(id));
+            }
+        } else if kind == "command_result" {
+            // A late acknowledgement may reuse a live session route, but
+            // cannot recreate its closed window.
             let target = self
                 .contexts
                 .iter()
                 .find(|(_, scope)| scope.session.as_deref() == message.opt_str("session_dir"))
                 .map(|(id, _)| id.clone());
-            if let Some(target) = target {
-                self.activate_context(target);
+            if let Some(target) = target
+                && self.current_context.as_ref() != Some(&target)
+            {
+                self.switch_context(target);
             }
-            return Ok(());
-        }
-        if !self.contexts.contains_key(context) {
+        } else {
+            // The scope, active window and all mounted views share this ID.
+            let context: Arc<str> = context.into();
             self.contexts.insert(
-                context.into(),
+                Arc::clone(&context),
                 Scope {
                     workspace: self.workspace.clone(),
                     session: self.session.clone(),
@@ -164,10 +171,11 @@ impl Host {
                 },
             );
             if self.current_context.is_none() {
-                self.current_context = Some(context.into());
+                self.current_context = Some(context);
+            } else {
+                self.switch_context(context);
             }
         }
-        self.activate_context(context);
         Ok(())
     }
 
@@ -205,7 +213,11 @@ impl Host {
     }
 
     pub(super) fn close_context(&mut self, context: &str) {
-        if self.routes.values().any(|route| route.context == context) {
+        if self
+            .routes
+            .values()
+            .any(|route| route.context.as_ref() == context)
+        {
             return;
         }
         self.contexts.remove(context);
@@ -271,9 +283,8 @@ mod tests {
         let path = host.session.as_ref().unwrap().as_ptr();
         host.entries.push(json!("first"));
         let entries = host.entries.as_ptr();
-        let destination = String::from("b");
-        let window_id = destination.as_ptr();
-        host.activate_context(destination);
+        let window_id = host.contexts.get_key_value("b").unwrap().0.as_ptr();
+        host.activate_context("b");
         assert_eq!(host.current_context.as_ref().unwrap().as_ptr(), window_id);
         assert_eq!(host.contexts["a"].session.as_ref().unwrap().as_ptr(), route);
         assert!(host.entries.is_empty());
@@ -288,6 +299,66 @@ mod tests {
     }
 
     #[test]
+    fn mounted_views_share_one_id_per_scope_and_release_it_on_close() {
+        struct Fixture;
+        impl Extension for Fixture {
+            fn render(&mut self, _: &mut Host, _: &str, _: Surface, _: Option<&str>) -> Result {
+                Ok(())
+            }
+        }
+
+        let mut host = Host::default();
+        let mut ext = Fixture;
+        let a = format!("window:{}:{}", "α".repeat(128), "left");
+        let b = format!("window:{}:{}", "α".repeat(128), "right");
+        let open = |host: &mut Host, ext: &mut Fixture, which: &str, view: &str| {
+            host.handle(
+                ext,
+                json!({"type":"render","context":which,"view":view,"surface":"panel"}),
+            )
+            .unwrap()
+        };
+        for i in 0..256 {
+            open(&mut host, &mut ext, &a, &format!("left-{i}"));
+            open(&mut host, &mut ext, &b, &format!("right-{i}"));
+        }
+        let (left, _) = host.contexts.get_key_value(a.as_str()).unwrap();
+        let (right, _) = host.contexts.get_key_value(b.as_str()).unwrap();
+        assert!(!Arc::ptr_eq(left, right));
+        assert!(Arc::ptr_eq(host.current_context.as_ref().unwrap(), right));
+        for (view, route) in &host.routes {
+            let owner = if view.starts_with("left") {
+                left
+            } else {
+                right
+            };
+            assert!(Arc::ptr_eq(&route.context, owner));
+        }
+        let weak = Arc::downgrade(left);
+        host.handle(&mut ext, json!({"type":"close_context","context":a}))
+            .unwrap();
+        assert!(weak.upgrade().is_some(), "mounted scope cannot close");
+        for i in 0..256 {
+            let view = format!("left-{i}");
+            host.handle(&mut ext, json!({"type":"rehost","context":b,"view":view}))
+                .unwrap();
+            let right = host.contexts.get_key_value(b.as_str()).unwrap().0;
+            assert!(Arc::ptr_eq(&host.routes[view.as_str()].context, right));
+        }
+        host.handle(&mut ext, json!({"type":"close_context","context":a}))
+            .unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "rehost must release the old scope ID"
+        );
+        assert_eq!(host.contexts.len(), 1);
+        open(&mut host, &mut ext, &a, "reopened");
+        assert!(weak.upgrade().is_none());
+        let left = host.contexts.get_key_value(a.as_str()).unwrap().0;
+        assert!(Arc::ptr_eq(&host.routes["reopened"].context, left));
+    }
+
+    #[test]
     fn pruning_distinguishes_no_window_no_session_and_an_empty_session_id() {
         fn kept(routes: &[Option<&str>], keys: &[Option<&str>]) -> Vec<Option<String>> {
             let contexts = routes
@@ -295,7 +366,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, session)| {
                     (
-                        i.to_string(),
+                        Arc::from(i.to_string()),
                         Scope {
                             session: session.map(str::to_owned),
                             ..Scope::default()

@@ -13,6 +13,8 @@ import subprocess
 import threading
 import unittest
 
+from _wire_frames import read_frames
+
 FEATURE = "surfaces.content.render_ack.v1"
 BINARIES = {}
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,15 +58,7 @@ class Peer:
         threading.Thread(target=self._read, args=(self.process.stdout,), daemon=True).start()
 
     def _read(self, stream):
-        try:
-            for line in stream:
-                frame = json.loads(line.decode("utf-8"))
-                if not isinstance(frame, dict):
-                    raise ValueError("expected a JSON object")
-                self.lines.put(frame)
-        except ValueError as error:
-            self.lines.put(error)
-        self.lines.put(None)
+        read_frames(stream, self.lines)
 
     def send(self, message):
         self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))

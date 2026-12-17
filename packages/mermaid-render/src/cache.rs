@@ -1,30 +1,17 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::Value;
 
+#[path = "../../../sdk/src/value/encoded_byte_budget.rs"]
+mod encoded_byte_budget;
+
+use encoded_byte_budget::EncodedByteBudget;
+
 const MAX_ENTRIES: usize = 8;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-
-// Count the compact JSON bytes without keeping a second copy of the rendered root.
-struct ByteCounter(usize);
-
-impl Write for ByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .ok_or_else(|| io::Error::other("cache byte count overflow"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 struct Entry {
     key: Box<str>,
@@ -71,15 +58,18 @@ impl Cache {
         // Release the previous root before starting a fallible render.
         self.closed(view);
         let (key, root) = render(key)?;
-        let mut counter = ByteCounter(key.len());
-        if serde_json::to_writer(&mut counter, root.as_ref()).is_err() || counter.0 > MAX_BYTES {
+        let mut counter =
+            EncodedByteBudget::new(key.len(), usize::MAX, "cache byte count overflow");
+        if serde_json::to_writer(&mut counter, root.as_ref()).is_err()
+            || counter.bytes() > MAX_BYTES
+        {
             self.mounts.insert(view.into(), Weak::new());
             return Ok(root);
         }
         let entry = Entry {
             key: key.into_boxed_str(),
             root: Arc::clone(&root),
-            bytes: counter.0,
+            bytes: counter.bytes(),
             leases: Rc::new(()),
         };
         self.mounts
@@ -129,6 +119,7 @@ impl Cache {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write as _;
 
     #[test]
     fn byte_accounting_matches_compact_json_for_escaped_and_utf8_values() {
@@ -213,11 +204,16 @@ mod tests {
 
     #[test]
     fn counter_propagates_overflow_without_wrapping_or_partial_accounting() {
-        let mut counter = ByteCounter(usize::MAX - 1);
+        let mut counter =
+            EncodedByteBudget::new(usize::MAX - 1, usize::MAX, "cache byte count overflow");
         assert_eq!(counter.write(b"x").unwrap(), 1);
-        assert_eq!(counter.0, usize::MAX);
+        assert_eq!(counter.bytes(), usize::MAX);
+        assert_eq!(
+            counter.write(b"x").unwrap_err().to_string(),
+            "cache byte count overflow"
+        );
         assert!(serde_json::to_writer(&mut counter, &Value::Null).is_err());
-        assert_eq!(counter.0, usize::MAX);
+        assert_eq!(counter.bytes(), usize::MAX);
         assert_eq!(counter.write(b"").unwrap(), 0);
         assert!(counter.flush().is_ok());
     }

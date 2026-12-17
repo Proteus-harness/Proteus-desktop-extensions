@@ -1,17 +1,17 @@
 //! Document tabs: a working tree diff, all changes, a commit and the commit graph.
 
 use proteus_extension::ui::{
-    Node, button, confirm, diff, fill, muted, note, row, spacer, stack, text,
+    Node, button, confirm, diff, diff_owned, fill, muted, note, row, spacer, stack, text,
 };
 use proteus_extension::{Host, Value, ValueExt, json};
 
+use crate::cache::HistorySnapshot;
 use crate::model::{self, Document};
 use crate::widgets::{danger, diff_info, file_header, icon_button, stage_action};
 use crate::{Git, history_data};
 
-fn single_patch(id: &str, patch: &str, data: &Value, entry: Option<&Value>) -> Value {
-    let file = diff_info(data, entry);
-    diff(id, patch).with("files", Value::Array(vec![file.into()]))
+fn patch_file(data: &Value, entry: Option<&Value>) -> Value {
+    Value::Array(vec![diff_info(data, entry).into()])
 }
 
 impl Git {
@@ -45,7 +45,7 @@ impl Git {
             .list("entries")
             .iter()
             .find(|entry| entry.str("path") == path);
-        let diff = self.diffs.read_patch(
+        let working_diff = self.diffs.read_patch(
             host,
             path,
             entry.and_then(|entry| entry.opt_str("revision")),
@@ -72,10 +72,12 @@ impl Git {
             );
         }
         header.push(icon_button("copy", "copy", path, "Копировать путь"));
-        let data = diff.data();
+        let data = working_diff.data();
         Ok(vec![
             row(header),
-            single_patch("diff", data.str("patch"), data, entry).with("file_in_tab", true),
+            diff("diff", data.str("patch"))
+                .with("files", patch_file(data, entry))
+                .with("file_in_tab", true),
         ])
     }
 
@@ -127,25 +129,6 @@ impl Git {
             );
         }
         header.push(row(meta));
-        let patch = match picked {
-            Some((path, diff)) => single_patch(
-                "commit-patch",
-                diff.patch(),
-                &diff.fields,
-                files.iter().find(|file| file.str("path") == path),
-            ),
-            None => {
-                let headers = files.iter().map(|file| {
-                    let message = if truncated {
-                        Some("Выберите файл в дереве графа коммитов")
-                    } else {
-                        file.at("added").is_null().then_some("Двоичный файл")
-                    };
-                    Value::from(file_header(file.str("path"), file, message))
-                });
-                diff("commit-patch", snapshot.patch()).with("files", headers.collect::<Vec<_>>())
-            }
-        };
         let mut children = vec![stack(header)];
         if partial_list {
             children.push(note("Список файлов коммита неполный."));
@@ -158,7 +141,30 @@ impl Git {
                     .with("variant", "ghost"),
             ]));
         }
-        children.push(patch);
+        let (patch, files) = match picked {
+            Some((path, diff)) => {
+                let headers = patch_file(
+                    &diff.fields,
+                    files.iter().find(|file| file.str("path") == path),
+                );
+                (diff, headers)
+            }
+            None => {
+                let headers = files.iter().map(|file| {
+                    let message = if truncated {
+                        Some("Выберите файл в дереве графа коммитов")
+                    } else {
+                        file.at("added").is_null().then_some("Двоичный файл")
+                    };
+                    Value::from(file_header(file.str("path"), file, message))
+                });
+                let headers = Value::Array(headers.collect());
+                (snapshot, headers)
+            }
+        };
+        children.push(
+            diff_owned("commit-patch", HistorySnapshot::into_patch(patch)).with("files", files),
+        );
         Ok(children)
     }
 }

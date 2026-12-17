@@ -1,5 +1,6 @@
 """Exercise the benchmark against an inert ready executable; never build Cargo."""
 import argparse
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -120,6 +121,48 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual((args.output / "changed-source.txt").read_text(), args.changed_source.read_text())
             root = json.loads((args.output / report["first"]["saved_root"]).read_text())
             self.assertTrue(root["text"].startswith("json-render:"))
+
+    def test_captured_sources_keep_original_bytes_when_fixture_is_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory), "generic")
+            args.root_type, args.cycles = "any", 1
+            args.repeats, args.idle = 0, 0
+            args.changed_source = Path(directory) / "edited.mmd"
+            fixtures = {
+                args.source: ("First π\r\nSecond\rThird\n".encode(), b"replacement"),
+                args.changed_source: ("Edit 🟢\r\nFourth\r".encode(), b"new edit"),
+            }
+            opened = dict.fromkeys(fixtures, 0)
+            original_open = Path.open
+            for path, (original, _) in fixtures.items():
+                path.write_bytes(original)
+
+            def replace(path, *values, **options):
+                stream = original_open(path, *values, **options)
+                if path in fixtures:
+                    opened[path] += 1
+                    if opened[path] == 1:
+                        sibling = path.with_suffix(".new")
+                        sibling.write_bytes(fixtures[path][1])
+                        sibling.replace(path)
+                return stream
+
+            with mock.patch.object(Path, "open", replace):
+                report = BENCH.run(args)
+            self.assertEqual(list(opened.values()), [1, 1])
+            for path, name, result in [
+                (args.source, "source.txt", report["first"]),
+                (args.changed_source, "changed-source.txt", report["cycles"][0]["source_changed"]),
+            ]:
+                raw = fixtures[path][0]
+                cooked = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                self.assertEqual((args.output / name).read_bytes(), cooked)
+                cooked_sha256 = hashlib.sha256(cooked).hexdigest()
+                self.assertEqual(result["source_sha256"], cooked_sha256)
+                frame = json.loads((args.output / result["saved_root"]).read_bytes())
+                self.assertEqual(frame["text"].split(":")[1], cooked_sha256)
+                key = "source_sha256" if path == args.source else "changed_source_sha256"
+                self.assertEqual(report[key], hashlib.sha256(raw).hexdigest())
 
     def test_svg_default_rejects_non_svg_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as directory:

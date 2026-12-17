@@ -142,15 +142,32 @@ export function materializeSvg(svg, theme) {
 }
 
 function materializeWithTheme(svg, variables, color) {
-  const root = { variables, color };
-  const stack = [root];
+  const stack = [color];
+  // Only declarations change the local overlay. On close, unwind that
+  // element's declarations without copying or mutating the inherited map.
+  let overlay;
+  let changes;
+  let scopedVariables;
+  const restore = depth => {
+    while (changes.at(-3) === depth) {
+      const value = changes.pop();
+      const key = changes.pop();
+      changes.pop();
+      if (value === undefined) overlay.delete(key);
+      else overlay.set(key, value);
+    }
+  };
   return svg.replace(/<[^>]*>/g, tag => {
     if (/^<\//.test(tag)) {
-      if (stack.length > 1) stack.pop();
+      if (stack.length > 1) {
+        stack.pop();
+        if (changes?.length) restore(stack.length);
+      }
       return tag;
     }
     if (/^<[!?]/.test(tag)) return tag;
-    const parent = stack.at(-1);
+    const depth = stack.length;
+    const parentColor = stack.at(-1);
     // Interleave keys and values without allocating a tuple per attribute.
     const attributes = [];
     let inlineStyle;
@@ -163,7 +180,6 @@ function materializeWithTheme(svg, variables, color) {
       if (key === 'style') inlineStyle ??= value;
       else if (key === 'color') inlineColor ??= value;
     }
-    let variables = parent.variables;
     let declaredColor;
     let properties;
     for (const declaration of inlineStyle ? inlineStyle.split(';') : NO_DECLARATIONS) {
@@ -172,22 +188,25 @@ function materializeWithTheme(svg, variables, color) {
       const key = declaration.slice(0, separator).trim();
       const value = declaration.slice(separator + 1).trim();
       if (key.startsWith('--')) {
-        // Inherited values are read-only until this element introduces its own.
-        if (variables === parent.variables) variables = new Map(variables);
-        variables.set(key, value);
+        overlay ??= new Map();
+        (changes ??= []).push(depth, key, overlay.get(key));
+        overlay.set(key, value);
       } else {
         if (key === 'color') declaredColor ??= value;
         (properties ??= []).push(key, value);
       }
     }
-    let color = parent.color;
+    const scoped = overlay?.size
+      ? (scopedVariables ??= { get: key => overlay.get(key) ?? variables.get(key) })
+      : variables;
+    let color = parentColor;
     declaredColor ??= inlineColor;
     if (declaredColor) {
-      const resolvedColor = resolveVariables(declaredColor, variables);
+      const resolvedColor = resolveVariables(declaredColor, scoped);
       // On the color property itself, currentColor means the inherited color.
       if (resolvedColor.toLowerCase() !== 'currentcolor') color = resolvedColor;
     }
-    const resolve = value => resolveVariables(value, variables).replace(/\bcurrentColor\b/gi, color);
+    const resolve = value => resolveVariables(value, scoped).replace(/\bcurrentColor\b/gi, color);
     // Most tags have no emitted style. Only allocate output scratch for
     // declarations that actually survive alias resolution.
     let extra;
@@ -221,10 +240,10 @@ function materializeWithTheme(svg, variables, color) {
     }
     const name = tag.match(/^<([\w:-]+)/)?.[1];
     if (!name) throw new Error('invalid Pele SVG tag');
-    if (!tag.endsWith('/>')) {
-      // An unchanged inherited scope still gets a stack slot, not a new frame.
-      stack.push(variables === parent.variables && color === parent.color ? parent : { variables, color });
-    }
-    return `<${name}${output.join('')}${tag.endsWith('/>') ? '/>' : '>'}`;
+    const selfClosing = tag.endsWith('/>');
+    if (selfClosing) {
+      if (changes?.length) restore(depth);
+    } else stack.push(color);
+    return `<${name}${output.join('')}${selfClosing ? '/>' : '>'}`;
   });
 }

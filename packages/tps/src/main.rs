@@ -1,11 +1,14 @@
 mod performance;
 mod sample;
+#[path = "../../../support/ordered_visual_choice.rs"]
+mod visual_choice;
 use performance::Rates;
+use visual_choice::Setting;
 
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{
-    Node, badge_preview_with, metric_badge, muted, note, select_owned, setting_row, stack, text,
+    Node, badge_preview_with, metric_badge, muted, note, stack, text,
 };
 use proteus_extension::{
     Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, bail, json, run,
@@ -15,7 +18,16 @@ use sample::{Model, Sample, decimal};
 const POLL: Duration = Duration::from_secs(2);
 const CACHED_USAGE_RETRIES: u8 = 8;
 const HIDE_BY_DEFAULT: bool = true;
-const PRECISION: &str = "precision";
+const PRECISION: Setting<Precision> = Setting {
+    key: "precision",
+    row: "tps-precision",
+    title: "Точность",
+    choices: &[
+        ("whole", "Целое число", Precision::Whole),
+        ("decimal", "Один знак после запятой", Precision::Decimal),
+    ],
+};
+
 #[derive(Clone, Copy, Default)]
 enum Precision {
     #[default]
@@ -24,45 +36,6 @@ enum Precision {
 }
 
 impl Precision {
-    const ALL: [Self; 2] = [Self::Whole, Self::Decimal];
-
-    fn choice(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Whole => ("whole", "Целое число"),
-            Self::Decimal => ("decimal", "Один знак после запятой"),
-        }
-    }
-
-    fn parse(value: &Value) -> Option<Self> {
-        let id = value.as_str()?;
-        Self::ALL.into_iter().find(|mode| mode.choice().0 == id)
-    }
-
-    fn read(host: &Host) -> Self {
-        host.preferences()
-            .get(PRECISION)
-            .and_then(Self::parse)
-            .unwrap_or_default()
-    }
-
-    fn setting(self) -> Value {
-        let (id, label) = self.choice();
-        setting_row(
-            "tps-precision",
-            "Точность",
-            select_owned(
-                PRECISION,
-                label,
-                Self::ALL.map(|mode| {
-                    let (id, label) = mode.choice();
-                    (json!(id), label.into())
-                }),
-                &json!(id),
-                PRECISION,
-            ),
-        )
-    }
-
     fn rate(self, sample: Option<&Sample>, live: Option<f64>) -> String {
         match live {
             Some(rate) => self.speed("≈", Some(rate)),
@@ -215,7 +188,8 @@ impl Extension for Tps {
                 return Ok(());
             }
         }
-        let precision = Precision::read(host);
+        let selected_precision = PRECISION.selected(host.preferences());
+        let precision = selected_precision.2;
         if surface == Surface::Preview {
             let sample = preview();
             let body = metrics_popup(
@@ -237,7 +211,7 @@ impl Extension for Tps {
                 view,
                 stack(vec![
                     metric_badge::page(host, HIDE_BY_DEFAULT, false),
-                    precision.setting(),
+                    PRECISION.row(selected_precision),
                 ]),
             );
             return Ok(());
@@ -372,10 +346,9 @@ impl Extension for Tps {
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Page) {
-            if action == PRECISION {
-                if let Some(mode) = Precision::parse(value) {
-                    let saved = (!matches!(mode, Precision::Whole)).then(|| json!(mode.choice().0));
-                    host.set_visual_preference(PRECISION, saved)?;
+            if action == PRECISION.key {
+                if let Some(saved) = PRECISION.edit(action, value) {
+                    host.set_visual_preference(PRECISION.key, saved)?;
                 }
                 return Ok(());
             }

@@ -36,6 +36,11 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def source_text(raw):
+    # Match Path.read_text(..., encoding="utf-8") universal newlines.
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def sampler(path):
     spec = importlib.util.spec_from_file_location("renderer_proc_sampler", path)
     module = importlib.util.module_from_spec(spec)
@@ -274,15 +279,14 @@ def children(sample, root):
             if row["pid"] != root and row["state"] not in {"Z", "X", "x"}}
 
 
-def cycles(process, args, source, output, report):
+def cycles(process, args, source, output, report, *, changed_input):
     """Repeated owners, source updates and theme updates in one process."""
     language = "json-render" if args.language == "json" else args.language
     root_type = getattr(args, "root_type", "svg")
-    changed_path = getattr(args, "changed_source", None)
-    changed = changed_path.read_text(encoding="utf-8") if changed_path else None
+    changed = None
     report["cycles"] = []
-    if changed_path:
-        report["changed_source_sha256"] = sha(changed_path)
+    if changed_input is not None:
+        changed, report["changed_source_sha256"] = changed_input
         (output / "changed-source.txt").write_text(changed, encoding="utf-8")
     for index in range(args.cycles):
         # Safe for every supported source grammar; raw-source caches must not
@@ -343,14 +347,19 @@ def run(args):
     executable = (package / command[0]).resolve() if "/" in command[0] else Path(shutil.which(command[0]) or "")
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("package executable is missing; build/install it separately")
-    source = args.source.read_text(encoding="utf-8")
+    # The captured bytes identify exactly the synthetic input we decode.
+    source_bytes = args.source.read_bytes()
+    source = source_text(source_bytes)
     if len(source.encode()) > MAX_SOURCE_BYTES:
         raise ValueError("synthetic source exceeds 256 KiB")
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+    del source_bytes
     cycle_count = getattr(args, "cycles", 0)
     if not 0 <= cycle_count <= 100:
         raise ValueError("cycles must be 0..100")
     changed_path = getattr(args, "changed_source", None)
-    if changed_path and len(changed_path.read_bytes()) > MAX_SOURCE_BYTES:
+    changed_bytes = changed_path.read_bytes() if changed_path else None
+    if changed_bytes is not None and len(changed_bytes) > MAX_SOURCE_BYTES:
         raise ValueError("changed synthetic source exceeds 256 KiB")
     if changed_path and not cycle_count:
         raise ValueError("--changed-source requires --cycles")
@@ -367,7 +376,7 @@ def run(args):
     report = dict(package=manifest["id"], command=command, language=args.language,
                   wire_language=language, root_type=root_type, cycle_count=cycle_count,
                   changed_source_mode="fixture" if changed_path else "trailing-whitespace",
-                  source_sha256=sha(args.source), binary_sha256=sha(executable),
+                  source_sha256=source_sha256, binary_sha256=sha(executable),
                   manifest_sha256=sha(manifest_path), sampler_sha256=sha(args.sampler),
                   benchmark_sha256=sha(__file__),
                   environment={name: os.environ.get(name) for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")},
@@ -380,7 +389,13 @@ def run(args):
                           server=dict(origin="http://127.0.0.1:1", token="synthetic-unused")))
         process.idle("before-render", 0)
         if cycle_count:
-            cycles(process, args, source, output, report)
+            changed_input = None
+            if changed_bytes is not None:
+                # Decode here as before: an invalid changed fixture still
+                # follows the renderer cleanup and failed-report path.
+                changed_input = (source_text(changed_bytes), hashlib.sha256(changed_bytes).hexdigest())
+                del changed_bytes
+            cycles(process, args, source, output, report, changed_input=changed_input)
         else:
             for context, session in [("left", "/synthetic/one"), ("right", "/synthetic/two")]:
                 process.send(dict(type="context", context=context, workspace="/synthetic/workspace", session_dir=session))

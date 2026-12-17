@@ -24,7 +24,7 @@ class ActivityWireFixtureTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {}))
         os.environ.pop("PROTEUS_TEST_EXTENSION_HELLO", None)
 
-    def package(self, failure=False):
+    def package(self, failure=False, *, tail=None):
         package = self.root / "fixture"
         package.mkdir(exist_ok=True)
         program = """
@@ -36,6 +36,13 @@ print(json.dumps({'type':'fixture', 'config':str(root), 'hello':hello}), flush=T
 for line in sys.stdin:
     pass
 """
+        if tail is not None:
+            program = program.replace("    pass\n", f"""
+    if json.loads(line).get("type") == "fixture_tail":
+        sys.stdout.buffer.write({tail!r})
+        sys.stdout.buffer.flush()
+        break
+""")
         if failure:
             program += "sys.stderr.write('synthetic failure')\n"
         (package / "extension.json").write_text(json.dumps({
@@ -98,6 +105,43 @@ for line in sys.stdin:
         with self.assertRaisesRegex(AssertionError, "synthetic failure"):
             process.close()
         self.assertFalse(isolated.exists())
+
+    def test_close_rejects_malformed_wire_after_the_expected_prefix(self):
+        for tail, cause in [(b"\n", json.JSONDecodeError),
+                            (b"not-json\n", json.JSONDecodeError),
+                            (b"null\n", ValueError), (b"[1]\n", ValueError),
+                            (b"42\n", ValueError), (b"\xff\n", UnicodeDecodeError)]:
+            with self.subTest(tail=tail):
+                process = wire.Process(self.package(tail=tail), "", preview=True)
+                try:
+                    frame = process.wait(lambda message: message["type"] == "fixture")
+                    process.send({"type": "fixture_tail"})
+                finally:
+                    with self.assertRaisesRegex(AssertionError, "invalid NDJSON") as caught:
+                        process.close()
+                self.assertIsInstance(caught.exception.__cause__, cause)
+                self.assertEqual(process.wire, [frame])
+                self.assertFalse(process.config_home.exists())
+
+    def test_wait_reports_malformed_wire_once_after_the_expected_prefix(self):
+        process = wire.Process(self.package(tail=b"null\n"), "", preview=True)
+        try:
+            process.wait(lambda message: message["type"] == "fixture")
+            process.send({"type": "fixture_tail"})
+            with self.assertRaisesRegex(AssertionError, "invalid NDJSON") as caught:
+                process.wait(lambda message: message["type"] == "never")
+            self.assertIsInstance(caught.exception.__cause__, ValueError)
+        finally:
+            process.close()
+
+    def test_process_failure_keeps_precedence_over_malformed_wire(self):
+        process = wire.Process(self.package(failure=True, tail=b"null\n"), "", preview=True)
+        try:
+            process.wait(lambda message: message["type"] == "fixture")
+            process.send({"type": "fixture_tail"})
+        finally:
+            with self.assertRaisesRegex(AssertionError, "synthetic failure"):
+                process.close()
 
     def test_api_compact_tool_fixture_has_explicit_revision_and_exact_name(self):
         reads, queries = len(wire.READS), len(wire.TOOL_QUERIES)

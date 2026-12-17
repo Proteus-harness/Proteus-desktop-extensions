@@ -127,6 +127,25 @@ test('a nested variable override does not mutate siblings or inherited definitio
   assert.deepEqual(fills, ['#123456', '#abcdef', '#123456', '#123456']);
 });
 
+test('scope restoration is local to the tag, even after rendering fails', () => {
+  const renderer = prepareRenderTheme(theme);
+  const input = '<svg style="--tone:#123456">'
+    + '<g style="--tone:#222222;--tone:#343434"><g><path fill="var(--tone)"/></g>'
+    + '<path style="--tone:#abcdef" fill="var(--tone)"/><path fill="var(--tone)"/></g>'
+    + '<path fill="var(--tone)"/><path fill="var(--missing, var(--pele-fg))"/></svg>';
+  const expected = '<svg><g><g><path fill="#343434"/></g><path fill="#abcdef"/>'
+    + '<path fill="#343434"/></g><path fill="#123456"/><path fill="#e8e8ed"/></svg>';
+  assert.equal(renderer.materialize(input), expected);
+  assert.throws(
+    () => renderer.materialize('<svg style="--pele-fg:#fff444"><path fill="var(--missing)"/></svg>'),
+    /unresolved SVG variable --missing/,
+  );
+  assert.equal(renderer.materialize(input), expected);
+  assert.equal(renderer.materialize('<svg><path fill="var(--pele-fg)"/></svg>'),
+    '<svg><path fill="#e8e8ed"/></svg>');
+});
+
+
 test('style materialization keeps forward aliases, declaration order and geometry overrides', () => {
   const input = '<svg style="fill:var(--paint);font:16px sans-serif;color:var(--paint);--paint:#102030">'
     + '<rect style="rx:var(--round);ry:2;--round:3;rx:4" fill="currentColor" rx="1"/></svg>';

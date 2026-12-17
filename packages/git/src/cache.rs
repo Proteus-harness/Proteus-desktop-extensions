@@ -6,13 +6,18 @@
 //! serde's tree and active view roots have their own allocations. Closing a
 //! preview does not invalidate an immutable snapshot needed by a sibling view.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use proteus_extension::{Value, ValueExt, ViewReaders};
+
+#[path = "../../../sdk/src/value/encoded_byte_budget.rs"]
+mod encoded_byte_budget;
+
+use encoded_byte_budget::EncodedByteBudget;
 
 const ENTRIES: usize = 16;
 const BYTES: usize = 8 * 1024 * 1024;
@@ -46,8 +51,18 @@ pub(crate) struct HistorySnapshot {
 }
 
 impl HistorySnapshot {
+    #[cfg(test)]
     pub(crate) fn patch(&self) -> &str {
         self.text.as_deref().map_or("", String::as_str)
+    }
+
+    // An unadmitted history reply has no cache owner. Its patch can move
+    // into the widget; admitted snapshots and shared patches stay reusable.
+    pub(super) fn into_patch(snapshot: Arc<Self>) -> String {
+        match Arc::try_unwrap(snapshot) {
+            Ok(snapshot) => snapshot.text.map(Arc::unwrap_or_clone).unwrap_or_default(),
+            Err(snapshot) => snapshot.text.as_deref().cloned().unwrap_or_default(),
+        }
     }
 }
 
@@ -160,25 +175,10 @@ pub(crate) struct HistoryCache {
     retention: Retention<Entry>,
 }
 
-/// Count exactly serde_json's UTF-8 encoding, without a second payload string.
-struct Counter(usize);
-impl Write for Counter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("JSON size limit exceeded"))?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(crate) fn encoded_bytes(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
-    let mut counter = Counter(limit);
+    let mut counter = EncodedByteBudget::new(0, limit, "JSON size limit exceeded");
     serde_json::to_writer(&mut counter, value).ok()?;
-    Some(limit - counter.0)
+    Some(counter.bytes())
 }
 
 /// Share the immutable SDK response and measure its escaped patch size once.
@@ -355,6 +355,13 @@ impl WorkingCache {
     }
 }
 
+fn with_response<R>(value: Arc<Value>, read: impl FnOnce(Cow<'_, Value>) -> R) -> R {
+    match Arc::try_unwrap(value) {
+        Ok(value) => read(Cow::Owned(value)),
+        Err(value) => read(Cow::Borrowed(&value)),
+    }
+}
+
 impl HistoryCache {
     #[cfg(test)]
     fn with_limits(entry_limit: usize, byte_limit: usize) -> Self {
@@ -416,21 +423,52 @@ impl HistoryCache {
         })
     }
 
-    fn insert(&mut self, kind: Kind, aliases: Rc<Aliases>, mut raw: Value) -> Arc<HistorySnapshot> {
+    fn insert(
+        &mut self,
+        kind: Kind,
+        aliases: Rc<Aliases>,
+        raw: Cow<'_, Value>,
+    ) -> Arc<HistorySnapshot> {
         // Each record is still charged its full original wire size, shared or not.
         let bytes = self.weight(&kind, &aliases, &raw);
-        let text = match raw.get_mut("patch") {
-            Some(Value::String(text)) if !text.is_empty() => {
-                let own = std::mem::take(text);
-                Some(
-                    bytes
-                        .and_then(|_| self.shared_text(&kind, &aliases, &own))
-                        .unwrap_or_else(|| Arc::new(own)),
+        let mut text = bytes.and_then(|_| {
+            let patch = raw
+                .get("patch")?
+                .as_str()
+                .filter(|patch| !patch.is_empty())?;
+            self.shared_text(&kind, &aliases, patch)
+        });
+        let fields = match raw {
+            Cow::Borrowed(Value::Object(fields)) if text.is_some() => {
+                // Do not clone the SDK's raw patch only to discard it below.
+                Value::Object(
+                    fields
+                        .iter()
+                        .map(|(key, value)| {
+                            let value = if key == "patch" {
+                                Value::String(String::new())
+                            } else {
+                                value.clone()
+                            };
+                            (key.clone(), value)
+                        })
+                        .collect(),
                 )
             }
-            _ => None,
+            raw => {
+                let mut fields = raw.into_owned();
+                if let Some(Value::String(patch)) = fields.get_mut("patch")
+                    && !patch.is_empty()
+                {
+                    let patch = std::mem::take(patch);
+                    if text.is_none() {
+                        text = Some(Arc::new(patch));
+                    }
+                }
+                fields
+            }
         };
-        let value = Arc::new(HistorySnapshot { fields: raw, text });
+        let value = Arc::new(HistorySnapshot { fields, text });
         let Some(bytes) = bytes else { return value };
         self.retention.replace(
             Entry {
@@ -447,13 +485,28 @@ impl HistoryCache {
         value
     }
 
-    pub(crate) fn insert_commit(&mut self, requested: &str, value: Value) -> Arc<HistorySnapshot> {
-        self.insert_projected(requested, value, CommitView::Full)
+    pub(crate) fn insert_commit(
+        &mut self,
+        requested: &str,
+        value: impl Into<Arc<Value>>,
+    ) -> Arc<HistorySnapshot> {
+        with_response(value.into(), |value| {
+            self.insert_commit_value(requested, value, CommitView::Full)
+        })
     }
     pub(crate) fn insert_projected(
         &mut self,
         requested: &str,
         value: Value,
+        view: CommitView,
+    ) -> Arc<HistorySnapshot> {
+        self.insert_commit_value(requested, Cow::Owned(value), view)
+    }
+
+    fn insert_commit_value(
+        &mut self,
+        requested: &str,
+        value: Cow<'_, Value>,
         view: CommitView,
     ) -> Arc<HistorySnapshot> {
         // Deduplicate borrowed names in place before allocating the final slice.
@@ -477,7 +530,7 @@ impl HistoryCache {
         &mut self,
         hash: &str,
         path: &str,
-        value: Value,
+        value: impl Into<Arc<Value>>,
     ) -> Arc<HistorySnapshot> {
         let aliases = self
             .retention
@@ -487,7 +540,9 @@ impl HistoryCache {
             .find(|entry| entry.matches(hash, None))
             .map(|entry| Rc::clone(&entry.aliases))
             .unwrap_or_else(|| Rc::from([Box::<str>::from(hash)]));
-        self.insert(Kind::Diff(path.into()), aliases, value)
+        with_response(value.into(), |value| {
+            self.insert(Kind::Diff(path.into()), aliases, value)
+        })
     }
 }
 
@@ -495,6 +550,7 @@ impl HistoryCache {
 mod tests {
     use super::*;
     use proteus_extension::json;
+    use std::io::Write as _;
 
     #[test]
     fn validated_promotion_replaces_one_alias_record_and_respects_the_existing_lru() {
@@ -902,6 +958,36 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_history_reply_shares_equal_text_without_owning_raw_sdk_value() {
+        let mut cache = HistoryCache::with_limits(2, 1 << 20);
+        let patch = "a UTF-8 Ω\n".repeat(8192);
+        let raw = Arc::new(json!({"first":"before","patch":patch,"last":{"z":1,"a":9}}));
+        let raw_weak = Arc::downgrade(&raw);
+        let commit = cache.insert_commit(
+            "short",
+            json!({"hash":"full","short":"short","patch":patch,"first":"commit"}),
+        );
+        let file = cache.insert_diff("full", "sample.txt", Arc::clone(&raw));
+        assert!(Arc::ptr_eq(
+            commit.text.as_ref().unwrap(),
+            file.text.as_ref().unwrap()
+        ));
+        assert_eq!(file.patch(), patch);
+        assert_eq!(
+            serde_json::to_string(&file.fields).unwrap(),
+            r#"{"first":"before","patch":"","last":{"z":1,"a":9}}"#
+        );
+        assert_eq!(raw["patch"].as_str(), Some(patch.as_str()));
+        drop(raw);
+        assert!(raw_weak.upgrade().is_none());
+        let commit_weak = Arc::downgrade(&commit);
+        drop(commit);
+        cache.insert_commit("next", json!({"hash":"next","patch":"other"}));
+        assert!(commit_weak.upgrade().is_none());
+        assert_eq!(cache.diff("short", "sample.txt").unwrap().patch(), patch);
+    }
+
+    #[test]
     fn diff_aliases_survive_commit_eviction() {
         let mut cache = HistoryCache::with_limits(2, usize::MAX);
         cache.insert_commit("first", commit("first-full", "first"));
@@ -924,8 +1010,12 @@ mod tests {
         cache.insert_commit("large", large);
         assert!(cache.commit("large").is_none());
         assert!(Arc::ptr_eq(&value, &cache.commit("short").unwrap()));
-        let mut counter = Counter(1);
+        let mut counter = EncodedByteBudget::new(0, 1, "JSON size limit exceeded");
         assert_eq!(counter.write(b"x").unwrap(), 1);
-        assert!(counter.write(b"x").is_err());
+        assert_eq!(
+            counter.write(b"x").unwrap_err().to_string(),
+            "JSON size limit exceeded"
+        );
+        assert_eq!(counter.bytes(), 1);
     }
 }

@@ -176,6 +176,22 @@ class SelectedPackageReview(unittest.TestCase):
         self.assert_untouched()
         self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
 
+    def test_selected_zip_keeps_previous_archive_if_command_changes_during_build(self):
+        build = self.module.selected_binary
+
+        def finish(package):
+            binary = build(package)
+            manifest = package / "extension.json"
+            updated = json.loads(manifest.read_text())
+            updated["command"] = ["bin/renamed"]
+            manifest.write_text(json.dumps(updated))
+            return binary
+
+        with patch.object(self.module, "selected_binary", finish):
+            with self.assertRaisesRegex(SystemExit, "plan: expected command bin/plan"):
+                self.invoke("--package", "plan", "--output", str(self.dist))
+        self.assert_untouched()
+
     def test_selected_zip_uses_one_exact_build_and_actual_artifact(self):
         self.invoke("--package", "plan", "--output", str(self.dist))
         self.assertEqual(len(self.calls), 1)

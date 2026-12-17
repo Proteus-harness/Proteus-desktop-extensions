@@ -298,7 +298,7 @@ impl Git {
         // Promote a summary by the complete OID inside this session's cache,
         // never by a possibly reused short UI label.
         let oid = cached.as_ref().map_or(hash, |(_, c)| c.fields.str("hash"));
-        let commit = host.deferred_api("/workspace/commit", &[("hash", oid)])?;
+        let commit = host.deferred_shared_api("/workspace/commit", &[("hash", oid)])?;
         if cached.is_some()
             && (commit.opt_str("hash") != Some(oid) || commit.opt_str("patch").is_none())
         {
@@ -317,7 +317,7 @@ impl Git {
             return Ok(diff);
         }
         let diff =
-            host.deferred_api("/workspace/commit/diff", &[("hash", hash), ("path", path)])?;
+            host.deferred_shared_api("/workspace/commit/diff", &[("hash", hash), ("path", path)])?;
         Ok(self.history_cache.insert_diff(hash, path, diff))
     }
 

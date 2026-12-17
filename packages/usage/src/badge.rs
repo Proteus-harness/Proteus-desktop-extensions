@@ -1,7 +1,7 @@
-use proteus_extension::ui::{select_owned, setting_row, stack};
+use proteus_extension::ui::stack;
 use proteus_extension::{Host, Preferences, Result, Value, exact, json};
 
-use crate::report::Totals;
+use crate::{report::Totals, visual_choice::Setting};
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
@@ -11,17 +11,6 @@ pub(super) enum Mode {
     Input,
     Output,
     All,
-}
-
-// A setting owns the wire key, the options offered to the user, and
-// their typed meanings. The first row is both the fallback and reset choice.
-type Choice<T> = (&'static str, &'static str, T);
-
-struct Setting<T: 'static> {
-    key: &'static str,
-    row: &'static str,
-    title: &'static str,
-    choices: &'static [Choice<T>],
 }
 
 const DISPLAY: Setting<Mode> = Setting {
@@ -56,47 +45,11 @@ const LABELS: Setting<bool> = Setting {
     ],
 };
 
-impl<T: Copy> Setting<T> {
-    fn index(&self, value: &Value) -> Option<usize> {
-        let id = value.as_str()?;
-        self.choices.iter().position(|&(key, _, _)| key == id)
-    }
-
-    fn selected(&self, preferences: &Preferences) -> Choice<T> {
-        let index = preferences
-            .get(self.key)
-            .and_then(|value| self.index(value))
-            .unwrap_or(0);
-        self.choices[index]
-    }
-
-    fn row(&self, preferences: &Preferences) -> Value {
-        let (value, label, _) = self.selected(preferences);
-        let options = self
-            .choices
-            .iter()
-            .map(|&(id, label, _)| (json!(id), label.into()));
-        setting_row(
-            self.row,
-            self.title,
-            select_owned(self.key, label, options, &json!(value), self.key),
-        )
-    }
-
-    fn action(&self, key: &str, value: &Value) -> Option<usize> {
-        if key == self.key {
-            self.index(value)
-        } else {
-            None
-        }
-    }
-}
-
-fn choice(action: &str, value: &Value) -> Option<usize> {
+fn choice(action: &str, value: &Value) -> Option<Option<Value>> {
     DISPLAY
-        .action(action, value)
-        .or_else(|| LENGTH.action(action, value))
-        .or_else(|| LABELS.action(action, value))
+        .edit(action, value)
+        .or_else(|| LENGTH.edit(action, value))
+        .or_else(|| LABELS.edit(action, value))
 }
 
 impl Mode {
@@ -138,15 +91,15 @@ impl Mode {
 
 pub fn settings(preferences: &Preferences) -> Value {
     stack(vec![
-        DISPLAY.row(preferences),
-        LENGTH.row(preferences),
-        LABELS.row(preferences),
+        DISPLAY.row(DISPLAY.selected(preferences)),
+        LENGTH.row(LENGTH.selected(preferences)),
+        LABELS.row(LABELS.selected(preferences)),
     ])
 }
 
 pub fn save(host: &mut Host, action: &str, value: &Value) -> Result {
-    if let Some(index) = choice(action, value) {
-        host.set_visual_preference(action, (index != 0).then(|| value.clone()))?;
+    if let Some(saved) = choice(action, value) {
+        host.set_visual_preference(action, saved)?;
     }
     Ok(())
 }
@@ -186,7 +139,8 @@ mod tests {
             let control = &row["control"];
             let action = control["action"].as_str().unwrap();
             for (index, option) in control["options"].as_array().unwrap().iter().enumerate() {
-                assert_eq!(choice(action, &option["value"]), Some(index));
+                let saved = (index != 0).then(|| option["value"].clone());
+                assert_eq!(choice(action, &option["value"]), Some(saved));
                 assert_eq!(option["selected"], index == 0);
             }
             for unknown in [json!(""), json!(false), Value::Null] {

@@ -1,5 +1,7 @@
 mod badge;
 mod report;
+#[path = "../../../support/ordered_visual_choice.rs"]
+mod visual_choice;
 
 use std::time::{Duration, Instant};
 

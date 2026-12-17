@@ -1155,7 +1155,7 @@ fn retained_render_fanout_preserves_scope_and_freezes_membership_before_callback
         fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
             self.0.push((
                 view.into(),
-                host.current_context.clone(),
+                host.current_context.as_deref().map(str::to_owned),
                 host.session.clone(),
             ));
             if self.0.len() == 1 {

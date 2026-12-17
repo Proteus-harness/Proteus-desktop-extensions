@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::Map;
-use crate::preferences::{Preferences, check_bytes, check_pending};
+use crate::preferences::{Preferences, check_bytes, pending_entry_bytes};
 
 const FEATURE: &str = "preferences.visual.v1";
 const MAX_PENDING: usize = 32;
@@ -25,6 +25,7 @@ struct Write {
     view: String,
     key: String,
     value: Option<Value>,
+    encoded_bytes: usize,
 }
 
 impl Host {
@@ -62,22 +63,19 @@ impl Host {
         if self.routes.get(view.as_str()).map(|route| &route.context) != Some(&context) {
             bail!("visual preference view no longer belongs to this context");
         }
-        if self
+        // Every queued tuple is already measured. Account for the enclosing
+        // brackets and one separator per preceding tuple before encoding the new one.
+        let (count, occupied) = self
             .contexts
             .values()
-            .map(|scope| scope.visual.pending.len())
-            .sum::<usize>()
-            >= MAX_PENDING
-        {
+            .flat_map(|scope| &scope.visual.pending)
+            .fold((0, 2), |(count, occupied), write| {
+                (count + 1, occupied + write.encoded_bytes + 1)
+            });
+        if count >= MAX_PENDING {
             bail!("too many pending visual preference writes");
         }
-        let queued = self
-            .contexts
-            .values()
-            .flat_map(|scope| scope.visual.pending.iter())
-            .map(|write| (write.key.as_str(), write.value.as_ref()))
-            .chain(std::iter::once((key, value.as_ref())));
-        check_pending(queued)?;
+        let encoded_bytes = pending_entry_bytes(occupied, key, value.as_ref())?;
         let state = &mut self
             .contexts
             .get_mut(&context)
@@ -102,6 +100,7 @@ impl Host {
             view,
             key: key.into(),
             value,
+            encoded_bytes,
         });
         state.error = None;
         if let Some(Callback::Action { visual_write, .. }) = &mut self.callback {
@@ -160,7 +159,7 @@ impl Host {
     ) -> Result {
         let context = take_text(&mut message, "context").unwrap_or_default();
         let id = message.str("id");
-        let Some(scope) = self.contexts.get_mut(&context) else {
+        let Some(scope) = self.contexts.get_mut(context.as_str()) else {
             return Ok(());
         };
         let state = &mut scope.visual;
@@ -199,7 +198,7 @@ impl Host {
         while state.pending.front().is_some_and(|write| {
             self.routes
                 .get(write.view.as_str())
-                .map(|r| r.context.as_str())
+                .map(|r| r.context.as_ref())
                 != Some(context)
         }) {
             state.pending.pop_front();
@@ -250,7 +249,7 @@ impl Host {
         first: Option<&str>,
     ) {
         self.render_matching_views(extension, first, |host, view| {
-            host.routes.get(view).map(|route| route.context.as_str()) == Some(context)
+            host.routes.get(view).map(|route| route.context.as_ref()) == Some(context)
         });
     }
 }

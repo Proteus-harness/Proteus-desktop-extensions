@@ -113,7 +113,7 @@ impl ViewReaders {
 // A route survives a rehost or a new surface. Only close ends its action sequence.
 #[derive(Default)]
 struct ViewRoute {
-    context: String,
+    context: Arc<str>,
     sequence: u64,
     hidden: bool,
     // Distinguish the first mount from a rebind; a root can already be shown.
@@ -177,10 +177,10 @@ pub struct Host {
     deferred_http: bool,
     #[cfg(feature = "http-api")]
     http_reads: std::cell::RefCell<background_http::Reads>,
-    current_context: Option<String>,
+    current_context: Option<Arc<str>>,
     callback: Option<Callback>,
     empty_preferences: crate::Preferences,
-    contexts: HashMap<String, Scope>,
+    contexts: HashMap<Arc<str>, Scope>,
     sessions: HashMap<Option<String>, SessionContext>,
     // One metadata owner. The lexical index shares only IDs, so redrawing
     // never sorts routes and changing session keeps the old hash traversal.
@@ -895,12 +895,15 @@ impl Host {
                 }
             }
             "rehost" => {
-                let context = take_text(&mut message, "context").unwrap_or_default();
                 let view = message.str("view");
-                if !self.contexts.contains_key(&context) || self.surface(view).is_none() {
+                let Some((context, _)) = self
+                    .contexts
+                    .get_key_value(message.str("context"))
+                    .filter(|_| self.surface(view).is_some())
+                else {
                     bail!("rehost requires a live view and context");
-                }
-                self.move_view(extension, view, context);
+                };
+                self.move_view(extension, view, Arc::clone(context));
                 self.render_view(extension, view);
             }
             "close_context" => {
@@ -946,7 +949,7 @@ impl Host {
                         self.render_matching_views(extension, None, |host, view| {
                             host.view_session(view) == session
                         });
-                        self.activate_context(route);
+                        self.activate_context(&route);
                     }
                     return Ok(());
                 }
@@ -1021,6 +1024,9 @@ impl Host {
             }
             "render" => {
                 self.route_context(kind, &message)?;
+                // Capture the admitted context before a callback can switch
+                // the active window while closing the previous session.
+                let context = Arc::clone(self.current_context.as_ref().expect("routed context"));
                 let session = take_text(&mut message, "session_dir");
                 let surface = Surface::parse(message.str("surface"))
                     .ok_or_else(|| anyhow!("unknown surface"))?;
@@ -1033,7 +1039,6 @@ impl Host {
                     None
                 };
                 let argument = take_text(&mut message, "argument");
-                let context = take_text(&mut message, "context").unwrap_or_default();
                 let view = message.str("view");
                 let hidden = surface == Surface::Panel && message.bool("hidden");
                 let route = match self.routes.get_mut(view) {
@@ -1137,7 +1142,7 @@ impl Host {
 
     // Both rehost and render can move a live ID. Close the old session's
     // reader while its original surface, argument and content are still bound.
-    fn move_view(&mut self, extension: &mut dyn Extension, view: &str, context: String) {
+    fn move_view(&mut self, extension: &mut dyn Extension, view: &str, context: Arc<str>) {
         if self.view_session(view) != self.contexts[&context].session.as_deref() {
             self.activate_view_context(view);
             self.close_callback(extension, view);
@@ -1145,7 +1150,7 @@ impl Host {
                 route.publication = Publication::default();
             }
             // A hidden view won't activate its destination through render_view.
-            self.activate_context(context.as_str());
+            self.activate_context(&context);
         }
         // Publish the route before pruning writes: that may dispatch the next one.
         if let Some(route) = self.routes.get_mut(view)
