@@ -194,11 +194,11 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
             .all(|node| node["type"] == "text")
     );
     let body = popup.to_string();
+    assert_eq!(popup["root"]["children"][1]["single_line"], true);
     for text in [
         "60 TPS",
         "fixture/model",
-        "120",
-        "2,0\u{a0}с",
+        "120 токенов · 2,0\u{a0}с",
         "В среднем · 60 TPS",
     ] {
         assert!(body.contains(text), "missing {text}");

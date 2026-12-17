@@ -530,9 +530,9 @@ fn metrics_popup(reading: Reading<'_>, precision: Precision, rates: Rates) -> Va
     let label = format!("{title} {}", precision.rate(reading.ok(), rates.live));
     let mut children = vec![text(label).with("size", "small")];
     if let Ok(sample) = reading {
-        children.push(note(sample.model.label()));
+        children.push(note(sample.model.label()).with("single_line", true));
         children.push(note(format!(
-            "{} ток. за {}",
+            "{} токенов · {}",
             sample.output,
             performance::duration(sample.elapsed_ms as f64)
         )));
@@ -576,6 +576,7 @@ mod presentation_tests {
     fn popup_does_not_display_a_separator_for_missing_model_metadata() {
         for (provider, name, expected) in [
             ("fixture", "test-model", "fixture/test-model"),
+            ("openai_codex", "gpt-6.2-sol", "openai_codex/gpt-6.2-sol"),
             ("", "test-model", "test-model"),
             ("fixture", "", "fixture · модель не указана"),
             (" \t", "", "—"),
@@ -590,6 +591,7 @@ mod presentation_tests {
             };
             let root = popup(Ok(&sample), Precision::Whole);
             assert_eq!(root["children"][1]["text"], expected);
+            assert_eq!(root["children"][1]["single_line"], true);
             assert_eq!(
                 root["children"][0]["text"],
                 format!("Последний · {}", Precision::Whole.rate(Some(&sample), None))
