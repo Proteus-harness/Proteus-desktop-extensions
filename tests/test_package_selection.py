@@ -133,6 +133,15 @@ class SelectedPackageReview(unittest.TestCase):
                 self.stdout.close()
                 self.stderr.close()
 
+        def metadata(command, *, cwd):
+            self.assertEqual(command, ["cargo", "metadata", "--no-deps", "--format-version=1",
+                                       "--locked", "--offline"])
+            self.assertEqual(cwd, self.root)
+            self.assertNotIn("--no-build", args)
+            self.assertNotIn("--package", args)
+            return json.dumps({"packages": [{"manifest_path": str(path), "dependencies": []}
+                                            for path in self.module.PACKAGES.glob("*/Cargo.toml")]})
+
         def forbidden(*args, **kwargs):
             raise AssertionError("Unexpected real-process API attempted")
 
@@ -142,7 +151,8 @@ class SelectedPackageReview(unittest.TestCase):
             stack.enter_context(patch.object(sys, "argv", [str(CANDIDATE), *args]))
             stack.enter_context(patch.object(subprocess, "run", fake_run))
             stack.enter_context(patch.object(subprocess, "Popen", FakePopen))
-            for name in ("call", "check_call", "check_output"):
+            stack.enter_context(patch.object(subprocess, "check_output", metadata))
+            for name in ("call", "check_call"):
                 stack.enter_context(patch.object(subprocess, name, forbidden))
             stack.enter_context(patch.object(os, "system", forbidden))
             stack.enter_context(patch.object(socket, "create_connection", forbidden))
@@ -239,6 +249,46 @@ class SelectedPackageReview(unittest.TestCase):
         self.assertFalse(config.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_keeps_previous_if_feature_is_duplicated_before_or_after_build(self):
+        base, _, config, root = self.install_fixture()
+        (base / "share/extensions/plan").mkdir(parents=True)
+        args = ("--package", "plan", "--install-for", str(base))
+        source = self.package / "extension.json"
+        original = source.read_text()
+        duplicate = json.dumps(dict(json.loads(original), required_features=["feature.one"] * 2))
+
+        def changed_source(package):
+            source.write_text(duplicate)
+            return self.binary
+
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.invoke(*args)
+            self.assertIn("Bundled IDs take precedence", self.stdout.getvalue())
+            previous = self.snapshot(root)
+            source.write_text(duplicate)
+            with self.assertRaisesRegex(SystemExit, "must not contain duplicate"):
+                self.invoke(*args)
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.snapshot(root), previous)
+            source.write_text(original)
+            with (patch.object(self.module, "selected_binary", changed_source),
+                  self.assertRaisesRegex(SystemExit, "must not contain duplicate")):
+                self.invoke(*args)
+            self.assertEqual(self.snapshot(root), previous)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_rejects_matching_but_out_of_range_protocol(self):
+        base, record, config, _ = self.install_fixture()
+        source = self.package / "extension.json"
+        source.write_text(json.dumps(dict(json.loads(source.read_text()), protocol=1 << 32)))
+        record.write_text(json.dumps({"desktop_protocol": 1 << 32, "desktop_features": []}))
+        with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
+              self.assertRaisesRegex(SystemExit, "invalid Desktop compatibility metadata")):
+            self.invoke("--package", "plan", "--install-for", str(base))
+        self.assertFalse(self.calls)
+        self.assertFalse(config.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
     def test_failed_install_update_keeps_previous_package(self):
         base, _, config, root = self.install_fixture()
         args = ("--package", "plan", "--install-for", str(base))
@@ -301,6 +351,111 @@ class SelectedPackageReview(unittest.TestCase):
         self.assertEqual(self.snapshot(root), before)
         self.assertEqual([path.name for path in root.iterdir()], ["plan"])
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_retries_after_desktop_releases_the_directory(self):
+        import fcntl
+
+        base, _, config, root = self.install_fixture()
+        args = ("--package", "plan", "--install-for", str(base))
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.invoke(*args)
+            previous = self.snapshot(root)
+            self.binary.write_bytes(b"replacement")
+            owner = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                syscall = fcntl.flock
+
+                def nonblocking(fd, flags):
+                    self.assertTrue(flags & fcntl.LOCK_NB)
+                    syscall(fd, flags)
+
+                with patch.object(fcntl, "flock", nonblocking), self.assertRaisesRegex(
+                        SystemExit, "extension directory is busy; retry installation"):
+                    self.invoke(*args)
+                self.assertEqual(self.snapshot(root), previous)
+                self.assertEqual(list(root.iterdir()), [root / "plan"])
+                self.assertNotIn("Installed", self.stdout.getvalue())
+            finally:
+                os.close(owner)
+            self.invoke(*args)
+            self.assertEqual((root / "plan/bin/plan").read_bytes(), b"replacement")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_checks_the_whole_set_after_another_publisher_finishes(self):
+        import fcntl
+
+        base, _, config, root = self.install_fixture()
+        files = self.packages / "files/bin/files"
+        files.chmod(0o755)
+        syscall = fcntl.flock
+
+        def finish_other_install(fd, flags):
+            (root / "files").symlink_to(self.packages / "files")
+            syscall(fd, flags)
+
+        with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
+              patch.object(self.module, "selected_binary", side_effect=[self.binary, files]),
+              patch.object(fcntl, "flock", finish_other_install),
+              self.assertRaisesRegex(SystemExit, "destination is a symlink")):
+            self.invoke("--package", "plan", "--package", "files", "--install-for", str(base))
+        self.assertEqual(list(root.iterdir()), [root / "files"])
+        self.assertTrue((root / "files").is_symlink())
+        self.assertEqual(self.snapshot(self.packages / "files"), self.sibling_before)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_late_publication_failure_rolls_back_already_installed_packages(self):
+        base, _, config, root = self.install_fixture()
+        args = ("--package", "plan", "--package", "files", "--install-for", str(base))
+        files = self.packages / "files/bin/files"
+        files.chmod(0o755)
+        with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
+              patch.object(self.module, "selected_binary", side_effect=[self.binary, files] * 3)):
+            self.invoke(*args)
+            old = self.snapshot(root)
+            self.binary.write_bytes(b"replacement")
+            exchange = self.module.exchange_directories
+
+            def fail_second(staged, destination):
+                if destination.name == "files":
+                    raise OSError("late publication failure")
+                exchange(staged, destination)
+
+            with (patch.object(self.module, "exchange_directories", fail_second),
+                  self.assertRaisesRegex(SystemExit, "late publication failure")):
+                self.invoke(*args)
+            self.assertEqual(self.snapshot(root), old)
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["files", "plan"])
+            self.invoke(*args)
+            self.assertEqual((root / "plan/bin/plan").read_bytes(), b"replacement")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_failed_rollback_retains_the_previous_install_and_both_errors(self):
+        root = self.root / "user"
+        artifacts = {self.packages / name: (self.binary, f"bin/{name}") for name in ("plan", "files")}
+        with redirect_stdout(io.StringIO()):
+            self.module.selected_install(artifacts, root, (4, set()))
+        old = self.snapshot(root / "plan")
+        self.binary.write_bytes(b"replacement")
+        exchange = self.module.exchange_directories
+        calls = []
+
+        def publish_then_fail(staged, destination):
+            calls.append(destination.name)
+            if len(calls) == 1:
+                return exchange(staged, destination)
+            raise OSError("publish refused" if len(calls) == 2 else "restore refused")
+
+        with (redirect_stdout(io.StringIO()) as log,
+              patch.object(self.module, "exchange_directories", publish_then_fail),
+              self.assertRaisesRegex(SystemExit, "publish refused.*restore refused") as error):
+            self.module.selected_install(artifacts, root, (4, set()))
+        self.assertNotIn("Installed", log.getvalue())
+        self.assertEqual(calls, ["plan", "files", "plan"])
+        backup, = root.glob(".extension-install-*")
+        self.assertIn(str(backup), str(error.exception))
+        self.assertEqual(self.snapshot(backup / "plan"), old)
+
     def test_bundle_and_selected_zip_share_the_installed_layout(self):
         import shutil
 
@@ -349,6 +504,61 @@ class SelectedPackageReview(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "plan: no LICENSE"):
                 self.invoke("--output", str(self.dist))
         self.assert_untouched()
+
+    def test_late_zip_validation_failure_does_not_publish_the_first_archive(self):
+        with (patch.object(self.module, "binaries", return_value={}),
+              patch.object(zipfile.ZipFile, "testzip", side_effect=[None, "bad member"]),
+              self.assertRaisesRegex(SystemExit, "plan: failed ZIP validation")):
+            self.invoke("--output", str(self.dist))
+        self.assert_untouched()
+        self.assertFalse(self.stdout.getvalue())
+        self.assertEqual(sorted(p.name for p in self.dist.iterdir()), ["files.zip", "plan.zip"])
+
+    def test_late_file_failure_restores_the_previous_set_without_hardlinks(self):
+        release = self.root / "cache/release"
+        release.mkdir(parents=True)
+        for name in ("files", "plan"):
+            (release / name).write_bytes(b"new")
+        replace = os.replace
+        for flags in (("--dev",), ("--output", str(self.dist))):
+            calls = []
+
+            def fail_second(staged, destination):
+                calls.append(destination)
+                if len(calls) == 2:
+                    raise OSError("second publication")
+                replace(staged, destination)
+
+            with (self.subTest(flags=flags),
+                  patch.dict(os.environ, {"CARGO_TARGET_DIR": str(release.parent)}),
+                  patch.object(os, "link", side_effect=OSError("no links")),
+                  patch.object(os, "replace", fail_second),
+                  self.assertRaisesRegex(OSError, "second publication")):
+                self.invoke("--no-build", *flags)
+            self.assert_untouched()
+            self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
+            self.assertFalse(self.stdout.getvalue())
+            self.assertEqual(list(self.root.rglob(".package-*")), [])
+
+    def test_zip_failed_restore_reports_both_errors_and_keeps_the_old_file(self):
+        replace = os.replace
+        calls = []
+
+        def fail_after_first(staged, destination):
+            calls.append(destination.name)
+            if len(calls) == 1:
+                return replace(staged, destination)
+            raise OSError("publish refused" if len(calls) == 2 else "restore refused")
+
+        with (patch.object(self.module, "binaries", return_value={}),
+              patch.object(os, "replace", fail_after_first),
+              self.assertRaisesRegex(ValueError, "publish refused.*restore refused") as caught):
+            self.invoke("--output", str(self.dist))
+        self.assertFalse(self.stdout.getvalue())
+        self.assertEqual(calls, ["files.zip", "plan.zip", "files.zip"])
+        self.assertEqual((self.dist / "plan.zip").read_bytes(), b"old-plan-zip")
+        saved, = (p for p in self.dist.glob(".package-*/old") if p.read_bytes() == b"old-files-zip")
+        self.assertIn(str(saved.parent), str(caught.exception))
 
     def test_full_zip_write_failure_preserves_previous_archive_and_removes_temporary(self):
         with self.assertRaisesRegex(OSError, "synthetic disk failure"):
@@ -570,6 +780,28 @@ class SelectedPackageReview(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (self.package / "bin").iterdir()), ["plan"])
         self.assert_untouched()
 
+    def test_full_dev_stages_all_copies_before_replacing_running_binaries(self):
+        release = self.root / "custom-cache/release"
+        release.mkdir(parents=True)
+        for name in ("files", "plan"):
+            (release / name).write_bytes(b"updated")
+        copy = self.module.shutil.copy2
+
+        def fail_second(source, destination):
+            copy(source, destination)
+            if source.name == "plan":
+                raise OSError("failed second copy")
+
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(release.parent)}):
+            with patch.object(self.module.shutil, "copy2", fail_second), self.assertRaisesRegex(
+                    OSError, "failed second copy"):
+                self.invoke("--dev", "--no-build")
+            self.assert_untouched()
+            self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
+            self.invoke("--dev", "--no-build")
+            for name in ("files", "plan"):
+                self.assertEqual((self.packages / name / "bin" / name).read_bytes(), b"updated")
+
     def test_zip_partial_write_failure_preserves_old_archive(self):
         original = zipfile.ZipFile.write
         def partial_write(archive, *args, **kwargs):
@@ -694,17 +926,34 @@ class SelectedPackageReview(unittest.TestCase):
             with zipfile.ZipFile(self.dist / f"{name}.zip") as archive:
                 self.assertEqual(archive.read(f"bin/{name}"), f"new default {name}".encode())
 
-    def test_split_build_preserves_order_and_scopes_even_one_isolated_group(self):
+    def test_split_build_follows_sdk_dependency_not_package_name(self):
         files = self.packages / "files"
-        with patch.object(self.module, "built_binaries", side_effect=lambda group, cmd: {p: p for p in group}) as cargo:
-            with patch.object(self.module, "HTTP_FREE_PACKAGES", {"files"}):
-                self.assertEqual(list(self.module.binaries(isolate_http_free=True)), [files, self.package])
+        opt_out = {"name": "proteus-extension", "kind": None, "uses_default_features": False,
+                   "features": [], "rename": "sdk"}
+        records = [
+            {"manifest_path": str(files / "Cargo.toml"),
+             "dependencies": [opt_out, dict(opt_out, kind="dev", uses_default_features=True)]},
+            {"manifest_path": str(self.package / "Cargo.toml"),
+             "dependencies": [dict(opt_out, uses_default_features=True)]},
+        ]
+        with (patch.object(subprocess, "check_output", side_effect=lambda *a, **kw: json.dumps({"packages": records})),
+              patch.object(self.module, "built_binaries", side_effect=lambda group, cmd: {p: p for p in group}) as cargo):
+            self.assertEqual(list(self.module.binaries()), [files, self.package])
+            self.assertEqual([call.args[1][6:] for call in cargo.call_args_list],
+                             [["-p", "extension-files"], ["-p", "extension-plan"]])
+            cargo.reset_mock()
+            records[1]["dependencies"] = [dict(opt_out, features=["http-api"])]
+            self.module.binaries()
             self.assertEqual(cargo.call_count, 2)
             cargo.reset_mock()
-            with patch.object(self.module, "HTTP_FREE_PACKAGES", {"files", "plan"}):
-                self.module.binaries(isolate_http_free=True)
+            records[1]["dependencies"] = [opt_out]
+            self.module.binaries()
             cargo.assert_called_once()
             self.assertEqual(cargo.call_args.args[1][6:], ["-p", "extension-files", "-p", "extension-plan"])
+            records.pop()
+            with self.assertRaisesRegex(SystemExit, "plan: package not found"):
+                self.module.binaries()
+            cargo.assert_called_once()
 
     def test_no_build_reuses_complete_set_without_cargo(self):
         target = self.root / "relative cache/release"

@@ -1284,7 +1284,7 @@ fn oversized_history_is_rendered_without_becoming_a_cache_owner() {
 }
 
 #[test]
-fn closing_one_preview_keeps_sibling_data_and_session_change_discards_cache() {
+fn closing_one_preview_keeps_sibling_data() {
     let mut fake = Fake::new();
     let document = crate::model::Document::Commit("abc1234");
     let first = fake.git.document(&fake.host, "test", &document).unwrap();
@@ -1303,17 +1303,6 @@ fn closing_one_preview_keeps_sibling_data_and_session_change_discards_cache() {
             .filter(|(path, _)| path == "/workspace/commit")
             .count(),
         1
-    );
-    fake.git.session_changed(&mut fake.host);
-    fake.git.commit_details(&fake.host, "abc1234").unwrap();
-    assert_eq!(
-        fake.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(path, _)| path == "/workspace/commit")
-            .count(),
-        2
     );
 }
 
@@ -1543,16 +1532,6 @@ fn rebound_panel_releases_only_its_history_tab() {
     assert!(find(panel_history(&a), "list").is_none());
     assert!(find(panel_history(&render_panel_view(&mut fake, "b")), "list").is_some());
     assert_eq!(log_reads(&fake), 1);
-}
-
-#[test]
-fn session_change_keeps_the_existing_tab_reset_policy() {
-    let mut fake = panel_view_fixture();
-    select_panel_tab(&mut fake, "a", json!(1));
-    select_panel_tab(&mut fake, "b", json!(1));
-    fake.git.session_changed(&mut fake.host);
-    assert!(fake.git.panels.is_empty());
-    // This checks the extension callback, not native selected-tab reconciliation.
 }
 
 #[test]

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use proteus_extension::ui::{
     Node, badge_preview_with, metric_badge, muted, note, select_owned, setting_row, stack, text,
 };
-use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, bail, json, run};
+use proteus_extension::{
+    Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, bail, json, run,
+};
 use sample::{Model, Sample, decimal};
 
 const POLL: Duration = Duration::from_secs(2);
@@ -149,7 +151,7 @@ struct Tps {
     measurement: Measurement,
     average: Option<Option<f64>>,
     running: bool,
-    sampling_visible: bool,
+    readers: ViewReaders,
     refresh: Refresh,
 }
 
@@ -160,7 +162,7 @@ impl Default for Tps {
             measurement: Measurement::Loading,
             average: None,
             running: false,
-            sampling_visible: false,
+            readers: ViewReaders::default(),
             refresh: Refresh::Requested,
         }
     }
@@ -199,20 +201,17 @@ impl Extension for Tps {
     }
 
     fn poll(&self) -> Option<Duration> {
-        if !self.sampling_visible {
+        if self.readers.is_empty() {
             return None;
         }
         self.refresh.poll_delay(self.running)
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
-        if matches!(surface, Surface::Page | Surface::Preview) {
-            // A view can change surface without closing. Pause, rather than
-            // exhaust, pending cache retries when only static views remain.
-            if self.sampling_visible {
-                self.sampling_visible = host.has_session_view(|surface, _| reads_samples(surface));
-            }
-            if host.is_poll_render() {
+        // Settings and previews can replace a sampling view without closing it.
+        if !reads_samples(surface) {
+            self.readers.release(view);
+            if host.is_poll_render() && matches!(surface, Surface::Page | Surface::Preview) {
                 return Ok(());
             }
         }
@@ -251,6 +250,7 @@ impl Extension for Tps {
         if self.model.as_ref().map(Model::key) != model {
             host.invalidate_http_reads();
             *self = Self {
+                readers: std::mem::take(&mut self.readers),
                 model: model.map(|(provider, name)| Model {
                     provider: provider.to_owned(),
                     name: name.to_owned(),
@@ -260,7 +260,11 @@ impl Extension for Tps {
         }
         let addressed = host.session.is_some();
         let can_read = addressed && host.server.is_some();
-        self.sampling_visible = addressed;
+        if addressed {
+            self.readers.acquire(host, view);
+        } else {
+            self.readers.release(view);
+        }
         self.running = !state.at("execution").at("active").is_null()
             || state
                 .at("activity")
@@ -350,6 +354,10 @@ impl Extension for Tps {
             );
         }
         Ok(())
+    }
+
+    fn closed(&mut self, _: &mut Host, view: &str) {
+        self.readers.release(view);
     }
 
     fn event(&mut self, host: &mut Host, event: &str) {
@@ -496,6 +504,30 @@ mod scope_tests {
         tps.render(&mut host, "slot", Surface::Page, None).unwrap();
         assert_eq!(tps.poll(), None);
         tps.render(&mut host, "slot", Surface::Popup, None).unwrap();
+        assert!(tps.poll().is_some());
+        assert_eq!(tps.refresh.retries(), 3);
+    }
+
+    #[test]
+    fn closing_the_last_live_view_pauses_polling_without_consuming_retries() {
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        let mut tps = Tps {
+            refresh: Refresh::Waiting {
+                until: Instant::now() + POLL,
+                retries: 3,
+            },
+            ..Tps::default()
+        };
+        tps.render(&mut host, "settings", Surface::Page, None)
+            .unwrap();
+        tps.render(&mut host, "one", Surface::Badge, None).unwrap();
+        tps.render(&mut host, "two", Surface::Popup, None).unwrap();
+        tps.closed(&mut host, "one");
+        assert!(tps.poll().is_some());
+        tps.closed(&mut host, "two");
+        assert_eq!(tps.poll(), None);
+        tps.render(&mut host, "one", Surface::Badge, None).unwrap();
         assert!(tps.poll().is_some());
         assert_eq!(tps.refresh.retries(), 3);
     }

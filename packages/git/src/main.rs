@@ -26,7 +26,7 @@ use proteus_extension::{
 
 use details::GraphHit;
 use history::Pages;
-use model::{Document, Group};
+use model::{AmendDraft, CollapsedSections, Document, Group};
 
 const POLL: Duration = Duration::from_secs(5);
 const REMOTE: Duration = Duration::from_secs(130);
@@ -52,7 +52,7 @@ pub struct Git {
     head_parent: Option<(String, bool)>,
     /// Even a null or partial reply establishes the first detailed baseline.
     has_detailed_snapshot: bool,
-    collapsed: HashSet<&'static str>,
+    collapsed: CollapsedSections,
     group: Group,
     /// One sparse record per panel, not per worktree. The host owns tab selection.
     panels: HashMap<String, PanelSelection>,
@@ -82,27 +82,6 @@ pub struct Git {
 struct PanelSelection {
     row: Option<String>,
     history: bool,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum AmendDraft {
-    #[default]
-    Off,
-    Authored,
-    LegacyPrefill,
-    Loading,
-    Ready,
-    Unavailable,
-}
-
-impl AmendDraft {
-    fn wait(self) -> Option<&'static str> {
-        match self {
-            Self::Loading => Some("Загрузка исходного сообщения коммита…"),
-            Self::Unavailable => Some("Введите сообщение или выберите Amend заново"),
-            _ => None,
-        }
-    }
 }
 
 fn amend_text(subject: &str, body: &str) -> Rc<str> {
@@ -221,7 +200,8 @@ fn preview(host: &Host) -> Value {
         json!({"path":"src/main.rs","status":"modified","staged":false}),
         json!({"path":"README.md","status":"added","staged":true}),
     ];
-    let (rows, _) = panel::change_rows(&entries, Group::default(), &HashSet::new(), None);
+    let collapsed = CollapsedSections::default();
+    let (rows, _) = panel::change_rows(&entries, Group::default(), &collapsed, None);
     badge_preview(host, badge_face("main"), tree("git-preview", rows, "tree"))
 }
 
@@ -240,15 +220,6 @@ impl Extension for Git {
 
     fn poll_badges_last() -> bool {
         true
-    }
-
-    fn session_changed(&mut self, _: &mut Host) {
-        *self = Self {
-            group: self.group,
-            editor_collapsed: self.editor_collapsed,
-            collapsed: std::mem::take(&mut self.collapsed),
-            ..Self::default()
-        };
     }
 
     fn event(&mut self, _: &mut Host, event: &str) {
@@ -341,7 +312,7 @@ impl Extension for Git {
             return Ok(());
         };
         if document.reads_worktree() {
-            self.diffs.read_from(view);
+            self.diffs.read_from(host, view);
             self.refresh(host)?;
         } else {
             self.diffs.release_reader(view);
@@ -487,7 +458,7 @@ impl Extension for Git {
                 let path = value.as_str().unwrap_or("");
                 self.select_row(host, view, path);
                 self.diffs.remove(path);
-                host.open_document(&Document::Diff(path).argument(), true, true);
+                host.open_document(&Document::diff_argument(path), true, true);
             }
             "changes_page" => {
                 if surface == Some(Surface::Document)
@@ -502,9 +473,9 @@ impl Extension for Git {
             "diff_all" => {
                 // The panel opens this document. A retry in the document
                 // also drops the failed read before reloading its patches.
-                let argument = Document::Changes.argument();
+                let argument = Document::CHANGES_ARGUMENT;
                 if host.surface(view) == Some(Surface::Document)
-                    && host.argument(view) == Some(argument.as_str())
+                    && host.argument(view) == Some(argument)
                 {
                     self.invalidate_status_read(host);
                 }
@@ -512,7 +483,7 @@ impl Extension for Git {
                 for page in self.change_pages.values_mut() {
                     page.refresh();
                 }
-                host.open_document(&argument, true, true);
+                host.open_document(argument, true, true);
             }
             "graph" => {
                 // Only an explicit jump from a commit document targets that commit.
@@ -527,7 +498,7 @@ impl Extension for Git {
                     }
                     self.commit = Some(hash.to_owned());
                 }
-                host.open_document(&Document::Graph.argument(), false, true);
+                host.open_document(Document::GRAPH_ARGUMENT, false, true);
             }
             "open_commit" | "keep_commit" => {
                 let hash = value.as_str().unwrap_or("");
@@ -977,21 +948,13 @@ impl Git {
         if let Some(typed) = typed {
             self.edit_message(typed);
         }
-        if let Some(reason) = self.draft.wait() {
-            self.error = Some(reason.to_owned());
-            return;
-        }
-        let entries = self.changes.list("entries");
-        let counts = model::Counts::scan(entries);
-        let suggestion = if self.message.is_empty() {
-            counts.suggestion()
-        } else {
-            None
-        };
-        let button =
-            model::commit_button(counts, self.amend(), &self.message, suggestion.as_deref());
-        let message = match button.message {
-            Ok(message) => message,
+        let (message, all_tracked) = match model::commit_request(
+            || model::Counts::scan(self.changes.list("entries")),
+            self.draft,
+            &self.message,
+            |counts| counts.suggestion().map(std::borrow::Cow::Owned),
+        ) {
+            Ok(request) => request,
             Err(reason) => {
                 self.error = Some(reason.to_owned());
                 return;
@@ -999,7 +962,7 @@ impl Git {
         };
         let body = json!({"message": message, "amend": self.amend(),
                           "signoff": self.signoff, "no_verify": self.no_verify,
-                          "all_tracked": button.all_tracked});
+                          "all_tracked": all_tracked});
         self.submit(
             host,
             "/workspace/commit",

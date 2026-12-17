@@ -107,7 +107,7 @@ impl Host {
         let (id, kind, value) = self.pending.iter().next_back().expect("just queued");
         self.send_ref(&Message {
             context: self.current_context.as_deref(),
-            view: self.current_view.as_deref(),
+            view: self.current_view(),
             id,
             session_dir: session,
             setting: Setting { id: kind, value },

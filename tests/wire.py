@@ -88,7 +88,7 @@ def topology():
 WRITES=[]
 READS=[]
 USAGE_SOURCES=[]
-USAGE_CACHE_MISSES=set()
+USAGE_MISSES=set()
 CONTEXT_VIEWS=[]
 ROOT_LISTS=[]
 TOOL_QUERIES=[]
@@ -182,7 +182,7 @@ class Api(http.server.BaseHTTPRequestHandler):
         elif path=="/usage":
             USAGE_SOURCES.append(query.get("source", [None])[0])
             session = query.get("session_dir", [None])[0]
-            if session in USAGE_CACHE_MISSES and USAGE_SOURCES[-1] == "cache":
+            if session in USAGE_MISSES:
                 data = None
             else:
                 data = {"requests": []} if session == "/empty-metrics" else usage()
@@ -1070,7 +1070,7 @@ def exercise(packages=PACKAGES):
                     ], popup
                     assert all(node["type"] == "text" and node["size"] == "small" for node in popup["children"]), popup
                     assert READS[read_start:].count(("/usage", "/session")) == 1, READS[read_start:]
-                    assert USAGE_SOURCES[-1] == "cache", USAGE_SOURCES
+                    assert USAGE_SOURCES[-1] is None, USAGE_SOURCES
                     assert not any(path == "/context" for path, _ in READS[read_start:]), READS[read_start:]
                     assert "document" not in surfaces, surfaces
                     assert surfaces["page"]["embedded"] is True, surfaces
@@ -1131,8 +1131,8 @@ def exercise(packages=PACKAGES):
                         assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
                         restored.render("popup")
                         assert READS[start:] == [("/usage", "/session")], READS[start:]
-                        assert USAGE_SOURCES[source_start:] == ["cache"], USAGE_SOURCES
-                        USAGE_CACHE_MISSES.update(["/session", "/cold-usage"])
+                        assert USAGE_SOURCES[source_start:] == [None], USAGE_SOURCES
+                        USAGE_MISSES.update(["/session", "/cold-usage"])
                         try:
                             start = len(READS)
                             restored.send({"type":"event", "event":"run_settled", "session_dir":"/session"})
@@ -1150,7 +1150,7 @@ def exercise(packages=PACKAGES):
                             badge = restored.wait(lambda message: message["type"] == "badge" and message.get("view") == "cold-badge")
                             assert badge["face"]["text"] == "Объём", badge
                         finally:
-                            USAGE_CACHE_MISSES.difference_update(["/session", "/cold-usage"])
+                            USAGE_MISSES.difference_update(["/session", "/cold-usage"])
                     finally:
                         restored.close()
                 elif identity=="markdown-render":

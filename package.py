@@ -5,7 +5,7 @@ Rust packages are built with cargo; their manifest runs `bin/<name>`, which
 `--dev` also places into the source tree for local runs and tests.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 import re
@@ -24,33 +24,49 @@ SOURCE = ("src", "Cargo.toml", "bin", "__pycache__", "*.pyc", "update-vendor.py"
 CARGO_RELEASE = ("cargo", "build", "--release", "--locked", "--quiet")
 CARGO_JSON = "--message-format=json-render-diagnostics"
 
-# These packages opt out of the SDK's HTTP feature. Cargo would turn it
-# back on if they shared the normal extension build.
-HTTP_FREE_PACKAGES = frozenset(("json-render", "markdown-render", "mermaid-render", "mode", "model", "terminal"))
+
+def sdk_groups(packages):
+    """Keep each package's requested SDK features out of other Cargo builds."""
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version=1", "--locked", "--offline"],
+        cwd=ROOT))
+    dependencies = {Path(crate["manifest_path"]).parent: crate["dependencies"]
+                    for crate in metadata["packages"]}
+    groups = {}
+    for package in packages:
+        deps = dependencies.get(package.resolve())
+        if deps is None:
+            raise SystemExit(f"{package.name}: package not found in the Cargo workspace")
+        # Cargo resolves workspace dependencies and reports the original crate
+        # name even for aliases. Development/build dependencies are separate.
+        features = tuple(sorted(
+            (dep["uses_default_features"], tuple(sorted(dep["features"])))
+            for dep in deps if dep["kind"] is None and dep["name"] == "proteus-extension"
+        ))
+        groups.setdefault(features, []).append(package)
+    return groups
 
 
-def binaries(build=True, *, isolate_http_free=False):
+def binaries(build=True):
     """Build Rust packages and map their folders to verified artifacts."""
     programs = {}
     for manifest in sorted(PACKAGES.glob("*/Cargo.toml")):
         package = manifest.parent
         program = json.loads((package / "extension.json").read_text())["command"][0]
         if program.startswith("bin/"):
+            if ".." in Path(program).parts:
+                raise SystemExit(f"{package.name}: invalid binary path")
             programs[package] = program
     if not programs:
         return {}
     if build:
-        ordinary, http_free = [], []
-        for package in programs:
-            group = http_free if isolate_http_free and package.name in HTTP_FREE_PACKAGES else ordinary
-            group.append(package)
+        groups = sdk_groups(programs)
         # Return manifest order even when builds are split by SDK features.
         artifacts = dict.fromkeys(programs)
-        for group in (ordinary, http_free):
-            if not group:
-                continue
+        for features, group in groups.items():
             command = [*CARGO_RELEASE, CARGO_JSON]
-            if http_free:
+            # Even a single opt-out group must exclude the SDK workspace member.
+            if features or len(groups) > 1:
                 command.extend(arg for p in group for arg in ("-p", f"extension-{p.name}"))
             paths = built_binaries(group, command)
             for package in group:
@@ -63,28 +79,34 @@ def binaries(build=True, *, isolate_http_free=False):
     return {package: (target / Path(program).name, program) for package, program in programs.items()}
 
 
-def place(artifact, destination):
-    binary, program = artifact
-    target = destination / program
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(binary, target)
+def complete_set(build):
+    """A bundle can also contain non-Cargo packages with no built artifact."""
+    built = binaries(build=build)
+    return {path.parent: built.get(path.parent) for path in sorted(PACKAGES.glob("*/extension.json"))}
 
 
-def stage_package(source, destination, artifact):
-    """Stage the same distributable layout for a bundle or a standalone ZIP."""
+def selected_set(packages):
+    return {package: (selected_binary(package), f"bin/{package.name}") for package in packages}
+
+
+def stage_package(root, source, artifact):
+    """Materialize the same distributable layout for bundles, ZIPs and user installs."""
+    destination = root / source.name
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*SOURCE))
     if artifact is not None:
-        place(artifact, destination)
+        binary, program = artifact
+        target = destination / program
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(binary, target)
     # copytree follows the crate's LICENSE-GPL/LICENSE-APACHE symlink.
     if not any(path.is_file() for path in destination.glob("LICENSE*")):
         raise SystemExit(f"{source.name}: no LICENSE-GPL or LICENSE-APACHE")
+    return destination
 
 
-def _stage_bundle(root, built):
-    """Prepare every package before publishing a bundle or its first ZIP."""
-    for manifest in sorted(PACKAGES.glob("*/extension.json")):
-        source = manifest.parent
-        stage_package(source, root / source.name, built.get(source))
+def stage_packages(root, artifacts):
+    """Finish the entire batch before publishing the bundle or its first ZIP."""
+    return [stage_package(root, source, artifact) for source, artifact in artifacts.items()]
 
 
 def assemble(destination, build=True):
@@ -94,21 +116,20 @@ def assemble(destination, build=True):
         if not destination.is_dir() or any(destination.iterdir()):
             raise SystemExit(f"Bundle destination must be a new or empty directory: {destination}")
         mode = stat.S_IMODE(destination.stat().st_mode)
-    built = binaries(build=build, isolate_http_free=True)
+    artifacts = complete_set(build)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         staged = Path(temporary) / "bundle"
         staged.mkdir()
-        _stage_bundle(staged, built)
+        stage_packages(staged, artifacts)
         if mode is not None:
             staged.chmod(mode)
         os.replace(staged, destination)
 
 
-def develop(build=True):
-    """Puts fresh binaries next to the manifests of the source tree."""
-    for package, artifact in binaries(build=build).items():
-        place(artifact, package)
+def _matches_command(manifest, program):
+    return (isinstance(command := manifest.get("command"), list) and bool(command)
+            and command[0] == program and all(isinstance(arg, str) for arg in command))
 
 
 def selected_package(name):
@@ -128,10 +149,7 @@ def selected_package(name):
         raise SystemExit(f"{name}: invalid extension.json: {error}") from error
     if not isinstance(manifest, dict) or manifest.get("id") != name:
         raise SystemExit(f"{name}: manifest id must equal the package folder")
-    command = manifest.get("command")
-    if (not isinstance(command, list) or not command
-            or not all(isinstance(argument, str) for argument in command)
-            or command[0] != f"bin/{name}"):
+    if not _matches_command(manifest, f"bin/{name}"):
         raise SystemExit(f"{name}: expected command bin/{name}")
     if not any(path.is_file() for path in package.glob("LICENSE*")):
         raise SystemExit(f"{name}: no LICENSE-GPL or LICENSE-APACHE")
@@ -211,33 +229,88 @@ def built_binaries(packages, command):
     return artifacts
 
 
-@contextmanager
-def _staged_file(destination):
-    """Replace a file only after writing and any validation finish."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
-    os.close(descriptor)
+class RollbackFailed(ValueError):
+    """The private stage may still contain the only copy of an earlier release."""
+
+
+def publish_set(items, commit, restore):
+    """Return previously published entries in reverse order if a later one fails."""
+    published = []
     try:
-        yield temporary
-        os.replace(temporary, destination)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+        for staged, destination in items:
+            identity = staged.lstat()
+            previous = commit(staged, destination)
+            published.append((staged, destination, identity, previous))
+    except BaseException as error:
+        failures = []
+        for staged, destination, identity, previous in reversed(published):
+            try:
+                if not os.path.samestat(identity, destination.lstat()):
+                    reason = "installed directory changed" if stat.S_ISDIR(identity.st_mode) else "published file changed"
+                    raise OSError(reason)
+                if previous is None:
+                    os.rename(destination, staged)
+                else:
+                    restore(previous, destination)
+            except Exception as failure:
+                failures.append(f"{destination}: {failure}")
+        if failures:
+            raise RollbackFailed(f"{error}; rollback failed for {'; '.join(failures)}") from error
+        raise
 
 
-def selected_develop(package, binary):
-    destination = package / "bin" / package.name
-    if destination.parent.is_symlink():
-        raise SystemExit(f"{package.name}: bin must not be a symlink")
-    with _staged_file(destination) as temporary:
-        shutil.copy2(binary, temporary)
+def replace_file(staged, destination):
+    # Keep the live pathname present even on filesystems without hard links.
+    try:
+        mode = destination.lstat().st_mode
+    except FileNotFoundError:
+        previous = None
+    else:
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            raise OSError(f"Not a package file: {destination}")
+        previous = staged.with_name("old")
+        try:
+            os.link(destination, previous, follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            shutil.copy2(destination, previous, follow_symlinks=False)
+    os.replace(staged, destination)
+    return previous
 
 
-def selected_archive(package, binary, output):
-    """Stage one complete package and atomically publish only its ZIP."""
-    with tempfile.TemporaryDirectory() as directory:
-        staged = Path(directory) / package.name
-        stage_package(package, staged, (binary, f"bin/{package.name}"))
-        publish_archive(staged, output)
+@contextmanager
+def staged_files():
+    """Write and check the full set on its destination filesystems before committing."""
+    items = []
+    with ExitStack() as cleanup:
+        def stage(destination):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            work = Path(tempfile.mkdtemp(prefix=".package-", dir=destination.parent))
+            cleanup.callback(discard_stage, work)
+            path = work / "new"
+            path.touch(mode=0o600)
+            items.append((path, destination))
+            return path
+
+        yield stage
+        if len(items) == 1:
+            os.replace(*items[0])
+            return
+        try:
+            publish_set(items, replace_file, os.replace)
+        except RollbackFailed as error:
+            cleanup.pop_all()
+            paths = "; ".join(f"{dst}: {src.parent}" for src, dst in items)
+            raise RollbackFailed(f"{error}; recovery directories: {paths}") from error
+
+
+def develop(artifacts):
+    """Finish every copy before replacing the first live dev executable."""
+    with staged_files() as stage:
+        for package, (binary, program) in artifacts.items():
+            if any((package / parent).is_symlink() for parent in Path(program).parents):
+                raise SystemExit(f"{package.name}: invalid development binary directory")
+            temporary = stage(package / program)
+            shutil.copy2(binary, temporary)
 
 
 def ready_desktop(base):
@@ -249,7 +322,7 @@ def ready_desktop(base):
         record = json.loads((base / "share/release-sources.json").read_text())
         protocol = record["desktop_protocol"]
         features = record["desktop_features"]
-        if (type(protocol) is not int or protocol <= 0 or not isinstance(features, list)
+        if (type(protocol) is not int or not 0 < protocol < (1 << 32) or not isinstance(features, list)
                 or not all(isinstance(feature, str) and feature for feature in features)):
             raise ValueError("invalid Desktop protocol or features")
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -271,9 +344,12 @@ def check_compatibility(package, desktop):
     required = manifest.get("required_features", [])
     if not isinstance(required, list) or not all(isinstance(feature, str) for feature in required):
         raise SystemExit(f"{package.name}: required_features must be a string array")
-    missing = sorted(set(required) - features)
+    unique = set(required)
+    missing = sorted(unique - features)
     if missing:
         raise SystemExit(f"{package.name}: ready Desktop lacks features: {', '.join(missing)}")
+    if len(unique) != len(required):
+        raise SystemExit(f"{package.name}: required_features must not contain duplicate entries")
     return manifest
 
 
@@ -314,48 +390,83 @@ def replaceable(destination):
     return True
 
 
+def discard_stage(directory):
+    """Only clean our private staging tree. Copied package directories may be read-only."""
+    try:
+        try:
+            shutil.rmtree(directory)
+        except PermissionError:
+            if not hasattr(os, "fwalk"):
+                raise
+            for _, _, _, fd in os.fwalk(directory, follow_symlinks=False):
+                os.fchmod(fd, 0o700)
+            shutil.rmtree(directory)
+    except OSError as error:
+        print(f"Cannot clean extension staging directory {directory}: {error}", file=sys.stderr)
+
+
+def replace_install(staged, destination):
+    if replaceable(destination):
+        exchange_directories(staged, destination)
+        return staged
+    os.rename(staged, destination)
+    return None
+
+
+def publish_installs(root, packages):
+    """Keep the Desktop root lock until every selected package is installed or rolled back."""
+    import fcntl  # --install-for is Linux-only
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("extension directory is busy; retry installation") from error
+        # A Desktop install may have replaced any destination during staging.
+        for _, destination in packages:
+            replaceable(destination)
+        publish_set(packages, replace_install, exchange_directories)
+    finally:
+        os.close(fd)
+    for _, destination in packages:
+        print(f"Installed {destination}", flush=True)
+
+
 def selected_install(artifacts, root, desktop):
-    """Stage all selected overrides before publishing each one atomically."""
+    """Stage the entire selection; delay publication until every package passes."""
     try:
         root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".extension-install-", dir=root) as directory:
+        with ExitStack() as cleanup:
+            directory = Path(tempfile.mkdtemp(prefix=".extension-install-", dir=root))
+            cleanup.callback(discard_stage, directory)
             staged_packages = []
-            for package, binary in artifacts.items():
-                staged = Path(directory) / package.name
-                program = f"bin/{package.name}"
-                stage_package(package, staged, (binary, program))
+            for package, artifact in artifacts.items():
+                staged = stage_package(directory, package, artifact)
+                program = artifact[1]
                 manifest = check_compatibility(staged, desktop)
-                command = manifest.get("command")
-                if (not isinstance(command, list) or not command or command[0] != program
-                        or not all(isinstance(argument, str) for argument in command)
-                        or not os.access(staged / program, os.X_OK)):
+                if not _matches_command(manifest, program) or not os.access(staged / program, os.X_OK):
                     raise ValueError(f"{package.name}: expected executable {program}")
-                destination = root / package.name
-                replaceable(destination)
-                staged_packages.append((staged, destination))
-            for staged, destination in staged_packages:
-                if replaceable(destination):
-                    exchange_directories(staged, destination)
-                else:
-                    os.rename(staged, destination)
-                print(f"Installed {destination}", flush=True)
+                staged_packages.append((staged, root / package.name))
+            try:
+                publish_installs(root, staged_packages)
+            except RollbackFailed as error:
+                cleanup.pop_all()
+                raise ValueError(f"{error}; recovery directory: {directory}") from error
     except (OSError, ValueError) as error:
         raise SystemExit(f"Cannot install packages in {root}: {error}") from error
-    print("Restart Proteus Desktop to load the installed packages.")
+    print("Restart Proteus Desktop to rescan user extensions. Bundled IDs take precedence.")
 
 
-def publish_archive(package, output):
-    """Publish a validated ZIP on the destination filesystem, in either mode."""
-    archive = output / (package.name + ".zip")
-    with _staged_file(archive) as temporary:
-        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
-            for path in sorted(package.rglob("*")):
-                if path.is_file():
-                    zipped.write(path, path.relative_to(package))
-        with zipfile.ZipFile(temporary) as zipped:
-            if zipped.testzip() is not None:
-                raise SystemExit(f"{package.name}: failed ZIP validation")
-    print(archive)
+def write_archive(package, temporary):
+    """Write and validate the same ZIP for both selected and complete releases."""
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
+        for path in sorted(package.rglob("*")):
+            if path.is_file():
+                zipped.write(path, path.relative_to(package))
+    with zipfile.ZipFile(temporary) as zipped:
+        if zipped.testzip() is not None:
+            raise SystemExit(f"{package.name}: failed ZIP validation")
 
 
 def main():
@@ -367,7 +478,7 @@ def main():
     parser.add_argument("--package", action="append", metavar="ID",
                         help="build only this package (repeat with --install-for)")
     parser.add_argument("--install-for", type=Path, metavar="PORTABLE",
-                        help="install selected user overrides compatible with this ready Desktop (Linux)")
+                        help="install selected user packages for this Desktop; bundled IDs take precedence (Linux)")
     args = parser.parse_args()
     if args.install_for is not None:
         if not args.package or args.dev or args.output is not None or args.bundle is not None:
@@ -383,9 +494,9 @@ def main():
         root = user_extension_root()
         for package in packages:
             check_compatibility(package, desktop)
-        artifacts = {package: selected_binary(package) for package in packages}
-        selected_install(artifacts, root, desktop)
+        selected_install(selected_set(packages), root, desktop)
         return
+    output = args.output or ROOT / "dist"
     if args.package:
         if len(args.package) != 1:
             parser.error("--package must be supplied exactly once")
@@ -398,25 +509,26 @@ def main():
         package = selected_package(args.package[0])
         if args.dev and (package / "bin").is_symlink():
             parser.error("the selected package bin directory must not be a symlink")
-        binary = selected_binary(package)
-        if args.dev:
-            selected_develop(package, binary)
-        else:
-            selected_archive(package, binary, args.output or ROOT / "dist")
-        return
-    args.output = args.output or ROOT / "dist"
-    if args.dev:
-        develop(build=not args.no_build)
-        return
-    if args.bundle:
+        artifacts = selected_set([package])
+    elif args.dev:
+        artifacts = binaries(build=not args.no_build)
+    elif args.bundle:
         assemble(args.bundle, build=not args.no_build)
         return
-    args.output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as directory:
-        staged = Path(directory)
-        _stage_bundle(staged, binaries(build=not args.no_build, isolate_http_free=True))
-        for package in sorted(staged.iterdir()):
-            publish_archive(package, args.output)
+    else:
+        output.mkdir(parents=True, exist_ok=True)
+        artifacts = complete_set(not args.no_build)
+
+    if args.dev:
+        develop(artifacts)
+    else:
+        with tempfile.TemporaryDirectory() as directory:
+            packages = stage_packages(Path(directory), artifacts)
+            with staged_files() as stage:
+                for package in packages:
+                    write_archive(package, stage(output / f"{package.name}.zip"))
+            for package in packages:
+                print(output / f"{package.name}.zip")
 
 
 if __name__ == "__main__":

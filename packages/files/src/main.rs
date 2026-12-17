@@ -104,11 +104,6 @@ impl Extension for Files {
         true
     }
 
-    fn session_changed(&mut self, _: &mut Host) {
-        // An addressed render can switch sessions before session_opened.
-        *self = Self::default();
-    }
-
     fn event(&mut self, host: &mut Host, event: &str) {
         if event == "navigation_changed"
             && let Some(document) = host
@@ -121,9 +116,7 @@ impl Extension for Files {
             self.project.reveal(document);
         }
         if matches!(event, "session_opened" | "run_settled") {
-            self.documents.clear();
-            self.deadline = None;
-            self.stale = true;
+            self.invalidate_file_reads();
         }
     }
 
@@ -229,9 +222,8 @@ impl Files {
         }
     }
 
-    /// A completed write invalidates its old directory listings immediately.
-    fn changed(&mut self) {
-        self.project.clear_listings();
+    fn invalidate_file_reads(&mut self) {
+        self.documents.clear();
         self.deadline = None;
         self.stale = true;
     }
@@ -674,7 +666,8 @@ mod tests {
         files.refresh_with(now, |_| Ok(Git::parse(&json!({"repository": true}))));
         assert_eq!(rows(&mut files, "old", &mut reads), ["", "old"]);
 
-        files.changed();
+        files.project.clear_listings();
+        files.invalidate_file_reads();
         files.refresh_with(now, |_| Err(proteus_extension::HttpPending.into()));
         assert_eq!(rows(&mut files, "new", &mut reads), ["", "new"]);
         assert!(files.git.repository);

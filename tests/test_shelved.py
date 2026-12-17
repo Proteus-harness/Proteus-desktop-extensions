@@ -1,4 +1,5 @@
 """Checks of the shelved Python architecture package (not shipped)."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -7,8 +8,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "shelved"))
-sys.path.insert(0, str(ROOT / "tests"))
-import schema
 
 
 def load(name, path):
@@ -18,8 +17,20 @@ def load(name, path):
     return module
 
 
-def check_tree(test, root):
-    schema.check(test, root)
+# Freeze only these archived fixture outputs; the current widget contract is
+# verified against shipped process output by Desktop's extension conformance.
+ARCHIVED_ROOTS = {
+    "assembly": "189d0bfdf0707288882bc108860a7ea7d424940020ae94e635084870788242aa",
+    "query": "97cf09cb352c8aa5392c720a543305754e578d49cf8a07bd801c8849fe515df7",
+    "catalog": "bbca1c4b91d9630888414c6b8ae9fd31907e2dbd21feaf551c0e6dc08721aabe",
+}
+
+
+def check_archived_root(test, case, root):
+    text = json.dumps(root, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+    fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    test.assertEqual(fingerprint, ARCHIVED_ROOTS[case], f"{case}: {text}")
 
 
 sys.path.insert(0, str(ROOT / "shelved/architecture"))
@@ -148,21 +159,23 @@ class ArchitectureTests(unittest.TestCase):
         worker.send = messages.append
         worker.session = "/one"; worker.snapshot = self.snapshot
         worker.render("page", "page", None)
-        root = messages[-1]["root"]; check_tree(self, root)
+        root = messages[-1]["root"]
+        check_archived_root(self, "assembly", root)
         page = text_of(root)
         for label in ("5 слотов · 3 инструментов · 9 модулей · 1 предупреждений", "Профиль", "fixture/astra", "audit → trim",
                       "9 модулей · 4 инструментов", "1 незарегистрированных", "Предупреждения", "Ошибка"):
             self.assertIn(label, page)
         self.assertLess(page.index("Предупреждения"), page.index('"graph"'))
         worker.action("page", "select", "slot:workflow"); worker.action("page", "query", "main loop")
-        worker.render("page", "page", None); check_tree(self, messages[-1]["root"])
+        worker.render("page", "page", None)
+        check_archived_root(self, "query", messages[-1]["root"])
         self.assertIn("Ничего не найдено", text_of(messages[-1]["root"]))
         worker.action("page", "scope", "modules"); worker.render("page", "page", None)
         self.assertIn("Найдено: 1", text_of(messages[-1]["root"]))
         worker.action("page", "goto", "module:workflow:loop")
         self.assertEqual(worker.selected, "module:workflow:loop")
         worker.action("page", "tab", "catalog"); worker.render("page", "page", None)
-        check_tree(self, messages[-1]["root"])
+        check_archived_root(self, "catalog", messages[-1]["root"])
         self.assertEqual(messages[-1]["root"]["type"], "stack")
 
     def test_mermaid_reports_the_result(self):

@@ -39,7 +39,8 @@ fn picker_keeps_activity_and_pending_edits_without_runs_or_chat_payloads() {
     state["connected"] = json!(true);
     state["activity"] = json!({"status":"running"});
     state["future"] = json!({"key":true});
-    let expected = state.clone();
+    let mut expected = state.clone();
+    expected["model_run_active"] = true.into();
     state["execution"] = json!({"active":{"run_id":"r"},"last":{"error":"diagnostic"}});
     state["context"] = json!({"used":10,"max":20});
     state["pending"] = json!({"queued_user_messages":[{"text":"draft"}]});
@@ -163,7 +164,7 @@ fn catalog_yields_one_visible_offer_per_provider_and_model() {
             "hidden first",
         ),
     ] {
-        let rows: Vec<_> = settings::grouped_routes(&host, selected.as_ref())
+        let rows: Vec<_> = settings::grouped_routes((&host).into(), selected.as_ref())
             .unwrap()
             .map(|(provider, route)| (provider, route.name, route.label()))
             .collect();
@@ -281,7 +282,7 @@ fn a_visible_stepper_needs_two_ids_and_preserves_the_action_order() {
     ] {
         let host =
             host(json!({"session_settings":[select("reasoning_effort","_default",&offers)]}));
-        let visible = settings::adjustable_stepper(&host, None).map(|build| {
+        let visible = settings::adjustable_stepper((&host).into(), None).map(|build| {
             (0..build().0.len())
                 .map(|i| {
                     settings::effort_choice(&host, &json!(i))
@@ -356,7 +357,10 @@ fn preview_choices_are_owned_by_the_view_and_discarded_on_close() {
 
     fn label(model: &mut Model, view: &str) -> String {
         let (sample, _) = model.view(view).preview(true);
-        badge(sample).0.str("text").to_owned()
+        selected_badge(settings::model_selection(sample))
+            .0
+            .str("text")
+            .to_owned()
     }
 
     let mut model = Model::default();
@@ -409,7 +413,7 @@ fn badge_applies_minimum_when_the_provider_has_no_default() {
     assert_eq!(steps(&popup::render(&host, false))["selected"], 0);
 
     let high = {
-        let (_, mut choices) = settings::efforts(&host).unwrap();
+        let (_, mut choices) = settings::efforts((&host).into()).unwrap();
         choices.position(|(id, _)| id == "effort:high").unwrap()
     };
     extension
@@ -581,7 +585,7 @@ fn duplicate_model_select_does_not_mix_value_and_advertised_options() {
     assert!(settings::changed_model_value(&host, &click("a")).is_none());
     assert_eq!(
         settings::changed_model_value(&host, &click("b")),
-        Some(&json!("b"))
+        Some(&click("b"))
     );
     assert_eq!(
         settings::changed_model_value(&host, &click("z")),
@@ -762,11 +766,11 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
             {"value": "effort:high", "name": "Custom"}
         ]}
     }]}));
-    let (_, choices) = settings::efforts(&host).unwrap();
+    let (_, choices) = settings::efforts((&host).into()).unwrap();
     let efforts: Vec<_> = choices.collect();
     assert_eq!(efforts.len(), 2);
     let model = settings::model_selection(&host);
-    let build = settings::adjustable_stepper(&host, model.current.as_ref()).unwrap();
+    let build = settings::adjustable_stepper((&host).into(), model.current.as_ref()).unwrap();
     assert_eq!(build().1, settings::EffortSelection::Selected(1));
 }
 
@@ -1030,7 +1034,7 @@ fn grouped_picker_keeps_provider_order_and_distinguishes_equal_model_ids() {
 }
 
 #[test]
-fn grouped_picker_uses_advertised_bare_value_for_the_current_provider() {
+fn grouped_picker_keeps_the_current_provider_even_for_advertised_bare_values() {
     let mut host = fixture("_default");
     host.features.insert(GROUPED_PICKER.into());
     let root = popup::render(&host, true);
@@ -1043,7 +1047,10 @@ fn grouped_picker_uses_advertised_bare_value_for_the_current_provider() {
     model
         .action(&mut host, "popup", "model", rows[1].at("value"))
         .unwrap();
-    assert_eq!(host.setting_value("model"), Some(json!("nova")));
+    assert_eq!(
+        host.setting_value("model"),
+        Some(json!({"provider":"fixture", "model":"nova"}))
+    );
 }
 
 #[test]
@@ -1082,7 +1089,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
     }));
     host.features.insert(STEPS_STATE.into());
     let model = settings::model_selection(&host);
-    let build = settings::adjustable_stepper(&host, model.current.as_ref()).unwrap();
+    let build = settings::adjustable_stepper((&host).into(), model.current.as_ref()).unwrap();
     assert_eq!(build().1, settings::EffortSelection::Selected(1));
     host.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
         json!("effort:high");
@@ -1095,7 +1102,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
             &json!({"provider": "openai_codex", "model": "shared"}),
         )
         .unwrap();
-    assert!(settings::efforts(&host).is_none());
+    assert!(settings::efforts((&host).into()).is_none());
     let (face, lines, hidden) = badge(&host);
     assert_eq!(face["text"], "shared · medium");
     assert!(lines.iter().any(|line| line == "По умолчанию: medium"));
@@ -1250,7 +1257,7 @@ fn extra_rows_keep_visible_selects_and_efforts_borrow_only_first_unique_rows() {
         {"id":"tone","control":{"type":"select","value":"dry","options":[]}}
     ]}));
     let raw = settings::config(&host).list("session_settings");
-    let (_, choices) = settings::efforts(&host).unwrap();
+    let (_, choices) = settings::efforts((&host).into()).unwrap();
     let efforts: Vec<_> = choices.collect();
     let options = raw[0].at("control").list("options");
     assert_eq!(efforts.len(), 2);
@@ -1296,4 +1303,39 @@ fn reusing_a_view_for_another_surface_releases_only_its_old_picker_state() {
     let sibling = &model.views["sibling"];
     assert!(sibling.is_preview() && sibling.models_open);
     assert_eq!(host.state, live_config);
+}
+
+#[test]
+fn busy_provider_change_waits_for_idle_keeps_last_route_and_can_be_cancelled() {
+    let mut h = fixture("_default");
+    h.state.as_mut().unwrap()["connected"] = true.into();
+    h.state.as_mut().unwrap()["model_run_active"] = true.into();
+    let mut model = Model::default();
+    let pick = |m: &mut Model, h: &mut Host, provider: &str, name: &str| {
+        m.action(
+            h,
+            "popup",
+            "model",
+            &json!({"provider":provider,"model":name}),
+        )
+        .unwrap()
+    };
+    pick(&mut model, &mut h, "custom", "astra");
+    assert!(model.queued.is_some());
+    pick(&mut model, &mut h, "fixture", "astra");
+    assert!(model.queued.is_none());
+    pick(&mut model, &mut h, "custom", "sol");
+    pick(&mut model, &mut h, "custom", "luna");
+    model.closed(&mut h, "popup");
+    model.submit_queued(&mut h).unwrap();
+    assert!(h.pending_setting("model").is_none());
+    let selection = settings::selection_with_queue(&h, model.queued.as_ref());
+    assert_eq!(selected_badge(selection).0["text"], "→ luna");
+    h.state.as_mut().unwrap()["model_run_active"] = false.into();
+    model.submit_queued(&mut h).unwrap();
+    assert_eq!(
+        h.pending_setting("model"),
+        Some(&json!({"provider":"custom","model":"luna"}))
+    );
+    assert!(model.queued.is_none());
 }

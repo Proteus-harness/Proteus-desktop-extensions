@@ -265,7 +265,7 @@ fn absent_feature_is_read_only_and_write_requires_an_addressed_live_view() {
         host.set_visual_preference("visibility", Some(json!("always")))
             .is_err()
     );
-    host.current_view = Some("closed".into());
+    host.callback = Some(Callback::Addressed("closed".into()));
     assert!(
         host.set_visual_preference("visibility", Some(json!("always")))
             .is_err()
@@ -277,7 +277,7 @@ fn absent_feature_is_read_only_and_write_requires_an_addressed_live_view() {
 fn oversized_map_and_pending_admission_do_not_send_or_mutate_accepted_values() {
     let (mut host, mut extension) = setup();
     host.activate_context("a");
-    host.current_view = Some("a".into());
+    host.callback = Some(Callback::Addressed("a".into()));
     assert!(
         host.set_visual_preference("visibility", Some(json!("\n".repeat(40_000))))
             .is_err()
@@ -293,7 +293,7 @@ fn oversized_map_and_pending_admission_do_not_send_or_mutate_accepted_values() {
             .is_err()
     );
     assert_eq!(writes(&host).len(), 1);
-    host.current_view = None;
+    host.callback = None;
     context(&mut host, &mut extension, "a", 8, "reset");
     assert!(host.contexts["a"].visual.pending.is_empty());
 }
@@ -302,7 +302,7 @@ fn oversized_map_and_pending_admission_do_not_send_or_mutate_accepted_values() {
 fn pending_payload_budget_includes_superseded_values_not_only_latest_map() {
     let (mut host, _) = setup();
     host.activate_context("a");
-    host.current_view = Some("a".into());
+    host.callback = Some(Callback::Addressed("a".into()));
     host.set_visual_preference("visibility", Some(json!("x".repeat(40_000))))
         .unwrap();
     assert!(
@@ -400,7 +400,7 @@ fn badge_frames_keep_hidden_default_null_and_context_error_order() {
 fn visual_reset_keeps_map_order_and_queued_null_is_not_a_reset() {
     let (mut host, mut extension) = setup();
     host.activate_context("a");
-    host.current_view = Some("a".into());
+    host.callback = Some(Callback::Addressed("a".into()));
     let state = &mut host.contexts.get_mut("a").unwrap().visual;
     let mut values = json!({"z":[1,2],"key":true,"a":3,"last":{"x":"λ"}});
     state.preferences = Preferences::from_values(values.as_object().unwrap().clone()).unwrap();

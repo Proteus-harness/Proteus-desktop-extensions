@@ -51,22 +51,22 @@ pub(super) fn render_selected(
     models_open: &mut bool,
     style: StepStyle,
 ) -> Value {
-    let host = selection.host;
-    let layout = host.has_feature(POPUP_LAYOUT);
+    let source = selection.source;
+    let layout = source.has_feature(POPUP_LAYOUT);
     let selected = selection.current.as_ref();
     let pending = selection.pending();
     let selected_name = selected.map(|model| model.name);
     let name = selected_name.unwrap_or("Model");
     let menu = settings::model_menu(selection);
     let can_choose_model = menu.is_some();
-    let error = settings::catalog_error(host);
+    let error = settings::catalog_error(source);
     // A pending switch owns a read-only preview, never the old model's controls.
     let efforts = if pending {
         None
     } else {
-        settings::adjustable_stepper(host, selected)
+        settings::adjustable_stepper(source, selected)
     };
-    let mut extra = std::cell::LazyCell::new(|| settings::extra_rows(host));
+    let mut extra = std::cell::LazyCell::new(|| source.live().and_then(settings::extra_rows));
     let has_summary = pending || efforts.is_some() || extra.is_some();
     // A child picker belongs to this summary. A snapshot that removes
     // either page also retires the request, including for Escape/back.
@@ -89,7 +89,7 @@ pub(super) fn render_selected(
     if !has_summary || *models_open {
         let mut rows = if let Some(menu) = menu {
             let chooser = match menu {
-                ModelMenu::Grouped(routes) => grouped_models(routes),
+                ModelMenu::Grouped(routes) => grouped_models(source, routes),
                 ModelMenu::Legacy(menu) => {
                     let switching = menu.switching_routes();
                     let (common, choices) = menu.choices();
@@ -133,11 +133,19 @@ pub(super) fn render_selected(
         text(name)
     }];
     let mut rows = vec![row(header)];
+    if let Some(provider) = selected.and_then(|m| m.provider)
+        && source.has_feature(settings::GROUPED_PICKER)
+    {
+        rows.push(muted(provider));
+    }
+    if selection.queued {
+        rows.push(note("Модель сменится после ответа"));
+    }
     rows.extend(catalog_notice);
     if pending {
         if style.state
-            && let Some((labels, index)) =
-                selected.and_then(|model| settings::catalog_efforts(host, model)?.preview())
+            && let Some((labels, index)) = selected
+                .and_then(|model| settings::catalog_efforts(source, model)?.preview(source, model))
         {
             rows.push(steps(style, labels, index).with("disabled", true));
         }
@@ -153,7 +161,18 @@ pub(super) fn render_selected(
             }
             settings::EffortSelection::Unselected => None,
         };
-        rows.push(steps(style, labels, shown));
+        if let [label] = labels.as_slice() {
+            rows.push(
+                button(
+                    &format!("Effort · {}", label.as_str().unwrap_or_default()),
+                    "effort",
+                )
+                .with("value", 0)
+                .with("disabled", shown.is_some()),
+            );
+        } else {
+            rows.push(steps(style, labels, shown));
+        }
     }
     rows.extend(extra.take().into_iter().flatten());
     Page::Summary.frame(layout, rows)
@@ -234,7 +253,10 @@ fn provider_title(provider: &str) -> &str {
     }
 }
 
-fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -> Value {
+fn grouped_models<'a>(
+    source: settings::Source<'_>,
+    routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>,
+) -> Value {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut count = 0;
     for (provider, route) in routes {
@@ -251,7 +273,8 @@ fn grouped_models<'a>(routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>) -
     // providers share a friendly name, show their actual IDs instead.
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
-    while let Some(((title, provider), choices)) = groups.next() {
+    while let Some(((title, provider), mut choices)) = groups.next() {
+        settings::order(source, provider, &mut choices, |route| route.name);
         let collision =
             previous == Some(title) || groups.peek().is_some_and(|((next, _), _)| *next == title);
         let group = if collision { provider } else { title };

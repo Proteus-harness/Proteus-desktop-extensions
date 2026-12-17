@@ -2,7 +2,7 @@
 //! intermediate source publication or change the source/clipboard contract.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub(super) const FEATURE: &str = "surfaces.content.render_ack.v1";
 
@@ -18,9 +18,11 @@ struct Request {
     session: Option<String>,
     revision: Option<u64>,
     sequence: u64,
-    shown: AtomicBool,
-    failed: AtomicBool,
+    output: AtomicU8,
 }
+
+const SHOWN: u8 = 1;
+const FAILED: u8 = 2;
 
 #[derive(Serialize)]
 pub(super) struct ContentRender<'a> {
@@ -60,11 +62,9 @@ impl Host {
             .as_ref()
             .filter(|request| self.rendering_view() == Some(view) && request.view == view);
         if let Some(request) = request {
-            if failed {
-                request.failed.store(true, Ordering::Relaxed);
-            } else {
-                request.shown.store(true, Ordering::Relaxed);
-            }
+            // Failure takes precedence over any earlier or later view.
+            let output = if failed { FAILED } else { SHOWN };
+            request.output.fetch_max(output, Ordering::Relaxed);
         }
         ContentRender {
             request_id: request.map(|request| request.id.as_str()),
@@ -97,30 +97,31 @@ impl Host {
             session,
             revision,
             sequence,
-            shown: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
+            output: AtomicU8::new(0),
         });
-        let previous_view = self.current_view.clone();
-        let previous_rendering = std::mem::take(&mut self.inside_render);
-        let result = guard(|| self.handle_message(extension, message));
-        self.current_view = previous_view;
-        self.inside_render = previous_rendering;
+        let addressed = self
+            .callback
+            .as_ref()
+            .map(|callback| Callback::Addressed(Arc::clone(callback.view())));
+        let result = self.with_callback(addressed, |host| {
+            guard(|| host.handle_message(extension, "render", message))
+        });
         let request = self
             .content_requests
             .active
             .take()
             .expect("active render request");
-        if let Err(error) = result {
-            self.send_request_error(&request, &error);
-            request.failed.store(true, Ordering::Relaxed);
-        }
-        let outcome = if request.failed.load(Ordering::Relaxed) {
-            "error"
-        } else if request.shown.load(Ordering::Relaxed) {
-            "complete"
-        } else {
-            self.send_request_error(&request, "content renderer returned no view");
-            "declined"
+        let outcome = match (result, request.output.load(Ordering::Relaxed)) {
+            (Err(error), _) => {
+                self.send_request_error(&request, &error);
+                "error"
+            }
+            (_, FAILED) => "error",
+            (_, SHOWN) => "complete",
+            _ => {
+                self.send_request_error(&request, "content renderer returned no view");
+                "declined"
+            }
         };
         // Roots and errors cannot release the Desktop queue. Complete the
         // entire synchronous handler exactly once, including zero/many roots.

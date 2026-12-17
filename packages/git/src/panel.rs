@@ -9,12 +9,12 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
-use crate::model::{self, Counts, FileRow, Group, Staging};
+use crate::model::{self, CollapsedSections, Counts, FileRow, Group, Staging};
 use crate::widgets::{danger, file_status, stage_action};
 use crate::{Git, branch_name, history};
 
 /// Zed's entry context menu.
-fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Value {
+fn entry_menu((path, file): (&str, &str), status: &str, staging: Staging, created: bool) -> Value {
     // Each row owns seven actions. Allocate their final field count up front
     // instead of growing them and compacting the entire nested menu afterwards.
     fn action<const FIELDS: usize>(label: &str, name: &str) -> Value {
@@ -24,7 +24,6 @@ fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Valu
         Value::Object(fields)
     }
 
-    let file = model::name(path);
     let (label, undo, title) = if created {
         ("Удалить файл", "trash", format!("Удалить `{file}`?"))
     } else if status == "deleted" {
@@ -76,7 +75,7 @@ fn entry_menu(path: &str, status: &str, staging: Staging, created: bool) -> Valu
 pub fn change_rows<'a>(
     entries: &'a [Value],
     group: Group,
-    collapsed: &std::collections::HashSet<&'static str>,
+    collapsed: &CollapsedSections,
     selected: Option<&str>,
 ) -> (Vec<Value>, Counts<'a>) {
     fn checked(staging: Staging) -> Value {
@@ -88,7 +87,7 @@ pub fn change_rows<'a>(
     }
 
     let (counts, sections) =
-        model::panel_sections(entries, group, |section| !collapsed.contains(section.key()));
+        model::panel_sections(entries, group, |section| !collapsed[section.index()]);
     let mut rows = Vec::new();
     for bucket in sections {
         let (key, title) = bucket.section.heading();
@@ -105,7 +104,7 @@ pub fn change_rows<'a>(
             let display = file_status(status);
             let id = row.id(path);
             let staging = model::staging(entry);
-            let parent = model::parent(path);
+            let (parent, file) = path.rsplit_once('/').unwrap_or(("", path));
             let detail = match entry.opt_str("original").filter(|o| !o.is_empty()) {
                 Some(original) => format!("{parent} ← {}", model::name(original))
                     .trim()
@@ -118,7 +117,7 @@ pub fn change_rows<'a>(
             // Tighten formatted strings as the previous JSON conversion did.
             let fields = [
                 ("id", id.into_boxed_str().into_string().into()),
-                ("label", model::name(path).into()),
+                ("label", file.into()),
                 ("detail", detail.into()),
                 ("depth", 1.into()),
                 ("expanded", Value::Null),
@@ -129,7 +128,7 @@ pub fn change_rows<'a>(
                 ("strike", display.strike.into()),
                 (
                     "menu",
-                    entry_menu(path, status, staging, model::untracked(entry)),
+                    entry_menu((path, file), status, staging, model::untracked(entry)),
                 ),
                 ("hint", hint.into_boxed_str().into_string().into()),
             ];
@@ -279,6 +278,18 @@ fn panel_tabs(change_count: usize, changes: Vec<Value>, history: Vec<Value>) -> 
     fill(vec![tabs])
 }
 
+fn new_branch_control(menu: bool) -> Value {
+    let control: fn(&str, &str) -> Value = if menu { item } else { button };
+    let form = prompt("Новая ветка")
+        .with("placeholder", "Имя ветки")
+        .with("ok", "Создать");
+    control("New Branch…", "create_branch")
+        .maybe("variant", (!menu).then_some("ghost"))
+        .with("icon", "git-branch-plus")
+        .maybe("separated", menu.then_some(true))
+        .with("prompt", form)
+}
+
 impl Git {
     pub(super) fn branch_menu(&mut self, host: &Host, changes: &Value) -> Result<Value> {
         let mut items = vec![menu_header("Branches")];
@@ -295,15 +306,7 @@ impl Git {
                     .with("selected", Some(name) == current),
             );
         }
-        let ask = prompt("Новая ветка")
-            .with("placeholder", "Имя ветки")
-            .with("ok", "Создать");
-        items.push(
-            item("New Branch…", "create_branch")
-                .with("icon", "git-branch-plus")
-                .with("separated", true)
-                .with("prompt", ask),
-        );
+        items.push(new_branch_control(/* menu */ true));
         // A detached checkout is not the previous symbolic branch. Display
         // its known short hash only when the detailed data is detached too.
         let label = current.unwrap_or_else(|| {
@@ -342,15 +345,7 @@ impl Git {
                 },
             ),
         );
-        let ask = prompt("Новая ветка")
-            .with("placeholder", "Имя ветки")
-            .with("ok", "Создать");
-        children.push(
-            button("New Branch…", "create_branch")
-                .with("variant", "ghost")
-                .with("icon", "git-branch-plus")
-                .with("prompt", ask),
-        );
+        children.push(new_branch_control(/* menu */ false));
         Ok(proteus_extension::ui::stack(children))
     }
 
@@ -486,13 +481,16 @@ impl Git {
     /// Zed's commit editor and the commit footer under it.
     fn commit_editor(&self, has_head: bool, counts: Counts<'_>) -> Value {
         let suggestion = counts.suggestion();
-        let mut state =
-            model::commit_button(counts, self.amend(), &self.message, suggestion.as_deref());
-        let wait = self.draft.wait();
-        if let Some(reason) = wait {
-            state.message = Err(reason);
-        }
-        let placeholder = wait
+        let message = model::commit_request(
+            || counts,
+            self.draft,
+            &self.message,
+            |_| suggestion.as_deref().map(std::borrow::Cow::Borrowed),
+        );
+        let label = model::commit_label(counts, self.amend());
+        let placeholder = self
+            .draft
+            .wait()
             .or(suggestion.as_deref())
             .unwrap_or("Введите сообщение коммита");
         let mut options = Vec::new();
@@ -511,13 +509,13 @@ impl Git {
         .into_iter()
         .filter_map(|(on, flag)| on.then_some(flag))
         .collect();
-        let hint = match state.message {
+        let hint = match message {
             Err(reason) => reason.to_owned(),
-            Ok(_) => format!("{} · git commit{flags}", state.label),
+            Ok(_) => format!("{label} · git commit{flags}"),
         };
-        let commit = split_button(state.label, "commit", options)
+        let commit = split_button(label, "commit", options)
             .with("variant", "default")
-            .with("disabled", state.message.is_err())
+            .with("disabled", message.is_err())
             .with("hint", hint);
         let (toggle, label) = if self.editor_collapsed {
             ("chevron-up", "Показать редактор коммита")

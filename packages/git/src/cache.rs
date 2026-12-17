@@ -7,12 +7,12 @@
 //! preview does not invalidate an immutable snapshot needed by a sibling view.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use proteus_extension::{Value, ValueExt};
+use proteus_extension::{Value, ValueExt, ViewReaders};
 
 const ENTRIES: usize = 16;
 const BYTES: usize = 8 * 1024 * 1024;
@@ -233,20 +233,18 @@ impl WorkingEntry {
 #[derive(Default)]
 pub(crate) struct WorkingCache {
     retention: Retention<WorkingEntry>,
-    readers: HashSet<String>,
+    readers: ViewReaders,
 }
 
 impl WorkingCache {
     /// Every worktree document of this session can reuse the bounded cache.
     /// A badge, panel or immutable commit viewer never reads a working diff.
-    pub(crate) fn read_from(&mut self, view: &str) {
-        if !self.readers.contains(view) {
-            self.readers.insert(view.to_owned());
-        }
+    pub(crate) fn read_from(&mut self, host: &proteus_extension::Host, view: &str) {
+        self.readers.acquire(host, view);
     }
 
     pub(crate) fn release_reader(&mut self, view: &str) {
-        if self.readers.remove(view) && self.readers.is_empty() {
+        if self.readers.release(view) {
             self.clear();
         }
     }
@@ -538,9 +536,10 @@ mod tests {
         let path = "main.rs";
         let payload = WorkingDiff::shared(json!({"patch":"+moved", "revision":"1"}));
         let weak = Rc::downgrade(&payload);
-        cache.read_from("working tree");
-        cache.read_from("diff");
-        cache.read_from("diff");
+        let host = proteus_extension::Host::default();
+        cache.read_from(&host, "working tree");
+        cache.read_from(&host, "diff");
+        cache.read_from(&host, "diff");
         cache.insert(path.into(), payload);
         cache.release_reader("badge");
         cache.release_reader("working tree");
@@ -549,7 +548,7 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert_eq!(cache.retention.bytes(), 0);
         cache.release_reader("diff");
-        cache.read_from("new");
+        cache.read_from(&host, "new");
         assert!(cache.get(path).is_none());
     }
 

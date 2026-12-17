@@ -79,6 +79,37 @@ fn frames(host: &Host) -> Vec<Value> {
 }
 
 #[test]
+fn only_handshake_and_negotiated_envelope_errors_stop_the_peer() {
+    let (mut host, mut fixture) = (Host::default(), Fixture("one"));
+    for kind in [
+        "hello",
+        "enable_content_render_ack",
+        "close",
+        "action",
+        "event",
+        "render",
+    ] {
+        let failure = host.handle(&mut fixture, json!({"type":kind})).unwrap_err();
+        assert_eq!(
+            failure.fatal,
+            matches!(kind, "hello" | "enable_content_render_ack")
+        );
+    }
+    enable(&mut host, &mut fixture);
+    let fatal =
+        |host: &mut Host, message| host.handle(&mut Fixture("one"), message).unwrap_err().fatal;
+    assert!(fatal(&mut host, render(None, 1)));
+    assert!(fatal(
+        &mut host,
+        json!({"type":"render", "render_request_id":null})
+    ));
+    assert!(!fatal(
+        &mut host,
+        json!({"type":"render", "surface":"panel"})
+    ));
+}
+
+#[test]
 fn old_desktop_gets_exact_legacy_envelopes_and_no_new_messages() {
     let mut host = Host::default();
     let mut fixture = Fixture("many");
@@ -302,4 +333,23 @@ fn raw_error_and_foreign_output_use_current_causality_instead_of_caller_tokens()
             assert_eq!(sent[0]["content_render"]["request_id"], "actual");
         }
     }
+}
+
+#[test]
+fn tracked_render_after_a_nested_address_restores_the_outer_render_phase() {
+    let mut host = Host::default();
+    let mut fixture = Fixture("panic");
+    enable(&mut host, &mut fixture);
+    let outer = Arc::<str>::from("outer");
+    host.callback = Some(Callback::Render(Arc::clone(&outer)));
+    host.handle(&mut fixture, render(Some("nested"), 3))
+        .unwrap();
+    assert_eq!(host.current_view(), Some("outer"));
+    assert_eq!(host.rendering_view(), Some("outer"));
+    assert!(matches!(&host.callback, Some(Callback::Render(view)) if Arc::ptr_eq(view, &outer)));
+    assert!(host.content_requests.active.is_none());
+    let frames = frames(&host);
+    assert_eq!(frames.last().unwrap()["type"], "render_done");
+    assert_eq!(frames.last().unwrap()["render_request_id"], "nested");
+    assert_eq!(frames.last().unwrap()["outcome"], "error");
 }

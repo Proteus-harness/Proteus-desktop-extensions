@@ -39,9 +39,11 @@ class BundleTests(unittest.TestCase):
                       patch.object(packager, "ROOT", root),
                       patch.dict("os.environ", {"CARGO_TARGET_DIR": "custom-target"}),
                       patch.object(Path, "read_text", observe),
+                      patch.object(packager, "sdk_groups", return_value={(): [package]}) as groups,
                       patch.object(packager, "built_binaries", return_value={package: artifact}) as cargo):
                     self.assertEqual(packager.binaries(build), {package: (expected, "bin/native")})
                 self.assertEqual(reads, [other / "extension.json", package / "extension.json"])
+                self.assertEqual(groups.call_count, int(build))
                 self.assertEqual(cargo.call_count, int(build))
 
     def test_renderer_build_is_separate_and_failure_does_not_stage_any_packages(self):
@@ -66,9 +68,11 @@ class BundleTests(unittest.TestCase):
                     packager.assemble(destination)
             self.assertFalse(list(destination.iterdir()))
         self.assertEqual(len(calls), 2)
-        self.assertIn("usage", calls[0])
-        self.assertEqual(calls[1], ["json-render", "markdown-render", "mermaid-render", "mode", "model", "terminal"])
-        self.assertFalse(set(calls[0]) & set(calls[1]))
+        self.assertCountEqual(calls[0] + calls[1],
+                              [path.parent.name for path in (ROOT / "packages").glob("*/Cargo.toml")])
+        isolated = next(group for group in calls if "terminal" in group)
+        self.assertNotIn("usage", isolated)
+        self.assertTrue({"json-render", "markdown-render", "mermaid-render", "mode", "model"} <= set(isolated))
 
     def test_bundle_staging_failure_leaves_the_destination_ready_to_retry(self):
         spec = importlib.util.spec_from_file_location("extensions_packager", ROOT / "package.py")

@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn readers_borrow_mounted_ids_and_release_only_on_a_real_last_close() {
+    let mut host = Host::default();
+    let mut readers = ViewReaders::default();
+    for id in ["left", "right"] {
+        host.fixture_view(id, Surface::Popup);
+        readers.acquire(&host, id);
+        readers.acquire(&host, id);
+        assert!(Arc::ptr_eq(
+            readers.0.get(id).unwrap(),
+            host.routes.get_key_value(id).unwrap().0
+        ));
+    }
+    assert!(!readers.release("other"));
+    assert!(!readers.release("left"));
+    assert!(!readers.release("left"));
+    assert!(!readers.is_empty());
+    assert!(readers.release("right"));
+    assert!(readers.is_empty());
+    assert!(!readers.release("right"));
+}
+
+#[test]
 fn session_input_epochs_exclude_redraws_but_track_snapshot_and_metadata_updates() {
     let (mut host, mut extension) = (Host::default(), Flaky::default());
     host.handle(
@@ -460,7 +482,13 @@ impl Extension for Ordered {
         assert!(host.entries.is_empty());
         assert!(host.pending.is_empty());
         assert!(host.command_error.is_none());
-        assert!(host.shown.is_empty());
+        assert!(
+            host.unbound_roots.is_empty()
+                && host
+                    .routes
+                    .values()
+                    .all(|route| !route.publication.was_shown())
+        );
     }
 }
 
@@ -524,10 +552,8 @@ fn a_session_switch_via_render_clears_stale_views_and_prioritizes_the_requester(
     host.set_session("model", json!("old")).unwrap();
     host.sent.borrow_mut().clear();
     host.command_error = Some("old command".into());
-    host.shown.insert(
-        "panel".into(),
-        Some(Shown::Owned(ui::text("old fixture view"))),
-    );
+    host.show("panel", ui::text("old fixture view"));
+    host.sent.borrow_mut().clear();
     extension.fail = true;
     host.handle(
         &mut extension,
@@ -662,7 +688,13 @@ fn preview_is_sessionless_demand_driven_and_releases_its_retained_source() {
         .unwrap();
     assert_eq!(closed.borrow().as_slice(), ["nested-content", "preview"]);
     assert!(host.content("preview").is_none());
-    assert!(host.shown.is_empty());
+    assert!(
+        host.unbound_roots.is_empty()
+            && host
+                .routes
+                .values()
+                .all(|route| !route.publication.was_shown())
+    );
     assert!(host.poll(&extension).is_none());
     // An ordinary retained surface still enables its existing production timer.
     host.fixture_view("badge", Surface::Badge);
@@ -685,6 +717,38 @@ impl Extension for ContentProbe {
         host.show(view, ui::text(content.source));
         Ok(())
     }
+}
+
+#[test]
+fn shared_content_is_the_same_input_and_never_mutated_by_a_new_revision() {
+    let (mut host, mut probe) = (Host::default(), ContentProbe::default());
+    for (revision, source) in [(1, "first"), (2, "revised")] {
+        let prior = host.share_content("content");
+        let message = json!({"type":"render","context":"fixture","view":"content",
+            "surface":"content","session_dir":"/one","content":{"source":source,
+                "source_revision":revision,"language":"text/markdown"}});
+        let bytes = message["content"]["source"].as_str().unwrap().as_ptr();
+        host.handle(&mut probe, message).unwrap();
+        let shared = host.share_content("content").unwrap();
+        assert!(std::ptr::eq(
+            host.content("content").unwrap(),
+            shared.as_ref()
+        ));
+        assert_eq!(shared.source.as_ptr(), bytes);
+        assert_eq!(shared.source_revision, Some(revision));
+        assert_eq!(shared.source, source);
+        assert!(host.share_content("other").is_none());
+        if let Some(prior) = prior {
+            assert_eq!(prior.source_revision, Some(1));
+            assert_eq!(prior.source, "first");
+            assert!(!Arc::ptr_eq(&prior, &shared));
+        }
+    }
+    let input = host.share_content("content").unwrap();
+    host.handle(&mut probe, json!({"type":"close","view":"content"}))
+        .unwrap();
+    assert!(host.share_content("content").is_none());
+    assert_eq!(input.source, "revised");
 }
 
 #[test]
@@ -963,7 +1027,10 @@ impl Extension for ScopedProbe {
         Ok(())
     }
     fn closed(&mut self, host: &mut Host, view: &str) {
-        host.send(json!({"type":"closed_probe","view":view,"session":host.session,"context":host.current_context}));
+        host.send(
+            json!({"type":"closed_probe","view":view,"session":host.session,
+            "context":host.current_context,"argument":host.argument(view)}),
+        );
     }
 }
 
@@ -973,6 +1040,15 @@ fn scoped_message(host: &mut Host, extension: &mut dyn Extension, value: Value) 
 
 #[test]
 fn rehost_releases_the_shown_root_only_when_the_session_changes() {
+    assert_session_transfer(true);
+}
+
+#[test]
+fn render_releases_the_shown_root_only_when_the_session_changes() {
+    assert_session_transfer(false);
+}
+
+fn assert_session_transfer(explicit: bool) {
     let mut host = Host::default();
     let mut extension = instances::Instances::new(ScopedProbe::default());
     for (context, session) in [("a", "/one"), ("b", "/one"), ("c", "/two")] {
@@ -982,21 +1058,27 @@ fn rehost_releases_the_shown_root_only_when_the_session_changes() {
             json!({"type":"context","context":context,"session_dir":session}),
         );
     }
-    // Hidden panels do not immediately replace the root on rehost.
+    // Neither kind of move immediately replaces a hidden panel root.
     for hidden in [false, true] {
         scoped_message(
             &mut host,
             &mut extension,
             json!({"type":"render","context":"a","session_dir":"/one",
-                "surface":"panel","view":"moving","hidden":hidden}),
+                "surface":"panel","view":"moving","argument":"before","hidden":hidden}),
         );
     }
     assert!(host.is_shown("moving"));
-    for (context, retained) in [("b", true), ("c", false)] {
+    host.routes.get_mut("moving").unwrap().sequence = 7;
+    for (context, session, retained) in [("b", "/one", true), ("c", "/two", false)] {
         scoped_message(
             &mut host,
             &mut extension,
-            json!({"type":"rehost","context":context,"view":"moving"}),
+            if explicit {
+                json!({"type":"rehost","context":context,"view":"moving"})
+            } else {
+                json!({"type":"render","context":context,"session_dir":session,
+                    "surface":"panel","view":"moving","argument":"before","hidden":true})
+            },
         );
         assert_eq!(host.is_shown("moving"), retained);
     }
@@ -1004,8 +1086,31 @@ fn rehost_releases_the_shown_root_only_when_the_session_changes() {
     assert_eq!(last(&host)["type"], "closed_probe");
     assert_eq!(last(&host)["context"], "b");
     assert_eq!(last(&host)["session"], "/one");
+    assert_eq!(last(&host)["argument"], "before");
+    assert_eq!(host.sequence("moving"), 7);
     assert_eq!(host.surface("moving"), Some(Surface::Panel));
     assert_eq!(host.view_session("moving"), Some("/two"));
+}
+
+#[test]
+fn render_move_closes_the_original_route_before_replacing_its_argument() {
+    let mut host = Host::default();
+    let mut extension = instances::Instances::new(ScopedProbe::default());
+    for (context, session, argument) in [("a", "/one", "before"), ("b", "/two", "after")] {
+        scoped_message(
+            &mut host,
+            &mut extension,
+            json!({"type":"render","context":context,"session_dir":session,
+                "view":"moving","surface":"document","argument":argument}),
+        );
+    }
+    let frames = host.sent.borrow();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[1]["type"], "closed_probe");
+    assert_eq!(frames[1]["argument"], "before");
+    assert_eq!(frames[1]["session"], "/one");
+    assert_eq!(frames[2]["session_dir"], "/two");
+    assert_eq!(host.argument("moving"), Some("after"));
 }
 
 #[test]
@@ -1671,4 +1776,57 @@ fn command_result_moves_the_addressed_config_and_keeps_existing_reply_semantics(
         host.state.as_ref().unwrap()["config"].to_string(),
         opaque.to_string()
     );
+}
+
+#[test]
+fn render_and_close_share_a_scoped_address_and_restore_the_outer_action() {
+    struct Failing;
+    impl Extension for Failing {
+        fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
+            assert_eq!(host.current_view(), Some(view));
+            assert_eq!(host.rendering_view(), Some(view));
+            host.open_document("render.txt", false, false);
+            panic!("fixture render failure");
+        }
+
+        fn closed(&mut self, host: &mut Host, view: &str) {
+            assert_eq!(host.current_view(), Some(view));
+            assert_eq!(host.rendering_view(), None);
+            host.open_document("close.txt", false, false);
+        }
+    }
+
+    let mut host = Host::default();
+    host.contexts.insert("a".into(), Scope::default());
+    host.contexts.insert("b".into(), Scope::default());
+    host.activate_context("a");
+    host.fixture_view("inner", Surface::Page).context = "b".into();
+    let outer = Arc::<str>::from("outer");
+    host.with_callback(
+        Some(Callback::Action {
+            view: Arc::clone(&outer),
+            visual_write: true,
+        }),
+        |host| {
+            host.render_view(&mut Failing, "inner");
+            assert_eq!(host.current_view(), Some("outer"));
+            assert_eq!(host.rendering_view(), None);
+            // Render's route selection survives, even though the callback
+            // address is restored to the outside action.
+            assert_eq!(host.current_context.as_deref(), Some("b"));
+            host.close_callback(&mut Failing, "inner");
+            assert!(matches!(&host.callback,
+                Some(Callback::Action { view, visual_write: true }) if Arc::ptr_eq(view, &outer)));
+        },
+    );
+    assert!(host.current_view().is_none());
+    let frames = host.sent.borrow();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["view"], "inner");
+    assert_eq!(frames[0]["argument"], "render.txt");
+    assert_eq!(frames[0]["context"], "b");
+    assert_eq!(frames[1]["type"], "view");
+    assert_eq!(frames[2]["view"], "inner");
+    assert_eq!(frames[2]["argument"], "close.txt");
+    assert_eq!(frames[2]["context"], "b");
 }

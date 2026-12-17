@@ -56,8 +56,8 @@ impl Host {
             .clone()
             .ok_or_else(|| anyhow!("visual preferences require a live context"))?;
         let view = self
-            .current_view
-            .clone()
+            .current_view()
+            .map(str::to_owned)
             .ok_or_else(|| anyhow!("visual preferences require an addressed view"))?;
         if self.routes.get(view.as_str()).map(|route| &route.context) != Some(&context) {
             bail!("visual preference view no longer belongs to this context");
@@ -104,7 +104,9 @@ impl Host {
             value,
         });
         state.error = None;
-        self.visual_action = true;
+        if let Some(Callback::Action { visual_write, .. }) = &mut self.callback {
+            *visual_write = true;
+        }
         if first {
             self.send_next_visual(&context);
         }

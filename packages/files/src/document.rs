@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_keeps_live_owners_and_session_reset_clears_both_maps() {
+    fn invalidation_keeps_live_document_owners() {
         let (mut files, mut host) = (Files::default(), host());
         seed(&mut files, "active.rs", "file");
         files
@@ -845,15 +845,6 @@ mod tests {
         seed(&mut files, "active.rs", "file");
         files.closed(&mut host, "active");
         assert!(files.documents.0.is_empty());
-        seed(&mut files, "next.rs", "file");
-        files
-            .render(&mut host, "next", Surface::Document, Some("next.rs"))
-            .unwrap();
-        files.remember_mode("next.rs", "file");
-        files.session_changed(&mut host);
-        assert!(files.documents.0.is_empty());
-        assert!(files.document_views.is_empty());
-        assert!(files.modes.is_empty());
     }
 
     #[test]

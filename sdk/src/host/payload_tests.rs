@@ -402,7 +402,7 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
         context: Value::Null,
         source_revision: Some(42),
     };
-    host.routes.get_mut("figure").unwrap().content = Some(Box::new(source()));
+    host.routes.get_mut("figure").unwrap().content = Some(Arc::new(source()));
     for titled in [false, true] {
         let root = json!({"type":"text", "text":"owned tree 🦀\n\"quoted\""});
         let text = root["text"].as_str().unwrap().as_ptr();
@@ -419,7 +419,7 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
             host.sent.borrow().last().unwrap().to_string(),
             expected.to_string()
         );
-        let Some(Shown::Owned(shown)) = &host.shown["figure"] else {
+        let Some(Shown::Owned(shown)) = host.last_root("figure") else {
             panic!("owned fixture");
         };
         assert_eq!(shown["text"].as_str().unwrap().as_ptr(), text);
@@ -441,12 +441,12 @@ fn borrowed_view_sends_keep_exact_envelopes_owned_fallback_and_public_send() {
         assert_eq!(fallback["session_dir"], "/fixture/🦀");
         assert_eq!(fallback["keys"], json!({}));
         assert_eq!(fallback["root"]["children"][1], expected["root"]);
-        let Some(Shown::Owned(shown)) = &host.shown["figure"] else {
+        let Some(Shown::Owned(shown)) = host.last_root("figure") else {
             panic!("owned fixture");
         };
         assert_eq!(shown["text"].as_str().unwrap().as_ptr(), text);
         drop(sent);
-        host.routes.get_mut("figure").unwrap().content = Some(Box::new(source()));
+        host.routes.get_mut("figure").unwrap().content = Some(Arc::new(source()));
     }
     let public = json!({"type":"fixture", "custom":["unchanged"]});
     host.send(public.clone());
@@ -494,7 +494,7 @@ fn actions_borrow_nested_values_and_keep_null_sequence_and_error_behavior() {
     assert_eq!(extension.source_buffer, Some(input));
     assert_eq!(extension.seen.as_deref(), Some(expected.as_str()));
     assert_eq!(host.sent.borrow().last().unwrap()["sequence"], 41);
-    assert!(host.current_view.is_none());
+    assert!(host.current_view().is_none());
 
     host.handle(
         &mut extension,
@@ -516,5 +516,5 @@ fn actions_borrow_nested_values_and_keep_null_sequence_and_error_behavior() {
     assert_eq!(fallback["sequence"], 43);
     assert_eq!(fallback["root"]["children"][1]["text"], "fixture view");
     assert!(fallback.to_string().contains("fixture action error"));
-    assert!(host.current_view.is_none());
+    assert!(host.current_view().is_none());
 }

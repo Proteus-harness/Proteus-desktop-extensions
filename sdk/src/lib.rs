@@ -25,7 +25,7 @@ pub use conversation::ConversationView;
 pub use format::{exact, file_icon, file_name_icon, file_suffix_icon, tokens};
 #[cfg(feature = "http-api")]
 pub use host::background_http::{HTTP_POLL, HttpPending, PendingHttp};
-pub use host::{ApiError, Content, Host, Server, run};
+pub use host::{ApiError, Content, Host, Server, ViewReaders, run};
 pub use preferences::Preferences;
 pub use serde_json::{Map, Value, json};
 pub use value::ValueExt;

@@ -7,7 +7,7 @@ mod references;
 mod render;
 
 use anyhow::anyhow;
-use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, run};
+use proteus_extension::{Content, Extension, Host, Result, Surface, Value, ValueExt, run};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -85,7 +85,13 @@ impl Markdown {
         }
         // A fixed sample has no edit history or renderer policy of its own.
         // The SDK owns the result only while a preview is mounted.
-        let column = render::Document::default().render_shared(SAMPLE, std::iter::empty())?;
+        let sample = Arc::new(Content {
+            language: "text/markdown".into(),
+            source: SAMPLE.into(),
+            context: Value::Null,
+            source_revision: None,
+        });
+        let column = render::Document::default().render_shared(&sample, std::iter::empty())?;
         let root = Arc::new(serde_json::to_value(column)?);
         self.preview = Arc::downgrade(&root);
         Ok(root)
@@ -102,10 +108,11 @@ impl Extension for Markdown {
             return Ok(());
         }
         if surface != Surface::Content {
+            self.views.remove(view);
             return Err(anyhow!("Markdown requires a content surface"));
         }
         let content = host
-            .content(view)
+            .share_content(view)
             .ok_or_else(|| anyhow!("content source is missing"))?;
         if content.language == "text/plain" {
             // Plain text never reuses Markdown segments. Drop this view's
@@ -125,7 +132,7 @@ impl Extension for Markdown {
             .list("languages")
             .iter()
             .filter_map(Value::as_str);
-        let root = document.render_shared(&content.source, languages)?;
+        let root = document.render_shared(&content, languages)?;
         // The document already owns the reusable segments of this content view.
         host.show_transient_column(view, root);
         Ok(())

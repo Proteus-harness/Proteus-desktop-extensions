@@ -3,35 +3,36 @@
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
-use super::{MAX_DEPTH, MAX_NODES, validate_fields};
+use super::{MAX_NODES, WidgetKind, check_depth, validate_fields};
 
-// Keep the input form with its resolved tree: only named elements admit display scalars.
-pub(super) fn resolve(document: Value) -> Result<(Value, bool)> {
+pub(super) fn open(document: Value) -> Result<(Value, Option<Map<String, Value>>)> {
     let mut document = match document {
         Value::Object(fields) if fields.contains_key("elements") => fields,
-        inline => return Ok((inline, false)),
+        inline => return Ok((inline, None)),
     };
     validate_fields(&document, &["root", "elements"])?;
     let Some(Value::String(root)) = document.swap_remove("root") else {
         bail!("root must be a string");
     };
-    let Some(Value::Object(mut elements)) = document.swap_remove("elements") else {
+    let Some(Value::Object(elements)) = document.swap_remove("elements") else {
         bail!("elements must be an object");
     };
     if elements.len() > MAX_NODES {
         bail!("visualization exceeds {MAX_NODES} widgets");
     }
-    let root = widget(&root, &mut elements, 0)?;
-    if !elements.is_empty() {
-        bail!("some elements are unreachable from the root");
-    }
-    Ok((root, true))
+    Ok((Value::String(root), Some(elements)))
 }
 
-fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<Value> {
-    if depth > MAX_DEPTH {
-        bail!("visualization exceeds {MAX_DEPTH} levels");
-    }
+// Decompose one envelope. Child IDs stay in their original slots for the shared traversal.
+pub(super) fn unpack(
+    value: &mut Value,
+    elements: &mut Map<String, Value>,
+    depth: usize,
+) -> Result<(WidgetKind, Vec<Value>)> {
+    let id = value
+        .as_str()
+        .context("child reference must be an element ID")?;
+    check_depth(depth)?;
     // Consuming each entry moves its props into the output and also rejects
     // cycles and shared references when the same ID is encountered again.
     let Value::Object(mut entry) = elements
@@ -44,7 +45,7 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
     let Some((type_key, Value::String(mut type_name))) = entry.swap_remove_entry("type") else {
         bail!("type must be a string");
     };
-    let (kind, canonical) = super::WidgetKind::parse(&type_name, true)?;
+    let (kind, canonical) = WidgetKind::parse(&type_name, true)?;
     // After taking all three admitted fields, the decoded envelope can
     // become the widget itself when there are no properties to move.
     let children = entry.swap_remove_entry("children");
@@ -61,23 +62,13 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         None => None,
         _ => bail!("children must be an array"),
     };
-    let mut resolve_child = |child: &Value| {
-        let child = child
-            .as_str()
-            .context("child reference must be an element ID")?;
-        widget(child, elements, depth + 1)
-    };
+    let mut tab_labels = Vec::new();
     match (kind, children) {
-        // Preserve omission on containers, rather than emitting children: [].
-        (super::WidgetKind::Stack | super::WidgetKind::Card, Some((key, mut children))) => {
-            for child in &mut children {
-                *child = resolve_child(child)?;
-            }
+        (WidgetKind::Stack | WidgetKind::Card, Some((key, children))) => {
             props.insert(key, Value::Array(children));
         }
-        (super::WidgetKind::Tabs, children) => {
-            // A tab occupies the slot of its child ID, just like a container child.
-            let mut tabs = children.map(|(_, rows)| rows).unwrap_or_default();
+        (WidgetKind::Tabs, children) => {
+            let tabs = children.map(|(_, rows)| rows).unwrap_or_default();
             let Value::Array(labels) = props.remove("labels").context("tabs need labels")? else {
                 bail!("labels must be an array");
             };
@@ -87,15 +78,7 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
             if let Some(key) = props.keys().next() {
                 bail!("unsupported field {key:?}");
             }
-            for (label, child) in labels.into_iter().zip(&mut tabs) {
-                if !label.is_string() {
-                    bail!("tab label must be a string");
-                }
-                *child = Value::Object(Map::from_iter([
-                    ("label".into(), label),
-                    ("children".into(), Value::Array(vec![resolve_child(child)?])),
-                ]));
-            }
+            tab_labels = labels;
             props.insert("tabs".into(), Value::Array(tabs));
         }
         (_, Some((_, children))) if !children.is_empty() => {
@@ -114,12 +97,14 @@ fn widget(id: &str, elements: &mut Map<String, Value>, depth: usize) -> Result<V
         }
     }
     props.insert(type_key, Value::String(type_name));
-    Ok(Value::Object(props))
+    *value = Value::Object(props);
+    Ok((kind, tab_labels))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::render_document;
+    use serde_json::Value;
     use serde_json::json;
 
     #[test]
@@ -139,8 +124,7 @@ mod tests {
         };
         let root_key = key(&document["elements"]["r"]);
         let card_key = key(&document["elements"]["b"]);
-        let (widget, named) = resolve(document).unwrap();
-        assert!(named);
+        let widget = render_document(document, true).unwrap();
         assert_eq!(
             widget,
             json!({"type":"stack","children":[
@@ -159,8 +143,7 @@ mod tests {
         let name: Box<str> = Box::from("Text");
         let original = name.as_ptr();
         document["elements"]["row"]["type"] = Value::String(name.into_string());
-        let (widget, named) = resolve(document).unwrap();
-        assert!(named);
+        let widget = render_document(document, true).unwrap();
         assert_eq!(widget, json!({"text":"Alpha","type":"text"}));
         assert_eq!(widget["type"].as_str().unwrap().as_ptr(), original);
     }

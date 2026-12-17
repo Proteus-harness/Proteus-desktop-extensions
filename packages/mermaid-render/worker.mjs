@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { render, forgetTextWidths } from './vendor/pele/pele.mjs';
-import { materializeSvg, prepareRenderTheme, themeVariables } from './svg-theme.mjs';
+import { prepareRenderTheme } from './svg-theme.mjs';
 
 const HAS_SOURCE_TEXT = /\S/;
 
@@ -15,20 +15,16 @@ export function checkedSvg(source) {
   return source;
 }
 
+// The process and its package tests run this same renderer.
 export function renderDiagram(request) {
-  return renderRequest(request, false);
-}
-
-function renderRequest(request, fromWire) {
   const source = request?.source;
   if (typeof source !== 'string' || !HAS_SOURCE_TEXT.test(source)) throw new Error('Mermaid source is empty');
   if (Buffer.byteLength(source, 'utf8') > MAX_SOURCE) throw new Error('Mermaid source exceeds 50,000 bytes');
-  const prepared = fromWire ? prepareRenderTheme(request.theme) : null;
-  const variables = prepared ? null : themeVariables(request.theme);
+  const prepared = prepareRenderTheme(request.theme);
   try {
     const result = render(source, {
-      fontFamily: prepared ? prepared.fontFamily : variables.get('--pele-font'),
-      fontFamilyMono: prepared ? prepared.fontFamilyMono : variables.get('--pele-font-mono'),
+      fontFamily: prepared.fontFamily,
+      fontFamilyMono: prepared.fontFamilyMono,
       fontSize: 16,
       idPrefix: 'proteus-mermaid',
       responsive: false,
@@ -44,7 +40,7 @@ function renderRequest(request, fromWire) {
     }
     const scale = Math.min(1, 640 / result.width, 4096 / result.height);
     return {
-      svg: checkedSvg(prepared ? prepared.materialize(result.svg) : materializeSvg(result.svg, request.theme)),
+      svg: checkedSvg(prepared.materialize(result.svg)),
       width: Math.max(1, result.width * scale),
       height: Math.max(1, result.height * scale),
     };
@@ -56,7 +52,7 @@ function renderRequest(request, fromWire) {
 
 function reply(line) {
   try {
-    const result = renderRequest(JSON.parse(line), true);
+    const result = renderDiagram(JSON.parse(line));
     process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
   } catch (error) {
     // Never log source or a parser stack. The addressed content view gets the error.

@@ -134,55 +134,46 @@ impl Host {
         true
     }
 
-    pub(super) fn route_message(&mut self, message: &Value) -> Result {
-        let kind = message.str("type");
-        if matches!(
-            kind,
-            "context"
-                | "session_snapshot"
-                | "session_update"
-                | "event"
-                | "render"
-                | "command_result"
-        ) {
-            let context = message
-                .opt_str("context")
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| anyhow!("{kind}.context is required"))?;
-            if kind == "command_result" && !self.contexts.contains_key(context) {
-                // A command can finish after its originating surface moved
-                // and the source context closed. Reuse the live session route;
-                // never resurrect a window just to acknowledge an old command.
-                let target = self
-                    .contexts
-                    .iter()
-                    .find(|(_, scope)| scope.session.as_deref() == message.opt_str("session_dir"))
-                    .map(|(id, _)| id.clone());
-                if let Some(target) = target {
-                    self.activate_context(target);
-                }
-                return Ok(());
+    pub(super) fn route_context(&mut self, kind: &str, message: &Value) -> Result {
+        let context = message
+            .opt_str("context")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow!("{kind}.context is required"))?;
+        if kind == "command_result" && !self.contexts.contains_key(context) {
+            // A command can finish after its originating surface moved
+            // and the source context closed. Reuse the live session route;
+            // never resurrect a window just to acknowledge an old command.
+            let target = self
+                .contexts
+                .iter()
+                .find(|(_, scope)| scope.session.as_deref() == message.opt_str("session_dir"))
+                .map(|(id, _)| id.clone());
+            if let Some(target) = target {
+                self.activate_context(target);
             }
-            if !self.contexts.contains_key(context) {
-                self.contexts.insert(
-                    context.into(),
-                    Scope {
-                        workspace: self.workspace.clone(),
-                        session: self.session.clone(),
-                        active_document: None,
-                        ..Scope::default()
-                    },
-                );
-                if self.current_context.is_none() {
-                    self.current_context = Some(context.into());
-                }
+            return Ok(());
+        }
+        if !self.contexts.contains_key(context) {
+            self.contexts.insert(
+                context.into(),
+                Scope {
+                    workspace: self.workspace.clone(),
+                    session: self.session.clone(),
+                    active_document: None,
+                    ..Scope::default()
+                },
+            );
+            if self.current_context.is_none() {
+                self.current_context = Some(context.into());
             }
-            self.activate_context(context);
-        } else if matches!(kind, "action" | "close") {
-            let view = message.str("view");
-            if !self.activate_view_context(view) {
-                bail!("{kind} requires a live addressed view");
-            }
+        }
+        self.activate_context(context);
+        Ok(())
+    }
+
+    pub(super) fn route_view(&mut self, kind: &str, view: &str) -> Result {
+        if !self.activate_view_context(view) {
+            bail!("{kind} requires a live addressed view");
         }
         Ok(())
     }

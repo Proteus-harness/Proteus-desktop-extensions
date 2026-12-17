@@ -101,6 +101,11 @@ fn borrowed_steps(rows: &[Value], completed: bool) -> impl Iterator<Item = Step<
     })
 }
 
+// Badge-only reads and full snapshots count exactly the accepted steps.
+fn count_completed(done: &mut usize) -> impl FnMut(&Step<'_>) {
+    move |step| *done += usize::from(step.status == Status::Completed)
+}
+
 fn visible(done: usize, total: usize, running: bool) -> bool {
     total != 0 && (done != total || running)
 }
@@ -141,13 +146,7 @@ impl<'a> Snapshot<'a> {
 
     fn from_steps(steps: impl Iterator<Item = Step<'a>>) -> Self {
         let mut done = 0;
-        let steps = steps
-            .inspect(|step| {
-                if step.status == Status::Completed {
-                    done += 1;
-                }
-            })
-            .collect();
+        let steps = steps.inspect(count_completed(&mut done)).collect();
         Self { steps, done }
     }
 
@@ -271,12 +270,11 @@ impl<'a> CurrentTurn<'a, '_> {
         let (tool, selected) = self.selected?;
         let &(done, total) = selected.counts.get_or_init(|| {
             let args = parsed_args(Cow::Borrowed(tool));
-            borrowed_steps(args.list("plan"), false).fold((0, 0), |(done, total), step| {
-                (
-                    done + usize::from(step.status == Status::Completed),
-                    total + 1,
-                )
-            })
+            let mut done = 0;
+            let total = borrowed_steps(args.list("plan"), false)
+                .inspect(count_completed(&mut done))
+                .count();
+            (done, total)
         });
         visible(done, total, self.running).then(|| summary(done, total))
     }
