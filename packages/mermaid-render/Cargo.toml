@@ -12,5 +12,6 @@ path = "src/main.rs"
 [dependencies]
 proteus-extension = { path = "../../sdk", default-features = false }
 anyhow.workspace = true
+proteus-extension-line-frame.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true

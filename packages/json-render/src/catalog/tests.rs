@@ -1,4 +1,4 @@
-use super::{MAX_DEPTH, MAX_NODES, MAX_SOURCE, render_json, render_svg};
+use super::{MAX_DEPTH, MAX_NODES, MAX_SOURCE, render_document, render_json, render_svg};
 use serde_json::{Value, json};
 
 #[test]
@@ -301,4 +301,38 @@ fn graph_errors_precede_property_errors_but_field_errors_stay_in_document_order(
     assert_eq!(error(&input), "label must be a string");
     input["elements"]["orphan"] = json!({});
     assert_eq!(error(&input), "some elements are unreachable from the root");
+}
+
+
+#[test]
+fn named_tabs_check_authored_labels_and_children_but_emit_native_wrappers() {
+    let mut source = json!({"root":"root","elements":{
+        "root":{"type":"Tabs","props":{"labels":["Alpha", "Beta"]},"children":["a","b"]},
+        "a":{"type":"Stack","children":["leaf"]},
+        "b":{"type":"Text","props":{"text":"second"}},
+        "leaf":{"type":"Text","props":{"text":"first"}}
+    }});
+    let native = render_document(source.clone(), true).unwrap();
+    assert_eq!(
+        native["tabs"].to_string(),
+        r#"[{"label":"Alpha","children":[{"children":[{"text":"first","type":"text"}],"type":"stack"}]},{"label":"Beta","children":[{"text":"second","type":"text"}]}]"#
+    );
+
+    source["elements"]["a"]["children"][0] = json!("missing");
+    source["elements"]["root"]["props"]["labels"][0] = json!(12);
+    assert_eq!(
+        render_document(source.clone(), true).unwrap_err().to_string(),
+        "tab label must be a string"
+    );
+    source["elements"]["root"]["props"]["labels"][0] = json!("Alpha");
+    assert_eq!(
+        render_document(source, true).unwrap_err().to_string(),
+        "unknown or repeated element \"missing\""
+    );
+    assert_eq!(
+        render_json(
+            r#"{"type":"tabs","tabs":[{"label":"Alpha","count":-1,"children":[]}]}"#, true
+        ).unwrap_err().to_string(),
+        "tab count must be a non-negative integer or null"
+    );
 }

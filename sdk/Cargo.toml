@@ -12,7 +12,7 @@ http-api = ["dep:ureq"]
 
 [dependencies]
 anyhow.workspace = true
-memchr = "2"
+proteus-extension-line-frame.workspace = true
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json.workspace = true
 ureq = { workspace = true, optional = true }

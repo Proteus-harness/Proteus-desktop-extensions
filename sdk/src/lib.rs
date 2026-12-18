@@ -100,6 +100,15 @@ pub trait Extension {
         None
     }
 
+    /// Opt in when the view forwards opaque JSON and its field order matters.
+    /// Other views use ordinary JSON equality, including for reordered objects.
+    fn ordered_render_key() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether a timer tick should redraw, for example after background IO completes.
     fn poll_ready(&self) -> bool {
         true

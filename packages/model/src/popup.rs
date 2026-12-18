@@ -61,11 +61,7 @@ pub(super) fn render_selected(
     let can_choose_model = menu.is_some();
     let error = settings::catalog_error(source);
     // A pending switch owns a read-only preview, never the old model's controls.
-    let efforts = if pending {
-        None
-    } else {
-        settings::adjustable_stepper(source, selected)
-    };
+    let efforts = settings::adjustable_stepper(selection);
     let mut extra = std::cell::LazyCell::new(|| source.live().and_then(settings::extra_rows));
     let has_summary = pending || efforts.is_some() || extra.is_some();
     // A child picker belongs to this summary. A snapshot that removes
@@ -140,7 +136,7 @@ pub(super) fn render_selected(
     if pending {
         if style.state
             && let Some((labels, index)) = selected
-                .and_then(|model| settings::catalog_efforts(source, model)?.preview(source, model))
+                .and_then(|model| selection.catalog()?.preview(source, model))
         {
             rows.push(steps(style, labels, index).with("disabled", true));
         }

@@ -353,3 +353,35 @@ fn tracked_render_after_a_nested_address_restores_the_outer_render_phase() {
     assert_eq!(frames.last().unwrap()["render_request_id"], "nested");
     assert_eq!(frames.last().unwrap()["outcome"], "error");
 }
+
+#[test]
+fn addressed_publications_read_metadata_from_the_live_route() {
+    let mut host = Host::default();
+    let mut fixture = Fixture("one");
+    enable(&mut host, &mut fixture);
+    host.handle(&mut fixture, render(Some("first"), 7)).unwrap();
+    host.routes.get_mut("content:one").unwrap().sequence = 19;
+    host.sent.borrow_mut().clear();
+
+    // The next callback uses the same route and its action sequence, but a
+    // new source and request. An error outside the callback has no request.
+    fixture.0 = "error";
+    host.handle(&mut fixture, render(Some("second"), 8)).unwrap();
+    host.failed("content:one", "outside the request");
+    let sent = frames(&host);
+    assert_eq!(
+        sent.iter().map(|frame| frame.str("type")).collect::<Vec<_>>(),
+        ["view", "content_error", "render_done", "content_error"]
+    );
+    for frame in [&sent[0], &sent[1], &sent[3]] {
+        assert_eq!(frame["view"], "content:one");
+        assert_eq!(frame["session_dir"], "/session");
+        assert_eq!(frame["sequence"], 19);
+        assert_eq!(frame["source_revision"], 8);
+    }
+    for frame in [&sent[0], &sent[1]] {
+        assert_eq!(frame["content_render"]["request_id"], "second");
+    }
+    assert_eq!(sent[2]["outcome"], "error");
+    assert_eq!(sent[3]["content_render"], json!({"request_id": null}));
+}

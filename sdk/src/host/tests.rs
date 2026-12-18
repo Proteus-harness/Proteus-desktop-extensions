@@ -450,6 +450,7 @@ fn parked_sessions_share_the_pending_settings_budget() {
 
 #[derive(Default)]
 struct Ordered {
+    closes: Vec<(String, Option<String>, Surface, bool)>,
     renders: Vec<String>,
     sessions: Vec<Option<String>>,
     fail: bool,
@@ -474,6 +475,15 @@ impl Extension for Ordered {
         }
         host.show(view, ui::text(format!("{view} {:?}", host.session)));
         Ok(())
+    }
+
+    fn closed(&mut self, host: &mut Host, view: &str) {
+        self.closes.push((
+            view.to_owned(),
+            host.session.clone(),
+            host.surface(view).unwrap(),
+            host.is_shown(view),
+        ));
     }
 
     fn session_changed(&mut self, host: &mut Host) {
@@ -560,6 +570,20 @@ fn a_session_switch_via_render_clears_stale_views_and_prioritizes_the_requester(
         json!({"type":"render", "context":"fixture", "view":"panel", "surface":"panel", "session_dir":"/two"}),
     )
     .unwrap();
+    // All old owners see their old bindings before the new session renders.
+    assert_eq!(
+        extension.closes,
+        [
+            (
+                "document:Changes".into(),
+                Some("/one".into()),
+                Surface::Document,
+                false
+            ),
+            ("panel".into(), Some("/one".into()), Surface::Panel, true),
+            ("popup".into(), Some("/one".into()), Surface::Popup, false),
+        ]
+    );
     assert_eq!(extension.sessions, [Some("/two".into())]);
     assert_eq!(extension.renders, ["panel", "document:Changes", "popup"]);
     assert!(host.awaiting_snapshot);

@@ -1,33 +1,84 @@
+use std::sync::Arc;
+
 use proteus_extension::ui::{Node, note, stack, text};
 use proteus_extension::{Value, ValueExt, exact};
 
 use crate::window::Occupancy;
 
-pub(super) fn root(snapshot: Value, can_hide_legend: bool) -> Value {
-    stack(rows(snapshot, can_hide_legend)).with("gap", "medium")
+pub(super) struct Report {
+    occupancy: Option<Occupancy>,
+    maximum: Option<i64>,
+    trigger: Option<i64>,
+    history: Option<i64>,
 }
 
-// Move the existing array and drop the rest of the reply before building widgets.
-fn take_categories(mut usage: Value, used: i64) -> Vec<Value> {
-    match usage.get_mut("categories") {
-        Some(Value::Array(rows)) if used > 0 => std::mem::take(rows),
-        _ => Vec::new(),
+impl Report {
+    pub(super) fn read(snapshot: &Value) -> Self {
+        let usage = snapshot.at("latest_usage");
+        let occupancy = Occupancy::read(usage);
+        Self {
+            occupancy,
+            maximum: usage.i64("max_input_tokens").filter(|limit| *limit > 0),
+            trigger: occupancy.and_then(|_| {
+                usage.i64("compaction_trigger_tokens").filter(|limit| *limit > 0)
+            }),
+            // History is a separate estimate, not a sample of the model's input.
+            history: if occupancy.is_none() {
+                snapshot.at("history").i64("estimated_tokens").filter(|n| *n >= 0)
+            } else {
+                None
+            },
+        }
+    }
+
+    pub(super) fn has_usage(&self) -> bool {
+        self.occupancy.is_some()
+    }
+
+    fn reads_categories(&self) -> bool {
+        self.occupancy.is_some_and(|occupancy| occupancy.tokens() > 0)
+    }
+
+    pub(super) fn shared_root(self, snapshot: Arc<Value>, can_hide_legend: bool) -> Value {
+        self.root_with_categories(can_hide_legend, || match Arc::try_unwrap(snapshot) {
+            Ok(snapshot) => take_categories(snapshot),
+            // Other readers still own the report. Copy only the input rows
+            // used by the grid, not details unrelated to this popup.
+            Err(snapshot) => snapshot.at("latest_usage").list("categories").to_vec(),
+        })
+    }
+
+    fn root_with_categories(
+        self,
+        can_hide_legend: bool,
+        read: impl FnOnce() -> Vec<Value>,
+    ) -> Value {
+        let categories = if self.reads_categories() {
+            read()
+        } else {
+            drop(read);
+            Vec::new()
+        };
+        stack(rows(self, categories, can_hide_legend)).with("gap", "medium")
     }
 }
 
-fn rows(mut snapshot: Value, can_hide_legend: bool) -> Vec<Value> {
-    let usage = snapshot
+pub(super) fn root(snapshot: Value, can_hide_legend: bool) -> Value {
+    Report::read(&snapshot).root_with_categories(can_hide_legend, || take_categories(snapshot))
+}
+
+fn take_categories(mut snapshot: Value) -> Vec<Value> {
+    snapshot
         .get_mut("latest_usage")
-        .map(Value::take)
-        .unwrap_or_default();
-    let maximum = usage.i64("max_input_tokens").filter(|limit| *limit > 0);
-    let Some(occupancy) = Occupancy::read(&usage) else {
-        // History is a separate estimate, not a sample of the model's input.
-        let history = snapshot
-            .at("history")
-            .i64("estimated_tokens")
-            .filter(|n| *n >= 0);
-        drop((snapshot, usage));
+        .and_then(|usage| usage.get_mut("categories"))
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
+fn rows(report: Report, categories: Vec<Value>, can_hide_legend: bool) -> Vec<Value> {
+    let Report { occupancy, maximum, trigger, history } = report;
+    let Some(occupancy) = occupancy else {
         let mut body = vec![
             text(format!("Занято — / {}", exact(maximum))),
             note("Нет данных о расходе окна контекста."),
@@ -40,12 +91,7 @@ fn rows(mut snapshot: Value, can_hide_legend: bool) -> Vec<Value> {
         }
         return body;
     };
-    drop(snapshot);
     let used = occupancy.tokens();
-    let trigger = usage
-        .i64("compaction_trigger_tokens")
-        .filter(|limit| *limit > 0);
-    let categories = take_categories(usage, used);
     let headline = match maximum {
         Some(maximum) => format!(
             "Занято {} / {} · {:.1}%",
@@ -90,29 +136,55 @@ mod tests {
     use proteus_extension::json;
 
     fn render(snapshot: &Value, can_hide_legend: bool) -> Vec<Value> {
-        rows(snapshot.clone(), can_hide_legend)
+        let mut tree = root(snapshot.clone(), can_hide_legend);
+        match tree["children"].take() {
+            Value::Array(rows) => rows,
+            _ => panic!("context root must have a row array"),
+        }
     }
 
     #[test]
     fn measured_projection_moves_categories_and_preserves_history_only_zero() {
-        let mut source = json!({"latest_usage":{"actual":{"input_tokens":5},
+        let source = json!({"latest_usage":{"actual":{"input_tokens":5},
             "categories":[{"name":"messages","tokens":5}]},"history":{"estimated_tokens":8}});
         let pointer = source["latest_usage"]["categories"]
             .as_array()
             .unwrap()
             .as_ptr();
-        let usage = source["latest_usage"].take();
-        let used = Occupancy::read(&usage).unwrap().tokens();
-        let categories = take_categories(usage, used);
+        let categories = take_categories(source);
         assert_eq!(categories.as_ptr(), pointer);
-        let mut zero = json!({"latest_usage":{"actual":{"input_tokens":0},
+        let zero = json!({"latest_usage":{"actual":{"input_tokens":0},
             "categories":[{"name":"messages","tokens":5}]}});
-        let usage = zero["latest_usage"].take();
-        let used = Occupancy::read(&usage).unwrap().tokens();
-        assert!(take_categories(usage, used).is_empty());
-        let history = rows(json!({"history":{"estimated_tokens":0}}), true);
+        assert!(!Report::read(&zero).reads_categories());
+        let history = render(&json!({"history":{"estimated_tokens":0}}), true);
         assert_eq!(history[2]["text"], "Оценка истории чата: 0 токенов.");
         assert!(!history.iter().any(|row| row["type"] == "cells"));
+    }
+
+    #[test]
+    fn shared_root_preserves_exact_wire_without_taking_the_other_readers_report() {
+        for usage in [
+            json!(null),
+            json!({"actual":{"input_tokens":0}}),
+            json!({"estimated_input_tokens":7,"max_input_tokens":9,"categories":[
+                {"name":"messages","tokens":7}
+            ]}),
+        ] {
+            for legend in [false, true] {
+                let snapshot = Arc::new(json!({
+                    "latest_usage": usage, "history":{"estimated_tokens":12},
+                    "unrelated":"x".repeat(1024 * 1024)
+                }));
+                let projected = Report::read(&snapshot).shared_root(Arc::clone(&snapshot), legend);
+                let unique = Arc::new(json!({"latest_usage":usage,"history":{"estimated_tokens":12}}));
+                assert_eq!(
+                    projected.to_string(),
+                    Report::read(&unique).shared_root(unique, legend).to_string()
+                );
+                assert_eq!(snapshot["unrelated"].as_str().unwrap().len(), 1024 * 1024);
+                assert_eq!(Arc::strong_count(&snapshot), 1);
+            }
+        }
     }
 
     #[test]

@@ -175,20 +175,14 @@ impl Reads {
                 self.first_expiry = next;
             }
             let remaining = timeout.map(|t| t.saturating_sub(now.duration_since(started)));
-            if let Some(until_expiry) = self.first_expiry.map(|d| d.saturating_duration_since(now))
-                && remaining.is_none_or(|t| until_expiry < t)
-            {
-                match inbox.recv_timeout(until_expiry) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    other => return other,
-                }
+            let expiry = self
+                .first_expiry
+                .map(|deadline| deadline.saturating_duration_since(now))
+                .filter(|expiry| remaining.is_none_or(|wait| *expiry < wait));
+            match super::inbox::receive(inbox, expiry.or(remaining)) {
+                Err(mpsc::RecvTimeoutError::Timeout) if expiry.is_some() => continue,
+                result => return result,
             }
-            return match remaining {
-                Some(wait) => inbox.recv_timeout(wait),
-                None => inbox
-                    .recv()
-                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-            };
         }
     }
 

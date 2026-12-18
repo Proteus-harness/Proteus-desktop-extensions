@@ -1,6 +1,8 @@
 //! Context menu actions: creating, renaming and deleting entries, Git and
 //! folder expansion. Failures stay above the tree instead of an error view.
 
+use std::{collections::BTreeMap, rc::Rc};
+
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::{Files, document::Mode, paths, workspace_listing};
@@ -216,11 +218,15 @@ impl Files {
         &mut self,
         from: &str,
         to: &str,
-    ) -> std::collections::BTreeMap<String, String> {
-        let mut changes = std::collections::BTreeMap::new();
+    ) -> BTreeMap<Rc<str>, Rc<str>> {
+        let mut changes: BTreeMap<Rc<str>, Rc<str>> = BTreeMap::new();
         for owner in self.document_views.values_mut() {
-            if let Some(moved) = paths::moved(&owner.path, from, to) {
-                changes.insert(owner.retarget(moved.clone()), moved);
+            if let Some(moved) = changes.get(owner.path.as_ref()) {
+                owner.retarget(Rc::clone(moved));
+            } else if let Some(moved) = paths::moved(&owner.path, from, to) {
+                // The command pair and every mounted document share one target.
+                let moved: Rc<str> = moved.into();
+                changes.insert(owner.retarget(Rc::clone(&moved)), moved);
             }
         }
         // Finish selecting old keys before inserting destinations. Moved
@@ -284,10 +290,16 @@ mod tests {
             2,
             "shared views produce one exact retarget pair"
         );
-        assert_eq!(changed["src/a.rs"], "lib/a.rs");
-        assert_eq!(changed["src/deep/b.rs"], "lib/deep/b.rs");
-        assert_eq!(files.document_views["other"].path, "srcs/a.rs");
-        assert_eq!(files.document_views["one"].path, "lib/a.rs");
+        assert_eq!(changed["src/a.rs"].as_ref(), "lib/a.rs");
+        assert_eq!(changed["src/deep/b.rs"].as_ref(), "lib/deep/b.rs");
+        assert_eq!(files.document_views["other"].path.as_ref(), "srcs/a.rs");
+        for view in ["one", "two"] {
+            assert!(Rc::ptr_eq(&files.document_views[view].path, &changed["src/a.rs"]));
+        }
+        assert!(Rc::ptr_eq(
+            &files.document_views["nested"].path,
+            &changed["src/deep/b.rs"]
+        ));
         assert_eq!(files.modes["lib/a.rs"].key(), "diff");
         assert_eq!(files.modes["lib/deep/b.rs"].key(), "file");
         assert!(!files.modes.contains_key("src/a.rs"));

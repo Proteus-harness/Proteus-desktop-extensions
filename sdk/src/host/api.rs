@@ -51,20 +51,15 @@ impl Host {
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
         let server = self.connected_server()?.clone();
         let agent = self.http.agent.clone();
-        let session = self.session.clone();
-        let query = query
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect::<Vec<_>>();
+        // The prepared request owns its final URL, not a second copy of its
+        // query strings and session. Only network work remains deferred.
+        let url = request_url(
+            &server.origin,
+            path.as_ref(),
+            query.iter().copied(),
+            self.session.as_deref(),
+        );
         Ok(move || {
-            let url = request_url(
-                &server.origin,
-                path.as_ref(),
-                query
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-                session.as_deref(),
-            );
             Self::send_http(&agent, &server, &url, body, timeout, inspector).and_then(decode_json)
         })
     }
@@ -267,6 +262,48 @@ mod tests {
         let mut url = String::from("/fixture?q=");
         push_encoded(&mut url, "/a b/ж+%&#=~-_.");
         assert_eq!(url, "/fixture?q=%2Fa%20b%2F%D0%B6%2B%25%26%23%3D~-_.");
+    }
+
+    #[test]
+    fn prepared_get_keeps_encoded_query_order_and_captured_session() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut host = Host::default();
+        host.server = Some(Server {
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: "fixture".into(),
+        });
+        host.session = Some("/old chat".into());
+        let query = String::from("слово &");
+        let request = host
+            .prepare_http(
+                String::from("/fixture"),
+                &[("q", &query), ("q", "two")],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        drop(query);
+        host.session = Some("/new".into());
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /fixture?q=%D1%81%D0%BB%D0%BE%D0%B2%D0%BE%20%26&q=two&session_dir=%2Fold%20chat HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        });
+        assert_eq!(request().unwrap(), json!({}));
+        thread.join().unwrap();
     }
 
     #[test]

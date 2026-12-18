@@ -1,6 +1,6 @@
 //! Session config: models, reasoning efforts and extension-provided selects.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use proteus_extension::{Host, Value, ValueExt, ui::select_owned};
 
@@ -105,6 +105,10 @@ fn picker<'a>(source: Source<'a>, provider: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+fn hidden_index(hidden: &[Value]) -> HashSet<&str> {
+    hidden.iter().filter_map(Value::as_str).collect()
+}
+
 fn visible(prefs: &Value, name: &str) -> bool {
     !prefs.list("hidden").iter().any(|id| id == name)
 }
@@ -167,7 +171,17 @@ pub(super) fn order<T>(
         .enumerate()
         .filter_map(|(i, id)| Some((id.as_str()?, i)))
         .collect();
-    items.sort_by_key(|row| rank.get(name(row)).copied().unwrap_or(usize::MAX));
+    order_by_rank(items, |row| rank.get(name(row)).copied().unwrap_or(usize::MAX));
+}
+
+fn order_by_rank<T>(items: &mut [T], rank: impl Fn(&T) -> usize) {
+    if items.len() >= 128 {
+        // Resolve each name once rather than hashing it at every comparison.
+        // sort_by_cached_key preserves catalogue order when ranks tie.
+        items.sort_by_cached_key(rank);
+    } else {
+        items.sort_by_key(rank);
+    }
 }
 
 fn hidden_efforts<'a>(source: Source<'a>, model: &SelectedModel<'_>) -> &'a [Value] {
@@ -207,8 +221,20 @@ pub fn grouped_routes<'a>(
     let mut seen = BTreeSet::new();
     // An empty user-filtered list is still authoritative. Falling back to
     // the unfiltered legacy select would bring back every hidden model.
+    let mut hidden = HashMap::new();
     Some(routes.filter(move |(provider, route)| {
-        visible(picker(source, provider), route.name) && seen.insert((*provider, route.name))
+        let prefs = picker(source, provider);
+        let ids = prefs.list("hidden");
+        // Index large lists once per provider; small lists stay allocation-free.
+        let concealed = if ids.len() < 16 {
+            !visible(prefs, route.name)
+        } else {
+            hidden
+                .entry(*provider)
+                .or_insert_with(|| hidden_index(ids))
+                .contains(route.name)
+        };
+        !concealed && seen.insert((*provider, route.name))
     }))
 }
 
@@ -417,6 +443,7 @@ pub(super) struct ModelSelection<'a> {
     pub source: Source<'a>,
     confirmed: &'a Value,
     input: ModelInput<'a>,
+    catalog_index: std::cell::OnceCell<Option<usize>>,
     pub queued: bool,
 }
 
@@ -429,6 +456,14 @@ enum ModelInput<'a> {
 impl<'a> ModelSelection<'a> {
     pub fn pending(&self) -> bool {
         matches!(self.input, ModelInput::Pending(_))
+    }
+
+    pub(super) fn catalog(&self) -> Option<CatalogEfforts<'a>> {
+        let entries = model_catalog(self.source);
+        let index = *self.catalog_index.get_or_init(|| {
+            catalog_index(entries, self.current.as_ref()?)
+        });
+        index.map(|index| CatalogEfforts(&entries[index]))
     }
 
     pub fn legacy_options(&self) -> Option<&'a [Value]> {
@@ -469,6 +504,7 @@ pub(super) fn selection_with_queue<'a>(
         current: selected_from(input.value(), confirmed),
         confirmed,
         input,
+        catalog_index: std::cell::OnceCell::new(),
     }
 }
 
@@ -486,21 +522,25 @@ fn selected_from<'a>(chosen: Option<&'a Value>, confirmed: &'a Value) -> Option<
     Some(SelectedModel { provider, name })
 }
 
+#[derive(Clone, Copy)]
 pub struct CatalogEfforts<'a>(&'a Value);
 
 /// A pending switch can only preview the target's advertised capabilities.
 /// Core may apply an explicit effort from that provider's profile on success.
+#[cfg(test)]
 pub fn catalog_efforts<'a>(
     source: impl Into<Source<'a>>,
     model: &SelectedModel<'_>,
 ) -> Option<CatalogEfforts<'a>> {
+    let entries = model_catalog(source.into());
+    Some(CatalogEfforts(&entries[catalog_index(entries, model)?]))
+}
+
+fn catalog_index(entries: &[Value], model: &SelectedModel<'_>) -> Option<usize> {
     let provider = model.provider?;
-    model_catalog(source.into())
-        .iter()
-        .find(|entry| {
-            entry.opt_str("provider") == Some(provider) && entry.opt_str("name") == Some(model.name)
-        })
-        .map(CatalogEfforts)
+    entries.iter().position(|entry| {
+        entry.opt_str("provider") == Some(provider) && entry.opt_str("name") == Some(model.name)
+    })
 }
 
 impl<'a> CatalogEfforts<'a> {
@@ -616,7 +656,7 @@ pub(super) fn fallback_effort<'a>(
     if previous.is_some_and(|(p, name)| model.matches(p, name)) {
         return None;
     }
-    let effort = catalog_efforts(host, model)?.fallback(|| {
+    let effort = selection.catalog()?.fallback(|| {
         control
             .list("options")
             .iter()
@@ -698,26 +738,36 @@ fn effort_options(control: &Value) -> impl Iterator<Item = (&str, &Value)> {
     })
 }
 
-/// A step index and its saved value always belong to one admitted control.
-/// Keep the first option per ID in display order, never the previous model's steps.
+impl<'a> ModelSelection<'a> {
+    fn effort_control(&self) -> Option<(&'a Value, &'a [Value])> {
+        if self.pending() {
+            return None;
+        }
+        let control = self.source.setting("reasoning_effort")?;
+        let hidden = self.current.as_ref().map_or(&[][..], |model| {
+            hidden_efforts(self.source, model)
+        });
+        Some((control, hidden))
+    }
+}
+
+// Popup indices and clicks keep the first offered row for each visible ID.
+fn effort_choices<'a>(
+    control: &'a Value,
+    hidden: &'a [Value],
+) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    let mut seen = BTreeSet::new();
+    effort_options(control).filter(move |(id, _)| {
+        let name = id.strip_prefix("effort:").unwrap_or(id);
+        !hidden.iter().any(|item| item == name) && seen.insert(*id)
+    })
+}
+
 pub(super) fn efforts(
     source: Source<'_>,
 ) -> Option<(&Value, impl Iterator<Item = (&str, &Value)>)> {
-    if source.pending_setting("model").is_some() {
-        return None;
-    }
-    let control = source.setting("reasoning_effort")?;
-    let mut seen = BTreeSet::new();
-    let selection = model_selection(source);
-    let hidden = selection
-        .current
-        .as_ref()
-        .map_or(&[][..], |m| hidden_efforts(source, m));
-    let steps = effort_options(control).filter(move |(id, _)| {
-        let name = id.strip_prefix("effort:").unwrap_or(id);
-        !hidden.iter().any(|item| item == name) && seen.insert(*id)
-    });
-    Some((control, steps))
+    let (control, hidden) = model_selection(source).effort_control()?;
+    Some((control, effort_choices(control, hidden)))
 }
 
 // Resolve the wire index before consulting any session state.
@@ -784,23 +834,25 @@ fn step_labels<'a>(
 
 /// A single remaining choice renders as a button. Preserve the full sequence
 /// (including the first two) in exactly the order used by action indices.
-pub(super) fn adjustable_stepper<'a>(
-    source: Source<'a>,
-    model: Option<&'a SelectedModel<'a>>,
-) -> Option<impl FnOnce() -> (Vec<Value>, EffortSelection) + 'a> {
-    let (control, mut choices) = efforts(source)?;
+pub(super) fn adjustable_stepper<'a, 's>(
+    selection: &'s ModelSelection<'a>,
+) -> Option<impl FnOnce() -> (Vec<Value>, EffortSelection) + use<'a, 's>> {
+    let (control, hidden) = selection.effort_control()?;
+    let mut choices = effort_choices(control, hidden);
     let first = choices.next()?;
     let second = choices.next();
     // A filtered list with one remaining level needs an actionable button,
     // even if the active effort is now hidden. Naturally fixed models do not.
-    if second.is_none() && hidden_efforts(source, model?).is_empty() {
+    if second.is_none() && hidden.is_empty() {
         return None;
     }
     // Rendering the picker only needs the fact that a stepper exists. Read
     // its selected value and build its labels only for the summary.
     Some(move || {
-        let value = displayed_effort(source, model, || control.get("value"));
-        let source = current_effort(source, model, value);
+        let value = displayed_effort(selection.source, selection.current.as_ref(), || {
+            control.get("value")
+        });
+        let source = current_effort(value, || selection.catalog());
         let labels = std::iter::once(first)
             .chain(second)
             .chain(choices)
@@ -831,19 +883,14 @@ enum EffortSource<'a> {
 }
 
 fn current_effort<'a>(
-    source: Source<'a>,
-    model: Option<&SelectedModel<'_>>,
     value: Option<&'a Value>,
+    catalog: impl FnOnce() -> Option<CatalogEfforts<'a>>,
 ) -> Option<EffortSource<'a>> {
     value
         .and_then(|value| value.as_str().or_else(|| value.opt_str("if_unset")))
         .filter(|value| *value != DEFAULT)
         .map(EffortSource::Session)
-        .or_else(|| {
-            catalog_efforts(source, model?)?
-                .default()
-                .map(EffortSource::Provider)
-        })
+        .or_else(|| catalog()?.default().map(EffortSource::Provider))
 }
 
 /// A missing index can mean profile delegation or an unrecognized explicit value.
@@ -861,7 +908,7 @@ impl<'a> ModelSelection<'a> {
         let source = self.source;
         let model = self.current.as_ref()?;
         if self.pending() {
-            return catalog_efforts(source, model)?.default();
+            return self.catalog()?.default();
         }
         // A pending value shadows the saved value; only its display label may need
         // the select. Otherwise use the very same control for its value and label.
@@ -869,7 +916,7 @@ impl<'a> ModelSelection<'a> {
         let value = displayed_effort(source, Some(model), || {
             control.and_then(|row| row.get("value"))
         });
-        match current_effort(source, Some(model), value)? {
+        match current_effort(value, || self.catalog())? {
             EffortSource::Provider(name) => Some(name),
             EffortSource::Session(id) => control
                 .and_then(|row| {
@@ -998,4 +1045,76 @@ mod fallback_catalog_tests {
             );
         }
     }
+}
+
+
+#[cfg(test)]
+mod hidden_model_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_model_index_matches_legacy_membership() {
+        for count in [0, 1, 15, 16, 17, 1024] {
+            let rows: Vec<_> = (0..count).map(|i| {
+                if i % 3 == 0 { proteus_extension::json!(i) }
+                else { proteus_extension::json!(format!("模型-{i}")) }
+            }).collect();
+            let prefs = proteus_extension::json!({"hidden": rows});
+            let hidden = hidden_index(prefs.list("hidden"));
+            for i in 0..=count {
+                let name = format!("模型-{i}");
+                assert_eq!(hidden.contains(name.as_str()), !visible(&prefs, &name));
+                let numeric = i.to_string();
+                assert_eq!(hidden.contains(numeric.as_str()), !visible(&prefs, &numeric));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rank_tests {
+    use super::order_by_rank;
+    use std::cell::Cell;
+
+    #[test]
+    fn large_order_resolves_each_rank_once_and_preserves_ties() {
+        for size in [0, 17, 127, 128, 4096] {
+            let mut actual: Vec<_> = (0..size).map(|i| ((i * 293) % 43, i)).collect();
+            let mut expected = actual.clone();
+            expected.sort_by_key(|row| row.0);
+            let calls = Cell::new(0);
+            order_by_rank(&mut actual, |row| {
+                calls.set(calls.get() + 1);
+                row.0
+            });
+            assert_eq!(actual, expected);
+            if size >= 128 {
+                assert_eq!(calls.get(), size);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn effort_catalog_lookup_belongs_to_the_selected_route_and_this_snapshot() {
+    use proteus_extension::json;
+    let mut host = Host::default();
+    host.state = Some(json!({"config": {
+        "model":{"provider":"a","name":"shared"},
+        "model_options":[
+            {"provider":"b","name":"shared","default_reasoning_effort":"high"},
+            {"provider":"a","name":"shared","default_reasoning_effort":"low"},
+            {"provider":"a","name":"shared","default_reasoning_effort":"ultra"}
+        ]
+    }}));
+    let selection = model_selection(&host);
+    assert!(selection.catalog_index.get().is_none());
+    assert_eq!(selection.badge_effort(), Some("low"));
+    assert_eq!(selection.catalog_index.get(), Some(&Some(1)));
+    let queued = json!({"provider":"b","model":"shared"});
+    let pending = selection_with_queue(&host, Some(&queued));
+    assert!(pending.effort_control().is_none());
+    assert_eq!(pending.badge_effort(), Some("high"));
+    assert_eq!(selection.catalog().unwrap().default(), Some("low"));
 }

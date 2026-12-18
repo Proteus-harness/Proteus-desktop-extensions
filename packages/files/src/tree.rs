@@ -330,11 +330,39 @@ impl Project {
         if previous.folders().eq(current.folders()) {
             return;
         }
-        let current: HashSet<_> = current.folders().collect();
-        for path in previous.folders().filter(|path| !current.contains(path)) {
-            self.forget_listings_below(path);
-            self.clear_expanded_subtree(path);
+        let mut vanished: HashSet<_> = previous.folders().collect();
+        for path in current.folders() {
+            if vanished.is_empty() {
+                return;
+            }
+            vanished.remove(path);
         }
+        let sole = match vanished.len() {
+            0 => return,
+            1 => vanished.iter().next().copied(),
+            _ => None,
+        };
+
+        // A single refresh may remove many siblings. Walk the cached and open
+        // paths once, testing only their own slash-delimited ancestors.
+        let clear_root = vanished.contains("");
+        let removed = |path: &str| {
+            if let Some(folder) = sole {
+                return paths::within(path, folder);
+            }
+            clear_root
+                || vanished.contains(path)
+                || path
+                    .rmatch_indices('/')
+                    .any(|(end, _)| vanished.contains(&path[..end]))
+        };
+        self.listings.retain(|path, _| !removed(path));
+        if self.expanding_subtree.as_deref().is_some_and(|target| {
+            removed(target) || vanished.iter().any(|folder| paths::within(folder, target))
+        }) {
+            self.expanding_subtree = None;
+        }
+        self.clear_expanded_where(removed);
     }
 
     fn forget_listings_below(&mut self, path: &str) {
@@ -514,9 +542,13 @@ impl Project {
         budget: &mut usize,
     ) -> (String, EntryName) {
         let mut path = entry.path.clone();
-        // Most directories are not folded. Materialize a joined label only
-        // for a chain, and retain it only if the final path cannot supply it.
-        let mut label: Cow<'_, str> = Cow::Borrowed(entry.name());
+        // Conventional child paths already contain the full folded label.
+        // Materialize it only when an alias or a non-prefix path breaks that.
+        let mut suffix = match entry.name {
+            EntryName::PathSuffix(start) => Some(start),
+            EntryName::Override(_) => None,
+        };
+        let mut label = Cow::Borrowed(entry.name());
         for _ in 0..CHAIN {
             let listing = match self.listings.get(&path) {
                 Some(Fresh(listing)) => Some(Rc::clone(listing)),
@@ -536,12 +568,27 @@ impl Project {
             if self.expanded.contains_key(&path) && !self.expanded.contains_key(&child.path) {
                 break;
             }
-            let label = label.to_mut();
-            label.push('/');
-            label.push_str(child.name());
+            let name = child.name();
+            if suffix.is_none()
+                || child
+                    .path
+                    .strip_prefix(path.as_str())
+                    .and_then(|tail| tail.strip_prefix('/'))
+                    != Some(name)
+            {
+                if let Some(start) = suffix.take() {
+                    let prefix = &path[start..];
+                    let mut joined = String::with_capacity(prefix.len() + 1 + name.len());
+                    joined.push_str(prefix);
+                    label = Cow::Owned(joined);
+                }
+                let label = label.to_mut();
+                label.push('/');
+                label.push_str(name);
+            }
             path.clone_from(&child.path);
         }
-        let label = EntryName::new(label, &path);
+        let label = suffix.map_or_else(|| EntryName::new(label, &path), EntryName::PathSuffix);
         (path, label)
     }
 
@@ -704,8 +751,12 @@ impl Project {
     /// Forget this subtree's expanded state without closing the session root.
     pub fn clear_expanded_subtree(&mut self, path: &str) {
         self.stop_overlapping_expansion(path);
+        self.clear_expanded_where(|open| paths::within(open, path));
+    }
+
+    fn clear_expanded_where(&mut self, removed: impl Fn(&str) -> bool) {
         self.expanded.retain(|open, remaining| {
-            if !paths::within(open, path) {
+            if !removed(open) {
                 return true;
             }
             // Collapse-all retains the root, not its pending continuation.

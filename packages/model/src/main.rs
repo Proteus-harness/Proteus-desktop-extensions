@@ -104,7 +104,7 @@ impl Extension for Model {
                     let active = !execution.at("active").is_null();
                     state.insert("model_run_active".into(), active.into());
                 }
-                for name in ["pending", "context"] {
+                for name in ["pending", "context", "generation_metrics"] {
                     state.remove(name);
                 }
                 if let Some(Value::Object(config)) = state.get_mut("config") {
@@ -139,6 +139,14 @@ impl Extension for Model {
                 }
             }
         })
+    }
+
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
+        Some(|state| state)
+    }
+
+    fn ordered_render_key() -> bool {
+        true
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {

@@ -303,7 +303,7 @@ fn section_items(
     entries: &[Value],
     group: Group,
     section: Section,
-) -> impl Iterator<Item = &Value> + Clone {
+) -> impl Iterator<Item = &Value> {
     let entries = if group.section_order().contains(&section) {
         entries
     } else {
@@ -322,16 +322,26 @@ fn section_items(
 /// direction; a mixed header needs only the first not-fully-staged member.
 pub fn section_paths(entries: &[Value], group: Group, section: Section) -> (bool, Vec<&str>) {
     let items = section_items(entries, group, section);
-    let unstage = match section {
-        Section::Staged => true,
-        Section::Unstaged => false,
-        _ => items.clone().all(|entry| staging(entry) == Staging::Staged),
+    let fixed = match section {
+        Section::Staged => Some(true),
+        Section::Unstaged => Some(false),
+        _ => None,
     };
-    let field = if unstage { "staged" } else { "unstaged" };
-    let paths = items
-        .filter(|entry| entry.at(field).truthy())
-        .map(|entry| entry.str("path"))
-        .collect();
+    let mut unstage = fixed.unwrap_or(true);
+    let mut paths = Vec::new();
+    for entry in items {
+        let staged = entry.at("staged").truthy();
+        let unstaged = entry.at("unstaged").truthy();
+        if fixed.is_none() && unstage && (!staged || unstaged) {
+            // Every earlier row was fully staged, so none belongs to the
+            // stage action. Start collecting the other direction in place.
+            paths.clear();
+            unstage = false;
+        }
+        if if unstage { staged } else { unstaged } {
+            paths.push(entry.str("path"));
+        }
+    }
     (unstage, paths)
 }
 
@@ -554,6 +564,38 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn section_action_one_pass_matches_reference_when_late_rows_change_direction() {
+        let kinds = ["modified", "added", "untracked", "conflict"];
+        for tail in 0..16 {
+            for group in [Group::Status, Group::Staging] {
+                let mut entries: Vec<_> = (0..64)
+                    .map(|at| entry(&format!("row-{at}"), kinds[at % 4], Some("yes"), None))
+                    .collect();
+                entries.push(entry(
+                    "tail",
+                    kinds[tail / 4],
+                    (tail & 1 != 0).then_some("yes"),
+                    (tail & 2 != 0).then_some("yes"),
+                ));
+                for section in group.section_order() {
+                    let unstage = match section {
+                        Section::Staged => true,
+                        Section::Unstaged => false,
+                        _ => section_items(&entries, group, section)
+                            .all(|entry| staging(entry) == Staging::Staged),
+                    };
+                    let field = if unstage { "staged" } else { "unstaged" };
+                    let paths: Vec<_> = section_items(&entries, group, section)
+                        .filter(|entry| entry.at(field).truthy())
+                        .map(|entry| entry.str("path"))
+                        .collect();
+                    assert_eq!(section_paths(&entries, group, section), (unstage, paths));
+                }
+            }
+        }
     }
 
     #[test]

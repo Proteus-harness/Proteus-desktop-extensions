@@ -4,7 +4,6 @@
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    io::{self, Write},
     path::Path,
     rc::Rc,
     time::Instant,
@@ -12,7 +11,11 @@ use std::{
 
 use proteus_extension::{Host, Value, ValueExt};
 
+#[path = "../../../support/encoded_byte_budget.rs"]
+mod encoded_byte_budget;
+
 use crate::REFRESH;
+use encoded_byte_budget::EncodedByteBudget;
 
 const MAX_READINGS: usize = 2;
 const MAX_READING_WIRE_BYTES: usize = 32 * 1024;
@@ -194,27 +197,13 @@ impl Request {
 // Count the serialized key and response without constructing another copy.
 // A session can still display a larger response using its existing owner.
 fn within_budget(origin: &str, config: &Value, snapshot: &Value) -> bool {
-    struct Budget(usize);
-
-    impl Write for Budget {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_sub(bytes.len())
-                .ok_or(io::ErrorKind::FileTooLarge)?;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let Some(bytes) = MAX_READING_WIRE_BYTES.checked_sub(origin.len()) else {
-        return false;
-    };
-    let mut budget = Budget(bytes);
-    serde_json::to_writer(&mut budget, config).is_ok()
+    let mut budget = EncodedByteBudget::new(
+        origin.len(),
+        MAX_READING_WIRE_BYTES,
+        "quota reading exceeds the shared cache budget",
+    );
+    budget.bytes() <= MAX_READING_WIRE_BYTES
+        && serde_json::to_writer(&mut budget, config).is_ok()
         && serde_json::to_writer(&mut budget, snapshot).is_ok()
 }
 
@@ -222,6 +211,27 @@ fn within_budget(origin: &str, config: &Value, snapshot: &Value) -> bool {
 mod tests {
     use super::*;
     use proteus_extension::{Server, json};
+
+    #[test]
+    fn cache_budget_counts_encoded_json_and_raw_origin_at_the_exact_edge() {
+        let config = json!({"profile": "тест", "model": {"name": "a\nb"}});
+        let snapshot = json!({"value": [null, false, -42, 0.125, "🙂\t\u{001f}"]});
+        let size = config.to_string().len() + snapshot.to_string().len();
+        let exact = MAX_READING_WIRE_BYTES - size;
+        for (len, fits) in [(exact - 1, true), (exact, true), (exact + 1, false)] {
+            let mut origin = "я".repeat(len / 2);
+            if len % 2 != 0 {
+                origin.push('x');
+            }
+            assert_eq!(origin.len(), len);
+            assert_eq!(within_budget(&origin, &config, &snapshot), fits);
+        }
+        assert!(!within_budget(
+            &"x".repeat(MAX_READING_WIRE_BYTES + 1),
+            &Value::Null,
+            &Value::Null,
+        ));
+    }
 
     fn source() -> (Host, Rc<Value>) {
         invalidate();

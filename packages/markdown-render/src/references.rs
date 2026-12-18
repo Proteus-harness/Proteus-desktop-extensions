@@ -1,6 +1,7 @@
 //! Reference definitions share document scope even across native code nodes.
 //! Re-emit semantic destinations safely; container prefixes and multiline
 //! titles must not leak into a standalone prose segment.
+use super::escape::{self, REFERENCE};
 use markdown::mdast::Node;
 
 /// Append the definitions of one root block while it is being routed.
@@ -26,11 +27,11 @@ pub(super) fn append(node: &Node, source: &str, line: &mut String) {
                 line.push_str(&definition.identifier);
             }
             line.push_str("]: <");
-            escape_into(&definition.url, line);
+            escape::push::<REFERENCE>(&definition.url, line, "");
             line.push('>');
             if let Some(title) = &definition.title {
                 line.push_str(" \"");
-                escape_into(title, line);
+                escape::push::<REFERENCE>(title, line, "");
                 line.push('"');
             }
             line.push('\n');
@@ -83,37 +84,11 @@ fn append_label(label: &str, output: &mut String) {
     }
 }
 
-fn escape_into(value: &str, result: &mut String) {
-    // Non-ASCII text and these common URL characters are literal. Copy their
-    // prefix in one go; leave unfamiliar punctuation to the normal escaper.
-    let first = value
-        .bytes()
-        .position(|byte| {
-            byte.is_ascii() && !byte.is_ascii_alphanumeric() && !b" /:.-?=_#~%".contains(&byte)
-        })
-        .unwrap_or(value.len());
-    let (literal, tail) = value.split_at(first);
-    result.push_str(literal);
-    for character in tail.chars() {
-        match character {
-            '&' => result.push_str("&amp;"),
-            '<' => result.push_str("&lt;"),
-            '>' => result.push_str("&gt;"),
-            '"' => result.push_str("&quot;"),
-            '\\' => result.push_str("&#92;"),
-            '\n' => result.push_str("&#10;"),
-            '\r' => result.push_str("&#13;"),
-            '\t' => result.push_str("&#9;"),
-            _ => result.push(character),
-        }
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn reference_escape_preserves_safe_prefix_and_escapes_the_entire_tail() {
     let mut output = String::new();
-    escape_into("https://例子.рф/🧭?a=1&b=<x>\"\\\n\r\tЖ", &mut output);
+    escape::push::<REFERENCE>("https://例子.рф/🧭?a=1&b=<x>\"\\\n\r\tЖ", &mut output, "");
     assert_eq!(
         output,
         "https://例子.рф/🧭?a=1&amp;b=&lt;x&gt;&quot;&#92;&#10;&#13;&#9;Ж"

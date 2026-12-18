@@ -69,6 +69,7 @@ impl Host {
         if self.session == session {
             return false;
         }
+        self.sessions_need_prune = true;
         let target = self.sessions.remove(&session);
         self.mount_session(session, target)
     }
@@ -95,7 +96,7 @@ impl Host {
         }
     }
 
-    fn switch_context(&mut self, context: Arc<str>) {
+    pub(super) fn switch_context(&mut self, context: Arc<str>) {
         if let Some(previous) = self
             .current_context
             .as_ref()
@@ -106,6 +107,7 @@ impl Host {
             // change_session normally updated the route already.
             if previous.session != self.session {
                 previous.session = self.session.clone();
+                self.sessions_need_prune = true;
             }
         }
         let Some(scope) = self.contexts.get_mut(&context) else {
@@ -130,8 +132,8 @@ impl Host {
         let Some(route) = self.routes.get(view) else {
             return false;
         };
-        if self.current_context.as_ref() != Some(&route.context) {
-            self.switch_context(route.context.clone());
+        if let Some(context) = route.switch_from(self.current_context.as_ref()) {
+            self.switch_context(context);
         }
         true
     }
@@ -141,10 +143,11 @@ impl Host {
             .opt_str("context")
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow!("{kind}.context is required"))?;
+        if self.current_context.as_deref() == Some(context) {
+            return Ok(());
+        }
         if let Some((id, _)) = self.contexts.get_key_value(context) {
-            if self.current_context.as_deref() != Some(context) {
-                self.switch_context(Arc::clone(id));
-            }
+            self.switch_context(Arc::clone(id));
         } else if kind == "command_result" {
             // A late acknowledgement may reuse a live session route, but
             // cannot recreate its closed window.
@@ -220,7 +223,7 @@ impl Host {
         {
             return;
         }
-        self.contexts.remove(context);
+        self.sessions_need_prune |= self.contexts.remove(context).is_some();
         if self.current_context.as_deref() == Some(context) {
             self.current_context = None;
             if let Some(next) = self.contexts.keys().next().cloned() {
@@ -234,8 +237,14 @@ impl Host {
     pub(super) fn prune_sessions(&mut self) {
         // Contexts may arrive just before their first render, so keep their
         // mounted session until close_context removes the route explicitly.
+        let unbound = self.current_context.is_none() && self.contexts.is_empty();
+        // Stream frames may switch the mounted session without removing its
+        // last context. Only membership changes can leave parked state orphaned.
+        if !std::mem::take(&mut self.sessions_need_prune) && !unbound {
+            return;
+        }
         retain_live_sessions(&self.contexts, &mut self.sessions);
-        if self.current_context.is_none() && self.contexts.is_empty() {
+        if unbound {
             self.session = None;
             SessionContext::default().mount(self);
         }
@@ -356,6 +365,50 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let left = host.contexts.get_key_value(a.as_str()).unwrap().0;
         assert!(Arc::ptr_eq(&host.routes["reopened"].context, left));
+    }
+
+    #[test]
+    fn a_failed_render_leaves_pruning_due_until_the_next_successful_frame() {
+        struct Idle;
+        impl Extension for Idle {
+            fn render(&mut self, _: &mut Host, _: &str, _: Surface, _: Option<&str>) -> Result {
+                Ok(())
+            }
+        }
+
+        let mut host = Host::default();
+        let mut extension = Idle;
+        for (window, session) in [("right", "/sibling"), ("left", "/old")] {
+            host.handle(
+                &mut extension,
+                json!({"type":"context","context":window,"session_dir":session}),
+            )
+            .unwrap();
+        }
+        let old = Some("/old".to_owned());
+        let sibling = Some("/sibling".to_owned());
+        assert!(host.sessions.contains_key(&sibling));
+        assert!(!host.sessions_need_prune);
+
+        // Legacy content validation happens after the window changes session.
+        let result = host.handle(
+            &mut extension,
+            json!({"type":"render","context":"left","view":"code",
+                "surface":"content","session_dir":"/new"}),
+        );
+        assert!(result.is_err());
+        assert!(host.sessions_need_prune);
+        assert!(host.sessions.contains_key(&old));
+
+        host.handle(
+            &mut extension,
+            json!({"type":"session_update","context":"left","session_dir":"/new",
+                "update":{"type":"entries","start":0,"removed":0,"entries":[]}}),
+        )
+        .unwrap();
+        assert!(!host.sessions_need_prune);
+        assert!(!host.sessions.contains_key(&old));
+        assert!(host.sessions.contains_key(&sibling));
     }
 
     #[test]

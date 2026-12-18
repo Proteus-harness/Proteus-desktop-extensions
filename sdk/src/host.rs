@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -126,6 +126,16 @@ struct ViewRoute {
     publication: Publication,
 }
 
+impl ViewRoute {
+    fn source_revision(&self) -> Option<u64> {
+        self.content.as_ref()?.source_revision
+    }
+
+    fn switch_from(&self, active: Option<&Arc<str>>) -> Option<Arc<str>> {
+        (active != Some(&self.context)).then(|| Arc::clone(&self.context))
+    }
+}
+
 // The addressed ID, the use of a render subscription, and deferring an
 // immediate action redraw belong to the same synchronous callback.
 enum Callback {
@@ -162,6 +172,7 @@ pub struct Host {
     mounted_snapshot_epoch: u64,
     project_session_state: Option<fn(&mut Value)>,
     session_state_render_key: Option<fn(&Value) -> &Value>,
+    ordered_render_key: bool,
     pub active_document: Option<Value>,
     pub command_error: Option<String>,
     poll_render: bool,
@@ -182,10 +193,9 @@ pub struct Host {
     empty_preferences: crate::Preferences,
     contexts: HashMap<Arc<str>, Scope>,
     sessions: HashMap<Option<String>, SessionContext>,
-    // One metadata owner. The lexical index shares only IDs, so redrawing
-    // never sorts routes and changing session keeps the old hash traversal.
-    routes: HashMap<Arc<str>, ViewRoute>,
-    view_order: BTreeSet<Arc<str>>,
+    sessions_need_prune: bool,
+    // One owner also provides the ordered iteration used for rendering.
+    routes: BTreeMap<Arc<str>, ViewRoute>,
     #[cfg(test)]
     sent: std::cell::RefCell<Vec<Value>>,
 }
@@ -274,8 +284,7 @@ mod frame_writer_tests {
 
 impl Host {
     fn poll_views(&self) -> impl Iterator<Item = (&Arc<str>, &Option<String>)> {
-        self.view_order.iter().filter_map(|id| {
-            let route = &self.routes[id];
+        self.routes.iter().filter_map(|(id, route)| {
             (!route.hidden && route.surface.is_some_and(|s| s != Surface::Preview))
                 .then(|| (id, self.route_session_key(route)))
         })
@@ -573,8 +582,7 @@ impl Host {
 
     /// Whether a visible surface in the active session matches this predicate.
     pub fn has_session_view(&self, matches: impl Fn(Surface, Option<&str>) -> bool) -> bool {
-        self.view_order.iter().any(|id| {
-            let route = &self.routes[id];
+        self.routes.values().any(|route| {
             !route.hidden
                 && self.route_session_key(route) == &self.session
                 && route.surface.is_some_and(|surface| {
@@ -594,7 +602,6 @@ impl Host {
 
     fn index_view(&mut self, view: &str) -> &mut ViewRoute {
         let id: Arc<str> = view.into();
-        self.view_order.insert(Arc::clone(&id));
         self.routes.entry(id).or_insert_with(|| ViewRoute {
             publication: self
                 .unbound_roots
@@ -774,7 +781,9 @@ impl Host {
         };
         let argument = route.argument.clone();
         let id = Arc::clone(id);
-        self.activate_view_context(view);
+        if let Some(context) = route.switch_from(self.current_context.as_ref()) {
+            self.switch_context(context);
+        }
         if surface == Surface::Badge && self.awaiting_snapshot {
             return;
         }
@@ -802,8 +811,8 @@ impl Host {
     /// An action changes shared data, so other retained views still
     /// refresh, after the surface the user is currently interacting with.
     fn render_all_from(&mut self, extension: &mut dyn Extension, first: Option<&str>) {
-        self.render_matching_views(extension, first, |host, view| {
-            host.view_session(view) == host.session.as_deref()
+        self.render_matching_views(extension, first, |host, route| {
+            host.route_session_key(route) == &host.session
         });
     }
 
@@ -811,6 +820,7 @@ impl Host {
         if session == self.session {
             return false;
         }
+        self.sessions_need_prune = true;
         let closing: Vec<_> = self
             .routes
             .iter()
@@ -841,6 +851,26 @@ impl Host {
             extension.session_changed(self);
         }
         true
+    }
+
+    // Projected controls can forward opaque JSON without reordering its keys.
+    fn same_render_key(old: &Value, new: &Value) -> bool {
+        match (old, new) {
+            (Value::Object(old), Value::Object(new)) => {
+                old.len() == new.len()
+                    && old.iter().zip(new.iter()).all(|((a, x), (b, y))| {
+                        a == b && Self::same_render_key(x, y)
+                    })
+            }
+            (Value::Array(old), Value::Array(new)) => {
+                old.len() == new.len()
+                    && old.iter().zip(new).all(|(x, y)| Self::same_render_key(x, y))
+            }
+            (Value::Number(old), Value::Number(new)) if old.is_f64() && new.is_f64() => {
+                old.as_f64().map(f64::to_bits) == new.as_f64().map(f64::to_bits)
+            }
+            _ => old == new,
+        }
     }
 
     fn take_projected_state(&self, payload: &mut Value) -> Value {
@@ -946,8 +976,8 @@ impl Host {
                         && message.opt_str("error").is_some()
                         && let Some(route) = self.current_context.clone()
                     {
-                        self.render_matching_views(extension, None, |host, view| {
-                            host.view_session(view) == session
+                        self.render_matching_views(extension, None, |host, route| {
+                            host.route_session_key(route).as_deref() == session
                         });
                         self.activate_context(&route);
                     }
@@ -987,7 +1017,13 @@ impl Host {
                         "state" => {
                             let next = self.take_projected_state(update);
                             redraw = self.session_state_render_key.is_none_or(|key| {
-                                key(self.state.as_ref().unwrap_or(&Value::Null)) != key(&next)
+                                let old = key(self.state.as_ref().unwrap_or(&Value::Null));
+                                let new = key(&next);
+                                if self.ordered_render_key {
+                                    !Self::same_render_key(old, new)
+                                } else {
+                                    old != new
+                                }
                             });
                             self.state = Some(next);
                         }
@@ -1078,7 +1114,6 @@ impl Host {
                 self.route_view(kind, view)?;
                 self.close_callback(extension, view);
                 if let Some(route) = self.routes.remove(view) {
-                    self.view_order.remove(view);
                     self.forget_visual_view(&route.context, view);
                 }
             }
@@ -1214,6 +1249,7 @@ pub fn run<E: Extension + Default>(extension: E) {
     let mut host = Host {
         project_session_state: E::project_session_state(),
         session_state_render_key: E::session_state_render_key(),
+        ordered_render_key: E::ordered_render_key(),
         #[cfg(feature = "http-api")]
         deferred_http: true,
         ..Host::default()
@@ -1229,14 +1265,14 @@ pub fn run<E: Extension + Default>(extension: E) {
         }
         let mut poll = host.poll(&extension);
         #[cfg(feature = "http-api")]
-        if host.http_reads.get_mut().pending() {
-            poll = Some(
-                poll.unwrap_or(background_http::HTTP_POLL)
-                    .min(background_http::HTTP_POLL),
-            );
-        }
-        #[cfg(feature = "http-api")]
-        let poll_during_input = poll_during_input || host.http_reads.get_mut().pending();
+        let poll_during_input = if host.http_reads.get_mut().pending() {
+            poll = Some(poll.map_or(background_http::HTTP_POLL, |wait| {
+                wait.min(background_http::HTTP_POLL)
+            }));
+            true
+        } else {
+            poll_during_input
+        };
         if poll_during_input {
             let now = Instant::now();
             poll_deadline = poll
@@ -1258,12 +1294,7 @@ pub fn run<E: Extension + Default>(extension: E) {
         #[cfg(feature = "http-api")]
         let received = host.http_reads.get_mut().receive(&inbox, poll);
         #[cfg(not(feature = "http-api"))]
-        let received = match poll {
-            Some(wait) => inbox.recv_timeout(wait),
-            None => inbox
-                .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-        };
+        let received = inbox::receive(&inbox, poll);
         let mut incoming = match received {
             Ok(message) => message,
             Err(mpsc::RecvTimeoutError::Timeout) => {

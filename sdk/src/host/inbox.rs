@@ -1,8 +1,10 @@
 //! Ordered stdin admission. Permits survive dequeue until the handler finishes,
 //! so a blocked HTTP/action handler cannot drain the pipe into unbounded Values.
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead};
+
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
+use proteus_extension_line_frame as line_frame;
 use serde_json::Value;
 
 const FRAMES: usize = 128;
@@ -79,38 +81,13 @@ fn frame<T>(
     limit: usize,
     decode: impl FnOnce(&[u8]) -> T,
 ) -> io::Result<Option<T>> {
-    let mut line = loop {
-        let buffered = match reader.fill_buf() {
-            Ok(buffered) => buffered,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        if buffered.is_empty() {
-            return Ok(None);
-        }
-        // Most control frames already fit in the reader's buffer. Decode
-        // directly there and allocate a line buffer only across chunks.
-        let prefix = &buffered[..buffered.len().min(limit + 1)];
-        if let Some(end) = memchr::memchr(b'\n', prefix)
-            && end < limit
-        {
-            let decoded = decode(&prefix[..=end]);
-            reader.consume(end + 1);
-            return Ok(Some(decoded));
-        }
-        break prefix.to_vec();
-    };
-    reader.consume(line.len());
-    reader
-        .take((limit + 1 - line.len()) as u64)
-        .read_until(b'\n', &mut line)?;
-    if line.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "extension input frame exceeds 16 MiB",
-        ));
-    }
-    Ok(Some(decode(&line)))
+    line_frame::read(
+        reader,
+        limit,
+        false,
+        "extension input frame exceeds 16 MiB",
+        decode,
+    )
 }
 
 pub(super) fn start() -> mpsc::Receiver<Incoming> {
@@ -147,6 +124,18 @@ pub(super) fn start() -> mpsc::Receiver<Incoming> {
         }
     });
     inbox
+}
+
+pub(super) fn receive<T>(
+    inbox: &mpsc::Receiver<T>,
+    timeout: Option<std::time::Duration>,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    match timeout {
+        Some(wait) => inbox.recv_timeout(wait),
+        None => inbox
+            .recv()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
 }
 
 #[cfg(test)]

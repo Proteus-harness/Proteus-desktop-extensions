@@ -25,26 +25,43 @@ CARGO_RELEASE = ("cargo", "build", "--release", "--locked", "--quiet")
 CARGO_JSON = "--message-format=json-render-diagnostics"
 
 
-def sdk_groups(packages):
-    """Keep each package's requested SDK features out of other Cargo builds."""
+def workspace_crates():
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version=1", "--locked", "--offline"],
         cwd=ROOT))
-    dependencies = {Path(crate["manifest_path"]).parent: crate["dependencies"]
-                    for crate in metadata["packages"]}
+    return {Path(crate["manifest_path"]).parent: crate for crate in metadata["packages"]}
+
+
+def build_groups(packages, key):
+    workspace = workspace_crates()
     groups = {}
     for package in packages:
-        deps = dependencies.get(package.resolve())
-        if deps is None:
+        crate = workspace.get(package.resolve())
+        if crate is None:
             raise SystemExit(f"{package.name}: package not found in the Cargo workspace")
-        # Cargo resolves workspace dependencies and reports the original crate
-        # name even for aliases. Development/build dependencies are separate.
-        features = tuple(sorted(
-            (dep["uses_default_features"], tuple(sorted(dep["features"])))
-            for dep in deps if dep["kind"] is None and dep["name"] == "proteus-extension"
-        ))
-        groups.setdefault(features, []).append(package)
+        groups.setdefault(key(crate), []).append(package)
     return groups
+
+
+def sdk_groups(packages):
+    """Keep each package's requested SDK features out of other Cargo builds."""
+    # Cargo resolves workspace dependencies and reports the original crate
+    # name even for aliases. Development/build dependencies are separate.
+    return build_groups(packages, lambda crate: tuple(sorted(
+        (dep["uses_default_features"], tuple(sorted(dep["features"])))
+        for dep in crate["dependencies"] if dep["kind"] is None and dep["name"] == "proteus-extension"
+    )))
+
+
+def selected_build_key(crate):
+    # An explicitly selected build has always been feature-isolated. Matching
+    # SDK features alone cannot prove that other dependencies will not unify.
+    # Keep the complete declarations, including targets, kinds and sources.
+    if (any(field not in crate for field in ("edition", "rust_version", "targets", "features", "dependencies"))
+            or any("custom-build" in target["kind"] for target in crate["targets"])):
+        return crate["manifest_path"]
+    return json.dumps([crate[field] for field in ("edition", "rust_version", "features", "dependencies")],
+                      sort_keys=True)
 
 
 def binaries(build=True):
@@ -86,7 +103,17 @@ def complete_set(build):
 
 
 def selected_set(packages):
-    return {package: (selected_binary(package), f"bin/{package.name}") for package in packages}
+    if not packages:
+        return {}
+    if len(packages) == 1:
+        package, = packages
+        return {package: (selected_binary(package), f"bin/{package.name}")}
+    # Group only declarations that already resolve to the same features
+    # individually; retain the user's publication order across groups.
+    paths = {}
+    for group in build_groups(packages, selected_build_key).values():
+        paths.update(build_selected(group))
+    return {package: (paths[package], f"bin/{package.name}") for package in packages}
 
 
 def stage_package(root, source, artifact):
@@ -168,20 +195,14 @@ def selected_package(name):
 
 
 def selected_binary(package):
-    """Use only the selected bin artifact reported by this successful build."""
-    name = package.name
-    command = [*CARGO_RELEASE, "-p", f"extension-{name}", "--bin", name, CARGO_JSON]
-    return built_binaries([package], command)[package]
+    return build_selected([package])[package]
 
 
-def cargo_lines(output):
-    """Split Cargo NDJSON on LF without collecting the whole line list."""
-    start = 0
-    while (end := output.find("\n", start)) != -1:
-        yield output[start:end]
-        start = end + 1
-    if start < len(output):
-        yield output[start:]
+def build_selected(packages):
+    """Use only the requested bin artifacts from this successful build."""
+    selection = (arg for package in packages
+                 for arg in ("-p", f"extension-{package.name}", "--bin", package.name))
+    return built_binaries(packages, [*CARGO_RELEASE, *selection, CARGO_JSON])
 
 
 def built_binaries(packages, command):
@@ -191,48 +212,54 @@ def built_binaries(packages, command):
     # Keep request order, not Cargo event order. A repeated path is still a duplicate.
     artifacts = dict.fromkeys(packages)
     duplicate = False
-    result = subprocess.run(command,
-        cwd=ROOT, check=False, stdout=subprocess.PIPE, text=True)
-    finished = []
+    finished = None
     invalid_json = False
-    for line in cargo_lines(result.stdout):
-        # Cargo permits unrelated tool output. JSON-looking damaged records
-        # are not treated as harmless log lines or replaced by stale files.
-        if not line.lstrip().startswith("{"):
-            continue
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as process:
         try:
-            message = json.loads(line)
-        except ValueError:
-            invalid_json = True
-            continue
-        if not isinstance(message, dict):
-            continue
-        diagnostic = message.get("message")
-        if message.get("reason") == "compiler-message" and isinstance(diagnostic, dict):
-            rendered = diagnostic.get("rendered")
-            if isinstance(rendered, str):
-                sys.stderr.write(rendered)
-        if message.get("reason") == "build-finished":
-            finished.append(message.get("success"))
-        target = message.get("target", {})
-        profile = message.get("profile", {})
-        package = manifests.get(message.get("manifest_path"))
-        if (message.get("reason") == "compiler-artifact"
-                and package is not None
-                and isinstance(target, dict) and target.get("kind") == ["bin"]
-                and target.get("name") == package.name
-                and isinstance(profile, dict) and profile.get("test") is False
-                and isinstance(message.get("executable"), str)
-                and message["executable"]):
-            if artifacts[package] is not None:
-                duplicate = True
-            else:
-                artifacts[package] = Path(message["executable"])
-    if result.returncode != 0:
-        raise subprocess.CalledProcessError(result.returncode, result.args, output=result.stdout)
+            for line in process.stdout:
+                # Cargo permits unrelated tool output. JSON-looking damaged records
+                # are not treated as harmless log lines or replaced by stale files.
+                if not line.lstrip().startswith("{"):
+                    continue
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    invalid_json = True
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                diagnostic = message.get("message")
+                if message.get("reason") == "compiler-message" and isinstance(diagnostic, dict):
+                    rendered = diagnostic.get("rendered")
+                    if isinstance(rendered, str):
+                        sys.stderr.write(rendered)
+                if message.get("reason") == "build-finished":
+                    duplicate |= finished is not None
+                    finished = message.get("success") is True
+                target = message.get("target", {})
+                profile = message.get("profile", {})
+                package = manifests.get(message.get("manifest_path"))
+                if (message.get("reason") == "compiler-artifact"
+                        and package is not None
+                        and isinstance(target, dict) and target.get("kind") == ["bin"]
+                        and target.get("name") == package.name
+                        and isinstance(profile, dict) and profile.get("test") is False
+                        and isinstance(message.get("executable"), str)
+                        and message["executable"]):
+                    if artifacts[package] is not None:
+                        duplicate = True
+                    else:
+                        artifacts[package] = Path(message["executable"])
+            status = process.wait()
+        except BaseException:
+            # Do not wait for a build whose output will no longer be drained.
+            process.kill()
+            raise
+    if status != 0:
+        raise subprocess.CalledProcessError(status, command)
     if invalid_json:
         raise SystemExit(f"{name}: invalid Cargo JSON output")
-    if len(finished) != 1 or finished[0] is not True or duplicate or None in artifacts.values():
+    if finished is not True or duplicate or None in artifacts.values():
         raise SystemExit(f"{name}: expected one executable from one successful Cargo build")
     for package, binary in artifacts.items():
         if not binary.is_absolute() or not binary.is_file():

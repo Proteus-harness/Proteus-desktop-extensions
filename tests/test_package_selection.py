@@ -76,6 +76,7 @@ class SelectedPackageReview(unittest.TestCase):
         }
         self.finished = {"reason": "build-finished", "success": True}
         self.calls = []
+        self.sdk_features = {}
         spec = importlib.util.spec_from_file_location(CANDIDATE_MODULE, CANDIDATE)
         self.module = importlib.util.module_from_spec(spec)
         exec(candidate_code(CANDIDATE), vars(self.module))
@@ -138,9 +139,13 @@ class SelectedPackageReview(unittest.TestCase):
                                        "--locked", "--offline"])
             self.assertEqual(cwd, self.root)
             self.assertNotIn("--no-build", args)
-            self.assertNotIn("--package", args)
-            return json.dumps({"packages": [{"manifest_path": str(path), "dependencies": []}
-                                            for path in self.module.PACKAGES.glob("*/Cargo.toml")]})
+            if "--package" in args:
+                self.assertIn("--install-for", args)
+                self.assertGreater(args.count("--package"), 1)
+            return json.dumps({"packages": [
+                {"manifest_path": str(path), "dependencies": self.sdk_features.get(path.parent.name, []),
+                 "edition": "2024", "rust_version": None, "features": {}, "targets": []}
+                for path in self.module.PACKAGES.glob("*/Cargo.toml")]})
 
         def forbidden(*args, **kwargs):
             raise AssertionError("Unexpected real-process API attempted")
@@ -326,14 +331,41 @@ class SelectedPackageReview(unittest.TestCase):
         untouched = root / "other"
         untouched.mkdir(parents=True)
         (untouched / "asset").write_text("keep")
-        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), patch.object(
-                self.module, "selected_binary", side_effect=lambda package: artifacts[package.name]
-        ) as build:
-            self.invoke("--package", "plan", "--package", "files", "--install-for", str(base))
-        self.assertEqual([call.args[0].name for call in build.call_args_list], ["plan", "files"])
+        files = dict(self.event, manifest_path=str(self.packages / "files/Cargo.toml"),
+                     target={"kind": ["bin"], "name": "files"}, executable=str(artifacts["files"]))
+        # The Cargo event order is not the requested install order.
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.invoke("--package", "plan", "--package", "files", "--install-for", str(base),
+                        events=[files, self.event, self.finished])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0][5:-1],
+                         ["-p", "extension-plan", "--bin", "plan",
+                          "-p", "extension-files", "--bin", "files"])
         for name, artifact in artifacts.items():
             self.assertEqual((root / name / "bin" / name).read_bytes(), artifact.read_bytes())
         self.assertEqual(self.snapshot(untouched), {"asset": b"keep"})
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_multi_install_keeps_distinct_dependency_feature_profiles(self):
+        base, _, config, root = self.install_fixture()
+        binary = self.packages / "files/bin/files"
+        binary.chmod(0o755)
+        files = dict(self.event, manifest_path=str(self.packages / "files/Cargo.toml"),
+                     target={"kind": ["bin"], "name": "files"}, executable=str(binary))
+        self.sdk_features = {
+            name: [{"kind": None, "name": "proteus-extension", "features": [],
+                    "uses_default_features": False},
+                   {"kind": "build", "name": "a-dependency", "features": features,
+                    "uses_default_features": False}]
+            for name, features in [("plan", ["a"]), ("files", ["b"])]
+        }
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.invoke("--package", "plan", "--package", "files", "--install-for", str(base),
+                        events=[files, self.event, self.finished])
+        self.assertEqual([call[0][5:-1] for call in self.calls],
+                         [["-p", "extension-plan", "--bin", "plan"],
+                          ["-p", "extension-files", "--bin", "files"]])
+        self.assertEqual(sorted(path.name for path in root.iterdir()), ["files", "plan"])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux installer")
     def test_install_multiple_validates_selection_before_building(self):
@@ -361,7 +393,10 @@ class SelectedPackageReview(unittest.TestCase):
         (installed / "keep").write_text("old plan")
         before = self.snapshot(root)
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), patch.object(
-                self.module, "selected_binary", side_effect=[self.binary, bad_artifact]):
+                self.module, "selected_set", return_value={
+                    self.packages / "plan": (self.binary, "bin/plan"),
+                    self.packages / "files": (bad_artifact, "bin/files"),
+                }):
             with self.assertRaisesRegex(SystemExit, "files: expected executable"):
                 self.invoke("--package", "plan", "--package", "files", "--install-for", str(base))
         self.assertEqual(self.snapshot(root), before)
@@ -411,7 +446,10 @@ class SelectedPackageReview(unittest.TestCase):
             syscall(fd, flags)
 
         with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
-              patch.object(self.module, "selected_binary", side_effect=[self.binary, files]),
+              patch.object(self.module, "selected_set", return_value={
+                  self.packages / "plan": (self.binary, "bin/plan"),
+                  self.packages / "files": (files, "bin/files"),
+              }),
               patch.object(fcntl, "flock", finish_other_install),
               self.assertRaisesRegex(SystemExit, "destination is a symlink")):
             self.invoke("--package", "plan", "--package", "files", "--install-for", str(base))
@@ -426,7 +464,10 @@ class SelectedPackageReview(unittest.TestCase):
         files = self.packages / "files/bin/files"
         files.chmod(0o755)
         with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
-              patch.object(self.module, "selected_binary", side_effect=[self.binary, files] * 3)):
+              patch.object(self.module, "selected_set", return_value={
+                  self.packages / "plan": (self.binary, "bin/plan"),
+                  self.packages / "files": (files, "bin/files"),
+              })):
             self.invoke(*args)
             old = self.snapshot(root)
             self.binary.write_bytes(b"replacement")
@@ -669,6 +710,32 @@ class SelectedPackageReview(unittest.TestCase):
         diagnostic = {"reason": "compiler-message", "message": {"rendered": "error: fixture compiler failure\n"}}
         self.assert_selection_failure(events=[diagnostic, self.event, self.finished], status=9)
         self.assertIn("error: fixture compiler failure\n", self.stderr.getvalue())
+
+    def test_cargo_pipe_delivers_diagnostics_before_eof_with_exit_status_priority(self):
+        diagnostic = {"reason": "compiler-message", "message": {"rendered": "first\n"}}
+        late = dict(diagnostic, message={"rendered": "late\n"})
+        stderr = io.StringIO()
+
+        def pipe():
+            yield json.dumps(diagnostic) + "\n"
+            self.assertEqual(stderr.getvalue(), "first\n")
+            yield "{malformed\n"
+            yield json.dumps(late) + "\n"
+            yield json.dumps(self.event) + "\n"
+            yield json.dumps(self.finished)
+
+        with (patch.object(subprocess, "Popen") as spawn,
+              patch.object(subprocess, "run", side_effect=AssertionError("captured stdout")),
+              redirect_stderr(stderr)):
+            child = spawn.return_value.__enter__.return_value
+            child.stdout = pipe()
+            child.wait.return_value = 9
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.module.built_binaries([self.package], ["cargo", "build"])
+        self.assertEqual(error.exception.returncode, 9)
+        self.assertEqual(stderr.getvalue(), "first\nlate\n")
+        child.wait.assert_called_once_with()
+        child.kill.assert_not_called()
 
     def test_malformed_json_fails_but_later_diagnostic_is_preserved(self):
         diagnostic = {"reason": "compiler-message", "message": {"rendered": "warning: fixture diagnostic\n"}}

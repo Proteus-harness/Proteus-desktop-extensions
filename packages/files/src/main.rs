@@ -195,7 +195,7 @@ impl Extension for Files {
                     self.document_views.get(view),
                     value[0].as_str(),
                     value[1].as_str(),
-                ) && owner.path == path
+                ) && owner.path.as_ref() == path
                 {
                     self.remember_mode(path, mode);
                 }

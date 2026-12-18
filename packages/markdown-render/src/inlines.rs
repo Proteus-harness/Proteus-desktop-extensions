@@ -253,7 +253,7 @@ fn push_inline_fallback(html: &mut String, slot: &str, source: &str) {
     html.push_str(OPEN);
     html.push_str(slot);
     html.push_str(BODY);
-    super::push_escaped::<false>(source, html, "");
+    super::escape::push::<{ super::escape::TEXT }>(source, html, "");
     html.push_str(CLOSE);
 }
 

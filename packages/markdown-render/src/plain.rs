@@ -1,13 +1,14 @@
 // Адаптировано из Zed: crates/markdown/src/parser.rs (parse_links_only).
 //! Plain messages retain every authored character. Only http(s) URL spans
 //! receive links; the existing parser supplies Unicode/punctuation boundaries.
+use super::escape::{self, ATTRIBUTE};
 use anyhow::anyhow;
 use markdown::{Constructs, ParseOptions, mdast::Node};
 use proteus_extension::{Result, Value, ui};
 use std::ops::Range;
 
 pub(super) fn render(id: &str, source: &str) -> Result<Value> {
-    let escape = super::push_escaped::<true>;
+    let escape = escape::push::<ATTRIBUTE>;
     let links = links(source)?;
     const OPEN: &str = "<div style=\"white-space: pre-wrap\">";
     const CLOSE: &str = "</div>";

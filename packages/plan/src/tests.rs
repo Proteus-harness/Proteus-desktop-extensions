@@ -67,7 +67,12 @@ fn user() -> Value {
 fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
     let selection = model::CurrentTool::default();
     let turn = selection.find(entries, running);
-    let popup = turn.snapshot();
+    let popup = turn.with_visible_rows(|rows| {
+        Snapshot::from_steps(model::borrowed_steps(rows).map(|step| model::Step {
+            text: Cow::Owned(step.text.into_owned()),
+            status: step.status,
+        }))
+    });
     // Start a second selection with the badge so the two readers do not
     // prove each other right by reusing the same cached progress.
     let other = model::CurrentTool::default();
@@ -75,7 +80,10 @@ fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
     let summary = badge.summary();
     assert_eq!(summary, popup.as_ref().map(Snapshot::summary));
     assert_eq!(turn.summary(), summary);
-    assert_eq!(badge.snapshot(), popup);
+    assert_eq!(
+        badge.with_visible_rows(|rows| presentation::details(model::borrowed_steps(rows))),
+        popup.as_ref().map(|snapshot| presentation::details(&snapshot.steps)),
+    );
     popup
 }
 
@@ -90,8 +98,7 @@ fn shared_current_tool_rechecks_the_turn_boundary_and_running_eligibility() {
         mounted
             .current
             .find(rows, running)
-            .snapshot()
-            .map(|plan| plan.steps.into_iter().next().unwrap().text.into_owned())
+            .with_visible_rows(|rows| model::borrowed_steps(rows).next().unwrap().text.into_owned())
     };
     assert_eq!(label(&mut rows, 1, true).as_deref(), Some("draft"));
     assert_eq!(label(&mut rows, 1, false).as_deref(), Some("saved"));
@@ -537,4 +544,49 @@ fn discarding_shadowed_arguments_preserves_positions_user_boundaries_and_fallbac
             .map(|end| current(&rows[..end], true).map(|s| presentation::details(s.steps)))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn current_popup_matches_snapshot_for_each_short_plan_and_surface_order() {
+    let variants = [
+        json!({"step": "готово", "status": "completed"}),
+        json!({"step": "", "status": "pending"}),
+        json!({"step": "💡", "status": "future"}),
+        json!({"status": "in_progress"}),
+        json!({"step": "missing status"}),
+        Value::Null,
+    ];
+    for code in 0..216 {
+        let rows = (0..3)
+            .map(|shift| variants[code / 6_usize.pow(shift) % 6].clone())
+            .collect::<Vec<_>>();
+        let typed = json!({"plan": rows});
+        for args in [json!(typed.to_string()), typed] {
+            let entries = [user(), call(args)];
+            let snapshot = Snapshot::from_tool(Cow::Borrowed(entries[1].at("tool")));
+            // Reuse the same cache while a live run settles and starts again.
+            for first_running in [false, true] {
+                for badge_first in [false, true] {
+                    let selected = model::CurrentTool::default();
+                    for running in [first_running, !first_running, first_running] {
+                        let turn = selected.find(&entries, running);
+                        let expected = !snapshot.steps.is_empty()
+                            && (running || snapshot.done != snapshot.steps.len());
+                        let summary = expected.then(|| snapshot.summary());
+                        if badge_first {
+                            assert_eq!(turn.summary(), summary);
+                        }
+                        let actual = turn.with_visible_rows(|rows| {
+                            presentation::details(model::borrowed_steps(rows)).to_string()
+                        });
+                        assert_eq!(
+                            actual,
+                            expected.then(|| presentation::details(&snapshot.steps).to_string()),
+                        );
+                        assert_eq!(turn.summary(), summary);
+                    }
+                }
+            }
+        }
+    }
 }

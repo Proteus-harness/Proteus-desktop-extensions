@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use proteus_extension::ui;
+use proteus_extension_line_frame as line_frame;
 use serde_json::Value;
 
 const MAX_REPLY: usize = 2 * 1024 * 1024 + 64 * 1024;
@@ -126,29 +127,14 @@ impl Drop for Worker {
 
 // Decode a short frame in place; only a fragmented frame needs scratch.
 fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            bail!("Mermaid worker closed its output");
-        }
-        let end = available.iter().position(|byte| *byte == b'\n');
-        let take = end.map_or(available.len(), |index| index + 1);
-        ensure!(
-            line.len() + take <= MAX_REPLY,
-            "Mermaid worker response is too large"
-        );
-        if end.is_some() && line.is_empty() {
-            let result = serde_json::from_slice(&available[..take]);
-            reader.consume(take);
-            return Ok(result?);
-        }
-        line.extend_from_slice(&available[..take]);
-        reader.consume(take);
-        if end.is_some() {
-            return Ok(serde_json::from_slice(&line)?);
-        }
-    }
+    let frame = line_frame::read(
+        reader,
+        MAX_REPLY,
+        true,
+        "Mermaid worker response is too large",
+        |bytes| serde_json::from_slice(bytes),
+    )?;
+    Ok(frame.ok_or_else(|| anyhow!("Mermaid worker closed its output"))??)
 }
 
 #[cfg(test)]

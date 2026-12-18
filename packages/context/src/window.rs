@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cmp::Reverse, collections::BinaryHeap};
 
 use proteus_extension::ui::{Node, cells};
 use proteus_extension::{Map, Value, ValueExt, tokens};
@@ -93,25 +93,30 @@ fn allocate(parts: &mut [Part], total: u8) -> f64 {
             parts[index].cells += 1;
         }
     }
-    let mut donors_ready = false;
-    for index in 0..parts.len() {
-        if parts[index].value > 0. && parts[index].cells == 0 {
-            if !donors_ready {
-                // Only initially multi-cell categories can donate. A recipient
-                // gets exactly one cell, so it can never join this set.
-                remainders.retain(|&(index, _)| parts[index].cells > 1);
-                donors_ready = true;
+    // Only initially multi-cell categories can donate. A recipient
+    // gets one cell, so it can never join this set. Build the queue only
+    // when a positive category would otherwise be invisible.
+    if let Some(first) = parts.iter().position(|part| part.value > 0. && part.cells == 0) {
+        let mut donors: BinaryHeap<_> = remainders
+            .into_iter()
+            .filter_map(|(index, _)| {
+                let cells = parts[index].cells;
+                (cells > 1).then_some((cells, Reverse(index)))
+            })
+            .collect();
+        for index in first..parts.len() {
+            if parts[index].value <= 0. || parts[index].cells != 0 {
+                continue;
             }
-            let Some(&(donor, _)) = remainders
-                .iter()
-                .max_by_key(|&&(index, _)| (parts[index].cells, std::cmp::Reverse(index)))
-            else {
+            let Some(mut donor) = donors.peek_mut() else {
                 break;
             };
-            if parts[donor].cells <= 1 {
+            if donor.0 <= 1 {
                 break;
             }
-            parts[donor].cells -= 1;
+            let (_, Reverse(source)) = *donor;
+            donor.0 -= 1;
+            parts[source].cells = donor.0;
             parts[index].cells = 1;
         }
     }

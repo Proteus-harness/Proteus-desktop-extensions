@@ -142,7 +142,7 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn send_content_error(&self, view: &str, error: &str) {
+    pub(super) fn send_content_error(&self, view: &str, route: &ViewRoute, error: &str) {
         // Borrow the live route and diagnostic through the synchronous write.
         // Preserve the raw legacy field order, including optional ACK last.
         #[derive(Serialize)]
@@ -157,16 +157,15 @@ impl Host {
             content_render: Option<ContentRender<'a>>,
         }
         let content_render = self
-            .content_render_enabled(view)
+            .content_requests
+            .enabled
             .then(|| self.record_content_output(view, true));
         self.send_ref(&ContentError {
             content_render,
             error,
-            sequence: self.sequence(view),
+            sequence: route.sequence,
             session_dir: self.session.as_deref(),
-            source_revision: self
-                .content(view)
-                .and_then(|content| content.source_revision),
+            source_revision: route.source_revision(),
             view,
         });
     }

@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+#[path = "../../support/encoded_byte_budget.rs"]
 mod encoded_byte_budget;
 pub(crate) use encoded_byte_budget::EncodedByteBudget;
 

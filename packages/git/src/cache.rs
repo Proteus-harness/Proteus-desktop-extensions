@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use proteus_extension::{Value, ValueExt, ViewReaders};
 
-#[path = "../../../sdk/src/value/encoded_byte_budget.rs"]
+#[path = "../../../support/encoded_byte_budget.rs"]
 mod encoded_byte_budget;
 
 use encoded_byte_budget::EncodedByteBudget;
@@ -199,6 +199,36 @@ impl WorkingDiff {
         &self.value
     }
 
+    fn encoded_response_bytes(&self, limit: usize) -> Option<usize> {
+        let fields = self.value.as_object();
+        let Some(fields) = fields.filter(|fields| fields.get("patch").is_some_and(Value::is_string))
+        else {
+            return encoded_bytes(self.data(), limit);
+        };
+        // Account for compact object punctuation, then encode each member once.
+        // The patch charge also serves the page budget: quotes, escapes and
+        // UTF-8 bytes are identical to the same string in a widget.
+        let mut budget = EncodedByteBudget::new(0, limit, "JSON size limit exceeded");
+        budget.charge(2 + fields.len() + fields.len().saturating_sub(1)).ok()?;
+        let mut measured = self.patch_bytes.get();
+        for (key, value) in fields {
+            serde_json::to_writer(&mut budget, key).ok()?;
+            if key == "patch" {
+                if let Some(bytes) = measured {
+                    budget.charge(bytes).ok()?;
+                } else {
+                    let before = budget.bytes();
+                    serde_json::to_writer(&mut budget, value).ok()?;
+                    measured = Some(budget.bytes() - before);
+                }
+            } else {
+                serde_json::to_writer(&mut budget, value).ok()?;
+            }
+        }
+        self.patch_bytes.set(measured);
+        Some(budget.bytes())
+    }
+
     pub(super) fn encoded_patch_bytes(&self, limit: usize) -> Option<usize> {
         if let Some(bytes) = self.patch_bytes.get() {
             return (bytes <= limit).then_some(bytes);
@@ -291,7 +321,7 @@ impl WorkingCache {
             |old, new| old.path == new.path,
             |new, limit| {
                 let available = limit.checked_sub(new.path.len())?;
-                Some(new.path.len() + encoded_bytes(new.diff.data(), available)?)
+                Some(new.path.len() + new.diff.encoded_response_bytes(available)?)
             },
         );
     }
@@ -553,6 +583,29 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
+    fn worktree_admission_reuses_exact_response_patch_bytes() {
+        for input in [
+            json!(null),
+            json!({"patch":null}),
+            json!({"patch":{"nested":"not-text"}}),
+            json!({"patch":"","revision":"before"}),
+            json!({"q\"":"тест", "patch":"雪\n\t\"\\","nested":[false, {"a":"b"}]}),
+            json!({"revision":"after","patch":"雪\r\n"}),
+        ] {
+            let full = input.to_string().len();
+            let patch = input["patch"].as_str().map(|p| json!(p).to_string().len());
+            let diff = WorkingDiff::shared(input);
+            assert_eq!(diff.encoded_response_bytes(full - 1), None);
+            assert_eq!(diff.patch_bytes.get(), None);
+            assert_eq!(diff.encoded_response_bytes(full), Some(full));
+            assert_eq!(diff.patch_bytes.get(), patch);
+            assert_eq!(diff.encoded_patch_bytes(usize::MAX), Some(patch.unwrap_or(2)));
+            assert_eq!(diff.encoded_response_bytes(full), Some(full));
+            assert_eq!(diff.encoded_response_bytes(full - 1), None);
+        }
+    }
+
+    #[test]
     fn validated_promotion_replaces_one_alias_record_and_respects_the_existing_lru() {
         let mut cache = HistoryCache::with_limits(2, 256);
         let record = |id: &str, short: &str| json!({"hash": id, "short": short});
@@ -661,7 +714,9 @@ mod tests {
         cache.insert("one".into(), Rc::clone(&original));
 
         assert_eq!(original.encoded_patch_bytes(size - 1), None);
-        assert_eq!(original.patch_bytes.get(), None);
+        // Admission already measured these exact bytes; rejecting a smaller
+        // page budget must not replace the saved measurement.
+        assert_eq!(original.patch_bytes.get(), Some(size));
         assert_eq!(original.encoded_patch_bytes(size), Some(size));
         assert_eq!(original.patch_bytes.get(), Some(size));
         assert_eq!(original.encoded_patch_bytes(size - 1), None);
@@ -672,7 +727,7 @@ mod tests {
         );
         let replacement = cache.get("one").unwrap();
         assert_eq!(original.encoded_patch_bytes(size), Some(size));
-        assert_eq!(replacement.patch_bytes.get(), None);
+        assert_eq!(replacement.patch_bytes.get(), Some(5));
         assert_eq!(replacement.encoded_patch_bytes(5), Some(5));
         assert_eq!(replacement.encoded_patch_bytes(4), None);
     }
@@ -687,7 +742,7 @@ mod tests {
 
         assert_eq!(first.encoded_patch_bytes(3), Some(3));
         assert_eq!(first.patch_bytes.get(), Some(3));
-        assert_eq!(second.patch_bytes.get(), None);
+        assert_eq!(second.patch_bytes.get(), Some(6));
         cache.remove("first");
         assert_eq!(first.encoded_patch_bytes(2), None);
         assert_eq!(second.encoded_patch_bytes(6), Some(6));

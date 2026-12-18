@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["sdk", "packages/*"]
+members = ["sdk", "packages/*", "support/line-frame"]
 
 [workspace.package]
 version = "0.2.0"
@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 proteus-extension = { path = "sdk" }
+proteus-extension-line-frame = { path = "support/line-frame" }
 anyhow = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 ureq = { version = "3", default-features = false }

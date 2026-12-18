@@ -88,15 +88,11 @@ fn parsed_args(tool: Cow<'_, Value>) -> Cow<'_, Value> {
     }
 }
 
-fn borrowed_steps(rows: &[Value], completed: bool) -> impl Iterator<Item = Step<'_>> {
+pub(super) fn borrowed_steps(rows: &[Value]) -> impl Iterator<Item = Step<'_>> {
     rows.iter().filter_map(move |step| {
         Some(Step {
             text: Cow::Borrowed(step.opt_str("step")?),
-            status: if completed {
-                Status::Completed
-            } else {
-                Status::parse(step.opt_str("status")?)
-            },
+            status: Status::parse(step.opt_str("status")?),
         })
     })
 }
@@ -117,7 +113,7 @@ fn summary(done: usize, total: usize) -> String {
 impl<'a> Snapshot<'a> {
     pub fn from_tool(tool: Cow<'a, Value>) -> Self {
         match parsed_args(tool) {
-            Cow::Borrowed(args) => Self::from_steps(borrowed_steps(args.list("plan"), false)),
+            Cow::Borrowed(args) => Self::from_steps(borrowed_steps(args.list("plan"))),
             Cow::Owned(args) => Self::from_owned_args(args),
         }
     }
@@ -144,7 +140,7 @@ impl<'a> Snapshot<'a> {
         }))
     }
 
-    fn from_steps(steps: impl Iterator<Item = Step<'a>>) -> Self {
+    pub(super) fn from_steps(steps: impl Iterator<Item = Step<'a>>) -> Self {
         let mut done = 0;
         let steps = steps.inspect(count_completed(&mut done)).collect();
         Self { steps, done }
@@ -244,38 +240,35 @@ impl CurrentTool {
 }
 
 impl<'a> CurrentTurn<'a, '_> {
-    pub(super) fn snapshot(self) -> Option<Snapshot<'a>> {
+    // Both views share counts, but only the popup reads step text for display.
+    // The raw rows stay borrowed (legacy string arguments are decoded once).
+    pub(super) fn with_visible_rows<T>(self, render: impl FnOnce(&[Value]) -> T) -> Option<T> {
         let (tool, selected) = self.selected?;
-        if let Some(&(done, total)) = selected.counts.get() {
-            return visible(done, total, self.running)
-                .then(|| Snapshot::from_tool(Cow::Borrowed(tool)));
-        }
-        let plan = if !self.running
-            && let Some(rows) = tool.at(args_key(tool)).at("plan").as_array()
+        if let Some(&(done, total)) = selected.counts.get()
+            && !visible(done, total, self.running)
         {
-            // An all-completed plan is hidden once the turn settles.
-            let last = rows
-                .iter()
-                .rposition(|row| row.opt_str("status") != Some("completed"))?;
-            let (mixed, finished) = rows.split_at(last + 1);
-            Snapshot::from_steps(borrowed_steps(mixed, false).chain(borrowed_steps(finished, true)))
-        } else {
-            Snapshot::from_tool(Cow::Borrowed(tool))
-        };
-        let _ = selected.counts.set((plan.done, plan.steps.len()));
-        visible(plan.done, plan.steps.len(), self.running).then_some(plan)
+            return None;
+        }
+        let args = parsed_args(Cow::Borrowed(tool));
+        let rows = args.list("plan");
+        let &(done, total) = selected.counts.get_or_init(|| counts(rows));
+        visible(done, total, self.running).then(|| render(rows))
     }
 
     pub(super) fn summary(self) -> Option<String> {
         let (tool, selected) = self.selected?;
         let &(done, total) = selected.counts.get_or_init(|| {
             let args = parsed_args(Cow::Borrowed(tool));
-            let mut done = 0;
-            let total = borrowed_steps(args.list("plan"), false)
-                .inspect(count_completed(&mut done))
-                .count();
-            (done, total)
+            counts(args.list("plan"))
         });
         visible(done, total, self.running).then(|| summary(done, total))
     }
+}
+
+fn counts(rows: &[Value]) -> (usize, usize) {
+    let mut done = 0;
+    let total = borrowed_steps(rows)
+        .inspect(count_completed(&mut done))
+        .count();
+    (done, total)
 }

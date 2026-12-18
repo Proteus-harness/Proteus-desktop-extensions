@@ -250,13 +250,10 @@ impl PopupRead {
             return Arc::clone(root);
         }
         match Self::snapshot(host, compact) {
-            Ok(snapshot) => {
+            Ok((snapshot, report)) => {
                 // Once projected, this session's views only need the root.
                 host.invalidate_http_reads();
-                let root = Arc::new(view::root(
-                    Arc::unwrap_or_clone(snapshot),
-                    host.has_feature(OPTIONAL_LEGEND),
-                ));
+                let root = Arc::new(report.shared_root(snapshot, host.has_feature(OPTIONAL_LEGEND)));
                 self.phase = PopupPhase::Ready(Arc::clone(&root));
                 root
             }
@@ -279,15 +276,14 @@ impl PopupRead {
     }
 
     /// The hint picks a route. The actual report always comes from Core.
-    fn snapshot(host: &Host, compact: &mut bool) -> Result<Arc<Value>> {
+    fn snapshot(host: &Host, compact: &mut bool) -> Result<(Arc<Value>, view::Report)> {
         if *compact {
             match host.deferred_shared_api("/context", &[("view", "usage")]) {
                 Ok(snapshot) => {
                     // An older server may have sent a full report already.
-                    if snapshot.get("history").is_some()
-                        || window::Occupancy::read(snapshot.at("latest_usage")).is_some()
-                    {
-                        return Ok(snapshot);
+                    let report = view::Report::read(&snapshot);
+                    if snapshot.get("history").is_some() || report.has_usage() {
+                        return Ok((snapshot, report));
                     }
                 }
                 Err(error) => {
@@ -305,7 +301,10 @@ impl PopupRead {
             // expire in the SDK before a slow full response arrives.
             *compact = false;
         }
-        host.deferred_shared_api("/context", &[])
+        host.deferred_shared_api("/context", &[]).map(|snapshot| {
+            let report = view::Report::read(&snapshot);
+            (snapshot, report)
+        })
     }
 }
 

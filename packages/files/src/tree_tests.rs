@@ -313,6 +313,47 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_descendant_depth() {
 }
 
 #[test]
+fn folded_label_borrows_exact_path_and_materializes_on_the_first_alias() {
+    for (names, paths, suffix) in [
+        (["а", "b", "🦀"], ["dir/а", "dir/а/b", "dir/а/b/🦀"], Some(4)),
+        (["а", "B", "🦀"], ["dir/а", "dir/а/b", "dir/а/b/🦀"], None),
+        (["A", "b", "c"], ["dir/a", "dir/a/b", "dir/a/b/c"], None),
+        (["a", "b", "C"], ["a", "a/b", "a/b/c"], None),
+        (["a", "b", "c"], ["dir/a", "other/b", "other/b/c"], None),
+        (["a", "b", "c"], ["a", "elsewhere", "dir/a/b/c"], Some(4)),
+        (["", "", ""], ["base/", "base//", "base///"], Some(5)),
+    ] {
+        let current = Entry::new(Cow::Borrowed(names[0]), paths[0].into(), Kind::Directory);
+        let mut project = Project::default();
+        let mut load = |key: &str| {
+            let entries = if let Some(next) = paths[..2].iter().position(|path| *path == key) {
+                vec![Entry::new(
+                    Cow::Borrowed(names[next + 1]),
+                    paths[next + 1].into(),
+                    Kind::Directory,
+                )]
+                    .into_boxed_slice()
+            } else {
+                Box::default()
+            };
+            Ok(Listing {
+                entries,
+                ..Listing::default()
+            })
+        };
+        let mut budget = LOOKAHEAD;
+        let (path, label) = project.fold(&current, &mut load, &mut budget);
+        assert_eq!(&path, paths.last().unwrap());
+        assert_eq!(label.text(&path), names.join("/"));
+        if let Some(start) = suffix {
+            assert_eq!(label, EntryName::PathSuffix(start));
+        } else {
+            assert!(matches!(label, EntryName::Override(_)), "{label:?}");
+        }
+    }
+}
+
+#[test]
 fn folds_single_folder_chains_into_one_row() {
     let folders = workspace(&[
         ("", &[("a", true), (".git", true), ("top.rs", false)]),
@@ -1256,4 +1297,73 @@ fn parking_collapsed_file_listings_keeps_fold_shape_until_the_user_opens_the_fol
     project.release_idle_listings(None);
     project.invalidate(true);
     assert!(!project.listings.values().any(|row| matches!(row, Parked)));
+}
+
+#[test]
+fn batched_removals_keep_the_same_subtrees_and_pending_expansion_as_separate_removals() {
+    // Prefix lookalikes, nested malformed rows, and retained double slashes
+    // require the exact same boundary rule as an explicit subtree clear.
+    let directories = ["a", "a/x", "a/", "b", "", "/dir", "папка"];
+    let cached = [
+        "",
+        "a",
+        "a/",
+        "a/x",
+        "a/x/child",
+        "a//child",
+        "a-extra",
+        "b/x",
+        "a/other",
+        "/dir",
+        "different",
+        "папка/leaf",
+        "папка-other",
+    ];
+    let listing = |dirs: &[&str]| Listing {
+        entries: dirs
+            .iter()
+            .map(|path| Entry::new(Cow::Borrowed(path), (*path).into(), Kind::Directory))
+            .collect(),
+        ..Listing::default()
+    };
+    let previous = listing(&directories);
+    for mask in 0..1 << directories.len() {
+        let remaining: Vec<_> = directories
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) == 0)
+            .map(|(_, &path)| path)
+            .collect();
+        let current = listing(&remaining);
+        for pending in [
+            None,
+            Some("a/x"),
+            Some("a"),
+            Some("a/"),
+            Some(""),
+            Some("other"),
+        ] {
+            let fixture = || Project {
+                listings: cached.iter().map(|path| ((*path).into(), Parked)).collect(),
+                expanded: cached.iter().map(|path| ((*path).into(), Some(1))).collect(),
+                expanding_subtree: pending.map(str::to_owned),
+                heads: HashMap::new(),
+            };
+            let (mut expected, mut actual) = (fixture(), fixture());
+            for folder in directories.iter().filter(|folder| !remaining.contains(folder)) {
+                expected.forget_listings_below(folder);
+                expected.clear_expanded_subtree(folder);
+            }
+            actual.remove_vanished(&previous, &current);
+            assert_eq!(
+                expected.expanded, actual.expanded,
+                "mask={mask} pending={pending:?}"
+            );
+            assert_eq!(expected.expanding_subtree, actual.expanding_subtree);
+            assert_eq!(
+                expected.listings.keys().collect::<HashSet<_>>(),
+                actual.listings.keys().collect::<HashSet<_>>(),
+            );
+        }
+    }
 }

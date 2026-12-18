@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::Value;
 
-#[path = "../../../sdk/src/value/encoded_byte_budget.rs"]
+#[path = "../../../support/encoded_byte_budget.rs"]
 mod encoded_byte_budget;
 
 use encoded_byte_budget::EncodedByteBudget;

@@ -276,3 +276,99 @@ fn only_deferred_cuts_in_the_verified_prefix_require_rerouting() {
         Document::default().render(&removed, &[]).unwrap()
     );
 }
+
+#[test]
+fn footnote_scan_checks_only_unverified_bytes_and_crossing_markers() {
+    use super::Prefix;
+
+    for source in [
+        "",
+        "🦀[-^東京]",
+        "🦀[^α] [^β]",
+        "α
+[body]
+[^note]: answer",
+        "[^",
+        "[",
+        "prefix [^ tail [^",
+    ] {
+        for boundary in source
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([source.len()])
+        {
+            let prefix = Prefix {
+                bytes: boundary,
+                first_footnote: source[..boundary].find("[^"),
+                ..Prefix::default()
+            };
+            assert_eq!(prefix.find_footnote(source), source.find("[^"));
+            assert!(
+                prefix.footnote_search_start(source) >= boundary.saturating_sub(1),
+                "source={source:?} boundary={boundary}"
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_footnote_marker_is_discarded_when_the_hashed_prefix_changes() {
+    // A literal marker inside a code fence still disables prose splitting,
+    // matching the existing conservative policy for the whole document.
+    let prose = "αβγδ prose ".repeat(230);
+    let header = format!("```text
+{}[^ inside a fence
+```
+
+", "stable
+".repeat(900));
+    let before = format!("{header}{prose}
+
+{prose}
+
+Tail.");
+    let appended = format!("{before} 🦀");
+    let removed = appended.replacen("[^ inside", "no marker inside", 1);
+    let added = format!("{removed} [^outside]
+
+[^outside]: restored");
+    let mut document = super::Document::default();
+    for source in [&before, &appended, &removed, &added] {
+        let warm = document.render(source, &[]).unwrap();
+        let cold = super::Document::default().render(source, &[]).unwrap();
+        assert_eq!(warm, cold);
+        if source == &before || source == &appended {
+            assert_eq!(document.prefix.first_footnote, source.find("[^"));
+            assert_eq!(document.prefix.prose_sections, 0);
+        }
+        if source == &removed {
+            assert!(document.prefix.first_footnote.is_none());
+            assert_ne!(document.prefix.prose_sections, 0);
+        }
+    }
+}
+
+
+#[test]
+fn long_stream_skips_the_verified_fence_when_screening_footnotes() {
+    let stable = format!("~~~text\n{}\n~~~", "abcdefgh".repeat(8192));
+    let mut source = format!("{stable}\n\nTail");
+    let mut document = Document::default();
+    document
+        .render_shared(&super::test_input(&source), std::iter::empty())
+        .unwrap();
+    let mut full_bytes = 0;
+    let mut tail_bytes = 0;
+    for _ in 0..64 {
+        source.push_str(" five");
+        assert!(document.prefix.first_footnote.is_none());
+        assert_eq!(document.prefix.bytes, stable.len());
+        full_bytes += source.len();
+        tail_bytes += source.len() - document.prefix.footnote_search_start(&source);
+        document
+            .render_shared(&super::test_input(&source), std::iter::empty())
+            .unwrap();
+    }
+    assert_eq!(full_bytes, 4_205_856);
+    assert_eq!(tail_bytes, 10_784);
+}

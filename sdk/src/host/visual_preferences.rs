@@ -248,8 +248,8 @@ impl Host {
         context: &str,
         first: Option<&str>,
     ) {
-        self.render_matching_views(extension, first, |host, view| {
-            host.routes.get(view).map(|route| route.context.as_ref()) == Some(context)
+        self.render_matching_views(extension, first, |_, route| {
+            route.context.as_ref() == context
         });
     }
 }

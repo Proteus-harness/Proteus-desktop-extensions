@@ -85,10 +85,10 @@ impl Extension for Mode {
         // Rebinding a view ID does not require a close. Its demo choices
         // belong to the preview, not the real surface that replaced it.
         self.previews.remove(view);
-        let (permission, current) = Selector::Permission.live(host);
+        let [(permission, current), behavior] = live_controls(host);
         let options = permission.unwrap_or_default();
         let current = current.unwrap_or(&Value::Null);
-        let behavior = behavior_control(host);
+        let behavior = behavior_control(behavior);
         match surface {
             Surface::Badge => {
                 let (title, text, lines) = match behavior {
@@ -148,10 +148,36 @@ fn offered<'a>(options: &'a [Value], value: &Value) -> Option<(usize, &'a Value)
         .find(|(_, row)| row.at("value") == value)
 }
 
+type LiveControl<'a> = (Option<&'a [Value]>, Option<&'a Value>);
+
+fn live_controls(host: &Host) -> [LiveControl<'_>; 2] {
+    let mut permission = None;
+    let mut behavior = None;
+    // Only the first admitted select for each ID owns its saved value.
+    // Stop when both controls are known; rows for other widgets are ignored.
+    for row in host.iter_session_settings() {
+        match Selector::for_action(row.str("id")) {
+            Some(Selector::Permission) if permission.is_none() => {
+                permission = Some(row.at("control"));
+            }
+            Some(Selector::Behavior) if behavior.is_none() => {
+                behavior = Some(row.at("control"));
+            }
+            _ => {}
+        }
+        if permission.is_some() && behavior.is_some() {
+            break;
+        }
+    }
+    [
+        Selector::Permission.resolve(host, permission),
+        Selector::Behavior.resolve(host, behavior),
+    ]
+}
+
 /// A single baseline option needs no second selector. Clients expose no
 /// package-specific behavior; this extension consumes the generic setting ID.
-fn behavior_control(host: &Host) -> Option<(&[Value], &Value)> {
-    let (options, current) = Selector::Behavior.live(host);
+fn behavior_control((options, current): LiveControl<'_>) -> Option<(&[Value], &Value)> {
     let options = options?;
     options
         .iter()
@@ -186,11 +212,13 @@ impl Selector {
 
     // Read exactly one control for display and clicks. Unlike a saved null,
     // a pending null is a value, including after its control disappears.
-    fn live(self, host: &Host) -> (Option<&[Value]>, Option<&Value>) {
-        let id = self.action();
-        let control = host.setting(id);
+    fn live(self, host: &Host) -> LiveControl<'_> {
+        self.resolve(host, host.setting(self.action()))
+    }
+
+    fn resolve<'a>(self, host: &'a Host, control: Option<&'a Value>) -> LiveControl<'a> {
         let current = host
-            .pending_setting(id)
+            .pending_setting(self.action())
             .or_else(|| control?.get("value").filter(|value| !value.is_null()));
         (control.map(|control| control.list("options")), current)
     }
@@ -272,6 +300,36 @@ mod tests {
         ]}}));
         host
     }
+    #[test]
+    fn paired_controls_match_single_reads_with_duplicates_pending_and_malformed_rows() {
+        let kinds = [
+            Value::Null,
+            json!({"id":"mode","control":{"type":"other","value":"blocked"}}),
+            json!({"id":"mode","control":{"type":"select","value":"first","options":[1]}}),
+            json!({"id":"mode","control":{"type":"select","value":null,"options":[2]}}),
+            json!({"id":"behavior_mode","control":{"type":"select","value":"review","options":[3]}}),
+            json!({"id":"behavior_mode","control":{"type":"select","value":"plan","options":[4]}}),
+            json!({"id":7,"control":{"type":"select","value":true}}),
+        ];
+        let mut host = Host::default();
+        host.features.insert("session.settings.v1".into());
+        host.session = Some("/fixture".into());
+        for pending in [None, Some(("mode", Value::Null)), Some(("behavior_mode", json!("review")))] {
+            if let Some((id, ref value)) = pending {
+                host.set_session(id, value.clone()).unwrap();
+            }
+            for encoding in 0..7usize.pow(4) {
+                let rows: Vec<_> = (0..4)
+                    .map(|shift| kinds[encoding / 7usize.pow(shift) % kinds.len()].clone())
+                    .collect();
+                host.state = Some(json!({"config":{"session_settings": rows}}));
+                let actual = live_controls(&host);
+                let expected = [Selector::Permission.live(&host), Selector::Behavior.live(&host)];
+                assert_eq!(actual, expected, "{pending:?} layout={encoding}");
+            }
+        }
+    }
+
     #[test]
     fn parked_mode_state_keeps_its_controls_and_unknown_shapes_not_the_full_registry() {
         let project = Mode::project_session_state().unwrap();
@@ -460,9 +518,9 @@ mod tests {
     #[test]
     fn baseline_only_hides_behavior_but_keeps_permission_and_named_modes_use_distinct_actions() {
         let baseline = host(vec![behavior_preview().remove(0)]);
-        assert!(behavior_control(&baseline).is_none());
+        assert!(behavior_control(live_controls(&baseline)[1]).is_none());
         let host = host(behavior_preview());
-        let behavior = behavior_control(&host);
+        let behavior = behavior_control(live_controls(&host)[1]);
         let root = popup(
             Selector::Permission.live(&host).0.unwrap(),
             &json!("normal"),
@@ -498,13 +556,13 @@ mod tests {
         host.set_session("mode", Value::Null).unwrap();
         assert_eq!(Selector::Permission.live(&host).1, Some(&Value::Null));
         host.set_session("behavior_mode", json!("review")).unwrap();
-        assert_eq!(behavior_control(&host).unwrap().1, "review");
+        assert_eq!(behavior_control(live_controls(&host)[1]).unwrap().1, "review");
         host.state = None;
         assert_eq!(
             Selector::Behavior.live(&host),
             (None, Some(&json!("review")))
         );
-        assert!(behavior_control(&host).is_none());
+        assert!(behavior_control(live_controls(&host)[1]).is_none());
     }
 
     #[test]

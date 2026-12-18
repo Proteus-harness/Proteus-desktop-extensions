@@ -21,6 +21,7 @@ pub(super) struct Document {
 struct Prefix {
     bytes: usize,
     hash: u64,
+    first_footnote: Option<usize>,
     segments: usize,
     blocks: usize,
     definition_bytes: usize,
@@ -37,6 +38,25 @@ impl Prefix {
         self.segments = segments;
         self.blocks = blocks;
         self.inside_prose = inside_prose;
+    }
+
+    // Once the fingerprint is verified, the prefix's first marker is still
+    // valid. If it had none, only the editable tail and a possible crossing
+    // marker matter. An ASCII '[' is itself a UTF-8 boundary.
+    fn footnote_search_start(&self, source: &str) -> usize {
+        let bytes = source.as_bytes();
+        if self.bytes > 0 && bytes[self.bytes - 1] == b'[' {
+            self.bytes - 1
+        } else {
+            self.bytes
+        }
+    }
+
+    fn find_footnote(&self, source: &str) -> Option<usize> {
+        self.first_footnote.or_else(|| {
+            let start = self.footnote_search_start(source);
+            source[start..].find("[^").map(|offset| start + offset)
+        })
     }
 
     // Only a cached block can depend on the complete renderer registry.
@@ -230,21 +250,8 @@ impl Document {
             // policy. Release their source and widgets before parsing.
             old = Vec::new();
         }
-        // Footnotes have numbering and back links scoped to one HTML fragment.
-        let budget = if source.contains("[^") {
-            0
-        } else {
-            MAX_PROSE_SECTIONS
-        };
-        // A footnote in the edited tail can change how earlier prose is split.
-        let cuts_match = if budget == 0 {
-            prefix.prose_sections == 0
-        } else {
-            !prefix.deferred_cut
-        };
         let prefix_matches = prefix.bytes > 0
             && !policy_changed
-            && cuts_match
             // The fingerprint excludes this lookahead byte. Recheck the
             // ended-line condition that made the closing fence cacheable.
             && ((prefix.inside_prose && source.len() > prefix.bytes)
@@ -258,6 +265,17 @@ impl Document {
                         && fingerprint(bytes) == prefix.hash
                 });
         if !prefix_matches {
+            prefix = Prefix::default();
+        }
+        // Footnotes have numbering and back links scoped to one HTML fragment.
+        let first_footnote = prefix.find_footnote(source);
+        let budget = if first_footnote.is_some() {
+            0
+        } else {
+            MAX_PROSE_SECTIONS
+        };
+        // A footnote in the edited tail can change how earlier prose is split.
+        if (budget == 0 && prefix.prose_sections != 0) || (budget != 0 && prefix.deferred_cut) {
             prefix = Prefix::default();
         }
         // The merge can reuse prose only. Drop every unverified widget before
@@ -395,6 +413,7 @@ impl Document {
                     .deferred_cut
                     .is_some_and(|cut| cut < prefix.bytes - boundary);
             prefix.hash = fingerprint(&source[..prefix.bytes]);
+            prefix.first_footnote = first_footnote.filter(|&start| start + 1 < prefix.bytes);
             prefix.definition_bytes += parsed.retained_definitions;
         }
         self.segments = pieces;

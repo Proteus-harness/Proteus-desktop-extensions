@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::Host;
+use super::{Host, ViewRoute};
 use crate::Extension;
 use crate::widget_primitives::{Node as _, SharedColumn, button, row, text};
 
@@ -93,7 +93,7 @@ impl Host {
         &mut self,
         extension: &mut dyn Extension,
         first: Option<&str>,
-        matches: impl Fn(&Self, &str) -> bool,
+        matches: impl Fn(&Self, &super::ViewRoute) -> bool,
     ) {
         // Callbacks can change the active scope. Freeze only membership and
         // order here; render_view still resolves the live view and context.
@@ -101,7 +101,11 @@ impl Host {
         // belongs to this snapshot, without cloning or rotating the list.
         let mut preferred = None;
         let mut others = Vec::new();
-        for view in self.view_order.iter().filter(|view| matches(self, view)) {
+        for (view, _) in self
+            .routes
+            .iter()
+            .filter(|(_, route)| matches(self, route))
+        {
             if first == Some(view.as_ref()) {
                 preferred = first;
             } else {
@@ -126,16 +130,18 @@ impl Host {
     ) {
         // Typed roots always count as delivered; only Content gets ACK metadata.
         let delivery = self.record_content_output(view, false);
+        let route = self.routes.get(view);
+        let content_render = (self.content_requests.enabled
+            && route.is_some_and(|route| route.surface == Some(crate::Surface::Content)))
+        .then_some(delivery);
         self.send_ref(&View {
             session_dir: self.session.as_deref(),
             view,
             root: &root,
             title,
-            sequence: self.sequence(view),
-            source_revision: self
-                .content(view)
-                .and_then(|content| content.source_revision),
-            content_render: self.content_render_enabled(view).then_some(delivery),
+            sequence: route.map_or(0, |route| route.sequence),
+            source_revision: route.and_then(ViewRoute::source_revision),
+            content_render,
             keys,
         });
         if let Some(route) = self.routes.get_mut(view) {
@@ -149,6 +155,7 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn last_root(&self, view: &str) -> Option<&Shown> {
         self.routes.get(view).map_or_else(
             || self.unbound_roots.get(view),
@@ -157,8 +164,9 @@ impl Host {
     }
 
     pub(super) fn failed(&self, view: &str, error: &str) {
-        if self.surface(view) == Some(crate::Surface::Content) {
-            self.send_content_error(view, error);
+        let route = self.routes.get(view);
+        if let Some(route) = route.filter(|route| route.surface == Some(crate::Surface::Content)) {
+            self.send_content_error(view, route, error);
             return;
         }
         // Прежний вид остаётся под ошибкой, его элементы работают дальше.
@@ -166,14 +174,17 @@ impl Host {
             text(error).with("tone", "danger"),
             button("Повторить", "refresh").with("icon", "refresh-cw"),
         ]));
-        let children: &[&Shown] = match self.last_root(view) {
+        let children: &[&Shown] = match route.map_or_else(
+            || self.unbound_roots.get(view),
+            |route| route.publication.root(),
+        ) {
             Some(previous) => &[&notice, previous],
             None => &[&notice],
         };
         self.send_ref(&Failure {
             session_dir: self.session.as_deref(),
             view,
-            sequence: self.sequence(view),
+            sequence: route.map_or(0, |route| route.sequence),
             keys: serde_json::json!({}),
             root: Fill { children },
         });

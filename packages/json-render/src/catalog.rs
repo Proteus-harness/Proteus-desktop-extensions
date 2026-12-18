@@ -241,10 +241,15 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
                     if !label.is_string() {
                         bail!("tab label must be a string");
                     }
+                    // A named tab contributes one authored child. Resolve it
+                    // before publishing the trusted wrapper; only inline tabs
+                    // have authored wrapper fields that need validation.
+                    check(tab, depth + 1, validation)?;
                     *tab = Value::Object(Map::from_iter([
                         ("label".into(), label),
                         ("children".into(), Value::Array(vec![tab.take()])),
                     ]));
+                    continue;
                 }
                 let tab = object(tab, &["label", "count", "children"])?;
                 string(tab, "label")?;

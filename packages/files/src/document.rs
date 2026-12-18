@@ -6,6 +6,7 @@ use proteus_extension::{Host, Result, Value, ValueExt, json};
 use crate::{Files, paths};
 use std::{
     collections::HashMap,
+    rc::Rc,
     sync::{Arc, LazyLock, Weak},
     time::Instant,
 };
@@ -159,7 +160,7 @@ fn file_text(source: &str, path: &str, mode: &Mode) -> Value {
 }
 
 pub(super) struct DocumentView {
-    pub(super) path: String,
+    pub(super) path: Rc<str>,
     shown: Option<(Weak<Value>, Toolbar)>,
 }
 
@@ -170,7 +171,7 @@ impl DocumentView {
             .is_some_and(|(last, old)| last.as_ptr() == Arc::as_ptr(body) && *old == toolbar)
     }
 
-    pub(super) fn retarget(&mut self, path: String) -> String {
+    pub(super) fn retarget(&mut self, path: Rc<str>) -> Rc<str> {
         self.shown = None;
         std::mem::replace(&mut self.path, path)
     }
@@ -222,7 +223,7 @@ impl Files {
         if self
             .document_views
             .get(view)
-            .map(|owner| owner.path.as_str())
+            .map(|owner| owner.path.as_ref())
             == path
         {
             return;
@@ -241,7 +242,7 @@ impl Files {
             self.document_views.insert(
                 view.to_owned(),
                 DocumentView {
-                    path: path.to_owned(),
+                    path: path.into(),
                     shown: None,
                 },
             );
@@ -289,7 +290,7 @@ impl Files {
                     && host.is_shown(view)
                     && let Some(saved) = self.documents.get(path, mode.key())
                     && owner.as_ref().is_some_and(|owner| {
-                        owner.path == path && owner.shows(&saved.body, toolbar_for(&saved.body))
+                        owner.path.as_ref() == path && owner.shows(&saved.body, toolbar_for(&saved.body))
                     })
                 {
                     return None;
@@ -437,7 +438,7 @@ mod tests {
         let body = Arc::new(text("preview"));
         let other = Arc::new((*body).clone());
         let view = DocumentView {
-            path: "one.rs".to_owned(),
+            path: "one.rs".into(),
             shown: Some((Arc::downgrade(&body), Toolbar::Changes)),
         };
         assert!(view.shows(&body, Toolbar::Changes));
@@ -449,11 +450,11 @@ mod tests {
     fn retarget_drops_previous_document_publication_identity() {
         let body = Arc::new(text("an already published preview"));
         let mut view = DocumentView {
-            path: "original.rs".to_owned(),
+            path: "original.rs".into(),
             shown: Some((Arc::downgrade(&body), Toolbar::Plain)),
         };
-        assert_eq!(view.retarget("moved.rs".to_owned()), "original.rs");
-        assert_eq!(view.path, "moved.rs");
+        assert_eq!(view.retarget("moved.rs".into()).as_ref(), "original.rs");
+        assert_eq!(view.path.as_ref(), "moved.rs");
         assert!(view.shown.is_none());
     }
 
@@ -668,7 +669,7 @@ mod tests {
             files
                 .document_views
                 .get("window-b")
-                .map(|owner| owner.path.as_str()),
+                .map(|owner| owner.path.as_ref()),
             Some("shared.rs")
         );
         files.closed(&mut host, "window-b");
@@ -817,7 +818,7 @@ mod tests {
             files
                 .document_views
                 .get("failed")
-                .map(|owner| owner.path.as_str()),
+                .map(|owner| owner.path.as_ref()),
             Some("missing.rs")
         );
         files.closed(&mut host, "failed");
@@ -839,7 +840,7 @@ mod tests {
             files
                 .document_views
                 .get("active")
-                .map(|owner| owner.path.as_str()),
+                .map(|owner| owner.path.as_ref()),
             Some("active.rs")
         );
         seed(&mut files, "active.rs", "file");

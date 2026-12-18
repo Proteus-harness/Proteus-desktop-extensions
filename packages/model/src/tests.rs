@@ -282,7 +282,8 @@ fn a_visible_stepper_needs_two_ids_and_preserves_the_action_order() {
     ] {
         let host =
             host(json!({"session_settings":[select("reasoning_effort","_default",&offers)]}));
-        let visible = settings::adjustable_stepper((&host).into(), None).map(|build| {
+        let selection = settings::model_selection(&host);
+        let visible = settings::adjustable_stepper(&selection).map(|build| {
             (0..build().0.len())
                 .map(|i| {
                     settings::effort_choice(&host, &json!(i))
@@ -770,7 +771,7 @@ fn equal_effort_labels_do_not_merge_distinct_values() {
     let efforts: Vec<_> = choices.collect();
     assert_eq!(efforts.len(), 2);
     let model = settings::model_selection(&host);
-    let build = settings::adjustable_stepper((&host).into(), model.current.as_ref()).unwrap();
+    let build = settings::adjustable_stepper(&model).unwrap();
     assert_eq!(build().1, settings::EffortSelection::Selected(1));
 }
 
@@ -1089,7 +1090,7 @@ fn pending_model_switch_previews_only_the_target_providers_efforts() {
     }));
     host.features.insert(STEPS_STATE.into());
     let model = settings::model_selection(&host);
-    let build = settings::adjustable_stepper((&host).into(), model.current.as_ref()).unwrap();
+    let build = settings::adjustable_stepper(&model).unwrap();
     assert_eq!(build().1, settings::EffortSelection::Selected(1));
     host.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["value"] =
         json!("effort:high");
