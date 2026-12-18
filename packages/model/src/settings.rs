@@ -109,12 +109,55 @@ fn visible(prefs: &Value, name: &str) -> bool {
     !prefs.list("hidden").iter().any(|id| id == name)
 }
 
+// Reorder versions within each family, keeping the first-seen order of families and
+// unrelated unversioned models. No integer parsing or overflow.
+fn sort_versions<T>(items: &mut [T], name: impl Fn(&T) -> &str) {
+    fn parts(id: &str) -> (&str, &str) {
+        let i = id.find(|c: char| c.is_ascii_digit()).unwrap_or(id.len());
+        let (family, rest) = id.split_at(i);
+        (
+            family,
+            rest.split(|c: char| c != '.' && !c.is_ascii_digit())
+                .next()
+                .unwrap(),
+        )
+    }
+    fn numbers(version: &str) -> impl Iterator<Item = (usize, &str)> {
+        version.split('.').filter(|n| !n.is_empty()).map(|n| {
+            let n = n.trim_start_matches('0');
+            (n.len(), n)
+        })
+    }
+    let mut families = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        let (family, _) = parts(name(item));
+        if !families.contains_key(family) {
+            families.insert(family.to_owned(), i);
+        }
+    }
+    items.sort_by(|a, b| {
+        let (a, av) = parts(name(a));
+        let (b, bv) = parts(name(b));
+        families[a]
+            .cmp(&families[b])
+            .then_with(|| numbers(bv).cmp(numbers(av)))
+    });
+}
+
+pub(super) fn provider_label<'a>(source: Source<'a>, provider: &str) -> Option<&'a str> {
+    picker(source, provider)
+        .get("label")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+}
+
 pub(super) fn order<T>(
     source: Source<'_>,
     provider: &str,
     items: &mut [T],
     name: impl Fn(&T) -> &str,
 ) {
+    sort_versions(items, &name);
     let ids = picker(source, provider).list("order");
     if ids.is_empty() {
         return;

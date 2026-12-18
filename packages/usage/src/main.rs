@@ -5,7 +5,7 @@ mod visual_choice;
 
 use std::time::{Duration, Instant};
 
-use proteus_extension::ui::{Node, row, text};
+use proteus_extension::ui::{Node, note, row, stack, text};
 use proteus_extension::{
     Extension, Host, HttpPending, Result, Surface, Value, ValueExt, ViewReaders, exact, run,
 };
@@ -115,9 +115,9 @@ impl Extension for Usage {
             return Ok(());
         }
         match surface {
-            Surface::Preview => host.show(view, render_summary(&report::Totals::example())),
+            Surface::Preview => host.show(view, popup(&report::Totals::example())),
             Surface::Page => host.show(view, badge::settings(host.preferences())),
-            Surface::Popup => host.show(view, render_summary(totals)),
+            Surface::Popup => host.show(view, popup(totals)),
             _ => {}
         }
         Ok(())
@@ -142,6 +142,42 @@ impl Extension for Usage {
     fn closed(&mut self, host: &mut Host, view: &str) {
         self.release_view(host, view);
     }
+}
+
+fn popup(totals: &report::Totals) -> Value {
+    let summary = render_summary(totals);
+    if totals.requests < 2 || totals.mean.n == 0 {
+        return summary;
+    }
+    let mut rows = vec![summary];
+    let line = |name: &str, value: String| row(vec![note(name), text(value).with("size", "small")]);
+    let n = totals.mean.n;
+    let coverage = if n == totals.requests {
+        n.to_string()
+    } else {
+        format!("{n} из {}", totals.requests)
+    };
+    rows.push(line(
+        &format!("Среднее по запросам · {coverage}"),
+        totals.mean.percent(),
+    ));
+    if totals.requests > report::WINDOW {
+        let title = if totals.recent.n == report::WINDOW {
+            format!("За последние {}", report::WINDOW)
+        } else {
+            format!(
+                "За последние {} · с данными {}",
+                report::WINDOW,
+                totals.recent.n
+            )
+        };
+        rows.push(line(&title, totals.recent.percent()));
+    }
+    rows.push(line(
+        "Последний запрос",
+        totals.last.map(report::rate).unwrap_or_else(|| "—".into()),
+    ));
+    stack(rows).with("gap", "small")
 }
 
 fn render_summary(totals: &report::Totals) -> Value {
@@ -399,4 +435,31 @@ mod tests {
         cache.update(&json!({"requests":[]}));
         assert_eq!(cache.totals.as_ref().unwrap().output, None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cache_widget_separates_token_weighting_from_request_averages() {
+    use proteus_extension::json;
+    let mut rows = vec![json!({"usage":{"input_tokens":100,"cached_input_tokens":100}})];
+    rows.extend((0..19).map(|_| json!({"usage":{"input_tokens":10,"cached_input_tokens":0}})));
+    rows.push(json!({"usage":{"input_tokens":10,"cached_input_tokens":5}}));
+    let totals = report::summarize(&rows);
+    assert_eq!(totals.cache_hit_percent().unwrap().to_string(), "35");
+    assert_eq!(totals.mean.percent(), "7,1 %");
+    assert_eq!(totals.recent.percent(), "2,5 %");
+    assert_eq!(totals.last, Some(0.5));
+    let frame = popup(&totals);
+    assert_eq!(frame["children"][2]["children"][1]["text"], "2,5 %");
+    assert_eq!(frame["children"][3]["children"][1]["text"], "50 %");
+    rows.extend([
+        json!({"usage":{"input_tokens":0,"cached_input_tokens":0}}),
+        json!({"usage":{"input_tokens":10,"cached_input_tokens":12}}),
+        json!({"usage":{"input_tokens":10}}),
+    ]);
+    let totals = report::summarize(&rows);
+    assert_eq!(totals.mean.n, 21);
+    assert_eq!(totals.recent.n, 17);
+    assert_eq!(totals.last, None);
+    assert_eq!(popup(&totals)["children"][3]["children"][1]["text"], "—");
 }

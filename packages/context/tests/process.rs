@@ -104,3 +104,40 @@ fn context_error_backs_off_and_retry_button_starts_a_fresh_read() {
     reply(ext.request(COMPACT), "200 OK", &reading(20));
     ext.read(|frame| frame["view"] == "popup" && frame.to_string().contains("Занято 20 /"));
 }
+
+#[test]
+fn usage_without_limit_stays_live_and_recovers_the_ring_without_http() {
+    for supported in [true, false] {
+        let features = if supported {
+            &["surfaces.badge.count.v1"][..]
+        } else {
+            &[]
+        };
+        let mut ext = Fixture::with_features(env!("CARGO_BIN_EXE_context"), features);
+        ext.hint(10, true);
+        ext.render("indicator", "badge", "/a");
+        ext.read(|f| f["face"]["type"] == "ring");
+        for used in [126_274, 80_002] {
+            ext.send(
+                json!({"type":"session_update","context":"window","session_dir":"/a",
+                "update":{"type":"state","state":{"context":{"used":used,"max":null}}}}),
+            );
+            let badge = ext.read(|f| f["view"] == "indicator" && f["title"] == "Контекст");
+            assert_eq!(badge["hidden"], false);
+            assert!(
+                badge["lines"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains(&proteus_extension::exact(Some(used)))
+            );
+            if supported {
+                assert_eq!(badge["face"], json!({"type":"count","value":used}));
+            } else {
+                assert_eq!(badge["face"]["type"], "icon");
+            }
+        }
+        ext.hint(35, false);
+        ext.read(|f| f["face"]["type"] == "ring" && f["face"]["percent"].as_f64() == Some(35.));
+        ext.no_request(Duration::from_millis(100));
+    }
+}

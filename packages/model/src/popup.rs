@@ -133,11 +133,6 @@ pub(super) fn render_selected(
         text(name)
     }];
     let mut rows = vec![row(header)];
-    if let Some(provider) = selected.and_then(|m| m.provider)
-        && source.has_feature(settings::GROUPED_PICKER)
-    {
-        rows.push(muted(provider));
-    }
     if selection.queued {
         rows.push(note("Модель сменится после ответа"));
     }
@@ -262,7 +257,11 @@ fn grouped_models<'a>(
     for (provider, route) in routes {
         count += 1;
         groups
-            .entry((provider_title(provider), provider))
+            .entry((
+                settings::provider_label(source, provider)
+                    .unwrap_or_else(|| provider_title(provider)),
+                provider,
+            ))
             .or_default()
             .push(route);
     }

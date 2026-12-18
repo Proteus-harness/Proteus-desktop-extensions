@@ -128,27 +128,43 @@ fn present(host: &Host, view: &str) {
     let usage = context_hint(host).unwrap_or(&Value::Null);
     let used = hinted_usage(usage);
     let maximum = usage.f64("max").filter(|max| *max > 0.);
-    let Some((used, maximum)) = used.zip(maximum) else {
+    let Some(used) = used else {
         host.send_badge(
             view,
             "Context",
-            vec!["Нет данных о расходе токенов или размере окна контекста.".into()],
+            vec!["Нет данных о расходе токенов.".into()],
             None,
             metric_badge::hide_when_empty(host, HIDE_BY_DEFAULT),
         );
         return;
     };
     let trigger = usage.f64("trigger").filter(|limit| *limit > 0.);
-    let (percent, face) = usage_face(host, used, maximum, trigger);
-    let mut lines = vec![format!(
-        "Занято {} из {}",
-        tokens(Some(used)),
-        tokens(Some(maximum))
-    )];
+    let mut lines = Vec::new();
+    let (title, face) = if let Some(maximum) = maximum {
+        let (percent, face) = usage_face(host, used, maximum, trigger);
+        lines.push(format!(
+            "Занято {} из {}",
+            tokens(Some(used)),
+            tokens(Some(maximum))
+        ));
+        (format!("Context: {percent:.0}%"), Some(face))
+    } else {
+        // Never invent a capacity or present an absolute count as a percentage.
+        // Older clients keep the normal icon with the exact count on hover.
+        lines.push(format!(
+            "Занято {} токенов",
+            proteus_extension::exact(Some(used as i64))
+        ));
+        lines.push("Размер окна контекста неизвестен".into());
+        let face = host
+            .has_feature("surfaces.badge.count.v1")
+            .then(|| json!({"type":"count","value":used as u32}));
+        ("Контекст".to_owned(), face)
+    };
     if let Some(trigger) = trigger {
         lines.push(format!("Автокомпакт при {}", tokens(Some(trigger))));
     }
-    host.badge(view, &format!("Context: {percent:.0}%"), lines, Some(face));
+    host.badge(view, &title, lines, face);
 }
 
 fn usage_face(host: &Host, used: f64, maximum: f64, trigger: Option<f64>) -> (f64, Value) {

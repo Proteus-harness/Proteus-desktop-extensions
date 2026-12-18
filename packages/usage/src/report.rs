@@ -7,12 +7,47 @@ const RATES: [(&str, [f64; 4]); 5] = [
     ("gpt-5.6-terra", [2., 0.2, 2.5, 12.]),
     ("gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2]),
 ];
+pub const WINDOW: usize = 20;
+
+// Only scalar aggregates survive each ledger read. Each reported request
+// contributes one vote to the mean, irrespective of the size of its prompt.
+#[derive(Default)]
+pub struct Average {
+    sum: f64,
+    pub n: usize,
+}
+
+impl Average {
+    fn add(&mut self, ratio: f64) {
+        self.sum += ratio;
+        self.n += 1;
+    }
+
+    pub fn percent(&self) -> String {
+        if self.n == 0 {
+            return "—".into();
+        }
+        rate(self.sum / self.n as f64)
+    }
+}
+
+pub fn rate(ratio: f64) -> String {
+    format!(
+        "{} %",
+        percent((ratio * 1000.).round() as u128, ratio > 0. && ratio < 1.)
+    )
+}
+
 #[derive(Default)]
 pub struct Totals {
     pub input: Option<i64>,
     pub output: Option<i64>,
     cache_input: u128,
     cache_hits: u128,
+    pub mean: Average,
+    pub recent: Average,
+    pub last: Option<f64>,
+    pub requests: usize,
     /// None until a request can be priced; a known zero is still shown.
     pub cost: Option<f64>,
 }
@@ -20,14 +55,12 @@ pub struct Totals {
 impl Totals {
     /// Authored example for the read-only preview, not a provider response.
     pub(super) fn example() -> Self {
-        let (input, output, cached) = (5_500, 270, 3_600);
-        Self {
-            input: Some(input),
-            output: Some(output),
-            cache_input: input as u128,
-            cache_hits: cached as u128,
-            cost: price("gpt-6-astra", input, output, cached, || 0),
-        }
+        let row = |input: i64, output: i64, cached: i64| {
+            proteus_extension::json!({
+                "model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":input,"output_tokens":output,"cached_input_tokens":cached}
+            })
+        };
+        summarize(&[row(2400, 180, 1200), row(3100, 90, 2400)])
     }
 
     /// Numeric percentage only; each surface chooses its own unit spacing.
@@ -37,13 +70,17 @@ impl Totals {
         }
         let tenths = (self.cache_hits * 1000 + self.cache_input / 2) / self.cache_input;
         let partial = self.cache_hits > 0 && self.cache_hits < self.cache_input;
-        Some(std::fmt::from_fn(move |f| match (tenths, partial) {
-            (0, true) => f.write_str("<0,1"),
-            (1000, true) => f.write_str(">99,9"),
-            (n, _) if n % 10 == 0 => write!(f, "{}", n / 10),
-            (n, _) => write!(f, "{},{}", n / 10, n % 10),
-        }))
+        Some(percent(tenths, partial))
     }
+}
+
+fn percent(tenths: u128, partial: bool) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match (tenths, partial) {
+        (0, true) => f.write_str("<0,1"),
+        (1000, true) => f.write_str(">99,9"),
+        (n, _) if n % 10 == 0 => write!(f, "{}", n / 10),
+        (n, _) => write!(f, "{},{}", n / 10, n % 10),
+    })
 }
 
 fn add_count(total: &mut Option<i64>, count: Option<i64>) {
@@ -53,8 +90,11 @@ fn add_count(total: &mut Option<i64>, count: Option<i64>) {
 }
 
 pub fn summarize(requests: &[Value]) -> Totals {
-    let mut total = Totals::default();
-    for request in requests {
+    let mut total = Totals {
+        requests: requests.len(),
+        ..Default::default()
+    };
+    for (index, request) in requests.iter().enumerate() {
         let usage = request.at("usage");
         let count = |field| usage.i64(field).filter(|count| *count >= 0);
         let (input, output) = (count("input_tokens"), count("output_tokens"));
@@ -69,6 +109,16 @@ pub fn summarize(requests: &[Value]) -> Totals {
             }
             total.cache_input += input as u128;
             total.cache_hits += cached as u128;
+            if input > 0 {
+                let ratio = cached as f64 / input as f64;
+                total.mean.add(ratio);
+                if requests.len() - index <= WINDOW {
+                    total.recent.add(ratio);
+                }
+                if index + 1 == requests.len() {
+                    total.last = Some(ratio);
+                }
+            }
         }
         let Some(output) = output else { continue };
         if let Some(cost) = price(

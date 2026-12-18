@@ -21,6 +21,10 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn start(binary: &str) -> Self {
+        Self::with_features(binary, &[])
+    }
+
+    pub fn with_features(binary: &str, features: &[&str]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let (arrived, requests) = mpsc::channel();
@@ -66,8 +70,10 @@ impl Fixture {
             frames,
             requests,
         };
-        fixture.send(json!({"type":"hello", "protocol":1, "workspace":"/fixture",
-            "server":{"origin":origin, "token":"fixture"}}));
+        fixture.send(
+            json!({"type":"hello", "protocol":1, "features":features, "workspace":"/fixture",
+            "server":{"origin":origin, "token":"fixture"}}),
+        );
         fixture
     }
 

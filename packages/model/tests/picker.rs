@@ -41,8 +41,9 @@ fn window_picker_filters_and_reorders_only_the_target_route() {
         .lines()
         .map(|line| line.parse().unwrap())
         .collect();
+    // The effort selector follows the model directly, without a provider row.
     assert_eq!(
-        frames[0]["root"]["children"][2]["options"],
+        frames[0]["root"]["children"][1]["options"],
         json!(["low", "high"])
     );
     let menu = frames
