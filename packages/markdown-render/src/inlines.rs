@@ -13,12 +13,36 @@ struct Math {
     slot: Option<Box<str>>,
 }
 
+// Recheck each revision: the next chunk can turn literal text into a link
+// or add a second line that changes the entire block (e.g. a Setext heading).
+// A letter rules out block openers. Allow only literal bytes, excluding HTML
+// escapes, Markdown delimiters, line endings, email and protocol links.
+fn literal_paragraph(source: &str) -> bool {
+    if !source.starts_with(char::is_alphabetic) || source.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    bytes.iter().enumerate().all(|(i, &byte)| match byte {
+        // GFM also links bare www. names, including mixed case.
+        b'.' => i < 3 || !bytes[i - 3..i].eq_ignore_ascii_case(b"www"),
+        b' ' | b',' | b'!' | b'?' | b':' | b';' | b'-' | b'(' | b')' => true,
+        _ => !byte.is_ascii() || byte.is_ascii_alphanumeric(),
+    })
+}
+
 pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<Option<Arc<Value>>> {
     // Keep the source segment, but never build a widget for invisible prose.
     // An empty slots array is distinct from not enabling inline rendering.
     let visible = |html: String, slots: Option<Value>| {
         (!html.trim().is_empty()).then(|| Arc::new(ui::rich_text(id, html).maybe("inlines", slots)))
     };
+    if literal_paragraph(source) {
+        let mut html = String::with_capacity(source.len() + 7);
+        html.push_str("<p>");
+        html.push_str(source);
+        html.push_str("</p>");
+        return Ok(visible(html, None));
+    }
     let mut maths = Vec::new();
     if language.is_some()
         && let Some(guarded) = guarded_source(source)?
@@ -262,6 +286,39 @@ mod tests {
     use super::*;
     fn math(source: &str) -> Arc<Value> {
         render("prose-0", source, Some("latex")).unwrap().unwrap()
+    }
+
+    #[test]
+    fn literal_paragraph_matches_gfm_and_defers_ambiguous_text() {
+        for source in [
+            "Привет, мир!",
+            "Hello 🦀 (42).",
+            "答案是 3.14",
+            "e\u{301}lan",
+        ] {
+            assert!(literal_paragraph(source));
+            assert_eq!(math(source)["html"], compile(source).unwrap());
+        }
+        for source in [
+            "a WwW.example.org",
+            "a https://example.org",
+            "abc@example.org",
+            "a & b",
+            "a <b>",
+            "a $x$",
+            "a **b**",
+            "a\n---",
+            "a ",
+            "1. item",
+        ] {
+            assert!(!literal_paragraph(source), "{source:?}");
+        }
+        for byte in 0..=127u8 {
+            let source = format!("Answer {} here", char::from(byte));
+            if literal_paragraph(&source) {
+                assert_eq!(math(&source)["html"], compile(&source).unwrap(), "{byte}");
+            }
+        }
     }
 
     #[test]
