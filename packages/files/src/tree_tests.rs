@@ -79,7 +79,7 @@ fn folded_expand_all_refreshes_intermediate_folders_when_the_shape_changes() {
         ]);
         let mut project = Project::default();
         let rows = project.lines("p", &mut loader(&before)).unwrap();
-        assert!(rows.iter().any(|row| row.path == "src/lib/deep"));
+        assert!(rows.iter().any(|row| row.path() == "src/lib/deep"));
         project.expand_all("src/lib/deep", &mut loader(&before));
         for path in ["src", "src/lib", "src/lib/deep"] {
             assert!(project.is_expanded(path));
@@ -107,7 +107,7 @@ fn folded_expand_all_refreshes_intermediate_folders_when_the_shape_changes() {
             "src/lib/deep/existing.rs",
         ] {
             assert!(
-                rows.iter().any(|row| row.path == path),
+                rows.iter().any(|row| row.path() == path),
                 "{path}, full={full}"
             );
         }
@@ -270,7 +270,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_listing_budget() {
                     .map(|i| {
                         Entry::new(
                             format!("d{i}").into(),
-                            format!("{path}/d{i}"),
+                            format!("{path}/d{i}").into(),
                             Kind::Directory,
                         )
                     })
@@ -300,7 +300,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_descendant_depth() {
             workspace_path: None,
             entries: Box::new([Entry::new(
                 "child".into(),
-                format!("{folder}/child"),
+                format!("{folder}/child").into(),
                 Kind::Directory,
             )]),
             truncated: false,
@@ -343,7 +343,7 @@ fn folded_label_borrows_exact_path_and_materializes_on_the_first_alias() {
         };
         let mut budget = LOOKAHEAD;
         let (path, label) = project.fold(&current, &mut load, &mut budget);
-        assert_eq!(&path, paths.last().unwrap());
+        assert_eq!(path.as_ref(), *paths.last().unwrap());
         assert_eq!(label.text(&path), names.join("/"));
         if let Some(start) = suffix {
             assert_eq!(label, EntryName::PathSuffix(start));
@@ -372,7 +372,7 @@ fn folds_single_folder_chains_into_one_row() {
             ("top.rs".to_owned(), 1, None),
         ]
     );
-    assert_eq!(lines[1].path, "a/b/c");
+    assert_eq!(lines[1].path(), "a/b/c");
 
     project.expand("a/b/c", &mut load);
     let lines = project.lines("proj", &mut load).unwrap();
@@ -414,7 +414,7 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
         // Up to CHAIN listings are already cached; don't eagerly load the
         // terminal one. A failed old listing there should be retried on render.
         if length > CHAIN {
-            project.listings.insert(path.clone(), Failed);
+            project.listings.insert(path.to_string(), Failed);
         }
         project.expand(path, &mut |_| {
             panic!("expand should not list beyond the folded row")
@@ -537,8 +537,8 @@ fn failed_expanded_listing_keeps_intent_and_retries_on_partial_refresh() {
     project.invalidate(false);
     let lines = project.lines("p", &mut loader(&folders)).unwrap();
     assert!(project.is_expanded("a") && project.is_expanded("a/b"));
-    assert!(lines.iter().any(|line| line.path == "a/visible.rs"));
-    assert!(lines.iter().any(|line| line.path == "a/b/nested.rs"));
+    assert!(lines.iter().any(|line| line.path() == "a/visible.rs"));
+    assert!(lines.iter().any(|line| line.path() == "a/b/nested.rs"));
 }
 
 #[test]
@@ -573,7 +573,7 @@ fn collapsed_failure_expires_but_successful_lookahead_stays_cached() {
     assert!(
         lines
             .iter()
-            .any(|line| line.path == "a/b" && line.kind.expanded() == Some(false))
+            .any(|line| line.path() == "a/b" && line.kind.expanded() == Some(false))
     );
     assert_eq!(project.open_paths(), HashSet::from([String::new()]));
 }
@@ -633,9 +633,9 @@ fn recovered_listing_does_not_reverse_explicit_collapse() {
     assert!(
         lines
             .iter()
-            .any(|line| line.path == "a" && line.kind.expanded() == Some(false))
+            .any(|line| line.path() == "a" && line.kind.expanded() == Some(false))
     );
-    assert!(!lines.iter().any(|line| line.path == "a/file.rs"));
+    assert!(!lines.iter().any(|line| line.path() == "a/file.rs"));
 }
 
 #[test]
@@ -645,7 +645,7 @@ fn failed_collapsed_lookahead_still_obeys_per_render_budget() {
         entries: (0..LOOKAHEAD + 8)
             .map(|index| {
                 let path = format!("folder-{index}");
-                Entry::new(path.clone().into(), path, Kind::Directory)
+                Entry::new(path.clone().into(), path.into(), Kind::Directory)
             })
             .collect(),
         truncated: false,
@@ -689,7 +689,7 @@ fn failed_full_refresh_also_preserves_expanded_intent() {
             .lines("p", &mut loader(&folders))
             .unwrap()
             .iter()
-            .any(|line| line.path == "a/file.rs")
+            .any(|line| line.path() == "a/file.rs")
     );
 }
 
@@ -719,6 +719,11 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
         .lines("p", &mut |_| panic!("warm render should not list folders"))
         .unwrap();
     assert_eq!(rows, warm);
+    // No allocation for the file path on either projection. The lifetime of
+    // the listing itself remains independent of these old panel snapshots.
+    let listing = project.listings["a/β"].body().unwrap();
+    assert!(Rc::ptr_eq(&rows[3].path, &listing.entries[0].path));
+    assert!(Rc::ptr_eq(&rows[3].path, &warm[3].path));
 
     let old = Rc::downgrade(project.listings["a/β"].body().unwrap());
     project.invalidate(false);
@@ -972,7 +977,7 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
                     }
                     EntryName::Override(_) => false,
                 };
-                (entry.name(), entry.path.as_str(), entry.kind, shares)
+                (entry.name(), entry.path.as_ref(), entry.kind, shares)
             })
             .collect::<Vec<_>>(),
         [
@@ -1000,7 +1005,7 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
     for (row, entry) in rows[1..].iter().zip(&listed.entries) {
         assert_eq!(
             (row.path(), row.label()),
-            (entry.path.as_str(), entry.name())
+            (entry.path.as_ref(), entry.name())
         );
     }
     let malformed = Listing::parse(&json!({
@@ -1059,7 +1064,7 @@ fn listing_keeps_tight_independent_paths_and_preserves_defaults() {
         listed
             .entries
             .iter()
-            .map(|e| e.path.as_str())
+            .map(|e| e.path.as_ref())
             .collect::<Vec<_>>(),
         ["ordinary/имя", "dir/имя", "dir/loose", "", ""]
     );
@@ -1067,7 +1072,7 @@ fn listing_keeps_tight_independent_paths_and_preserves_defaults() {
         listed
             .entries
             .iter()
-            .all(|e| e.path.capacity() == e.path.len())
+            .all(|e| Rc::strong_count(&e.path) == 1)
     );
     assert!(Listing::parse(&json!({"entries":17})).entries.is_empty());
 }
@@ -1126,7 +1131,7 @@ fn partial_notice_belongs_to_this_traversal_and_never_skips_later_siblings() {
             .visit_lines(
                 |_| "root".into(),
                 &mut loader(&dirs),
-                |row| paths.push(row.path),
+                |row| paths.push(row.path().to_owned()),
             )
             .unwrap();
         assert_eq!(truncated, open);
@@ -1169,7 +1174,7 @@ fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
             )
             .unwrap();
         assert_eq!(rows[0].label(), "/fixture/same-root");
-        assert_eq!(rows[1].path, "файл.rs");
+        assert_eq!(rows[1].path(), "файл.rs");
     }
     assert_eq!(reads.get(), 1);
 }
@@ -1198,7 +1203,7 @@ fn pruning_many_siblings_obeys_their_own_complete_parent_listing() {
             if index % 3 != 0 {
                 entries.push(Entry::new(
                     index.to_string().into(),
-                    path,
+                    path.into(),
                     if index % 3 == 1 {
                         Kind::Directory
                     } else {

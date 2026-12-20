@@ -43,7 +43,8 @@ pub enum Kind {
 #[cfg_attr(test, derive(Clone))]
 struct Entry {
     name: EntryName,
-    path: String,
+    // Rows retain only their path, never the entire parent listing.
+    path: Rc<str>,
     kind: Kind,
 }
 
@@ -54,7 +55,7 @@ enum EntryName {
 }
 
 impl Entry {
-    fn new(name: Cow<'_, str>, path: String, kind: Kind) -> Self {
+    fn new(name: Cow<'_, str>, path: Rc<str>, kind: Kind) -> Self {
         let name = EntryName::new(name, &path);
         Self { name, path, kind }
     }
@@ -113,7 +114,7 @@ impl Listing {
                 "symlink" => Kind::Symlink,
                 _ => Kind::Other,
             };
-            let path = entry.str("path").trim_start_matches("./").to_owned();
+            let path = entry.str("path").trim_start_matches("./").into();
             visible.push(Entry::new(Cow::Borrowed(name), path, kind));
         }
         Self {
@@ -127,7 +128,7 @@ impl Listing {
         self.entries
             .iter()
             .filter(|entry| entry.kind == Kind::Directory)
-            .map(|entry| entry.path.as_str())
+            .map(|entry| entry.path.as_ref())
     }
 
     /// The only child when it is a folder.
@@ -142,7 +143,7 @@ impl Listing {
 /// A visible row: `path` is the deepest folder of a folded chain.
 #[derive(Debug, PartialEq)]
 pub struct Line {
-    path: String,
+    path: Rc<str>,
     folded_from: Option<Rc<str>>,
     label: EntryName,
     pub depth: usize,
@@ -153,7 +154,7 @@ impl Line {
     // The root has its own display label, independent of the empty path.
     pub(super) fn labelled(path: String, label: String, depth: usize, kind: LineKind) -> Self {
         Self {
-            path,
+            path: path.into(),
             folded_from: None,
             label: EntryName::Override(label.into_boxed_str()),
             depth,
@@ -229,7 +230,7 @@ pub struct Project {
     // A delayed recursive expansion belongs to this tree and its target subtree.
     expanding_subtree: Option<String>,
     /// Share the exact folded row ID with its click target, even after invalidation.
-    heads: HashMap<String, Rc<str>>,
+    heads: HashMap<Rc<str>, Rc<str>>,
 }
 
 impl Default for Project {
@@ -382,14 +383,14 @@ impl Project {
         self.cached(paths::parent(path))?
             .entries
             .iter()
-            .find(|entry| entry.path == path)
+            .find(|entry| entry.path.as_ref() == path)
             .map(|entry| entry.kind)
     }
 
     pub(super) fn folder_for_row(&self, id: &str) -> Option<&str> {
         self.heads
             .iter()
-            .find_map(|(path, head)| (head.as_ref() == id).then_some(path.as_str()))
+            .find_map(|(path, head)| (head.as_ref() == id).then_some(path.as_ref()))
     }
 
     /// Resolve the root label from the same listing that seeds traversal.
@@ -462,7 +463,7 @@ impl Project {
                 && let Some(target) = child.as_ref().and_then(|child| child.single_folder())
             {
                 self.expanded
-                    .insert(target.path.clone(), Some(remaining - 1));
+                    .insert(target.path.to_string(), Some(remaining - 1));
             }
             if let Some(child) = child {
                 self.read_open_children(&child, load);
@@ -506,7 +507,7 @@ impl Project {
                 continue;
             }
             let (path, label) = self.fold(entry, load, budget);
-            let open = self.expanded.contains_key(&path);
+            let open = self.expanded.contains_key(path.as_ref());
             // Retain the child before moving the same path into its row.
             let child = if open {
                 self.listing(&path, load).0
@@ -514,7 +515,7 @@ impl Project {
                 None
             };
             let folded_from = (path != entry.path).then(|| {
-                let head = Rc::<str>::from(entry.path.as_str());
+                let head = Rc::clone(&entry.path);
                 self.heads.insert(path.clone(), Rc::clone(&head));
                 head
             });
@@ -540,7 +541,7 @@ impl Project {
         entry: &Entry,
         load: &mut Loader,
         budget: &mut usize,
-    ) -> (String, EntryName) {
+    ) -> (Rc<str>, EntryName) {
         let mut path = entry.path.clone();
         // Conventional child paths already contain the full folded label.
         // Materialize it only when an alias or a non-prefix path breaks that.
@@ -550,11 +551,11 @@ impl Project {
         };
         let mut label = Cow::Borrowed(entry.name());
         for _ in 0..CHAIN {
-            let listing = match self.listings.get(&path) {
+            let listing = match self.listings.get(path.as_ref()) {
                 Some(Fresh(listing)) => Some(Rc::clone(listing)),
                 Some(Failed) => break,
-                Some(Parked) if !self.expanded.contains_key(&path) => break,
-                cached if *budget == 0 && !self.expanded.contains_key(&path) => {
+                Some(Parked) if !self.expanded.contains_key(path.as_ref()) => break,
+                cached if *budget == 0 && !self.expanded.contains_key(path.as_ref()) => {
                     cached.and_then(ListingState::body).cloned()
                 }
                 _ => {
@@ -565,14 +566,16 @@ impl Project {
             let Some(child) = listing.as_deref().and_then(Listing::single_folder) else {
                 break;
             };
-            if self.expanded.contains_key(&path) && !self.expanded.contains_key(&child.path) {
+            if self.expanded.contains_key(path.as_ref())
+                && !self.expanded.contains_key(child.path.as_ref())
+            {
                 break;
             }
             let name = child.name();
             if suffix.is_none()
                 || child
                     .path
-                    .strip_prefix(path.as_str())
+                    .strip_prefix(path.as_ref())
                     .and_then(|tail| tail.strip_prefix('/'))
                     != Some(name)
             {
@@ -633,7 +636,7 @@ impl Project {
                 break;
             }
             match listing.as_deref().and_then(Listing::single_folder) {
-                Some(child) => path = child.path.clone(),
+                Some(child) => path = child.path.to_string(),
                 None => break,
             }
         }
@@ -839,7 +842,12 @@ impl Project {
                 .listings
                 .get(paths::parent(path))
                 .and_then(ListingState::complete)
-                .is_none_or(|listing| listing.entries.iter().any(|entry| entry.path == path))
+                .is_none_or(|listing| {
+                    listing
+                        .entries
+                        .iter()
+                        .any(|entry| entry.path.as_ref() == path)
+                })
     }
 }
 
