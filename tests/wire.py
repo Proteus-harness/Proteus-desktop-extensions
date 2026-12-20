@@ -639,9 +639,9 @@ def exercise_metric_widget(process, identity):
         change_setting("precision", "decimal", {"precision": "decimal"}, 1)
         badge("/session", lambda message: message["face"]["text"] == "1000,0 TPS")
         popup = process.render("popup", lambda message:
-            message["root"]["children"][0]["text"] == "Последний · 1000,0 TPS"
-            and any(n.get("text", "").startswith("В среднем") for n in walk(message["root"])))
-        assert any(node.get("text") == "В среднем · 1000,0 TPS" for node in walk(popup["root"])), popup
+            message["root"]["children"][0]["text"] == "1000,0 TPS"
+            and any(n.get("text", "").startswith("AVG · ") for n in walk(message["root"])))
+        assert any(node.get("text") == "AVG · 1000,0 TPS" for node in walk(popup["root"])), popup
         change_setting("precision", "whole", {}, 2)
         badge("/session", lambda message: message["face"]["text"] == "1000 TPS")
         for session,expected in (("/tps-legacy","— TPS"),("/tps-missing","— TPS")):

@@ -17,16 +17,6 @@ impl Model {
     pub fn key(&self) -> (&str, &str) {
         (&self.provider, &self.name)
     }
-
-    pub fn label(&self) -> String {
-        let (provider, name) = self.key();
-        match (provider.trim().is_empty(), name.trim().is_empty()) {
-            (true, true) => "—".into(),
-            (true, false) => name.into(),
-            (false, true) => format!("{provider} · модель не указана"),
-            (false, false) => format!("{provider}/{name}"),
-        }
-    }
 }
 
 #[derive(Debug)]

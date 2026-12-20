@@ -7,11 +7,11 @@ use visual_choice::Setting;
 
 use std::time::{Duration, Instant};
 
-use proteus_extension::ui::{
-    Node, badge_preview_with, metric_badge, muted, note, stack, text,
-};
+use proteus_extension::ui::{Node, badge_preview_with, metric_badge, muted, note, stack, text};
+#[cfg(test)]
+use proteus_extension::json;
 use proteus_extension::{
-    Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, bail, json, run,
+    Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, bail, run,
 };
 use sample::{Model, Sample, decimal};
 
@@ -527,33 +527,18 @@ fn popup(reading: Reading<'_>, precision: Precision) -> Value {
 }
 
 fn metrics_popup(reading: Reading<'_>, precision: Precision, rates: Rates) -> Value {
-    let title = if rates.live.is_some() {
-        "Сейчас"
-    } else {
-        "Последний ·"
-    };
-    let label = format!("{title} {}", precision.rate(reading.ok(), rates.live));
+    let label = precision.rate(reading.ok(), rates.live);
     let mut children = vec![text(label).with("size", "small")];
-    if let Ok(sample) = reading {
-        children.push(note(sample.model.label()).with("single_line", true));
-        children.push(note(format!(
-            "{} токенов · {}",
-            sample.output,
-            performance::duration(sample.elapsed_ms as f64)
-        )));
-    } else if let Err(reason) = reading
+    if let Err(reason) = reading
         && rates.live.is_none()
     {
         children.push(note(reason));
     }
     if let Some(avg) = rates.average {
-        children.push(text(precision.speed("В среднем · ", Some(avg))).with("size", "small"));
+        children.push(text(precision.speed("AVG · ", Some(avg))).with("size", "small"));
     }
     if let Some(ttft) = rates.ttft {
-        children.push(note(format!(
-            "До первого токена · {}",
-            performance::duration(ttft)
-        )));
+        children.push(note(format!("TTFT · {}", performance::duration(ttft))));
     }
     stack(children).with("gap", "small")
 }
@@ -578,30 +563,22 @@ mod presentation_tests {
     use super::*;
 
     #[test]
-    fn popup_does_not_display_a_separator_for_missing_model_metadata() {
-        for (provider, name, expected) in [
-            ("fixture", "test-model", "fixture/test-model"),
-            ("openai_codex", "gpt-6.2-sol", "openai_codex/gpt-6.2-sol"),
-            ("", "test-model", "test-model"),
-            ("fixture", "", "fixture · модель не указана"),
-            (" \t", "", "—"),
-        ] {
-            let sample = Sample {
-                model: Model {
-                    provider: provider.into(),
-                    name: name.into(),
-                },
-                output: 24,
-                elapsed_ms: 1000,
-            };
-            let root = popup(Ok(&sample), Precision::Whole);
-            assert_eq!(root["children"][1]["text"], expected);
-            assert_eq!(root["children"][1]["single_line"], true);
-            assert_eq!(
-                root["children"][0]["text"],
-                format!("Последний · {}", Precision::Whole.rate(Some(&sample), None))
-            );
-        }
+    fn popup_uses_only_rates_and_latency_when_measured() {
+        let sample = preview();
+        let root = metrics_popup(
+            Ok(&sample),
+            Precision::Whole,
+            Rates {
+                live: None,
+                average: Some(42.),
+                ttft: Some(350.),
+            },
+        );
+        let fields = root["children"].as_array().unwrap();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0]["text"], "48 TPS");
+        assert_eq!(fields[1]["text"], "AVG · 42 TPS");
+        assert_eq!(fields[2]["text"], "TTFT · 350\u{a0}мс");
     }
 
     #[test]

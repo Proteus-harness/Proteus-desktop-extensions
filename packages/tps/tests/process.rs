@@ -184,8 +184,7 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
     assert_eq!(badge["title"], "TPS последнего запроса");
     assert_eq!(badge["lines"], json!([]));
     process.render("popup", "popup", Some("/a"));
-    let popup =
-        process.read(|m| m["view"] == "popup" && m.to_string().contains("В среднем · 60 TPS"));
+    let popup = process.read(|m| m["view"] == "popup" && m.to_string().contains("AVG · 60 TPS"));
     assert!(
         popup["root"]["children"]
             .as_array()
@@ -194,13 +193,8 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
             .all(|node| node["type"] == "text")
     );
     let body = popup.to_string();
-    assert_eq!(popup["root"]["children"][1]["single_line"], true);
-    for text in [
-        "60 TPS",
-        "fixture/model",
-        "120 токенов · 2,0\u{a0}с",
-        "В среднем · 60 TPS",
-    ] {
+    assert!(!body.contains("fixture/model") && !body.contains("токенов"));
+    for text in ["60 TPS", "AVG · 60 TPS"] {
         assert!(body.contains(text), "missing {text}");
     }
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
@@ -236,7 +230,7 @@ fn session_reopen_during_settings_marks_the_next_live_view_due_without_reading()
     let api = serve();
     let mut process = Process::start(&api.origin);
     process.render("slot", "popup", Some("/a"));
-    process.read(|m| m["root"]["children"][0]["text"] == "Последний · 60 TPS");
+    process.read(|m| m["root"]["children"][0]["text"] == "60 TPS");
     process.render("slot", "page", Some("/a"));
     process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["type"] != "text");
     api.fail.store(true, Ordering::SeqCst);
@@ -252,8 +246,7 @@ fn session_reopen_during_settings_marks_the_next_live_view_due_without_reading()
     api.fail.store(false, Ordering::SeqCst);
     process
         .send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
-    process
-        .read(|m| m["view"] == "slot" && m["root"]["children"][0]["text"] == "Последний · 60 TPS");
+    process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["text"] == "60 TPS");
     assert_eq!(api.requests.load(Ordering::SeqCst), 3);
 }
 
@@ -300,10 +293,7 @@ fn interleaved_windows_and_unaddressed_popup_keep_their_own_samples() {
             "view":view, "surface":"popup"}),
         );
         let reply = process.read(|m| m["view"] == view);
-        assert_eq!(
-            reply["root"]["children"][0]["text"],
-            format!("Последний · {label}")
-        );
+        assert_eq!(reply["root"]["children"][0]["text"], format!("{label}"));
         assert_eq!(api.requests.load(Ordering::SeqCst), reads);
     }
 }
@@ -331,18 +321,18 @@ fn slow_session_average_preserves_live_updates_and_discards_an_old_model_reply()
     process.render("popup", "popup", Some("/a"));
     let old = ledger.recv_timeout(Duration::from_secs(2)).unwrap();
     let first = process.read(|m| m["view"] == "popup");
-    assert!(first.to_string().contains("Сейчас ≈42 TPS"), "{first}");
+    assert!(first.to_string().contains("≈42 TPS"), "{first}");
     assert!(first.to_string().contains("600\u{a0}мс"), "{first}");
 
     process.send(update("model", 43.));
     let (mut popup_updated, mut badge_updated) = (false, false);
     process.read(|m| {
-        popup_updated |= m["view"] == "popup" && m.to_string().contains("Сейчас ≈43 TPS");
+        popup_updated |= m["view"] == "popup" && m.to_string().contains("≈43 TPS");
         badge_updated |= m["view"] == "badge" && m["face"]["text"] == "≈43 TPS";
         popup_updated && badge_updated
     });
     process.render("sibling", "popup", Some("/a"));
-    process.read(|m| m["view"] == "sibling" && m.to_string().contains("Сейчас ≈43 TPS"));
+    process.read(|m| m["view"] == "sibling" && m.to_string().contains("≈43 TPS"));
     assert!(matches!(
         ledger.recv_timeout(Duration::from_millis(200)),
         Err(mpsc::RecvTimeoutError::Timeout)
@@ -350,7 +340,7 @@ fn slow_session_average_preserves_live_updates_and_discards_an_old_model_reply()
 
     process.send(update("other", 17.));
     let current = ledger.recv_timeout(Duration::from_secs(2)).unwrap();
-    process.read(|m| m["view"] == "popup" && m.to_string().contains("Сейчас ≈17 TPS"));
+    process.read(|m| m["view"] == "popup" && m.to_string().contains("≈17 TPS"));
     // Include a row for the current model in the obsolete reply. Filtering
     // rows by model alone would display 310 TPS from the discarded request.
     reply_ledger(old, "other", 310);
@@ -358,9 +348,9 @@ fn slow_session_average_preserves_live_updates_and_discards_an_old_model_reply()
     let (mut popup_updated, mut sibling_updated) = (false, false);
     process.read(|m| {
         let text = m.to_string();
-        assert!(!text.contains("В среднем · 310 TPS"), "{m}");
-        if text.contains("В среднем · 90 TPS") {
-            assert!(text.contains("Сейчас ≈17 TPS"), "{m}");
+        assert!(!text.contains("AVG · 310 TPS"), "{m}");
+        if text.contains("AVG · 90 TPS") {
+            assert!(text.contains("≈17 TPS"), "{m}");
             popup_updated |= m["view"] == "popup";
             sibling_updated |= m["view"] == "sibling";
         }
@@ -375,7 +365,7 @@ fn releasing_popup_to_settings_does_not_publish_a_late_session_average() {
     let mut process = Process::start(&api.origin);
     process.render("slot", "popup", Some("/a"));
     let stale = ledger.recv_timeout(Duration::from_secs(2)).unwrap();
-    process.read(|m| m["view"] == "slot" && m.to_string().contains("Последний · 60 TPS"));
+    process.read(|m| m["view"] == "slot" && m.to_string().contains("60 TPS"));
     process.render("slot", "page", Some("/a"));
     process.read(|m| m["view"] == "slot" && m["root"]["children"][0]["type"] != "text");
     reply_ledger(stale, "model", 310);
@@ -387,7 +377,7 @@ fn releasing_popup_to_settings_does_not_publish_a_late_session_average() {
         process
             .messages
             .try_iter()
-            .all(|m| { !m.to_string().contains("В среднем") })
+            .all(|m| { !m.to_string().contains("AVG") })
     );
     process
         .send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
@@ -399,7 +389,7 @@ fn releasing_popup_to_settings_does_not_publish_a_late_session_average() {
     );
     process.read(|m| {
         let text = m.to_string();
-        assert!(!text.contains("В среднем · 310 TPS"), "{m}");
-        m["view"] == "slot" && text.contains("В среднем · 60 TPS")
+        assert!(!text.contains("AVG · 310 TPS"), "{m}");
+        m["view"] == "slot" && text.contains("AVG · 60 TPS")
     });
 }
