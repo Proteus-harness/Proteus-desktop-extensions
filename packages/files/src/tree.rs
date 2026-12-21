@@ -246,8 +246,9 @@ impl Default for Project {
 
 impl Project {
     pub(super) fn release_idle_listings(&mut self, selected: Option<&str>) {
-        if self.expanding_subtree.is_some() {
-            return;
+        let expanding = self.expanding_subtree.as_deref();
+        if expanding == Some("") {
+            return; // A root expansion covers the entire workspace.
         }
         // Preserve complete listings used to validate selection/remembered
         // descendants. For a collapsed, file-only folder, folding needs only
@@ -256,6 +257,11 @@ impl Project {
         let parents: HashSet<_> = self.expanded.keys().map(|p| paths::parent(p)).collect();
         for (path, cached) in &mut self.listings {
             if !path.is_empty()
+                // A paused expansion owns its overlapping paths, not every
+                // independent file-only listing cached by the panel.
+                && !expanding.is_some_and(|target| {
+                    paths::within(path, target) || paths::within(target, path)
+                })
                 && !self.expanded.contains_key(path)
                 && !parents.contains(path.as_str())
                 && selected_parent != Some(path.as_str())
@@ -623,9 +629,7 @@ impl Project {
         for depth in depth..=CHAIN {
             self.mark_open(path.clone());
             // A folder that failed to list before gets another try.
-            if matches!(self.listings.get(&path), Some(Failed)) {
-                self.listings.remove(&path);
-            }
+            self.forget_failed_read(&path);
             if depth == CHAIN {
                 break; // Mark the last folder open without listing one extra level.
             }
@@ -703,8 +707,17 @@ impl Project {
         }
     }
 
+    fn forget_failed_read(&mut self, path: &str) {
+        if matches!(self.listings.get(path), Some(Failed)) {
+            self.listings.remove(path);
+        }
+    }
+
     /// Zed's `Развернуть всё`: every folder below `path`, within limits.
     pub fn expand_all(&mut self, path: &str, load: &mut Loader) {
+        // A new click may recheck its target, like ordinary expansion.
+        // Continuations must not retry failed children on every redraw.
+        self.forget_failed_read(path);
         self.expanding_subtree = Some(path.to_owned());
         self.continue_expansion(load);
     }
@@ -836,6 +849,7 @@ impl Project {
     }
 
     /// Whether `path` is still listed (or its parent is unknown).
+    #[cfg(test)]
     pub fn exists(&self, path: &str) -> bool {
         path.is_empty()
             || self

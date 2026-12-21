@@ -229,7 +229,7 @@ fn authoritative_absence_is_cached_but_not_ready_retries_only_on_an_input_event(
     let error = cache.lookup(key(&host), 1, pending).unwrap_err();
     assert_eq!(error, NOT_READY);
     assert!(matches!(
-        cache.attempt.as_ref().unwrap().outcome,
+        cache.attempt.as_ref().unwrap().outcome.as_ref().unwrap(),
         Err(Cow::Borrowed(NOT_READY))
     ));
     assert!(cache.lookup(key(&host), 1, pending).is_err());
@@ -385,14 +385,14 @@ fn current_popups_share_only_mounted_roots_for_the_same_projection() {
     use proteus_extension::ui;
 
     let mut mounted = crate::MountedEntries::default();
-    mounted.prepare(1, 1, &mut []);
+    mounted.prepare(1, 1);
     let first = mounted.popup.root(true, || ui::text("running"));
-    mounted.prepare(1, 1, &mut []);
+    mounted.prepare(1, 1);
     let sibling = mounted.popup.root(true, || unreachable!());
     assert!(Arc::ptr_eq(&first, &sibling));
     let later = mounted.popup.root(false, || ui::text("settled"));
     assert!(!Arc::ptr_eq(&first, &later));
-    mounted.prepare(1, 2, &mut []);
+    mounted.prepare(1, 2);
     let fresh = mounted.popup.root(false, || ui::text("next entry"));
     assert_ne!(later, fresh);
     let last = Arc::downgrade(&fresh);

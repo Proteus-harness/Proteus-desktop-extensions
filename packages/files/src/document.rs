@@ -32,39 +32,45 @@ impl SavedDocument {
 /// Mode buckets keep arbitrary mode labels distinct, while hot lookups
 /// borrow both strings and closing a file removes only its entries.
 #[derive(Default)]
-pub(super) struct Documents(HashMap<String, HashMap<String, SavedDocument>>);
+pub(super) struct Documents {
+    by_mode: HashMap<String, HashMap<String, SavedDocument>>,
+    generation: u64,
+}
 
 impl Documents {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.by_mode.clear();
+        // An event can arrive while the SDK still caches or awaits this GET.
+        // Fence only file/diff replies, not independent tree and Git reads.
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub(super) fn remove(&mut self, path: &str, mode: &str) {
-        if let Some(paths) = self.0.get_mut(mode) {
+        if let Some(paths) = self.by_mode.get_mut(mode) {
             paths.remove(path);
             if paths.is_empty() {
-                self.0.remove(mode);
+                self.by_mode.remove(mode);
             }
         }
     }
 
     fn release(&mut self, path: &str) {
-        self.0.retain(|_, paths| {
+        self.by_mode.retain(|_, paths| {
             paths.remove(path);
             !paths.is_empty()
         });
     }
 
     fn get(&self, path: &str, mode: &str) -> Option<&SavedDocument> {
-        self.0.get(mode)?.get(path)
+        self.by_mode.get(mode)?.get(path)
     }
 
     // A first read or a local Markdown switch has no previous body in this
     // mode. Keep the original check time when only the presentation changes.
     fn insert(&mut self, path: &str, mode: &str, body: Value, checked: Instant) -> Arc<Value> {
-        let paths = match self.0.get_mut(mode) {
+        let paths = match self.by_mode.get_mut(mode) {
             Some(paths) => paths,
-            None => self.0.entry(mode.to_owned()).or_default(),
+            None => self.by_mode.entry(mode.to_owned()).or_default(),
         };
         let body = Arc::new(body);
         let published = Arc::clone(&body);
@@ -326,7 +332,7 @@ impl Documents {
         let source = reply.opt_str(mode.endpoint_and_field().1);
         let render = || preview_body(source, || reply.str("kind"), path, mode);
         let Some(saved) = self
-            .0
+            .by_mode
             .get_mut(mode.key())
             .and_then(|paths| paths.get_mut(path))
         else {
@@ -368,7 +374,12 @@ impl Documents {
             self.remove(path, other);
             return Ok(self.insert(path, mode.key(), body, checked));
         }
-        let document = host.deferred_shared_api(mode.endpoint_and_field().0, &[("path", path)])?;
+        let generation = (self.generation != 0).then(|| self.generation.to_string());
+        let document = host.deferred_shared_api_for_revision(
+            mode.endpoint_and_field().0,
+            &[("path", path)],
+            generation.as_deref(),
+        )?;
         Ok(self.store_reply(path, mode, &document))
     }
 }
@@ -484,10 +495,10 @@ mod tests {
         }
         seed(&mut files, "b.rs", "file");
         files.documents.remove("a.rs", "diff");
-        assert!(!files.documents.0.contains_key("diff"));
+        assert!(!files.documents.by_mode.contains_key("diff"));
         assert!(contains(&files, "a.rs", "legacy"));
         files.documents.release("a.rs");
-        assert_eq!(files.documents.0.len(), 1);
+        assert_eq!(files.documents.by_mode.len(), 1);
         assert!(contains(&files, "b.rs", "file"));
     }
 
@@ -746,7 +757,7 @@ mod tests {
         files
             .render(&mut host, "preview", Surface::Page, None)
             .unwrap();
-        assert!(files.documents.0.is_empty());
+        assert!(files.documents.by_mode.is_empty());
         assert!(files.document_views.is_empty());
     }
 
@@ -777,7 +788,10 @@ mod tests {
             }
             assert!(contains(&files, "shared.rs", "file"));
             assert!(contains(&files, "shared.rs", "diff"));
-            assert_eq!(files.modes.get("shared.rs").map(Mode::key), Some(mode));
+            assert_eq!(
+                files.modes.get("shared.rs").map(Mode::key).unwrap_or("file"),
+                mode
+            );
             assert_eq!(files.document_views.len(), 2);
         }
     }
@@ -813,7 +827,7 @@ mod tests {
         files
             .render(&mut host, "failed", Surface::Document, Some("missing.rs"))
             .unwrap();
-        assert!(files.documents.0.is_empty());
+        assert!(files.documents.by_mode.is_empty());
         assert_eq!(
             files
                 .document_views
@@ -823,7 +837,7 @@ mod tests {
         );
         files.closed(&mut host, "failed");
         files.closed(&mut host, "failed");
-        assert!(files.documents.0.is_empty());
+        assert!(files.documents.by_mode.is_empty());
         assert!(files.document_views.is_empty());
     }
 
@@ -835,7 +849,7 @@ mod tests {
             .render(&mut host, "active", Surface::Document, Some("active.rs"))
             .unwrap();
         files.event(&mut host, "run_settled");
-        assert!(files.documents.0.is_empty());
+        assert!(files.documents.by_mode.is_empty());
         assert_eq!(
             files
                 .document_views
@@ -845,7 +859,7 @@ mod tests {
         );
         seed(&mut files, "active.rs", "file");
         files.closed(&mut host, "active");
-        assert!(files.documents.0.is_empty());
+        assert!(files.documents.by_mode.is_empty());
     }
 
     #[test]
@@ -937,7 +951,7 @@ mod tests {
             );
             files
                 .documents
-                .0
+                .by_mode
                 .get_mut(mode)
                 .unwrap()
                 .get_mut("shared.rs")
@@ -968,7 +982,7 @@ mod tests {
             assert!(files.documents.get("shared.rs", mode).unwrap().checked > checked);
             files
                 .documents
-                .0
+                .by_mode
                 .get_mut(mode)
                 .unwrap()
                 .get_mut("shared.rs")

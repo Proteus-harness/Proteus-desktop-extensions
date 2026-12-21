@@ -1,5 +1,6 @@
 """Protocol exercise never starts an implicit Cargo/package build."""
 import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import weakref
 
 SPEC = importlib.util.spec_from_file_location("wire_readiness_candidate", Path(__file__).with_name("wire.py"))
 wire = importlib.util.module_from_spec(SPEC)
@@ -94,6 +96,57 @@ for line in sys.stdin:
               patch.dict(wire.os.environ, {"HOME": str(self.root)}, clear=True),
               patch.object(wire.http.server, "ThreadingHTTPServer")):
             self.assertEqual(wire.exercise(self.packages, keep_wire=False), 3)
+
+    def test_closed_process_capture_does_not_overlap_next_worker(self):
+        fixture = self.root / "capture_fixture.py"
+        fixture.write_text("""import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["type"] == "hello":
+        for i in range(8):
+            print(json.dumps({"type": "fixture_frame", "index": i, "payload": "x" * 131072}), flush=True)
+    if message["type"] == "render":
+        print(json.dumps({"type": "view", "view": message["view"], "session_dir": None,
+                          "root": {"type": "text", "text": "synthetic preview"}}), flush=True)
+""", encoding="utf-8")
+        sibling = self.packages / "second"
+        sibling.mkdir()
+        for package in (self.package, sibling):
+            (package / "extension.json").write_text(json.dumps({
+                "id": package.name, "protocol": 1, "command": [sys.executable, str(fixture)],
+                "surfaces": {"preview": {}},
+            }), encoding="utf-8")
+
+        real_process = wire.Process
+        refs, retained_payloads = [], []
+
+        class ObservedProcess(real_process):
+            def __init__(self, *args, **kwargs):
+                if refs:
+                    gc.collect()
+                    previous = refs[-1]()
+                    retained_payloads.append(sum(len(row.get("payload", ""))
+                                                 for row in previous.wire) if previous else 0)
+                super().__init__(*args, **kwargs)
+                refs.append(weakref.ref(self))
+
+        for keep_wire in (False, True):
+            with self.subTest(keep_wire=keep_wire):
+                refs.clear()
+                retained_payloads.clear()
+                with (patch.object(wire, "Process", ObservedProcess),
+                      patch.object(wire, "TEST_WIRE", self.root / "wire"),
+                      patch.object(wire.http.server, "ThreadingHTTPServer")):
+                    result = wire.exercise(self.packages, keep_wire=keep_wire)
+                if keep_wire:
+                    self.assertEqual(len(result), 34)
+                    self.assertEqual([row["index"] for row in result if row["type"] == "fixture_frame"],
+                                     list(range(8)) * 4)
+                else:
+                    self.assertEqual(result, 34)
+                self.assertEqual(len(refs), 4)
+                self.assertEqual(retained_payloads, [0, 0, 0],
+                                 "bytes reachable from the previously closed process")
 
     def test_cli_wire_without_build_is_read_only(self):
         with patch.object(wire, "exercise", return_value=[{"type": "fixture"}]) as exercise, patch.object(wire.subprocess, "run") as build, contextlib.redirect_stdout(io.StringIO()) as output:

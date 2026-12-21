@@ -211,3 +211,44 @@ fn real_process_plain_messages_keep_literal_source_and_only_add_url_links() {
     assert!(!html.contains("<code>"));
     assert!(!html.contains("<img "));
 }
+
+#[test]
+fn real_process_updates_a_multiline_reference_without_replacing_the_code_widget() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_markdown-render"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{}", json!({"type":"hello","protocol":1})).unwrap();
+        let draft = "Guide [page][Documentation for\n this feature].\n\n~~~rust\nx\n~~~\n";
+        let finished =
+            format!("{draft}\n[Documentation for\n this feature]: https://example.com/docs\n");
+        for (view, revision, source) in [
+            ("stream", 1, draft),
+            ("stream", 2, finished.as_str()),
+            ("cold", 1, finished.as_str()),
+        ] {
+            writeln!(input, "{}", json!({"type":"render","context":"window","surface":"content","view":view,
+                "session_dir":"/chat","content":{"language":"text/markdown","source":source,"source_revision":revision}})).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let messages = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert_eq!(messages[1]["source_revision"], 2);
+    let root = &messages[1]["root"];
+    let html = root["children"][0]["html"].as_str().unwrap();
+    assert!(
+        html.contains("<a href=\"https://example.com/docs\">page</a>"),
+        "{html}"
+    );
+    assert_eq!(root["children"][1], messages[0]["root"]["children"][1]);
+    assert_eq!(*root, messages[2]["root"]);
+}

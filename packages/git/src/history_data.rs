@@ -1,15 +1,33 @@
 //! Decoded Git history pages and records, shared by state and presentation.
 
+use std::borrow::Cow;
+
 use proteus_extension::{Value, ValueExt};
+
+use crate::graph;
 
 /// Loaded pages of `/workspace/log`.
 #[derive(Debug, Default)]
 pub struct Log {
+    // Within one Log the entries are append-only. Replacing history replaces
+    // the Log and its search projection together.
     pub entries: Vec<LogEntry>,
+    pub(super) search_index: Option<GraphSearchIndex>,
     pub more: bool,
     head: Option<String>,
     // An older or incomplete reply cannot prove that its offset still applies.
     unverified_branch_tail: bool,
+    graph_rows: Vec<graph::Row>,
+}
+
+/// One bounded projection of the loaded graph, not another copy of its data.
+#[derive(Debug)]
+pub(super) struct GraphSearchIndex {
+    pub(super) query: String,
+    pub(super) case_sensitive: bool,
+    pub(super) entry_count: usize,
+    // None means a complete hit list wouldn't fit; use the streaming matcher.
+    pub(super) rows: Option<Box<[u32]>>,
 }
 
 /// The top-level log record has a fixed set of fields used by History and Graph.
@@ -220,9 +238,30 @@ impl Log {
             .collect();
         Self {
             entries,
+            search_index: None,
             more,
             head,
             unverified_branch_tail: false,
+            graph_rows: Vec::new(),
+        }
+    }
+
+    pub(super) fn graph_rows(&mut self) -> (&[LogEntry], Cow<'_, [graph::Row]>) {
+        let entries = &self.entries;
+        // Rows only append to a Log. A workspace/HEAD replacement owns a
+        // different Log, even if the new history has the same size.
+        if !self.graph_rows.is_empty() && self.graph_rows.len() == entries.len() {
+            return (entries, Cow::Borrowed(&self.graph_rows));
+        }
+        self.graph_rows = Vec::new();
+        let rows = layout(entries);
+        // Bound both the row slots and the spill vectors (their largest
+        // capacity for eight segments is eight). Keep dense graphs transient.
+        if rows.len() <= 1024 && rows.iter().all(|r| r.up().len() <= 8 && r.down().len() <= 8) {
+            self.graph_rows = rows;
+            (entries, Cow::Borrowed(&self.graph_rows))
+        } else {
+            (entries, Cow::Owned(rows))
         }
     }
 
@@ -230,21 +269,29 @@ impl Log {
         self.more && self.head.is_some() && !self.unverified_branch_tail
     }
 
-    pub(super) fn append_page(&mut self, page: Self) {
+    /// False means this offset belongs to another HEAD and the caller must
+    /// start a new generation. Only the all-refs view accepts older replies
+    /// without a confirmation; branch history keeps its confirmed prefix.
+    pub(super) fn append_compatible_page<const ALL: bool>(&mut self, page: Self) -> bool {
+        match (self.head.as_deref(), page.head.as_deref()) {
+            (Some(current), Some(incoming)) if !current.eq_ignore_ascii_case(incoming) => {
+                return false;
+            }
+            (Some(_), Some(_)) => {}
+            _ if !ALL => {
+                self.unverified_branch_tail = true;
+                return true;
+            }
+            _ => {}
+        }
         self.entries.extend(page.entries);
         self.more = page.more;
+        true
     }
+}
 
-    /// A page with a changed full HEAD belongs to a different offset space.
-    /// Clear the ordinary log so its next render starts from page zero.
-    pub(super) fn append_branch_page(slot: &mut Option<Self>, page: Self) {
-        let log = slot.as_mut().expect("branch history was loaded");
-        match (log.head.as_deref(), page.head.as_deref()) {
-            (Some(current), Some(incoming)) if current == incoming => log.append_page(page),
-            (Some(_), Some(_)) => *slot = None,
-            _ => log.unverified_branch_tail = true,
-        }
-    }
+pub(super) fn layout(entries: &[LogEntry]) -> Vec<graph::Row> {
+    graph::layout(entries.iter().map(|entry| (entry.hash(), entry.parents.ids())))
 }
 
 /// Missing commit metadata is not a timestamp at the Unix epoch.
@@ -273,6 +320,37 @@ mod tests {
         Log::from_page(
             json!({"head":head, "entries":[{"hash":row,"summary":row}], "has_more":more}),
         )
+    }
+
+    #[test]
+    fn graph_topology_only_retains_small_sparse_geometry() {
+        let mut history = Log::from_page(proteus_extension::json!({"entries":
+            (0..1024).map(|i| proteus_extension::json!({
+                "hash":format!("n{i}"), "parents":[format!("n{}", i + 1)]
+            })).collect::<Vec<_>>()
+        }));
+        let (_, first) = history.graph_rows();
+        assert!(matches!(first, Cow::Borrowed(_)));
+        assert_eq!(first.len(), 1024);
+        assert_eq!(std::mem::size_of::<graph::Segment>(), 3);
+        eprintln!("graph row slots: {} bytes each",std::mem::size_of::<graph::Row>());
+        history.entries.push(LogEntry::from(proteus_extension::json!({"hash":"n1024"})));
+        let (_, expanded) = history.graph_rows();
+        assert!(matches!(expanded, Cow::Owned(_)));
+        assert_eq!(expanded.len(), 1025);
+        assert!(history.graph_rows.is_empty());
+
+        // Multiple disjoint pending first-parent routes make a dense graph.
+        // Geometry is still rendered, but it must not survive between draws.
+        let mut dense = Log::from_page(proteus_extension::json!({"entries":
+            (0..32).map(|i| proteus_extension::json!({
+                "hash":format!("open{i}"), "parents":[format!("offscreen{i}")]
+            })).collect::<Vec<_>>()
+        }));
+        let (_, geometry) = dense.graph_rows();
+        assert!(geometry.iter().any(|r| r.up().len() > 8 || r.down().len() > 8));
+        assert!(matches!(geometry, Cow::Owned(_)));
+        assert!(dense.graph_rows.is_empty());
     }
 
     #[test]
@@ -329,19 +407,19 @@ mod tests {
     fn branch_pages_share_only_the_same_full_head() {
         let a = json!(format!("1234567{}", "a".repeat(57)));
         let b = json!(format!("1234567{}", "b".repeat(57)));
-        let mut slot = Some(page(a.clone(), "first", true));
-        let first = slot.as_ref().unwrap().entries[0].summary().as_ptr();
-        assert!(slot.as_ref().unwrap().can_page_branch());
-        Log::append_branch_page(&mut slot, page(a, "second", true));
-        let log = slot.as_ref().unwrap();
+        let mut log = page(a.clone(), "first", true);
+        let first = log.entries[0].summary().as_ptr();
+        assert!(log.can_page_branch());
+        let same = json!(a.as_str().unwrap().to_ascii_uppercase());
+        assert!(log.append_compatible_page::<false>(page(same, "second", true)));
         assert_eq!(log.entries.len(), 2);
         assert_eq!(log.entries[0].summary().as_ptr(), first);
         assert!(log.can_page_branch());
-        Log::append_branch_page(&mut slot, page(b, "other-branch", false));
         assert!(
-            slot.is_none(),
+            !log.append_compatible_page::<false>(page(b, "other-branch", false)),
             "same short prefix does not make offsets compatible"
         );
+        assert_eq!(log.entries.len(), 2);
     }
 
     #[test]
@@ -352,9 +430,8 @@ mod tests {
         assert!(!old.can_page_branch());
         let a = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         for bad in [Value::Null, json!("1234567"), json!(123)] {
-            let mut slot = Some(page(a.clone(), "first", true));
-            Log::append_branch_page(&mut slot, page(bad, "unconfirmed", false));
-            let log = slot.as_ref().unwrap();
+            let mut log = page(a.clone(), "first", true);
+            assert!(log.append_compatible_page::<false>(page(bad, "unconfirmed", false)));
             assert_eq!(log.head.as_deref(), a.as_str());
             assert_eq!(log.entries.len(), 1);
             assert!(log.more, "retained prefix is visibly incomplete");

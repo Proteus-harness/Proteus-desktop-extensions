@@ -166,9 +166,22 @@ def collect_case(root, name, expected_source, current_hashes):
     resources = data["resources"]
     require(all(summaries[0].get(key) == value for key, value in resources.items()),
             "raw sampler summary differs from report resources")
-    for key in ("idle", "after_first_close", "after_last_close", "after_eof"):
+    # Process.idle and Process.finish return the last sample of their phase,
+    # not any earlier point where the renderer had a different resident tree.
+    final = {sample["phase"]: sample for sample in samples}
+    for key, phase in zip(("idle", "after_first_close", "after_last_close", "after_eof"),
+                          (*PHASES, "eof-cleanup"), strict=True):
         snapshot = data[key]
-        require(any(snapshot == sample for sample in samples), "report snapshot absent from raw samples")
+        sample = final.get(phase)
+        if snapshot != sample:
+            # Core's live sample includes argv; Recorder removes only that
+            # field from persisted process rows. Older exact traces still match.
+            snapshot = dict(snapshot, processes=[
+                {name: value for name, value in row.items() if name != "argv"}
+                for row in snapshot["processes"]
+            ])
+        require(sample is not None and snapshot == sample,
+                f"{key} snapshot absent as final raw sample of {phase}")
     require(data["after_last_close"]["process_count"] == 1
             and data["after_eof"]["process_count"] == 0, "last-close/EOF lifecycle differs")
     require(all(data["after_eof"][key] == 0 for key in MEMORY), "nonzero memory after EOF")

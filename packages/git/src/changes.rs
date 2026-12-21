@@ -20,6 +20,11 @@ fn fit_header(left: usize, header: &FileHeader<'_>) -> Option<usize> {
     Some(left - encoded_bytes(header, left)?)
 }
 
+fn fit_diff(left: usize, entry: &Value, diff: &WorkingDiff) -> Option<usize> {
+    let left = fit_header(left, &diff_info(diff.data(), Some(entry)))?;
+    Some(left - diff.encoded_patch_bytes(left)?)
+}
+
 struct Part {
     diff: Rc<WorkingDiff>,
     // Budget after this prefix. Truncation restores it without a recount.
@@ -36,6 +41,7 @@ pub(super) struct Page {
     parts: Vec<Part>,
     limited: bool,
     published_prefix: Option<usize>,
+    published_ready: bool,
 }
 
 impl Page {
@@ -67,6 +73,7 @@ impl Page {
 
     pub(super) fn refresh(&mut self) {
         self.published_prefix = None;
+        self.published_ready = false;
         self.parts.clear();
         self.limited = false;
         self.next = None;
@@ -74,24 +81,54 @@ impl Page {
 
     pub(super) fn revalidate(&mut self, entries: &[Value]) {
         self.published_prefix = None;
+        self.published_ready = false;
         // Called only for identical ordered paths. Match per-file revisions,
         // never change counts. A missing token certifies no future snapshot.
-        let matched = self
-            .parts
-            .iter()
-            .zip(entries.iter().skip(self.start))
-            .take_while(|(part, entry)| {
-                part.diff
-                    .data()
-                    .opt_str("revision")
-                    .is_some_and(|revision| entry.opt_str("revision") == Some(revision))
-            })
-            .count();
+        let mut matched = 0;
+        let mut remaining = BYTES;
+        let mut limited = false;
+        for (part, entry) in self.parts.iter_mut().zip(entries.iter().skip(self.start)) {
+            if !part
+                .diff
+                .data()
+                .opt_str("revision")
+                .is_some_and(|revision| entry.opt_str("revision") == Some(revision))
+            {
+                break;
+            }
+            // The revision certifies the diff, not the header made from the
+            // new status. Reuse the cached patch size but charge the new row.
+            let Some(left) = fit_diff(remaining, entry, &part.diff) else {
+                limited = true;
+                break;
+            };
+            part.remaining = left;
+            remaining = left;
+            matched += 1;
+        }
         if matched < self.parts.len() || self.limited {
             self.parts.truncate(matched);
-            self.limited = false;
+            self.limited = limited;
             self.next = None;
         }
+    }
+
+    // Only ready pages with exact source tokens can survive revalidation
+    // without another publication. An unavailable or oversized patch cannot.
+    pub(super) fn reuse_ready(&self, entries: &[Value]) -> bool {
+        self.published_ready && self.confirmed(entries)
+    }
+
+    fn confirmed(&self, entries: &[Value]) -> bool {
+        !self.limited
+            && self.start + self.parts.len() == self.boundary(entries.len())
+            && self.parts.iter().zip(entries.iter().skip(self.start)).all(|(part, entry)| {
+                let diff = part.diff.data();
+                diff.opt_str("patch").is_some()
+                    && entry.opt_str("revision").is_some_and(|revision| {
+                        diff.opt_str("revision") == Some(revision)
+                    })
+            })
     }
 
     fn boundary(&self, total: usize) -> usize {
@@ -127,9 +164,7 @@ impl Page {
                     WorkingDiff::shared(json!({"path":entry.str("path"),"kind":"unavailable"}))
                 }
             };
-            let remaining = fit_header(self.remaining(), &diff_info(diff.data(), Some(entry)))
-                .and_then(|left| Some(left - diff.encoded_patch_bytes(left)?));
-            let Some(remaining) = remaining else {
+            let Some(remaining) = fit_diff(self.remaining(), entry, &diff) else {
                 // A single patch can exceed the escaped wire budget. Leave
                 // an explicit note and preserve access to the following files.
                 self.limited = true;
@@ -256,17 +291,19 @@ impl Git {
         let ready = page.load(entries, |path, revision| {
             self.diffs.read_patch(host, path, revision)
         });
-        // Keep SDK wake subscriptions up to date, but avoid serializing the
-        // same multi-megabyte document on every poll during a slow GET.
-        if !ready
-            && host.is_poll_render()
-            && host.is_shown(view)
-            && self.error.is_none()
-            && page.published_prefix == Some(page.parts.len())
-        {
+        // Keep SDK wake subscriptions up to date. Pending prefixes and fully
+        // confirmed, unchanged pages need not resend a multi-megabyte tree.
+        let confirmed = ready && page.confirmed(entries);
+        let unchanged = if ready {
+            confirmed && page.published_ready
+        } else {
+            page.published_prefix == Some(page.parts.len())
+        };
+        if unchanged && host.is_poll_render() && host.is_shown(view) && self.error.is_none() {
             return Err(HttpPending.into());
         }
         page.published_prefix = (!ready && self.error.is_none()).then_some(page.parts.len());
+        page.published_ready = confirmed && self.error.is_none();
         let label = if !ready || page.start != 0 || page.next.is_some() || page.limited {
             page.controls(entries.len(), ready)
         } else {
@@ -304,6 +341,28 @@ mod tests {
         Ok(WorkingDiff::shared(
             json!({"path":path,"kind":"text","revision":"r1","patch":format!("+{path}\n")}),
         ))
+    }
+
+    #[test]
+    fn a_ready_publication_needs_all_exact_text_patch_revisions() {
+        let files = entries(1);
+        let mut page = Page::default();
+        assert!(page.load(&files, patch));
+        assert!(!page.reuse_ready(&files));
+        page.published_ready = true;
+        assert!(page.reuse_ready(&files));
+        let mut changed = files.clone();
+        changed[0]["revision"] = json!("r2");
+        assert!(!page.reuse_ready(&changed));
+        page.revalidate(&files);
+        assert!(!page.reuse_ready(&files));
+
+        let mut unavailable = Page::default();
+        assert!(unavailable.load(&files, |_, _| Ok(WorkingDiff::shared(
+            json!({"path":"0.txt","kind":"unavailable","revision":"r1"})
+        ))));
+        unavailable.published_ready = true;
+        assert!(!unavailable.reuse_ready(&files));
     }
 
     #[test]
@@ -428,6 +487,61 @@ mod tests {
         page.navigate(&json!([40, 0]));
         assert_eq!(page.start, 0);
         assert!(page.back.is_empty());
+    }
+
+    #[test]
+    fn an_updated_header_still_fits_before_reusing_its_confirmed_patch() {
+        let mut entries = entries(4);
+        for entry in &mut entries {
+            entry["status"] = json!("added");
+        }
+        let mut page = Page::default();
+        let mut patches = Vec::new();
+        let mut left = BYTES;
+        for (i, entry) in entries.iter().enumerate() {
+            let path = entry.str("path");
+            let header = file_header(path, entry, None);
+            let after_header = fit_header(left, &header).unwrap();
+            let length = if i == 3 {
+                (after_header - 2) / 2
+            } else {
+                524_250
+            };
+            assert!(length <= 512 * 1024);
+            let patch = WorkingDiff::shared(json!({
+                "path":path,"kind":"text","revision":"r1","patch":"\n".repeat(length)
+            }));
+            let charged = patch.encoded_patch_bytes(after_header).unwrap();
+            left = after_header - charged;
+            patches.push(patch);
+        }
+        assert!(page.load(&entries, |path, _| {
+            Ok(patches[path[..1].parse::<usize>().unwrap()].clone())
+        }));
+        assert!(page.remaining() < 2);
+        assert_eq!(page.parts.len(), 4);
+
+        // The immutable patch is still confirmed. Only the visible status
+        // in the first header got wider, so the last file must move.
+        entries[0]["status"] = json!("modified");
+        page.revalidate(&entries);
+        assert_eq!(
+            page.parts.len(),
+            3,
+            "retained headers exceeded the page budget"
+        );
+        assert!(page.load(&entries, |_, _| panic!("must reuse the proven prefix")));
+        assert_eq!(page.next, Some(3));
+        assert!(page.limited);
+        let visible = page.content(&entries, true);
+        assert_eq!(visible["files"][0]["status"], "modified");
+        assert_eq!(visible.list("files").len(), 3);
+        page.navigate(&json!([0, 3]));
+        assert!(page.load(&entries, |path, _| {
+            assert_eq!(path, "3.txt");
+            Ok(patches[3].clone())
+        }));
+        assert_eq!(page.content(&entries, true)["files"][0]["path"], "3.txt");
     }
 
     #[test]

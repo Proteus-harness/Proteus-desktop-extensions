@@ -52,6 +52,16 @@ impl Visualizations {
 }
 
 impl Extension for Visualizations {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        Some(|state| *state = Value::Null)
+    }
+
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
+        // Explicit content and the negotiated feature set are the only inputs.
+        // Session-state ticks must not parse and resend every mounted chart.
+        Some(|_| &Value::Null)
+    }
+
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         if surface == Surface::Preview {
             host.show_shared_root(view, self.preview()?);

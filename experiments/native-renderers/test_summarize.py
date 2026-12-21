@@ -45,7 +45,7 @@ class SummaryTests(unittest.TestCase):
                     processes=[row], pss_kib=8, rss_kib=16, pss_swap_kib=8,
                     swap_pss_kib=0, scan_duration_seconds=0.001, monotonic_ns=10)
         samples = [dict(base, phase=phase) for phase in SUMMARY.PHASES for _ in range(2)]
-        eof = dict(base, phase="eof", process_count=0, processes=[], pss_kib=0,
+        eof = dict(base, phase="eof-cleanup", process_count=0, processes=[], pss_kib=0,
                    rss_kib=0, pss_swap_kib=0)
         resources = dict(sampled_simultaneous_peaks_kib=dict(pss_kib=8, rss_kib=16, pss_swap_kib=8),
                          per_process_vm_hwm_kib=[dict(pid=123, VmHWM=16)])
@@ -118,6 +118,30 @@ class SummaryTests(unittest.TestCase):
     def test_report_snapshot_must_exist_in_raw_samples(self):
         self.report["idle"] = dict(self.report["idle"], monotonic_ns=999)
         with self.assertRaisesRegex(ValueError, "snapshot absent"):
+            self.collect()
+
+    def test_report_receipt_accepts_only_the_sampler_argv_projection(self):
+        idle = self.report["idle"]
+        process = dict(idle["processes"][0], argv=["fixture-renderer"])
+        self.report["idle"] = dict(idle, processes=[process])
+        result, _, _, _ = self.collect()
+        self.assertEqual(result["idle_process_attribution"][0]["pss_mib"], 8 / 1024)
+        self.assertNotIn("fixture-renderer", json.dumps(result))
+        self.report["idle"]["processes"] = [dict(process, start_ticks=7)]
+        with self.assertRaisesRegex(ValueError, "snapshot absent"):
+            self.collect()
+
+    def test_report_receipt_cannot_reuse_another_phase_sample(self):
+        self.report["idle"] = self.report["after_last_close"]
+        with self.assertRaisesRegex(ValueError, "snapshot absent.*two-view-idle"):
+            self.collect()
+
+    def test_report_receipt_cannot_reuse_an_earlier_sample_of_its_phase(self):
+        earlier = dict(self.report["idle"], monotonic_ns=9)
+        self.events.insert(0, earlier)
+        self.write_jsonl("samples.jsonl", self.events)
+        self.report["idle"] = earlier
+        with self.assertRaisesRegex(ValueError, "snapshot absent.*two-view-idle"):
             self.collect()
 
     def test_raw_sample_memory_must_equal_its_process_rows(self):

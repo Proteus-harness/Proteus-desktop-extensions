@@ -90,6 +90,18 @@ pub trait Extension {
         None
     }
 
+    /// Optionally narrow this worker's private copy of newly received entries.
+    /// Receives the whole snapshot or just the inserted rows of a splice, even
+    /// without a mounted view. Keep the positions and order of all rows.
+    /// None retains the complete entries. The wire protocol, other workers,
+    /// and the client's history remain unchanged.
+    fn project_session_entries() -> Option<fn(&mut [Value])>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Optional borrowed key for rendering incremental session state updates.
     /// An unchanged key suppresses only the state-driven render; session
     /// snapshots, explicit renders, actions, and timer ticks are unchanged.

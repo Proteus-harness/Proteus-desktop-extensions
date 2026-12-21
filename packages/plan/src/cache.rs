@@ -1,5 +1,5 @@
 //! Session-local popup roots and one authoritative compact lookup.
-//! No polling, raw tool retention, transcript copy, or history traversal.
+//! No custom polling, raw tool retention, transcript copy, or history traversal.
 
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Weak};
 
-use proteus_extension::{ApiError, Host, Result, Value, ValueExt, ViewReaders};
+use proteus_extension::{ApiError, Host, HttpPending, Result, Value, ValueExt, ViewReaders};
 
 use crate::model::{Snapshot, accepted_plan_update, args_key};
 
@@ -15,7 +15,7 @@ pub(super) const NOT_READY: &str = "История чата ещё не гото
 type Lookup<'a> = std::result::Result<Option<&'a mut CachedPlan>, &'a str>;
 
 // The SDK already selects the owning Plan instance by session.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     snapshot_epoch: u64,
     entries: u64,
@@ -114,7 +114,8 @@ struct Attempt {
     key: Key,
     entries_epoch: u64,
     event_epoch: u64,
-    outcome: std::result::Result<Option<CachedPlan>, Cow<'static, str>>,
+    // A pending read already owns its input key, but not a published result.
+    outcome: Option<std::result::Result<Option<CachedPlan>, Cow<'static, str>>>,
 }
 
 /// Only mounted views keep the tree alive. Within a revision the current turn
@@ -149,39 +150,99 @@ pub(super) struct CachedPlan {
 pub struct Cache {
     views: ViewReaders,
     attempt: Option<Attempt>,
+    manual_retry: bool,
 }
 
 impl Cache {
-    pub fn release(&mut self, view: &str) {
+    pub fn release(&mut self, host: &Host, view: &str) {
         if self.views.release(view) {
+            if self
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.outcome.is_none())
+            {
+                host.invalidate_http_reads();
+            }
             self.clear();
         }
     }
 
     pub fn clear(&mut self) {
         self.attempt = None;
+        self.manual_retry = false;
     }
 
     /// A delayed second click must not discard a plan the first retry recovered.
     pub fn retry(&mut self) {
-        self.attempt.take_if(|attempt| attempt.outcome.is_err());
+        if self
+            .attempt
+            .take_if(|attempt| matches!(attempt.outcome, Some(Err(_))))
+            .is_some()
+        {
+            self.manual_retry = true;
+        }
+    }
+
+    pub(super) fn is_manual_retry(&self) -> bool {
+        self.manual_retry
     }
 
     /// Only visible whole-session surfaces keep the shared attempt resident.
-    pub(super) fn read_mounted(&mut self, host: &Host, view: &str) -> Lookup<'_> {
+    pub(super) fn read_mounted(&mut self, host: &Host, view: &str) -> Option<Lookup<'_>> {
         self.views.acquire(host, view);
         let event_epoch = host.session_event_epoch();
         // Plan never mutates Host state/entries. The SDK advances the epoch
         // before every input that can change this projection. Context switches
         // for the same session only remount its existing state.
-        if self.attempt.as_ref().is_some_and(|attempt| {
+        let same_event = self.attempt.as_ref().filter(|attempt| {
             attempt.event_epoch == event_epoch
                 && attempt.key.snapshot_epoch == host.mounted_snapshot_epoch()
-        }) {
-            return self.cached_result();
+        });
+        if same_event.is_some_and(|attempt| attempt.outcome.is_some()) {
+            return Some(self.cached_result());
         }
-        self.lookup(input_key(host, self.attempt.as_ref()), event_epoch, || {
-            host.latest_tool_state("update_plan")
+        let input = same_event.map_or_else(
+            || input_key(host, self.attempt.as_ref()),
+            |attempt| (attempt.key, attempt.entries_epoch),
+        );
+        let response = if self.reusable(&input.0, event_epoch) {
+            None
+        } else {
+            let same_pending = self
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.key == input.0 && attempt.outcome.is_none());
+            if !same_pending {
+                // This package has just this read in the session. A changed
+                // input or retry must not adopt a previous in-flight reply.
+                host.invalidate_http_reads();
+            }
+            self.attempt = Some(Attempt {
+                key: input.0,
+                entries_epoch: input.1,
+                event_epoch,
+                outcome: None,
+            });
+            let response = host.deferred_latest_tool_state("update_plan");
+            if response
+                .as_ref()
+                .is_err_and(|error| error.is::<HttpPending>())
+            {
+                return None;
+            }
+            host.invalidate_http_reads();
+            Some(response)
+        };
+        Some(self.lookup(input, event_epoch, || response.expect("new Plan read")))
+    }
+
+    fn reusable(&self, key: &Key, event_epoch: u64) -> bool {
+        self.attempt.as_ref().is_some_and(|attempt| {
+            &attempt.key == key
+                && attempt
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.is_ok() || attempt.event_epoch == event_epoch)
         })
     }
 
@@ -191,10 +252,7 @@ impl Cache {
         event_epoch: u64,
         load: impl FnOnce() -> Result<Option<Value>>,
     ) -> Lookup<'_> {
-        let reuse = self.attempt.as_ref().is_some_and(|attempt| {
-            attempt.key == key && (attempt.outcome.is_ok() || attempt.event_epoch == event_epoch)
-        });
-        if !reuse {
+        if !self.reusable(&key, event_epoch) {
             // Discard the previous projection before making a new read.
             self.clear();
             let outcome = match load() {
@@ -225,7 +283,7 @@ impl Cache {
                 key,
                 entries_epoch,
                 event_epoch,
-                outcome,
+                outcome: Some(outcome),
             });
         } else if let Some(attempt) = self.attempt.as_mut() {
             // A successful lookup may cross an irrelevant input. Mark the
@@ -241,6 +299,8 @@ impl Cache {
             .as_mut()
             .expect("lookup stored an attempt")
             .outcome
+            .as_mut()
+            .expect("lookup stored an outcome")
             .as_mut()
             .map(Option::as_mut)
             .map_err(|message| -> &str { message })

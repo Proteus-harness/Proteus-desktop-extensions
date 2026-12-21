@@ -150,16 +150,44 @@ impl Process {
     }
 
     fn badge(&self, predicate: impl Fn(&Value) -> bool) -> Value {
-        loop {
-            let message = self
-                .messages
-                .recv_timeout(Duration::from_secs(5))
-                .expect("badge");
-            if predicate(&message) {
-                return message;
-            }
+        wait_for_badge(&self.messages, Duration::from_secs(5), predicate).expect("badge")
+    }
+}
+
+fn wait_for_badge(
+    messages: &Receiver<Value>,
+    timeout: Duration,
+    predicate: impl Fn(&Value) -> bool,
+) -> Result<Value, mpsc::RecvTimeoutError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(mpsc::RecvTimeoutError::Timeout);
+        }
+        let message = messages.recv_timeout(remaining)?;
+        if predicate(&message) {
+            return Ok(message);
         }
     }
+}
+
+#[test]
+fn unrelated_badges_do_not_extend_the_expected_badge_deadline() {
+    let (send, messages) = mpsc::channel();
+    for _ in 0..24 {
+        send.send(json!({"view":"another"})).unwrap();
+    }
+    send.send(json!({"view":"wanted"})).unwrap();
+    let result = wait_for_badge(&messages, Duration::from_millis(15), |message| {
+        if message["view"] == "wanted" {
+            return true;
+        }
+        // A finite series of unrelated frames models a busy fixture.
+        std::thread::sleep(Duration::from_millis(2));
+        false
+    });
+    assert_eq!(result, Err(mpsc::RecvTimeoutError::Timeout));
 }
 
 impl Drop for Process {
@@ -229,6 +257,28 @@ fn reply_json(mut stream: TcpStream, value: Value) {
         body.len()
     )
     .unwrap();
+}
+
+#[test]
+fn an_open_popup_updates_its_reset_clock_without_a_provider_read() {
+    let (origin, requests) = controlled_server();
+    let mut process = Process::start(&origin);
+    process.send(json!({"type":"render","context":"fixture","view":"details",
+        "surface":"popup","session_dir":"/a"}));
+    let request = requests.recv_timeout(Duration::from_secs(4)).unwrap();
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() + 2;
+    reply_json(request, json!({"observed_at":reset - 2,"buckets":[
+        {"id":"quota","windows":[{"id":"rolling","used_percent":25,"resets_at":reset}]}
+    ]}));
+    process.badge(|m| m["view"] == "details" && m.to_string().contains("сброс менее"));
+    process.badge(|m| m["view"] == "details" && m.to_string().contains("Время сброса прошло"));
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_millis(150)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
 
 #[test]
@@ -849,4 +899,60 @@ fn obsolete_quota_workers_stay_bounded_until_their_requests_finish() {
             .try_iter()
             .all(|frame| { frame["face"]["percent"].as_f64() != Some(37.) })
     );
+}
+
+#[test]
+fn overlapping_profiles_can_each_reuse_their_own_fresh_confirmed_quota() {
+    let (origin, requests) =
+        controlled_sessions(&["%2Fwork", "%2Fpersonal", "%2Fwork-copy", "%2Fpersonal-copy"]);
+    let mut process = Process::start(&origin);
+    let current = |used| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        json!({"observed_at":now,"buckets":[{"id":"codex",
+            "windows":[{"used_percent":used,"resets_at":now+3600}]}]})
+    };
+    open_codex_in(&mut process, "work", "work", "/work", "work");
+    let work = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    open_codex_in(
+        &mut process,
+        "personal",
+        "personal",
+        "/personal",
+        "personal",
+    );
+    let personal = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    reply_json(work, current(20));
+    process.badge(|v| v["view"] == "work" && v["face"]["percent"] == 80.);
+    open_codex_in(&mut process, "work-copy", "work-copy", "/work-copy", "work");
+    let first = process.badge(|v| v["view"] == "work-copy");
+    if first["face"]["percent"] != 80. {
+        // In the stock path, the flicker also costs a new network request.
+        assert!(requests.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+    assert_eq!(
+        first["face"]["percent"], 80.,
+        "independent request discarded a confirmed result: {first}"
+    );
+
+    reply_json(personal, current(43));
+    process.badge(|v| v["view"] == "personal" && v["face"]["percent"] == 57.);
+    open_codex_in(
+        &mut process,
+        "personal-copy",
+        "personal-copy",
+        "/personal-copy",
+        "personal",
+    );
+    assert_eq!(
+        process.badge(|v| v["view"] == "personal-copy")["face"]["percent"],
+        57.
+    );
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_millis(150)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }

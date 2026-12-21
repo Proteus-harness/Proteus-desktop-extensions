@@ -17,6 +17,14 @@ struct Model {
     // SDK instances are session-scoped. The last click wins even if its
     // popup closes; a preview never dispatches a live edit.
     queued: Option<Value>,
+    // One conditional setting belongs to the session, not the badge that sent it.
+    fallback_attempt: Option<FallbackAttempt>,
+}
+
+struct FallbackAttempt {
+    provider: String,
+    name: String,
+    effort: String,
 }
 
 impl Model {
@@ -69,28 +77,41 @@ impl Model {
 
     fn fallback<'a>(
         &mut self,
-        view: &str,
         selection: &settings::ModelSelection<'a>,
     ) -> Option<settings::FallbackEffort<'a>> {
         let host = selection.source.live()?;
         let writable = host.session.is_some() && host.has_feature("session.settings.v1");
-        let previous = self
-            .views
-            .get(view)
-            .and_then(|state| state.fallback_attempt.as_deref());
-        // A read-only render can only retire an earlier attempt for this view.
-        if !writable && previous.is_none() {
+        if !writable && self.fallback_attempt.is_none() {
             return None;
+        }
+        // Only a confirmed route change may arm a different attempt. A failed
+        // optimistic model choice can return to the same unconfigured route.
+        if !selection.pending()
+            && let Some(model) = selection.current.as_ref().filter(|m| m.provider.is_some())
+            && self
+                .fallback_attempt
+                .as_ref()
+                .is_some_and(|attempt| !model.matches(&attempt.provider, &attempt.name))
+        {
+            self.fallback_attempt = None;
         }
         let control = host.setting("reasoning_effort")?;
         if control.opt_str("value")? != settings::DEFAULT {
-            self.update_view(view, |state| state.fallback_attempt = None);
+            self.fallback_attempt = None;
             return None;
         }
         if !writable {
             return None;
         }
-        settings::fallback_effort(selection, control, previous)
+        let target = settings::fallback_effort(selection, control)?;
+        // A refusal of this exact suggestion is not a retry instruction.
+        // An actual change to the fallback level can be considered once.
+        (!self.fallback_attempt.as_ref().is_some_and(|attempt| {
+            attempt.provider == target.provider
+                && attempt.name == target.name
+                && attempt.effort == target.effort
+        }))
+        .then_some(target)
     }
 }
 
@@ -158,15 +179,19 @@ impl Extension for Model {
             if surface == Surface::Badge {
                 let mut selection = settings::model_selection(&*host);
                 if self.queued.is_none()
-                    && let Some(target) = self.fallback(view, &selection)
+                    && let Some(target) = self.fallback(&selection)
                 {
-                    let key = (target.provider.into(), target.name.into());
+                    let attempt = FallbackAttempt {
+                        provider: target.provider.into(),
+                        name: target.name.into(),
+                        effort: target.effort.into(),
+                    };
                     let update = json!({
                         "model": {"provider": target.provider, "model": target.name},
                         "if_unset": target.effort
                     });
                     host.set_session("reasoning_effort", update)?;
-                    self.view(view).fallback_attempt = Some(Box::new(key));
+                    self.fallback_attempt = Some(attempt);
                     // Only a successful write changed the host's pending settings.
                     selection = settings::model_selection(&*host);
                 }
@@ -240,6 +265,12 @@ impl Extension for Model {
             if let Some(state) = self.views.get_mut(view) {
                 state.edit_preview(action, value);
             }
+            return Ok(());
+        }
+        // A cross-provider change can be queued locally before Core owns a
+        // pending model setting. The popup already hides the old controls;
+        // don't apply a click from them to the provider that is still active.
+        if self.queued.is_some() && (action == "effort" || action.starts_with("setting:")) {
             return Ok(());
         }
         match action {

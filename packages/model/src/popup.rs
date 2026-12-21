@@ -1,7 +1,7 @@
 //! The popup: model, reasoning stepper and extra session settings.
 //! Адаптировано из Zed: crates/agent_ui/src/language_model_selector.rs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proteus_extension::ui::{
     Node, button, disclosure, muted, note, picker_from_matching, row, stack, text,
@@ -264,14 +264,18 @@ fn grouped_models<'a>(
     // Keep groups borrowed and build each final option once with exact map
     // capacity. Moving the array avoids a second serialization of the rows.
     let mut options = Vec::with_capacity(count);
-    // The client groups adjacent rows by displayed text. If two visible
-    // providers share a friendly name, show their actual IDs instead.
+    // The client groups adjacent rows by displayed text. Reserve visible
+    // provider IDs before falling back to them: a friendly title equal to an
+    // ID could otherwise join the very group this fallback is separating.
+    let provider_ids = (groups.len() > 1)
+        .then(|| groups.keys().map(|(_, provider)| *provider).collect::<BTreeSet<_>>());
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
     while let Some(((title, provider), mut choices)) = groups.next() {
         settings::order(source, provider, &mut choices, |route| route.name);
-        let collision =
-            previous == Some(title) || groups.peek().is_some_and(|((next, _), _)| *next == title);
+        let collision = previous == Some(title)
+            || groups.peek().is_some_and(|((next, _), _)| *next == title)
+            || (title != provider && provider_ids.as_ref().is_some_and(|ids| ids.contains(title)));
         let group = if collision { provider } else { title };
         previous = Some(title);
         for route in choices {

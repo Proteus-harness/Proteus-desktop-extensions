@@ -29,7 +29,7 @@ impl Files {
         let typed = value.str("text");
         match action {
             "copy" => host.clipboard(path),
-            "diff" => self.open_pinned(host, path.to_owned(), "diff"),
+            "diff" => self.open_pinned(host, path, "diff"),
             "new-file" | "new-folder" => self.create(host, path, typed, action == "new-file", view),
             "rename" => self.rename(host, path, typed),
             "delete" if !path.is_empty() => self.write(
@@ -63,8 +63,12 @@ impl Files {
     }
 
     pub(super) fn remember_mode(&mut self, path: &str, mode: &str) {
-        // An explicit "file" must survive a rename over an old diff choice.
-        // Keep that entry, but store built-in modes without allocating a label.
+        // Absence already selects the normal preview. Browsing files must
+        // not leave an entry for every path ever visited in this session.
+        if mode == "file" {
+            self.modes.remove(path);
+            return;
+        }
         match self.modes.get_mut(path) {
             Some(known) if known.key() != mode => *known = Mode::parse(mode),
             Some(_) => {}
@@ -75,11 +79,10 @@ impl Files {
     }
 
     /// Explicit document actions open a pinned tab; tree browsing owns preview selection.
-    fn open_pinned(&mut self, host: &Host, path: String, mode: &str) {
-        self.remember_mode(&path, mode);
-        self.documents.remove(&path, mode);
-        host.open_document(&path, false, true);
-        self.selected = Some(path);
+    fn open_pinned(&mut self, host: &Host, path: &str, mode: &str) {
+        self.remember_mode(path, mode);
+        self.documents.remove(path, mode);
+        host.open_document(path, false, true);
     }
 
     /// A POST that changes the workspace; the tree and documents reload after it.
@@ -139,16 +142,10 @@ impl Files {
                     self.remember_mode(&path, "file");
                     host.open_document_for(&view, &path, false, true);
                 }
-                self.selected = Some(path.into_boxed_str().into_string());
             }
             Mutation::Rename { from, to } => {
                 self.project.moved(&from, &to);
                 self.project.reveal(&to);
-                if let Some(selected) = &self.selected
-                    && let Some(moved) = paths::moved(selected, &from, &to)
-                {
-                    self.selected = Some(moved);
-                }
                 if let Err(error) = self.retarget_documents(host, &from, &to) {
                     self.error = Some(error.to_string());
                 }
@@ -156,13 +153,6 @@ impl Files {
             Mutation::Delete(path) => {
                 self.project.clear_expanded_subtree(&path);
                 self.modes.retain(|entry, _| !paths::within(entry, &path));
-                if self
-                    .selected
-                    .as_deref()
-                    .is_some_and(|selected| paths::within(selected, &path))
-                {
-                    self.selected = None;
-                }
             }
         }
     }
@@ -220,6 +210,9 @@ impl Files {
         to: &str,
     ) -> BTreeMap<Rc<str>, Rc<str>> {
         let mut changes: BTreeMap<Rc<str>, Rc<str>> = BTreeMap::new();
+        if from.is_empty() || to.is_empty() {
+            return changes;
+        }
         for owner in self.document_views.values_mut() {
             if let Some(moved) = changes.get(owner.path.as_ref()) {
                 owner.retarget(Rc::clone(moved));
@@ -229,15 +222,16 @@ impl Files {
                 changes.insert(owner.retarget(Rc::clone(&moved)), moved);
             }
         }
-        // Finish selecting old keys before inserting destinations. Moved
-        // modes override an existing destination mode, as before.
+        // Core only renames into an absent destination. A mode remembered
+        // there belongs to an older file, even when the source uses defaults.
         let mut moved_modes = Vec::new();
         self.modes.retain(|path, mode| {
-            let Some(moved) = paths::moved(path, from, to) else {
-                return true;
-            };
-            moved_modes.push((moved, std::mem::take(mode)));
-            false
+            if let Some(moved) = paths::moved(path, from, to) {
+                moved_modes.push((moved, std::mem::take(mode)));
+                false
+            } else {
+                !paths::within(path, to)
+            }
         });
         self.modes.extend(moved_modes);
         changes
@@ -248,12 +242,26 @@ impl Files {
 mod tests {
     use super::*;
     #[test]
+    fn ordinary_file_browsing_does_not_retain_default_mode_per_path() {
+        let mut files = Files::default();
+        files.remember_mode("keep.diff", "diff");
+        files.remember_mode("keep.md", "source");
+        for index in 0..20_000 {
+            files.remember_mode(&format!("folder/file-{index}.md"), "file");
+        }
+        assert_eq!(files.modes.len(), 2);
+        files.remember_mode("keep.md", "file");
+        assert_eq!(files.modes.len(), 1);
+        assert_eq!(files.modes["keep.diff"], Mode::Diff);
+    }
+
+    #[test]
     fn explicit_modes_survive_rebinding_without_per_path_builtin_strings() {
         let mut files = Files::default();
-        for (path, mode) in [("src/a", "file"), ("src/b", "diff")] {
-            files.remember_mode(path, mode);
-            assert!(!matches!(files.modes[path], Mode::Other(_)));
-        }
+        files.remember_mode("src/a", "file");
+        files.remember_mode("src/b", "diff");
+        assert!(!files.modes.contains_key("src/a"));
+        assert_eq!(files.modes["src/b"], Mode::Diff);
         let other = String::from("custom/вид");
         files.remember_mode("src/a", &other);
         let opaque = files.modes["src/a"].key().as_ptr();
@@ -266,7 +274,7 @@ mod tests {
         assert_eq!(files.modes["dst/a"].key(), "custom/вид");
         assert_eq!(files.modes["dst/b"].key(), "diff");
         files.remember_mode("dst/a", "file");
-        assert!(matches!(files.modes.get("dst/a"), Some(Mode::File)));
+        assert!(!files.modes.contains_key("dst/a"));
     }
 
     #[test]
@@ -282,7 +290,9 @@ mod tests {
         }
         files.remember_mode("src/a.rs", "diff");
         files.remember_mode("src/deep/b.rs", "file");
-        files.remember_mode("lib/a.rs", "file");
+        files.remember_mode("lib/a.rs", "source");
+        files.remember_mode("lib/deep/b.rs", "diff");
+        files.remember_mode("lib/obsolete", "source");
         files.remember_mode("srcs/a.rs", "opaque");
         let changed = files.moved_documents("src", "lib");
         assert_eq!(
@@ -301,10 +311,11 @@ mod tests {
             &changed["src/deep/b.rs"]
         ));
         assert_eq!(files.modes["lib/a.rs"].key(), "diff");
-        assert_eq!(files.modes["lib/deep/b.rs"].key(), "file");
+        assert!(!files.modes.contains_key("lib/deep/b.rs"));
+        assert!(!files.modes.contains_key("lib/obsolete"));
         assert!(!files.modes.contains_key("src/a.rs"));
         assert_eq!(files.modes["srcs/a.rs"].key(), "opaque");
         assert!(files.moved_documents("", "ignored").is_empty());
-        assert_eq!(files.modes.len(), 3);
+        assert_eq!(files.modes.len(), 2);
     }
 }

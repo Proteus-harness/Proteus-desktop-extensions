@@ -40,10 +40,13 @@ function buildThemeVariables(theme) {
     ['font_family', 'font', 'sans-serif'], ['font_family_mono', 'font-mono', 'monospace'],
   ]) {
     const value = theme[field] ?? fallback;
-    if (typeof value !== 'string' || !value || value.length > 200 || !/^[\p{L}\p{N} _.,'"-]+$/u.test(value)) {
+    if (typeof value !== 'string' || !value || value.length > 200) {
       throw new Error(`invalid theme.${field}`);
     }
-    variables.set(`--pele-${token}`, value);
+    // Desktop forwards installed family names. If one is outside the safe
+    // SVG spelling, keep the diagram visible without serializing that value.
+    const safe = /^[\p{L}\p{N} _.,'"-]+$/u.test(value) ? value : fallback;
+    variables.set(`--pele-${token}`, safe);
   }
   return variables;
 }
@@ -141,6 +144,31 @@ export function materializeSvg(svg, theme) {
   return materializeWithTheme(svg, themeVariables(theme), theme.foreground);
 }
 
+// Pele emits this sRGB mix for the outline of a flowchart subgraph title.
+// Native SVG paints need a concrete color; leave other CSS syntax untouched.
+const PELE_STROKE_MIX = /^color-mix\(in srgb,\s*(#[\da-f]{6}(?:[\da-f]{2})?)\s+(\d+(?:\.\d{1,2})?)%,\s*(#[\da-f]{6}(?:[\da-f]{2})?)\s*\)$/i;
+
+function materializeStroke(value) {
+  const match = PELE_STROKE_MIX.exec(value);
+  if (!match) return value;
+  const [, left, percentage, right] = match;
+  const weight = Math.round(Number(percentage) * 100);
+  if (weight > 10_000) return value;
+  const alpha = color => color.length === 7 ? 255 : Number.parseInt(color.slice(7), 16);
+  const leftAlpha = weight * alpha(left);
+  const rightAlpha = (10_000 - weight) * alpha(right);
+  const combined = leftAlpha + rightAlpha;
+  if (!combined) return '#00000000';
+  const hex = byte => Math.round(byte).toString(16).padStart(2, '0');
+  let result = '#';
+  for (const index of [1, 3, 5]) {
+    const l = Number.parseInt(left.slice(index, index + 2), 16);
+    const r = Number.parseInt(right.slice(index, index + 2), 16);
+    result += hex((l * leftAlpha + r * rightAlpha) / combined);
+  }
+  return combined === 2_550_000 ? result : result + hex(combined / 10_000);
+}
+
 function materializeWithTheme(svg, variables, color) {
   const stack = [color];
   // Only declarations change the local overlay. On close, unwind that
@@ -148,7 +176,22 @@ function materializeWithTheme(svg, variables, color) {
   let overlay;
   let changes;
   let scopedVariables;
+  // Many primitives share the same nested Pele color and font aliases.
+  // Store only small successful expansions, before the tag's currentColor
+  // substitution. This local cache never borrows variables from another scope.
+  let expansions;
+  const expand = (value, scope) => {
+    if (!value.includes('var(')) return value;
+    const cached = expansions?.get(value);
+    if (cached !== undefined) return cached;
+    const result = resolveVariables(value, scope);
+    if (value.length <= 128 && result.length <= 256 && (expansions?.size ?? 0) < 32) {
+      (expansions ??= new Map()).set(value, result);
+    }
+    return result;
+  };
   const restore = depth => {
+    if (changes.at(-3) === depth) expansions = undefined;
     while (changes.at(-3) === depth) {
       const value = changes.pop();
       const key = changes.pop();
@@ -189,6 +232,7 @@ function materializeWithTheme(svg, variables, color) {
       const value = declaration.slice(separator + 1).trim();
       if (key.startsWith('--')) {
         overlay ??= new Map();
+        expansions = undefined;
         (changes ??= []).push(depth, key, overlay.get(key));
         overlay.set(key, value);
       } else {
@@ -202,11 +246,11 @@ function materializeWithTheme(svg, variables, color) {
     let color = parentColor;
     declaredColor ??= inlineColor;
     if (declaredColor) {
-      const resolvedColor = resolveVariables(declaredColor, scoped);
+      const resolvedColor = expand(declaredColor, scoped);
       // On the color property itself, currentColor means the inherited color.
       if (resolvedColor.toLowerCase() !== 'currentcolor') color = resolvedColor;
     }
-    const resolve = value => resolveVariables(value, scoped).replace(/\bcurrentColor\b/gi, color);
+    const resolve = value => expand(value, scoped).replace(/\bcurrentColor\b/gi, color);
     // Most tags have no emitted style. Only allocate output scratch for
     // declarations that actually survive alias resolution.
     let extra;
@@ -230,9 +274,14 @@ function materializeWithTheme(svg, variables, color) {
       if (key === 'style') {
         if (css) output.push(encodeAttribute(key, css.join(';')));
       } else if (!extra?.has(key)) {
-        output.push(PRESENTATION.has(key)
-          ? encodeAttribute(key, resolve(value))
-          : ` ${key}="${value.replace(LITERAL_ATTRIBUTE, literalAttributeEntity)}"`);
+        if (PRESENTATION.has(key)) {
+          const resolved = resolve(value);
+          const peleOutline = key === 'stroke' && value.startsWith('color-mix(in srgb,var(--_a) ')
+            && value.endsWith(',var(--_bg))');
+          output.push(encodeAttribute(key, peleOutline ? materializeStroke(resolved) : resolved));
+        } else {
+          output.push(` ${key}="${value.replace(LITERAL_ATTRIBUTE, literalAttributeEntity)}"`);
+        }
       }
     }
     if (extra) {

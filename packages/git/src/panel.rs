@@ -321,10 +321,28 @@ impl Git {
             .with("hint", "Переключить ветку"))
     }
 
-    pub fn branch_picker(&mut self, host: &Host) -> Result<Value> {
+    pub fn branch_picker(&mut self, host: &Host, view: &str) -> Result<Option<Value>> {
+        if let Err(error) = self.branch_snapshot(host) {
+            // A pending timer read has not changed the mounted root. An
+            // actual failure adds an overlay that a later success must clear.
+            if !error.is::<proteus_extension::HttpPending>() {
+                self.shown_branches.remove(view);
+            }
+            return Err(error);
+        }
+        if self.error.is_some() {
+            self.shown_branches.remove(view);
+        } else if self.shown_branches.contains(view) {
+            if host.is_poll_render() && host.is_shown(view) {
+                return Ok(None);
+            }
+        } else {
+            self.shown_branches.insert(view.to_owned());
+        }
+
+        let snapshot = self.branches.as_ref().expect("branch catalogue was loaded");
         let mut children = vec![note("Переключить ветку")];
         children.extend(self.error.as_ref().map(danger));
-        let snapshot = self.branch_snapshot(host)?;
         if let Some(label) = snapshot.inventory_note("Веток нет.") {
             children.push(muted(label));
         }
@@ -346,7 +364,7 @@ impl Git {
             ),
         );
         children.push(new_branch_control(/* menu */ false));
-        Ok(proteus_extension::ui::stack(children))
+        Ok(Some(proteus_extension::ui::stack(children)))
     }
 
     pub fn panel(&mut self, host: &Host, view: &str) -> Value {
@@ -356,12 +374,20 @@ impl Git {
         if !changes.bool("repository") {
             return fill(vec![empty("Нет git-репозитория")]);
         }
-        let (rows, counts) = change_rows(
-            changes.list("entries"),
-            self.group,
-            &self.collapsed,
-            selection.and_then(|panel| panel.row.as_deref()),
-        );
+        let entries = changes.list("entries");
+        let (rows, counts) = if history {
+            // The selected native tab alone is laid out. Keep the Changes
+            // count and controls, but leave its file menus for the next tab action.
+            (None, Counts::scan(entries))
+        } else {
+            let (rows, counts) = change_rows(
+                entries,
+                self.group,
+                &self.collapsed,
+                selection.and_then(|panel| panel.row.as_deref()),
+            );
+            (Some(rows), counts)
+        };
         let mut changes_tab = self.changes_tab(&changes, counts, rows);
         changes_tab.extend(self.error.as_ref().map(danger));
         changes_tab.push(self.footer(host, &changes));
@@ -381,7 +407,12 @@ impl Git {
         panel_tabs(counts.total, changes_tab, history_tab)
     }
 
-    fn changes_tab(&self, changes: &Value, counts: Counts<'_>, rows: Vec<Value>) -> Vec<Value> {
+    fn changes_tab(
+        &self,
+        changes: &Value,
+        counts: Counts<'_>,
+        rows: Option<Vec<Value>>,
+    ) -> Vec<Value> {
         let clean = counts.total == 0;
         let stages = clean || counts.has_unstaged;
         let (label, action) = if stages {
@@ -422,16 +453,25 @@ impl Git {
         if changes.bool("truncated") {
             children.push(note("Список изменений обрезан"));
         }
-        children.push(
-            tree("changes", rows, "tree")
+        children.push(match rows {
+            Some(rows) => tree("changes", rows, "tree")
                 .with("chevrons", false)
                 .with("indent", 16),
-        );
+            None => proteus_extension::ui::loading("Загрузка изменений…"),
+        });
         children
     }
 
     /// Zed's history tab: placeholders while there is nothing to list.
     fn history_tab(&mut self, host: &Host, changes: &Value) -> Vec<Value> {
+        if self.log.loaded.is_none() {
+            self.branch_page_error = None;
+        }
+        // The visible History readers own admission and the wake. A badge,
+        // Changes tab or another document cannot consume a pending branch page.
+        if self.log.pending {
+            self.log.request(host, &mut self.branch_page_error);
+        }
         let log = match self.log.load(host) {
             Ok(log) => log,
             Err(error) if error.is::<proteus_extension::HttpPending>() => {
@@ -443,6 +483,7 @@ impl Git {
             return vec![empty("Коммитов пока нет")];
         }
         let mut children = history::panel_contents(&log.entries, changes, history::now());
+        children.extend(self.branch_page_error.as_ref().map(danger));
         if log.can_page_branch() {
             children.push(bar(vec![
                 button("Загрузить ещё", "more").with("variant", "ghost"),

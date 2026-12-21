@@ -3,12 +3,10 @@
 use crate::settings;
 use proteus_extension::{Value, ValueExt, json};
 
-/// One view owns independent navigation and default-effort attempt lifetimes.
+/// Each view owns its navigation and demonstration state.
 #[derive(Default)]
 pub(super) struct ModelView {
     pub(super) models_open: bool,
-    // The SDK selects the session; the attempt is scoped to this view within it.
-    pub(super) fallback_attempt: Option<Box<(String, String)>>,
     preview: Option<Box<Example>>,
 }
 
@@ -33,7 +31,7 @@ impl ModelView {
     }
 
     pub(super) fn retained(&self) -> bool {
-        self.models_open || self.preview.is_some() || self.fallback_attempt.is_some()
+        self.models_open || self.preview.is_some()
     }
     fn example(grouped: bool) -> Example {
         Example {

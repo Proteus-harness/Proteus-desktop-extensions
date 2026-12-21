@@ -52,6 +52,17 @@ impl Extension for Context {
         })
     }
 
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
+        // The SDK has already narrowed this state to the context subtree.
+        // Keep its shape (including a missing vs. explicit null field).
+        Some(|state| state)
+    }
+
+    fn ordered_render_key() -> bool {
+        // Match the popup's existing exact JSON identity for the usage hint.
+        true
+    }
+
     fn poll(&self) -> Option<Duration> {
         self.retry_at()
             .map(|at| at.saturating_duration_since(Instant::now()))
@@ -103,7 +114,12 @@ impl Extension for Context {
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Page) {
             metric_badge::action(host, action, value, HIDE_BY_DEFAULT, true)?;
-        } else if host.surface(view) == Some(Surface::Popup) && action == "refresh" {
+        } else if host.surface(view) == Some(Surface::Popup)
+            && action == "refresh"
+            && self.retry_at().is_some()
+        {
+            // Only the failed report owns the retry button. An older click
+            // must not discard a successful report or restart a pending read.
             self.invalidate(host, true);
         }
         Ok(())

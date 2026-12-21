@@ -24,6 +24,12 @@ pub(super) fn append(node: &Node, source: &str, line: &mut String) {
             if let Some(original) = original {
                 append_label(original, line);
             } else {
+                // Multiline/container labels cannot be copied from their raw
+                // span. A leading space makes markdown-rs preserve every
+                // remaining separator when it reparses this normalized label.
+                if definition.identifier.contains(' ') {
+                    line.push(' ');
+                }
                 line.push_str(&definition.identifier);
             }
             line.push_str("]: <");

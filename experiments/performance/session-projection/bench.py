@@ -74,14 +74,15 @@ def run(args):
             package = args.packages / name
             manifest_path = package / "extension.json"
             manifest = json.loads(manifest_path.read_text())
+            protocol = bench.ready_protocol(manifest)
             command = [str((package / manifest["command"][0]).resolve()), *manifest["command"][1:]]
             output = args.output / name
             output.mkdir()
             process = bench.Process(package, command, output, module, args.timeout)
-            row = dict(id=name, binary_sha256=bench.sha(command[0]), manifest_sha256=bench.sha(manifest_path))
+            row = dict(id=name, protocol=protocol, binary_sha256=bench.sha(command[0]), manifest_sha256=bench.sha(manifest_path))
             report["widgets"].append(row)
             try:
-                process.send(dict(type="hello", protocol=4, features=manifest.get("required_features", [])))
+                process.send(dict(type="hello", protocol=protocol, features=manifest.get("required_features", [])))
                 process.send(dict(type="context", context="synthetic", session_dir="/synthetic/projection"))
                 row["baseline"] = process.idle("baseline", args.idle)
                 full = args.full or manifest.get("session_entries", True)

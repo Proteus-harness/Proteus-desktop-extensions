@@ -18,5 +18,120 @@
     "finding": "PELE04",
     "old": "value:parseFloat(t.expect(13).replace(/,/g,\"\"))",
     "new": "value:(()=>{let v=Number(t.expect(13).replace(/[,_]/g,\"\"));if(!Number.isFinite(v))throw new Error(\"Invalid treemap number\");return v})()"
+  },
+  {
+    "finding": "PELE05",
+    "old": "for(let l of o)(!c||l.endTime>c.endTime)&&(c=l);return c?c.endTime:this.today()",
+    "new": "for(let l of o){if(l.endTime===void 0)return;(!c||l.endTime>c.endTime)&&(c=l)}return c?c.endTime:this.today()"
+  },
+  {
+    "finding": "PELE06",
+    "old": "for(let u of d)(!h||u.startTime<h.startTime)&&(h=u);return h?h.startTime:this.today()",
+    "new": "for(let u of d){if(u.startTime===void 0)return;(!h||u.startTime<h.startTime)&&(h=u)}return h?h.startTime:this.today()"
+  },
+  {
+    "finding": "PELE07",
+    "old": "this.hasSetXAxis||this.setXAxisRangeData(1,t.length);let n=this.xAxis;",
+    "new": "if(!this.hasSetXAxis){let e=this.xAxis;this.xAxis={type:\"linear\",title:e.title,min:1,max:Math.max(e.max??0,t.length)}}let n=this.xAxis;"
+  },
+  {
+    "finding": "PELE08",
+    "old": "if(n.type===\"band\")return n.categories.map((i,s)=>[i,t[s]]);if(t.length===1)",
+    "new": "if(n.type===\"band\")return n.categories.map((i,s)=>[i,t[s]]);if(!this.hasSetXAxis)return t.map((i,s)=>[`${s+1}`,i]);if(t.length===1)"
+  },
+  {
+    "finding": "PELE09",
+    "old": "$=(Ie,Qe)=>p.type===\"band\"?(Ie+.5)*K:M+(Qe>1?Ie/(Qe-1):S?0:.5)*(1-2*M),g=Hp(r.xAxis)",
+    "new": "$=(Ie,Qe)=>{if(p.type===\"band\")return(Ie+.5)*K;let et=e.hasSetXAxis?Qe:z;return M+(et>1?Ie/(et-1):S?0:.5)*(1-2*M)},g=Hp(r.xAxis)"
+  },
+  {
+    "finding": "PELE10",
+    "old": "function YS(e,t){In=e,{types:ct,starts:gn,ends:kn}=dS(e),He=0,mn=fS(),Td=void 0,Rd=[],$S=0,LS=0;try{let n=sn(1);",
+    "new": "function YS(e,t){try{In=e,{types:ct,starts:gn,ends:kn}=dS(e),He=0,mn=fS(),Td=void 0,Rd=[],$S=0,LS=0;let n=sn(1);"
+  },
+  {
+    "finding": "PELE11",
+    "old": "return hS(e,mn,Hn(n),r,t)}finally{In=\"\",ct=gn=kn=Rd=[]}}",
+    "new": "return hS(e,mn,Hn(n),r,t)}finally{In=\"\",ct=gn=kn=Rd=[],mn=Td=void 0}}"
+  },
+  {
+    "finding": "PELE12",
+    "old": "sC=/^after\\s+([\\d\\w- ]+)/,iC=/^until\\s+([\\d\\w- ]+)/",
+    "new": "sC=/^after\\s+([- \\p{L}\\p{N}\\p{M}_]+)/u,iC=/^until\\s+([- \\p{L}\\p{N}\\p{M}_]+)/u"
+  },
+  {
+    "finding": "PELE13",
+    "old": "t.startTime&&(t.endTime=this.getEndDate(t.startTime,t.raw.end),t.endTime&&(t.processed=!0,t.manualEndTime=this.parse(t.raw.end,\"YYYY-MM-DD\")!==void 0,this.checkTaskDates(t)))",
+    "new": "t.startTime&&(t.endTime=this.getEndDate(t.startTime,t.raw.end,t),t.endTime&&(t.processed=!0,this.checkTaskDates(t)))"
+  },
+  {
+    "finding": "PELE14",
+    "old": "getEndDate(t,n){let r=n.trim(),i=iC.exec(r);",
+    "new": "getEndDate(t,n,g){let r=n.trim(),i=iC.exec(r);"
+  },
+  {
+    "finding": "PELE15",
+    "old": "if(a)return this.inclusiveEndDates?Dr(a,1):a;let[o,c]=pC(r);",
+    "new": "if(a){if(g)g.manualEndTime=!0;return this.inclusiveEndDates?Dr(a,1):a}let[o,c]=pC(r);"
+  },
+  {
+    "finding": "PELE16",
+    "old": "function Rx(e,t){let n=e.nodes.length,r=e.links.map(R=>({source:R.source.index,target:R.target.index,value:Number.isFinite(R.value)&&R.value>0?R.value:0,thickness:0,sourceY:0,targetY:0})),i=[],s=[];",
+    "new": "function Rx(e,t){let n=e.nodes.length,r=[],i=[],s=[];for(let R of e.links)Number.isFinite(R.value)&&R.value>0&&r.push({source:R.source.index,target:R.target.index,value:R.value,thickness:0,sourceY:0,targetY:0});"
+  },
+  {
+    "finding": "PELE17",
+    "old": "function tk(e){let t=JI.exec(e);if(t){let r=e.lastIndexOf(\")\");",
+    "new": "function tk(e){let t=JI.exec(e);if(t){let r=e.indexOf(\")\",t[0].length);"
+  },
+  {
+    "finding": "PELE18",
+    "old": "let p=s[a],b=parseFloat(d());if(!Number.isFinite(b))throw o(p,\"Expecting a number\");",
+    "new": "let p=s[a],v=d().trim(),b=Number(v);if(!/^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?$/i.test(v)||!Number.isFinite(b))throw o(p,\"Expecting a number\");"
+  },
+  {
+    "finding": "PELE19",
+    "old": "namespaceStack=[];withCssClass=new Map;addClass(t)",
+    "new": "namespaceStack=[];addClass(t)"
+  },
+  {
+    "finding": "PELE20",
+    "old": "this.classes.set(n,i),this.tag(i,\"default\")}tag(t,n){let r=this.withCssClass.get(n);r?r.add(t):this.withCssClass.set(n,new Set([t]))}ensure(t)",
+    "new": "this.classes.set(n,i)}ensure(t)"
+  },
+  {
+    "finding": "PELE21",
+    "old": "if(i!==void 0){i.cssClasses+=\" \"+n;for(let s of n.split(\" \"))this.tag(i,s)}}}defineClass",
+    "new": "i!==void 0&&(i.cssClasses+=\" \"+n)}}defineClass"
+  },
+  {
+    "finding": "PELE22",
+    "old": "i.styles.push(o);let s=this.withCssClass.get(r);if(s===void 0)continue;let a=n.flatMap(o=>o.split(\",\"));for(let o of s)for(let c of a)o.styles.push(c)}}",
+    "new": "i.styles.push(o)}}"
+  },
+  {
+    "finding": "PELE23",
+    "old": "let D=r[s++];for(;hf[n[s]]===1;)D+=r[s++];if(O.push(D),n[s]!==28)return O;s++",
+    "new": "let D=r[s++];for(;hf[n[s]]===1||n[s]===52&&n[s+1]===27;)D+=r[s++];if(O.push(D),n[s]!==28)return O;s++"
+  },
+  {
+    "finding": "PELE24",
+    "old": "case 44:return h(28,o,o+1);case 35:return h(50,o,o+1)}return x(O)||O===58&&h(49,o,o+1)",
+    "new": "case 44:return h(28,o,o+1);case 35:return h(50,o,o+1);case 59:{let D=b(o+1),Y=e.indexOf(\"\\n\",o+1);if(D===t||Y>=0&&Y<D)return h(3,o,D);break}}return x(O)||O===58&&h(49,o,o+1)"
+  },
+  {
+    "finding": "PELE25",
+    "old": "function Fl(e,t,n,r,i,s=0){",
+    "new": "var kanbanGraphemes;function Fl(e,t,n,r,i,s=0){"
+  },
+  {
+    "finding": "PELE26",
+    "old": "let E=\"\",y=h;for(let _ of b.text){let x=n.width(_,r,b.style);",
+    "new": "let E=\"\",y=h,p=b.text;for(let a of /[^\\x00-\\x7f]/.test(p)?(kanbanGraphemes??=new Intl.Segmenter(\"und\",{granularity:\"grapheme\"})).segment(p):p){let _=typeof a==\"string\"?a:a.segment,x=n.width(_,r,b.style);"
+  },
+  {
+    "finding": "PELE27",
+    "old": "if(s.entries[0].axis===void 0)a=s.entries.map(o=>o.value);else{if(n.length===0)throw R0(\"Axes must be populated before curves for reference entries\");",
+    "new": "if(s.entries[0].axis===void 0){if(s.entries.length!==n.length)throw R0(`Curve \"${s.name}\" has ${s.entries.length} values for ${n.length} axes; supply one value per axis`);a=s.entries.map(o=>o.value)}else{if(n.length===0)throw R0(\"Axes must be populated before curves for reference entries\");"
   }
 ]

@@ -204,6 +204,55 @@ fn collapse_removes_only_the_path_prefixes_inside_its_folded_head() {
 }
 
 #[test]
+fn expand_all_retries_failed_slots_only_on_an_explicit_action() {
+    let folders = workspace(&[
+        ("", &[("src", true), ("other", true)]),
+        ("src", &[("kept", true), ("leaf", false), ("failed", true), ("pending", true)]),
+        ("src/kept", &[("kept.rs", false)]),
+        ("src/failed", &[]),
+        ("src/pending", &[("pending.rs", false)]),
+    ]);
+    let phase = std::cell::Cell::new(0);
+    let reads = std::cell::RefCell::new(Vec::new());
+    let mut load = |path: &str| {
+        reads.borrow_mut().push(path.to_owned());
+        match (path, phase.get()) {
+            ("src" | "other", 0) | ("src/failed", 1) => {
+                Err(proteus_extension::anyhow!("service unavailable"))
+            }
+            ("src/pending", 1) => Err(proteus_extension::HttpPending.into()),
+            _ => loader(&folders)(path),
+        }
+    };
+    let mut project = Project::default();
+    project.lines("p", &mut load).unwrap();
+    assert!(matches!(project.listings.get("src"), Some(Failed)));
+    assert!(matches!(project.listings.get("other"), Some(Failed)));
+    phase.set(1);
+    reads.borrow_mut().clear();
+    project.expand_all("src", &mut load);
+    assert_eq!(
+        *reads.borrow(),
+        ["src", "src/kept", "src/failed", "src/pending"]
+    );
+    assert!(project.is_expanded("src/kept"));
+    assert!(matches!(project.listings.get("src/failed"), Some(Failed)));
+    assert!(matches!(project.listings.get("other"), Some(Failed)));
+
+    phase.set(2);
+    reads.borrow_mut().clear();
+    project.continue_expansion(&mut load);
+    project.continue_expansion(&mut load);
+    assert_eq!(*reads.borrow(), ["src/pending"], "passive renders cannot retry terminal reads");
+    let rows = project.lines("p", &mut load).unwrap();
+    assert!(rows.iter().any(|row| row.path() == "src/pending/pending.rs"));
+
+    reads.borrow_mut().clear();
+    project.expand_all("src/failed", &mut load);
+    assert_eq!(*reads.borrow(), ["src/failed"], "a fresh click retries only its target");
+}
+
+#[test]
 fn expand_all_without_a_known_folded_head_does_not_reveal_other_ancestors() {
     let folders = workspace(&[
         ("", &[("outer", true)]),
@@ -1278,10 +1327,12 @@ fn parking_collapsed_file_listings_keeps_fold_shape_until_the_user_opens_the_fol
         .unwrap();
     let cached = Rc::downgrade(project.listings["src"].body().unwrap());
     project.expanding_subtree = Some("src".into());
-    project.release_idle_listings(None);
+    let selected = Some("kept/selected.rs");
+    project.release_idle_listings(selected);
     assert!(cached.upgrade().is_some());
+    assert_eq!(project.kind("kept/selected.rs"), Some(Kind::File));
     project.expanding_subtree = None;
-    project.release_idle_listings(Some("kept/selected.rs"));
+    project.release_idle_listings(selected);
     assert!(cached.upgrade().is_none());
     assert_eq!(project.kind("kept/selected.rs"), Some(Kind::File));
     assert_eq!(
@@ -1371,4 +1422,73 @@ fn batched_removals_keep_the_same_subtrees_and_pending_expansion_as_separate_rem
             );
         }
     }
+}
+
+#[test]
+fn paused_expansion_does_not_pin_unrelated_collapsed_file_listings() {
+    let folders = workspace(&[
+        ("", &[("src", true), ("src-archive", true), ("kept", true)]),
+        ("src", &[("waiting", true), ("note.rs", false)]),
+        ("src/waiting", &[("done.rs", false)]),
+        ("kept", &[("selected.rs", false)]),
+    ]);
+    let archive = || {
+        let entries: Vec<_> = (0..1_000)
+            .map(|i| json!({"name":format!("file-{i}.rs"),
+                "path":format!("src-archive/file-{i}.rs"), "kind":"file"}))
+            .collect();
+        Listing::parse(&json!({"entries":entries}))
+    };
+    let mut project = Project::default();
+    project
+        .lines("fixture", &mut |path| match path {
+            "src-archive" => Ok(archive()),
+            _ => loader(&folders)(path),
+        })
+        .unwrap();
+    let saved = Rc::downgrade(project.cached("src-archive").unwrap());
+    assert_eq!(saved.upgrade().unwrap().entries.len(), 1_000);
+    let revision = Rc::downgrade(project.cached("src").unwrap());
+
+    project.expand_all("src", &mut |path| {
+        assert_eq!(path, "src/waiting");
+        Err(proteus_extension::HttpPending.into())
+    });
+    assert_eq!(project.expanding_subtree.as_deref(), Some("src"));
+    project.release_idle_listings(Some("kept/selected.rs"));
+    let retained = saved
+        .upgrade()
+        .map_or(0, |listing| listing.entries.len());
+    eprintln!("unrelated collapsed file rows retained after close: {retained}");
+    assert_eq!(retained, 0);
+    assert!(matches!(project.listings["src-archive"], Parked));
+    assert!(revision.upgrade().is_some());
+    assert_eq!(project.kind("kept/selected.rs"), Some(Kind::File));
+
+    // Resume the same expansion without warming the parked sibling again.
+    let mut reads = Vec::new();
+    let mut reopen = |path: &str| {
+        reads.push(path.to_owned());
+        loader(&folders)(path)
+    };
+    project.continue_expansion(&mut reopen);
+    let rows = project.lines("fixture", &mut reopen).unwrap();
+    assert_eq!(reads, ["src/waiting"]);
+    assert!(project.expanding_subtree.is_none());
+    assert_eq!(project.kind("src/waiting/done.rs"), Some(Kind::File));
+    assert!(rows.iter().any(|row| row.path() == "src-archive"));
+    assert!(rows.iter().any(|row| row.path() == "src/waiting/done.rs"));
+
+    // An explicit navigation into the parked folder still reads its children.
+    project.reveal("src-archive/file-0.rs");
+    let mut selected_reads = Vec::new();
+    project
+        .lines("fixture", &mut |path| {
+            selected_reads.push(path.to_owned());
+            assert_eq!(path, "src-archive");
+            Ok(archive())
+        })
+        .unwrap();
+    assert_eq!(selected_reads, ["src-archive"]);
+    assert_eq!(project.kind("src-archive/file-0.rs"), Some(Kind::File));
 }

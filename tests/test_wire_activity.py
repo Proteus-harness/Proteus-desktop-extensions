@@ -2,9 +2,11 @@
 import importlib.util
 import json
 import os
+import queue
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.request
 from unittest.mock import patch
@@ -24,7 +26,7 @@ class ActivityWireFixtureTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {}))
         os.environ.pop("PROTEUS_TEST_EXTENSION_HELLO", None)
 
-    def package(self, failure=False, *, tail=None):
+    def package(self, failure=False, *, tail=None, loud=False, eof_wait=False):
         package = self.root / "fixture"
         package.mkdir(exist_ok=True)
         program = """
@@ -41,6 +43,20 @@ for line in sys.stdin:
     if json.loads(line).get("type") == "fixture_tail":
         sys.stdout.buffer.write({tail!r})
         sys.stdout.buffer.flush()
+        break
+""")
+        if loud:
+            program = program.replace("print(json.dumps", """
+sys.stderr.write('synthetic verbose startup\\n' + 'ordinary diagnostic line\\n' * 12_000)
+sys.stderr.flush()
+print(json.dumps""")
+        if eof_wait:
+            program = program.replace("    pass\n", """
+    if json.loads(line).get("type") == "finish_stdout":
+        os.close(sys.stdout.fileno())
+        sys.stderr.write('synthetic after stdout EOF\\n')
+        sys.stderr.flush()
+        sys.stdin.readline()
         break
 """)
         if failure:
@@ -105,6 +121,137 @@ for line in sys.stdin:
         with self.assertRaisesRegex(AssertionError, "synthetic failure"):
             process.close()
         self.assertFalse(isolated.exists())
+
+    def test_failed_startup_write_reaps_worker_and_removes_private_fixture(self):
+        real_send = wire.Process.send
+        for after_hello in [False, True]:
+            with self.subTest(after_hello=after_hello):
+                package = self.package()
+                manifest = json.loads((package / "extension.json").read_text())
+                target = "context" if after_hello else "hello"
+                if after_hello:
+                    manifest["required_features"].append("preferences.visual.v1")
+                setup = "sys.stdin.readline()" if after_hello else "pass"
+                manifest["command"] = [sys.executable, "-c", f"""
+import os, sys, time
+{setup}
+os.close(sys.stdin.fileno())
+print("fixture declined startup input", file=sys.stderr, flush=True)
+print('{{"type":"startup_declined"}}', flush=True)
+time.sleep(20)
+"""]
+                captured = []
+
+                def send_at_closed_pipe(worker, message):
+                    if message["type"] == target:
+                        captured.append(worker)
+                        marker = worker.messages.get(timeout=2)
+                        self.assertEqual(marker["type"], "startup_declined")
+                    return real_send(worker, message)
+
+                try:
+                    with patch.object(wire.Process, "send", send_at_closed_pipe):
+                        with self.assertRaises(BrokenPipeError) as caught:
+                            wire.Process(package, "", manifest=manifest)
+                    self.assertEqual(len(captured), 1)
+                    worker = captured[0]
+                    self.assertIsNotNone(worker.process.poll(), "startup left a live worker")
+                    self.assertFalse(worker.config_home.exists())
+                    self.assertTrue(all(stream.closed for stream in (
+                        worker.process.stdin, worker.process.stdout, worker.process.stderr
+                    )))
+                    self.assertFalse(worker.reader.is_alive())
+                    self.assertFalse(worker.stderr_preview.thread.is_alive())
+                    self.assertIn(
+                        "fixture declined startup input",
+                        " ".join(caught.exception.__notes__),
+                    )
+                finally:
+                    # The old implementation fails the assertions but never
+                    # leaves a live child behind in the test runner.
+                    for worker in captured:
+                        if worker.process.poll() is None:
+                            worker.process.kill()
+                            try:
+                                worker.close()
+                            except (BrokenPipeError, AssertionError):
+                                pass
+
+    def test_verbose_stderr_does_not_block_the_wire_or_hide_failed_smoke(self):
+        process = wire.Process(self.package(loud=True), "", preview=True)
+        try:
+            frame = process.messages.get(timeout=1.5)
+        except queue.Empty:
+            process.process.kill()
+            raise
+        finally:
+            with self.assertRaisesRegex(AssertionError, "synthetic verbose startup") as caught:
+                process.close()
+        self.assertEqual(frame["type"], "fixture")
+        diagnostic = str(caught.exception)
+        self.assertIn("[stderr truncated]", diagnostic)
+        self.assertLess(len(diagnostic.encode()), 70 * 1024)
+        self.assertFalse(process.config_home.exists())
+
+    def test_stdout_eof_does_not_wait_for_a_running_child_to_close_stderr(self):
+        process = wire.Process(self.package(eof_wait=True), "", preview=True)
+        completed = queue.Queue()
+        def wait_for_reply():
+            try:
+                process.wait(lambda frame: frame["type"] == "unreachable")
+            except Exception as error:
+                completed.put(error)
+
+        try:
+            process.wait(lambda frame: frame["type"] == "fixture")
+            process.send({"type": "finish_stdout"})
+            waiter = threading.Thread(target=wait_for_reply, daemon=True)
+            waiter.start()
+            error = completed.get(timeout=1.5)
+            self.assertIsInstance(error, AssertionError)
+            self.assertIn("Extension exited", str(error))
+            self.assertIsNone(process.process.poll())
+        finally:
+            process.send({"type": "quit"})
+            with self.assertRaisesRegex(AssertionError, "synthetic after stdout EOF"):
+                process.close()
+        self.assertFalse(process.config_home.exists())
+
+    @unittest.skipUnless(os.name == "posix", "the bounded reader owns POSIX pipes")
+    def test_verbose_stderr_does_not_block_peer_shutdown(self):
+        package = self.package(failure=True)
+        manifest_file = package / "extension.json"
+        manifest = json.loads(manifest_file.read_text())
+        manifest["command"][2] += "sys.stderr.write('x' * (1 << 20))\n"
+        manifest_file.write_text(json.dumps(manifest))
+        process = wire.Process(package, "", preview=True)
+        wait = process.process.wait
+        try:
+            process.wait(lambda message: message["type"] == "fixture")
+        finally:
+            def bounded_wait(timeout):
+                return wait(2 if timeout == 10 else timeout)
+            with patch.object(process.process, "wait", side_effect=bounded_wait):
+                with self.assertRaisesRegex(AssertionError, "synthetic failure") as caught:
+                    process.close()
+        self.assertIn("[stderr truncated]", str(caught.exception))
+        self.assertLess(len(str(caught.exception)), 8300)
+        self.assertEqual(process.process.returncode, 0)
+        self.assertFalse(process.config_home.exists())
+
+    @unittest.skipUnless(os.name == "posix", "the bounded reader owns POSIX pipes")
+    def test_stderr_reader_releases_pipe_without_writer_eof(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, write_end)
+        with os.fdopen(read_end, "r", encoding="utf-8") as stream:
+            preview = wire._StderrPreview(stream)
+            try:
+                os.write(write_end, b"pending diagnostic")
+            finally:
+                preview.finish()
+            self.assertEqual(preview.excerpt(), "pending diagnostic")
+            self.assertFalse(preview.thread.is_alive())
+            self.assertTrue(stream.closed)
 
     def test_close_rejects_malformed_wire_after_the_expected_prefix(self):
         for tail, cause in [(b"\n", json.JSONDecodeError),

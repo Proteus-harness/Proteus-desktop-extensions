@@ -127,6 +127,22 @@ impl Git {
         git
     }
 
+    pub(super) fn replace_snapshot(&mut self, mut next: Self) {
+        // The poll owns fresh file actions and flags. Folder colors only
+        // depend on the changed paths and each path's strongest status.
+        if self.folders.get().is_some()
+            && self.files.len() == next.files.len()
+            && self.files.iter().all(|(path, old)| {
+                next.files
+                    .get(path.as_ref())
+                    .is_some_and(|new| new.strongest == old.strongest)
+            })
+        {
+            next.folders = std::mem::take(&mut self.folders);
+        }
+        *self = next;
+    }
+
     fn folder_colors(&self) -> &HashMap<Box<str>, Status> {
         self.folders.get_or_init(|| {
             let mut folders = HashMap::new();
@@ -147,6 +163,12 @@ impl Git {
             }
             folders
         })
+    }
+
+    pub(super) fn release_folder_colors(&mut self) {
+        // File documents still need direct status, but only tree panels
+        // need the ancestor rollup. Rebuild it lazily on the next panel.
+        self.folders.take();
     }
 
     pub(super) fn first_folder(&self, path: &str) -> RowStatus {
@@ -190,6 +212,141 @@ mod tests {
     fn observed(git: &Git, path: &str, directory: bool) -> (Option<Status>, bool, bool) {
         let row = git.row(path, directory);
         (row.color(), row.changed(), row.restorable())
+    }
+
+    #[test]
+    fn only_mounted_tree_panels_own_the_derived_folder_colors() {
+        use crate::{Files, PanelInputs};
+        use proteus_extension::{Extension, Surface};
+
+        let changes: Vec<_> = (0..1_000)
+            .map(|index| json!({
+                "path": format!("projects/item-{index}/src/file.rs"),
+                "status": if index == 0 { "conflict" } else { "modified" },
+            }))
+            .collect();
+        let mut files = Files::default();
+        files.git = Git::parse(&json!({"repository":true, "entries":changes}));
+        let mut host = Host::default();
+        let inputs = || PanelInputs {
+            cwd: None,
+            selected: None,
+            error: None,
+            repository: true,
+            truncated: false,
+            git_truncated: false,
+            rows: Vec::new(),
+        };
+        files.panel_root("first", inputs(), false);
+        files.panel_root("second", inputs(), false);
+        assert_eq!(
+            files.git.row("projects", true),
+            RowStatus::Folder(Status::Conflict)
+        );
+        let parked = |files: &Files| files.git.folders.get().map_or(0, HashMap::len);
+        assert_eq!(parked(&files), 2_002);
+
+        // A surviving panel holds the index. A separate file tab needs
+        // only direct status for its Changes button and does not hold it.
+        let path = "projects/item-0/src/file.rs";
+        files.track_document_view("file", Some(path));
+        files.closed(&mut host, "first");
+        assert_eq!(parked(&files), 2_002);
+        files
+            .render(&mut host, "second", Surface::Preview, None)
+            .unwrap();
+        assert_eq!(
+            parked(&files), 0,
+            "the last tree panel released its mounted location, not its derived colors"
+        );
+        assert_eq!(
+            files.git.row(path, false),
+            RowStatus::Changed(Some(Status::Conflict))
+        );
+        assert_eq!(parked(&files), 0);
+        assert!(files.git.repository);
+
+        files.panel_root("reopened", inputs(), false);
+        assert_eq!(
+            files.git.row("projects", true),
+            RowStatus::Folder(Status::Conflict)
+        );
+        assert_eq!(parked(&files), 2_002);
+        files.closed(&mut host, "reopened");
+        assert_eq!(parked(&files), 0);
+    }
+
+    #[test]
+    fn repeated_git_refreshes_preserve_only_the_still_valid_folder_index() {
+        use std::time::Instant;
+
+        let mut files = crate::Files::default();
+        let mut now = Instant::now();
+        let entries: Vec<_> = (0..2048)
+            .map(|index| {
+                json!({"path":format!("src/crate{index}/deep/data.rs"),"status":"deleted"})
+            })
+            .collect();
+        let mut response = json!({"repository":true,"entries":entries});
+        let first_path = "src/crate0/deep/data.rs";
+        let folder = "src/crate0/deep";
+        let refresh = |files: &mut crate::Files, at, body: &Value| {
+            files.refresh_with(at, |_| Ok(Git::parse(body)));
+        };
+        refresh(&mut files, now, &response);
+        assert!(files.git.folders.get().is_none(), "still lazy");
+        assert_eq!(
+            files.git.row(folder, true),
+            RowStatus::Folder(Status::Deleted)
+        );
+        let index = files.git.folders.get().unwrap();
+        // One root, src, and two ancestors per changed file.
+        assert_eq!(index.len(), 4098);
+        let token = index.get_key_value(folder).unwrap().0.as_ptr();
+        for round in 0..16 {
+            let latest = if round % 2 == 0 { "added" } else { "modified" };
+            if round == 0 {
+                // A duplicate changes the file action but not the directory color.
+                response["entries"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"path":first_path,"status":latest}));
+            } else {
+                response["entries"][2048]["status"] = json!(latest);
+            }
+            now += crate::POLL;
+            refresh(&mut files, now, &response);
+            assert_eq!(
+                files.git.row(first_path, false),
+                RowStatus::Changed(Status::parse(latest))
+            );
+            let index = files.git.folders.get().expect(
+                "an unchanged folder projection was discarded at refresh"
+            );
+            assert_eq!(index.get_key_value(folder).unwrap().0.as_ptr(), token);
+            assert_eq!(
+                files.git.row(folder, true),
+                RowStatus::Folder(Status::Deleted)
+            );
+        }
+
+        now += crate::POLL;
+        response["entries"][0]["status"] = json!("conflict");
+        refresh(&mut files, now, &response);
+        assert!(files.git.folders.get().is_none(), "strongest color changed");
+        assert_eq!(
+            files.git.row(folder, true),
+            RowStatus::Folder(Status::Conflict)
+        );
+
+        now += crate::POLL;
+        response["entries"][0]["path"] = json!("src/other/deep/data.rs");
+        refresh(&mut files, now, &response);
+        assert!(files.git.folders.get().is_none(), "path moved");
+        assert_eq!(
+            files.git.row(folder, true),
+            RowStatus::Folder(Status::Modified)
+        );
     }
 
     #[test]

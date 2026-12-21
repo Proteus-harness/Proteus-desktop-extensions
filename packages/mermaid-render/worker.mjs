@@ -1,3 +1,4 @@
+import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { render, forgetTextWidths } from './vendor/pele/pele.mjs';
 import { prepareRenderTheme } from './svg-theme.mjs';
@@ -57,7 +58,9 @@ function reply(line) {
   } catch (error) {
     // Never log source or a parser stack. The addressed content view gets the error.
     const message = error instanceof Error ? error.message : 'Mermaid rendering failed';
-    process.stdout.write(`${JSON.stringify({ ok: false, error: message.slice(0, 300) })}\n`);
+    // The wire limit can split a Unicode character; Rust rejects lone surrogates.
+    const preview = message.slice(0, 300).toWellFormed();
+    process.stdout.write(`${JSON.stringify({ ok: false, error: preview })}\n`);
   }
 }
 
@@ -65,13 +68,12 @@ async function main() {
   if (Number(process.versions.node.split('.')[0]) < 20) throw new Error('Node.js >= 20 is required');
   let pending;
   let pendingLength = 0;
-  function appendPending(chunk, start, end, complete = false) {
+  function appendPending(chunk, start, end) {
     const nextLength = pendingLength + end - start;
     const capacity = pending?.length ?? 0;
     if (nextLength > capacity) {
-      // Grow while waiting for more bytes, but a complete line needs no slack.
-      const next = Buffer.alloc(complete
-        ? nextLength : Math.min(MAX_REQUEST, Math.max(nextLength, capacity * 2)));
+      // Only an unfinished line needs a larger byte buffer.
+      const next = Buffer.alloc(Math.min(MAX_REQUEST, Math.max(nextLength, capacity * 2)));
       if (pendingLength) pending.copy(next, 0, 0, pendingLength);
       pending = next;
     }
@@ -85,10 +87,20 @@ async function main() {
       if (end < 0) break;
       if (pendingLength + end - start > MAX_REQUEST) throw new Error('worker request is too large');
       if (pendingLength) {
-        if (end !== start) appendPending(chunk, start, end, true);
-        reply(pending.toString('utf8', 0, pendingLength));
+        let line;
+        if (pendingLength + end - start <= pending.length) {
+          if (end !== start) appendPending(chunk, start, end);
+          line = pending.toString('utf8', 0, pendingLength);
+        } else {
+          // The line is complete. Decode the last two slices without copying
+          // either into a full new buffer, even if UTF-8 spans the boundary.
+          const decoder = new StringDecoder('utf8');
+          line = decoder.write(pending.subarray(0, pendingLength))
+            + decoder.end(chunk.subarray(start, end));
+        }
         pending = undefined;
         pendingLength = 0;
+        reply(line);
       } else {
         reply(chunk.toString('utf8', start, end));
       }

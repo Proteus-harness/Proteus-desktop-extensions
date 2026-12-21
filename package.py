@@ -10,10 +10,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -69,7 +71,11 @@ def binaries(build=True):
     programs = {}
     for manifest in sorted(PACKAGES.glob("*/Cargo.toml")):
         package = manifest.parent
-        program = json.loads((package / "extension.json").read_text())["command"][0]
+        command = read_manifest(package).get("command")
+        if (not isinstance(command, list) or not command
+                or not all(isinstance(arg, str) for arg in command) or not command[0]):
+            raise SystemExit(f"{package.name}: command must be a nonempty string array with an executable")
+        program = command[0]
         if program.startswith("bin/"):
             if ".." in Path(program).parts:
                 raise SystemExit(f"{package.name}: invalid binary path")
@@ -92,14 +98,32 @@ def binaries(build=True):
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     if not target.is_absolute():
         target = ROOT / target
+    if triple := os.environ.get("CARGO_BUILD_TARGET"):
+        # Cargo keeps an explicitly targeted release separate from the host
+        # build. Reuse that directory or fail; a host artifact may be stale.
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", triple)
+                or triple == "host-tuple" or triple.endswith(".json")):
+            raise SystemExit("--no-build needs a single explicit Cargo target triple; otherwise use a fresh build")
+        target = target / triple
     target = target / "release"
     return {package: (target / Path(program).name, program) for package, program in programs.items()}
+
+
+def package_sources():
+    return [path.parent for path in sorted(PACKAGES.glob("*/extension.json"))]
+
+
+def outside_package_sources(destination, packages):
+    resolved = destination.resolve()
+    for package in packages:
+        if resolved.is_relative_to(package.resolve()):
+            raise SystemExit(f"Output directory must not be inside a package source: {resolved}")
 
 
 def complete_set(build):
     """A bundle can also contain non-Cargo packages with no built artifact."""
     built = binaries(build=build)
-    return {path.parent: built.get(path.parent) for path in sorted(PACKAGES.glob("*/extension.json"))}
+    return {package: built.get(package) for package in package_sources()}
 
 
 def selected_set(packages):
@@ -116,15 +140,31 @@ def selected_set(packages):
     return {package: (paths[package], f"bin/{package.name}") for package in packages}
 
 
+def copy_binary(package, binary, program, target):
+    """Copy a usable worker into the private stage without running it."""
+    mode = binary.stat().st_mode
+    # ZIP extraction creates a new owner. The source's group access (or a
+    # local noexec mount) does not determine whether that owner may run it.
+    if not stat.S_ISREG(mode) or (os.name == "posix" and not mode & stat.S_IXUSR):
+        raise SystemExit(f"{package.name}: expected executable {program} at {binary}")
+    shutil.copy2(binary, target)
+    if os.name == "posix" and not target.stat().st_mode & stat.S_IXUSR:
+        raise SystemExit(f"{package.name}: expected executable {program}")
+
+
 def stage_package(root, source, artifact):
     """Materialize the same distributable layout for bundles, ZIPs and user installs."""
     destination = root / source.name
-    shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*SOURCE))
     if artifact is not None:
+        destination.mkdir(parents=True)
         binary, program = artifact
         target = destination / program
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(binary, target)
+        copy_binary(source, binary, program, target)
+    # SOURCE ignores bin. Apply source directory modes only after staging
+    # the generated worker so read-only source trees can be packaged.
+    shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*SOURCE),
+                    dirs_exist_ok=artifact is not None)
     # copytree follows the crate's LICENSE-GPL/LICENSE-APACHE symlink.
     if not any(path.is_file() for path in destination.glob("LICENSE*")):
         raise SystemExit(f"{source.name}: no LICENSE-GPL or LICENSE-APACHE")
@@ -133,9 +173,12 @@ def stage_package(root, source, artifact):
 
 def read_manifest(package):
     try:
-        return json.loads((package / "extension.json").read_text())
+        manifest = json.loads((package / "extension.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise SystemExit(f"{package.name}: invalid extension.json: {error}") from error
+    if not isinstance(manifest, dict) or manifest.get("id") != package.name:
+        raise SystemExit(f"{package.name}: invalid extension.json: manifest id must equal the package folder")
+    return manifest
 
 
 def stage_packages(root, artifacts):
@@ -143,7 +186,8 @@ def stage_packages(root, artifacts):
     staged = []
     for source, artifact in artifacts.items():
         package = stage_package(root, source, artifact)
-        if artifact is not None and not _matches_command(read_manifest(package), artifact[1]):
+        manifest = read_manifest(package)
+        if artifact is not None and not _matches_command(manifest, artifact[1]):
             raise SystemExit(f"{package.name}: expected command {artifact[1]}")
         staged.append(package)
     return staged
@@ -151,6 +195,7 @@ def stage_packages(root, artifacts):
 
 def assemble(destination, build=True):
     destination = destination.resolve()
+    outside_package_sources(destination, package_sources())
     mode = None
     if destination.exists():
         if not destination.is_dir() or any(destination.iterdir()):
@@ -158,9 +203,12 @@ def assemble(destination, build=True):
         mode = stat.S_IMODE(destination.stat().st_mode)
     artifacts = complete_set(build)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
-        staged = Path(temporary) / "bundle"
-        staged.mkdir()
+    with tempfile.TemporaryDirectory(prefix=".bundle-", dir=destination.parent) as temporary:
+        staged = Path(temporary)
+        if mode is None:
+            # Preserve the ordinary umask-derived mode for new destinations.
+            staged /= "bundle"
+            staged.mkdir()
         stage_packages(staged, artifacts)
         if mode is not None:
             staged.chmod(mode)
@@ -185,8 +233,6 @@ def selected_package(name):
         if path.is_symlink() or not path.is_file():
             raise SystemExit(f"{name}: missing regular {filename}")
     manifest = read_manifest(package)
-    if not isinstance(manifest, dict) or manifest.get("id") != name:
-        raise SystemExit(f"{name}: manifest id must equal the package folder")
     if not _matches_command(manifest, f"bin/{name}"):
         raise SystemExit(f"{name}: expected command bin/{name}")
     if not any(path.is_file() for path in package.glob("LICENSE*")):
@@ -214,7 +260,8 @@ def built_binaries(packages, command):
     duplicate = False
     finished = None
     invalid_json = False
-    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as process:
+    # Cargo's JSON stream and package metadata are UTF-8, regardless of the CI locale.
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8") as process:
         try:
             for line in process.stdout:
                 # Cargo permits unrelated tool output. JSON-looking damaged records
@@ -271,14 +318,38 @@ class RollbackFailed(ValueError):
     """The private stage may still contain the only copy of an earlier release."""
 
 
+@contextmanager
+def record_before_interrupt():
+    """Do not lose the receipt for a rename completed immediately before Ctrl+C."""
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGINT) is not signal.default_int_handler):
+        yield
+        return
+
+    interrupted = False
+
+    def interrupt(_signum, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        raise KeyboardInterrupt
+
+
 def publish_set(items, commit, restore):
     """Return previously published entries in reverse order if a later one fails."""
     published = []
     try:
         for staged, destination in items:
             identity = staged.lstat()
-            previous = commit(staged, destination)
-            published.append((staged, destination, identity, previous))
+            with record_before_interrupt():
+                previous = commit(staged, destination)
+                published.append((staged, destination, identity, previous))
     except BaseException as error:
         failures = []
         for staged, destination, identity, previous in reversed(published):
@@ -348,7 +419,11 @@ def develop(artifacts):
             if any((package / parent).is_symlink() for parent in Path(program).parents):
                 raise SystemExit(f"{package.name}: invalid development binary directory")
             temporary = stage(package / program)
-            shutil.copy2(binary, temporary)
+            copy_binary(package, binary, program, temporary)
+        # As with bundles and ZIPs, refuse a launcher that changed while building.
+        for package, (_, program) in artifacts.items():
+            if not _matches_command(read_manifest(package), program):
+                raise SystemExit(f"{package.name}: expected command {program}")
 
 
 def ready_desktop(base):
@@ -357,7 +432,7 @@ def ready_desktop(base):
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise SystemExit(f"{base}: missing executable bin/proteus-native")
     try:
-        record = json.loads((base / "share/release-sources.json").read_text())
+        record = json.loads((base / "share/release-sources.json").read_text(encoding="utf-8"))
         protocol = record["desktop_protocol"]
         features = record["desktop_features"]
         if (type(protocol) is not int or not 0 < protocol < (1 << 32) or not isinstance(features, list)
@@ -370,8 +445,6 @@ def ready_desktop(base):
 
 def check_compatibility(package, desktop):
     manifest = read_manifest(package)
-    if not isinstance(manifest, dict) or manifest.get("id") != package.name:
-        raise SystemExit(f"{package.name}: invalid extension.json: manifest id must equal the package folder")
     protocol, features = desktop
     if type(manifest.get("protocol")) is not int or manifest["protocol"] != protocol:
         raise SystemExit(f"{package.name}: extension protocol {manifest.get('protocol')!r} "
@@ -419,7 +492,7 @@ def replaceable(destination):
         raise ValueError(f"{destination}: destination is a symlink")
     if not destination.exists():
         return False
-    previous = json.loads((destination / "extension.json").read_text())
+    previous = json.loads((destination / "extension.json").read_text(encoding="utf-8"))
     if not isinstance(previous, dict) or previous.get("id") != destination.name:
         raise ValueError(f"{destination}: existing directory belongs to a different package")
     return True
@@ -495,7 +568,8 @@ def selected_install(artifacts, root, desktop):
 
 def write_archive(package, temporary):
     """Write and validate the same ZIP for both selected and complete releases."""
-    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5,
+                         strict_timestamps=False) as zipped:
         for path in sorted(package.rglob("*")):
             if path.is_file():
                 zipped.write(path, path.relative_to(package))
@@ -506,9 +580,10 @@ def write_archive(package, temporary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, help="ZIP directory (default: dist)")
-    parser.add_argument("--bundle", type=Path, help="assemble packages into a new directory instead of ZIPs")
-    parser.add_argument("--dev", action="store_true", help="build binaries into the source packages")
+    publication = parser.add_mutually_exclusive_group()
+    publication.add_argument("--output", type=Path, help="ZIP directory (default: dist)")
+    publication.add_argument("--bundle", type=Path, help="assemble packages into a new directory instead of ZIPs")
+    publication.add_argument("--dev", action="store_true", help="build binaries into the source packages")
     parser.add_argument("--no-build", action="store_true", help="package existing release binaries without Cargo")
     parser.add_argument("--package", action="append", metavar="ID",
                         help="build only this package (repeat with --install-for)")
@@ -529,7 +604,9 @@ def main():
         root = user_extension_root()
         for package in packages:
             check_compatibility(package, desktop)
-        selected_install(selected_set(packages), root, desktop)
+        artifacts = selected_set(packages)
+        # A portable may have been rebuilt while Cargo was compiling the extensions.
+        selected_install(artifacts, root, ready_desktop(args.install_for))
         return
     output = args.output or ROOT / "dist"
     if args.package:
@@ -539,11 +616,11 @@ def main():
             parser.error("--package requires a fresh selected build; --no-build is for reusing the complete set")
         if args.bundle:
             parser.error("--package cannot be combined with --bundle; use a selected ZIP or --dev")
-        if args.dev and args.output is not None:
-            parser.error("--output cannot be combined with --package --dev")
         package = selected_package(args.package[0])
         if args.dev and (package / "bin").is_symlink():
             parser.error("the selected package bin directory must not be a symlink")
+        if not args.dev:
+            outside_package_sources(output, [package])
         artifacts = selected_set([package])
     elif args.dev:
         artifacts = binaries(build=not args.no_build)
@@ -551,6 +628,7 @@ def main():
         assemble(args.bundle, build=not args.no_build)
         return
     else:
+        outside_package_sources(output, package_sources())
         output.mkdir(parents=True, exist_ok=True)
         artifacts = complete_set(not args.no_build)
 

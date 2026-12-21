@@ -190,6 +190,25 @@ impl Reads {
         self.waiting_views.remove(view);
     }
 
+    fn retain_requests(&mut self, mut keep: impl FnMut(&ReadKey, &ReadEntry) -> bool) {
+        let mut abandoned = Vec::new();
+        self.requests.retain(|key, entry| {
+            let keep = keep(key, entry);
+            if !keep && let ReadEntry::Pending(_, wake) = entry {
+                abandoned.push(Arc::clone(wake));
+            }
+            keep
+        });
+        if !abandoned.is_empty() {
+            // Dropping a receiver stops delivery, so its wake will never
+            // become ready. Remove only those subscriptions without redrawing.
+            self.waiting_views.retain(|_, waits| {
+                waits.retain(|wake| !abandoned.iter().any(|old| Arc::ptr_eq(old, wake)));
+                !waits.is_empty()
+            });
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.retry.is_some()
             || self
@@ -204,7 +223,7 @@ impl Reads {
     ) -> Option<(Vec<Arc<str>>, bool)> {
         let now = Instant::now();
         let mut retained_bytes = 0;
-        self.requests.retain(|key, entry| {
+        self.retain_requests(|key, entry| {
             if !live(key.session.as_deref(), key.workspace.as_deref()) || entry.expired(now) {
                 return false;
             }
@@ -218,7 +237,13 @@ impl Reads {
             *include_poll.get_or_insert(false) |= wake.without_view.load(Ordering::Relaxed);
             wake.ready.store(true, Ordering::Relaxed);
         };
-        if let Some(wake) = self.retry.take() {
+        // A redraw cannot start a retry while either admission budget is
+        // still full. Keep the existing token pending so the protocol loop
+        // checks again even if no other response wakes this view.
+        if self.requests.len() < MAX_READS
+            && IN_FLIGHT.load(Ordering::Acquire) < MAX_IN_FLIGHT
+            && let Some(wake) = self.retry.take()
+        {
             complete(&wake);
         }
         for entry in self.requests.values_mut() {
@@ -266,12 +291,35 @@ impl Reads {
         inspector: bool,
         revision: Option<&str>,
     ) -> Result<Arc<Value>> {
+        self.read_in_workspace(host, path, query, inspector, revision, host.workspace.as_deref())
+    }
+
+    /// An explicitly addressed history read belongs to its session, not the
+    /// workspace of the window displaying that same history.
+    pub(super) fn read_session_only(
+        &mut self,
+        host: &Host,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Arc<Value>> {
+        self.read_in_workspace(host, path, query, false, None, None)
+    }
+
+    fn read_in_workspace(
+        &mut self,
+        host: &Host,
+        path: &str,
+        query: &[(&str, &str)],
+        inspector: bool,
+        revision: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Result<Arc<Value>> {
         let now = Instant::now();
         let key = ReadKey {
             revision: revision.map(Into::into),
             inspector,
             session: host.session.clone(),
-            workspace: host.workspace.clone(),
+            workspace: workspace.map(str::to_owned),
             path: path.into(),
             query: query
                 .iter()
@@ -314,8 +362,7 @@ impl Reads {
     }
 
     pub(super) fn invalidate(&mut self, session: Option<&str>) {
-        self.requests
-            .retain(|key, _| key.session.as_deref() != session);
+        self.retain_requests(|key, _| key.session.as_deref() != session);
     }
 }
 
@@ -464,6 +511,67 @@ mod tests {
     }
 
     #[test]
+    fn a_full_http_cache_does_not_redraw_waiting_views_on_each_tick() {
+        use super::super::Callback;
+        use crate::Surface;
+
+        let mut host = Host {
+            deferred_http: true,
+            ..Host::default()
+        };
+        host.fixture_view("visible", Surface::Panel);
+        let view = host.view_address("visible");
+        let key = |index| ReadKey {
+            revision: None,
+            inspector: false,
+            session: None,
+            workspace: None,
+            path: format!("/fixture/{index}"),
+            query: vec![],
+        };
+        for index in 0..MAX_READS {
+            host.http_reads.get_mut().requests.insert(
+                key(index),
+                ReadEntry::Cached {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    bytes: 4,
+                    result: Ok(Arc::new(Value::Null)),
+                },
+            );
+        }
+        host.with_callback(Some(Callback::Render(view.clone())), |host| {
+            assert!(
+                host.deferred_shared_api("/waiting", &[])
+                    .unwrap_err()
+                    .is::<HttpPending>()
+            );
+        });
+        let reads = host.http_reads.get_mut();
+        let wake = reads.retry.as_ref().unwrap().clone();
+        for _ in 0..25 {
+            assert!(reads.tick(|_, _| true).is_none());
+            assert!(reads.pending());
+            assert!(Arc::ptr_eq(reads.retry.as_ref().unwrap(), &wake));
+        }
+        let Some(ReadEntry::Cached { deadline, .. }) = reads.requests.get_mut(&key(0)) else {
+            panic!("test entry must still be cached");
+        };
+        *deadline = Instant::now();
+        // Other SDK unit tests may temporarily occupy the process-wide pool.
+        let timeout = Instant::now() + Duration::from_secs(2);
+        let wakes = loop {
+            if let Some(wakes) = reads.tick(|_, _| true) {
+                break wakes;
+            }
+            assert!(Instant::now() < timeout);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(wakes, (vec![view], false));
+        assert!(!reads.pending());
+        assert!(reads.tick(|_, _| true).is_none());
+    }
+
+    #[test]
     fn cache_expiry_neither_wakes_a_view_nor_renews_its_poll_timeout() {
         let mut reads = Reads::default();
         let key = |path: &str| ReadKey {
@@ -503,6 +611,65 @@ mod tests {
             reads.receive(&inbox, None),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn invalidated_or_out_of_scope_reads_release_waiters_without_redrawing() {
+        let mut reads = Reads::default();
+        let shared_view: Arc<str> = "mounted".into();
+        let retired_view: Arc<str> = "retired".into();
+        let add_read = |reads: &mut Reads, session: &str, views: &[&Arc<str>]| {
+            let (sender, response) = mpsc::channel();
+            let discarded = Arc::new(AtomicBool::new(false));
+            let pending = Transfer {
+                response,
+                discarded: discarded.clone(),
+            };
+            let wake = Wake::default();
+            for view in views {
+                reads
+                    .waiting_views
+                    .entry(Arc::clone(view))
+                    .or_default()
+                    .push(wake.clone());
+            }
+            let key = ReadKey {
+                revision: None,
+                inspector: false,
+                session: Some(session.into()),
+                workspace: None,
+                path: "/history".into(),
+                query: Vec::new(),
+            };
+            assert!(
+                reads
+                    .requests
+                    .insert(key, ReadEntry::Pending(pending, wake.clone()))
+                    .is_none()
+            );
+            (sender, discarded, wake)
+        };
+        let (survivor, _, survivor_wake) = add_read(&mut reads, "live", &[&shared_view]);
+        for index in 0..96 {
+            let (sender, discarded, wake) =
+                add_read(&mut reads, "old", &[&shared_view, &retired_view]);
+            if index % 2 == 0 {
+                reads.invalidate(Some("old"));
+                assert!(reads.tick(|_, _| true).is_none());
+            } else {
+                assert!(reads.tick(|session, _| session != Some("old")).is_none());
+            }
+            assert!(discarded.load(Ordering::Acquire));
+            assert!(sender.send(Ok((Value::Null, 4))).is_err());
+            assert!(!reads.waiting_views.contains_key(&retired_view));
+            assert_eq!(Arc::strong_count(&wake), 1);
+            let waits = &reads.waiting_views[&shared_view];
+            assert_eq!(waits.len(), 1);
+            assert!(Arc::ptr_eq(&waits[0], &survivor_wake));
+        }
+        survivor.send(Ok((Value::Null, 4))).unwrap();
+        assert_eq!(reads.tick(|_, _| true), Some((vec![shared_view], false)));
+        assert!(reads.waiting_views.is_empty());
     }
 
     #[test]

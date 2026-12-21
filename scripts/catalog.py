@@ -5,7 +5,9 @@ import argparse
 import json
 from pathlib import Path
 import re
+import stat
 import sys
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,20 +30,21 @@ def category(manifest):
 
 def catalog(root=ROOT):
     """Describe source delivery; packages/<id> alone is not a buildable workspace."""
-    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
     entries = []
     for path in sorted((root / "packages").glob("*/extension.json")):
-        manifest = json.loads(path.read_text())
+        manifest = json.loads(path.read_text(encoding="utf-8"))
         identity = path.parent.name
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", identity):
             raise ValueError(f"invalid package folder: {identity!r}")
-        if manifest.get("id") != identity:
+        if not isinstance(manifest, dict) or manifest.get("id") != identity:
             raise ValueError(f"{identity}: manifest id must equal the package folder")
         command = manifest.get("command")
         if (not isinstance(command, list) or not command
-                or command[0] != f"bin/{identity}"):
+                or command[0] != f"bin/{identity}"
+                or not all(isinstance(arg, str) for arg in command)):
             raise ValueError(f"{identity}: expected command bin/{identity}")
-        spec = tomllib.loads(path.with_name("Cargo.toml").read_text())
+        spec = tomllib.loads(path.with_name("Cargo.toml").read_text(encoding="utf-8"))
         if (spec["package"].get("name") != f"extension-{identity}"
                 or not any(binary.get("name") == identity for binary in spec.get("bin", []))):
             raise ValueError(f"{identity}: Cargo package/bin does not match the package selector")
@@ -84,6 +87,23 @@ def encoded(index):
     return json.dumps(index, ensure_ascii=False, indent=2) + "\n"
 
 
+def write_catalog(destination, text):
+    # Preserve the caller's regular target, including a deliberate symlink to it.
+    destination = destination.resolve()
+    try:
+        mode = destination.stat().st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        raise OSError(f"not a regular catalog file: {destination}")
+    with tempfile.TemporaryDirectory(prefix=".catalog-", dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        staged.write_text(text, encoding="utf-8")
+        if mode is not None:
+            staged.chmod(stat.S_IMODE(mode))
+        staged.replace(destination)
+
+
 def main(argv=None, *, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -94,10 +114,10 @@ def main(argv=None, *, root=ROOT):
     try:
         text = encoded(catalog(root))
         if args.write:
-            destination.write_text(text)
+            write_catalog(destination, text)
             print(f"Updated {destination}")
             return 0
-        if not destination.is_file() or destination.read_text() != text:
+        if not destination.is_file() or destination.read_text(encoding="utf-8") != text:
             print(f"{destination}: index is stale; run python3 scripts/catalog.py --write", file=sys.stderr)
             return 1
         print(f"{destination}: current")

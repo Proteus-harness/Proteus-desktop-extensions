@@ -32,7 +32,7 @@ def full_hash(index):
     return f"{index:07x}" + "0" * 33
 
 
-def backend(payload_bytes):
+def backend(payload_bytes, commits=1):
     calls = Counter()
     lock = threading.Lock()
     # One shared immutable synthetic string, no growing server-side body cache.
@@ -43,6 +43,11 @@ def backend(payload_bytes):
 
     # The fixture gives every commit the same per-file payload.
     file_diff = encode(dict(path="synthetic.txt", kind="text", patch=patch))
+    log = encode(dict(head=full_hash(1), has_more=False, entries=[
+        dict(hash=full_hash(index), short=full_hash(index)[:7], summary=f"Synthetic {index}",
+             parents=[], refs=[], author="Synthetic", time=0)
+        for index in range(1, commits + 1)
+    ]))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -62,6 +67,10 @@ def backend(payload_bytes):
                 body = encode(data)
             elif path.path == "/workspace/commit/diff":
                 body = file_diff
+            elif path.path == "/workspace/log":
+                body = log
+            elif path.path == "/workspace/changes/refs":
+                body = encode({"refs_revision": "synthetic"})
             else:
                 self.send_error(404)
                 return
@@ -79,7 +88,7 @@ def backend(payload_bytes):
     return server, thread, calls, patch
 
 
-def wait_view(process, view, kind="view", sequence=None):
+def wait_response(process, matches, label):
     deadline = time.monotonic() + process.timeout
     while time.monotonic() < deadline:
         process.recorder.sample()
@@ -92,9 +101,47 @@ def wait_view(process, view, kind="view", sequence=None):
                 raise RuntimeError(f"Git exited {process.child.returncode}")
             continue
         process.event("receive", response)
-        if response.get("type") == kind and response.get("view") == view and (sequence is None or response.get("sequence") == sequence):
+        if matches(response):
             return  # Do not retain the root in the harness.
-    raise RuntimeError(f"Timed out waiting for {view}/{kind}")
+    raise RuntimeError(f"Timed out waiting for {label}")
+
+
+def wait_view(process, view, kind="view", ready=lambda _: True):
+    wait_response(process, lambda response:
+                  response.get("type") == kind and response.get("view") == view
+                  and ready(response.get("root", {})), f"{view}/{kind}")
+
+
+def root_has(root, kind, ready=lambda _: True):
+    return root.get("type") == kind and ready(root) or any(
+        root_has(child, kind, ready) for child in root.get("children", [])
+    )
+
+
+def current_preview(process, context, hash_, argument):
+    # The current worker accepts commit selection from a mounted Graph.
+    # Follow the open_document command as Desktop does; neither graph
+    # replies nor aggregate previews prove a per-file document was ready.
+    process.send(dict(type="render", view="graph", surface="document",
+                      argument="Граф коммитов", **context))
+    wait_view(process, "graph", ready=lambda root: root_has(root, "lanes"))
+    process.send(dict(type="action", view="graph", action="graph_log",
+                      value=dict(id=hash_, event="select"), **context))
+    process.send(dict(type="action", view="graph", action="detail_file",
+                      value=dict(id="synthetic.txt", event="preview"), **context))
+    wait_response(process, lambda response: response.get("type") == "open_document"
+                  and response.get("view") == "graph"
+                  and response.get("context") == context["context"]
+                  and response.get("argument") == argument
+                  and response.get("preview") is True, "graph file preview command")
+    process.send(dict(type="render", view="preview", surface="document", argument=argument, **context))
+    wait_view(process, "preview", ready=lambda root:
+              root_has(root, "diff", lambda diff: any(
+                  file.get("path") == "synthetic.txt" for file in diff.get("files", [])
+              ))
+              and root_has(root, "button", lambda button: button.get("action") == "all_commit_files"))
+    process.send(dict(type="action", view="graph", action="close_commit_details", value=None, **context))
+    process.send(dict(type="close", view="graph", **context))
 
 
 def run(args):
@@ -104,16 +151,17 @@ def run(args):
     package, output = args.package.resolve(), args.output.resolve()
     manifest_path = package / "extension.json"
     manifest = json.loads(manifest_path.read_text())
-    if manifest["id"] != "git" or manifest["protocol"] != 4:
-        raise ValueError("Expected a ready protocol-4 Git package")
+    if manifest["id"] != "git":
+        raise ValueError("Expected a ready Git package")
+    protocol = bench.ready_protocol(manifest)
     command = [(package / manifest["command"][0]).resolve(), *manifest["command"][1:]]
     output.mkdir(parents=True, exist_ok=False)
-    server, thread, calls, patch = backend(args.payload_kib * 1024)
-    report = dict(ok=False, measurement="Synthetic ready Git process only; loopback backend and driver excluded; warm OS cache; sampled peaks are not heap-live bytes", binary_sha256=bench.sha(command[0]), manifest_sha256=bench.sha(manifest_path), benchmark_sha256=bench.sha(__file__), process_helper_sha256=bench.sha(EXTENSIONS / "experiments/native-renderers/bench.py"), sampler_sha256=bench.sha(sampler_path), unique_commits=args.commits, patch_utf8_bytes=len(patch.encode()), points=[])
+    server, thread, calls, patch = backend(args.payload_kib * 1024, args.commits)
+    report = dict(ok=False, protocol=protocol, measurement="Synthetic ready Git process only; loopback backend and driver excluded; warm OS cache; sampled peaks are not heap-live bytes", binary_sha256=bench.sha(command[0]), manifest_sha256=bench.sha(manifest_path), benchmark_sha256=bench.sha(__file__), process_helper_sha256=bench.sha(EXTENSIONS / "experiments/native-renderers/bench.py"), sampler_sha256=bench.sha(sampler_path), unique_commits=args.commits, patch_utf8_bytes=len(patch.encode()), points=[])
     process = None
     try:
         process = bench.Process(package, list(map(str, command)), output, module, args.timeout)
-        process.send(dict(type="hello", protocol=4, features=manifest.get("required_features", []), server=dict(origin=f"http://127.0.0.1:{server.server_port}", token="synthetic-unused")))
+        process.send(dict(type="hello", protocol=protocol, features=manifest.get("required_features", []), server=dict(origin=f"http://127.0.0.1:{server.server_port}", token="synthetic-unused")))
         context = dict(context="git-probe", session_dir="/synthetic/git-session")
         process.send(dict(type="context", workspace="/synthetic/workspace", **context))
         process.send(dict(type="render", view="badge", surface="badge", **context))
@@ -121,14 +169,19 @@ def run(args):
         report["baseline"] = process.idle("badge-only-baseline", args.idle)
         for index in range(1, args.commits + 1):
             hash_ = full_hash(index)
-            process.send(dict(type="render", view="preview", surface="document", argument=f"Коммит {hash_[:7]}", **context))
-            wait_view(process, "preview")
-            # This is how graph-file previews select the per-file patch. The
-            # badge action avoids an unrelated graph/log root in the harness.
-            process.send(dict(type="action", view="badge", action="open_commit", value=hash_, **context))
-            wait_view(process, "preview")
-            process.send(dict(type="action", view="badge", action="detail_file", value=dict(id="synthetic.txt", event="preview"), **context))
-            wait_view(process, "preview")
+            argument = f"Коммит {hash_[:7]}"
+            process.send(dict(type="render", view="preview", surface="document", argument=argument, **context))
+            if protocol == 1:
+                wait_view(process, "preview", ready=lambda root: root_has(root, "diff"))
+                current_preview(process, context, hash_, argument)
+            else:
+                # Historical probe for the old protocol-4 worker.
+                wait_view(process, "preview")
+                process.send(dict(type="action", view="badge", action="open_commit", value=hash_, **context))
+                wait_view(process, "preview")
+                process.send(dict(type="action", view="badge", action="detail_file",
+                                  value=dict(id="synthetic.txt", event="preview"), **context))
+                wait_view(process, "preview")
             process.send(dict(type="close", view="preview", **context))
             # Ordered badge reply acts as a barrier after close.
             barrier = f"barrier-{index}"
@@ -138,17 +191,27 @@ def run(args):
             if index % args.sample_every == 0 or index == args.commits:
                 sample = process.idle(f"closed-previews-{index}", args.idle)
                 report["points"].append(dict(commits=index, sample=sample, http_calls=dict(calls)))
+        if protocol == 1 and calls["/workspace/commit/diff"] != args.commits:
+            raise RuntimeError("each selected file must make one cold diff request")
         report["badge_only_after_previews"] = process.idle("badge-only-after-previews", args.idle)
         process.send(dict(type="close", view="badge", **context))
         process.send(dict(type="close_context", context="git-probe"))
         report["after_close_context"] = process.idle("after-close-context", args.idle)
         report["calls_before_reopen"] = dict(calls)
-        # Reopening the identical hash after closing the context must miss:
-        # logical ownership can end even when malloc keeps its resident arena.
+        # The package cache aliases full and short hashes, but the SDK's
+        # short-lived HTTP cache keys the exact query. Use the cold full
+        # alias for protocol 1 so a warm GET cannot mimic a retained owner.
+        final_hash = full_hash(args.commits)
+        reopen_hash = final_hash if protocol == 1 else final_hash[:7]
         reopened = dict(context="git-reopened", session_dir="/synthetic/git-session")
         process.send(dict(type="context", workspace="/synthetic/workspace", **reopened))
-        process.send(dict(type="render", view="reopened", surface="document", argument=f"Коммит {full_hash(args.commits)[:7]}", **reopened))
-        wait_view(process, "reopened")
+        process.send(dict(type="render", view="reopened", surface="document",
+                          argument=f"Коммит {reopen_hash}", **reopened))
+        if protocol == 1:
+            wait_view(process, "reopened", ready=lambda root: root_has(root, "diff"))
+        else:
+            wait_view(process, "reopened")
+        report["calls_after_reopen"] = dict(calls)
         if calls["/workspace/commit"] != report["calls_before_reopen"].get("/workspace/commit", 0) + 1:
             raise RuntimeError("close_context retained the old commit owner")
         report["reopen_new_commit_request"] = True

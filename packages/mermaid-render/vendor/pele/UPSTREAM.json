@@ -9,7 +9,7 @@
     "pele.mjs": {
       "upstream": "package/dist/pele.js",
       "sha256": "111172ef3cfe3ab8fd58cba28f69e2c23f1d9f08c63db306fb9eb654a77de20b",
-      "patched_sha256": "a87cc1dc5b2334ccfe32fd0aa5c66f2bb1006b035642976031f589d70c6bf9c7"
+      "patched_sha256": "3199344e7a90c6a585a6352954cd2797279d033e8d078b0e2eeb1dcb1426c766"
     },
     "LICENSE": {
       "upstream": "package/LICENSE",
@@ -18,7 +18,7 @@
   },
   "local_patch": {
     "path": "patches/semantic-fixes.json",
-    "sha256": "1b49aa6b572c2fa54710f6d3ccd1df75dbf96b2d3826f9f087d24e7ce240b2f5",
-    "description": "Gantt X seconds, all positive pie geometries, explicit zero sequence numbering, complete treemap numeric conversion."
+    "sha256": "0feb59c898030b0a84d7cb718047c04488b04248ea0d54ecdbf76a03abf7310c",
+    "description": "Gantt X seconds and complete Unicode dependency resolution, all positive pie geometries, explicit zero sequence numbering, complete treemap numeric conversion, shared ordinal axis for implicit XY plots, release usecase parser scratch after each attempt; explicit Gantt deadlines use the declared date format; Sankey zero-flow links do not participate in layout; split sequence box colors before titles containing parentheses; reject partial numeric Sankey values; resolve CSS classes before direct class-node styling regardless of declaration order; accept internal hyphens and an optional final semicolon in class style statements; keep Kanban graphemes together during hard wrapping; reject positional radar series with a mismatched number of axes."
   }
 }

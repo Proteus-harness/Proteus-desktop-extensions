@@ -3,6 +3,9 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -17,6 +20,9 @@ SPEC.loader.exec_module(BENCH)
 FAKE = '''import hashlib, json, sys, time
 if sys.argv[1] == 'no-read':
     time.sleep(10)
+if sys.argv[1] == 'loud':
+    sys.stderr.buffer.write(b'ordinary diagnostics\\n' * 40000)
+    sys.stderr.buffer.flush()
 for line in sys.stdin:
     msg = json.loads(line)
     if msg['type'] == 'render':
@@ -27,14 +33,19 @@ for line in sys.stdin:
                 source_revision=msg['content']['source_revision'], error=msg['content']['source'])), flush=True)
             continue
         root = dict(type='svg', source='<svg xmlns="http://www.w3.org/2000/svg"><text>fixture</text></svg>')
-        if sys.argv[1] == 'generic':
+        if sys.argv[1] in ('generic','generic-unicode'):
             content = msg['content']
             digest = hashlib.sha256(content['source'].encode()).hexdigest()
-            root = dict(type='text', text=content['language'] + ':' + digest + ':' + content['context']['theme']['foreground'])
+            root = dict(type='метка' if sys.argv[1] == 'generic-unicode' else 'text', text=content['language'] + ':' + digest + ':' + content['context']['theme']['foreground'])
         print(json.dumps(dict(type='view', view=msg['view'],
             session_dir=msg['session_dir'],
             source_revision=0 if sys.argv[1] == 'stale' else msg['content']['source_revision'],
             root=root)), flush=True)
+if sys.argv[1] == 'eof-partial':
+    print('{"type":"view"', end='', flush=True)
+elif sys.argv[1] == 'eof-valid':
+    print(json.dumps(dict(type='view', view='first', session_dir='/synthetic/one',
+        source_revision=2, root=dict(type='svg', source='<svg xmlns="http://www.w3.org/2000/svg"/>'))), flush=True)
 '''
 
 
@@ -50,6 +61,137 @@ class BenchmarkTests(unittest.TestCase):
         return argparse.Namespace(package=package, source=source, output=folder / "evidence",
             language="mermaid", root_type="svg", cycles=0, changed_source=None, repeats=2, idle=0.1, timeout=0.2,
             sampler=ROOT.parents[2] / "Proteus-core/examples/performance/common/proc_sampler.py")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux address-space limit")
+    def test_large_fixture_is_rejected_without_allocating_file_size(self):
+        # An accidental selection of a large input must yield the configured
+        # size diagnostic even on a memory-constrained verification runner.
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            big = Path(directory) / "large.mmd"
+            with big.open("wb") as output:
+                output.truncate(96 * 1024 * 1024)
+            limit = ("import resource, runpy, sys; "
+                     "resource.setrlimit(resource.RLIMIT_AS, (48 << 20, 48 << 20)); "
+                     "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+            common = [sys.executable, "-B", "-c", limit, str(ROOT / "bench.py"),
+                      "--package", str(args.package), "--output", str(args.output),
+                      "--language", args.language, "--sampler", str(args.sampler)]
+            for extra, error in [
+                (["--source", str(big)], "synthetic source exceeds 256 KiB"),
+                (["--source", str(args.source), "--cycles", "1", "--changed-source", str(big)],
+                 "changed synthetic source exceeds 256 KiB"),
+            ]:
+                with self.subTest(extra=extra):
+                    result = subprocess.run(common + extra, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(args.output.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux address-space limit and ELF")
+    def test_large_ready_executable_is_hashed_with_bounded_memory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            wrapper = args.package / "large-worker"
+            # A real executable with non-runtime padding, as can happen with
+            # debug information. Linux maps only the original load segments.
+            shutil.copy2("/bin/sh", wrapper)
+            with wrapper.open("ab") as output:
+                output.truncate(96 * 1024 * 1024)
+            path = args.package / "extension.json"
+            manifest = json.loads(path.read_text())
+            manifest["command"] = ["./large-worker", "-c",
+                                   'exec "$1" fake.py ok', "fake-wrapper", sys.executable]
+            path.write_text(json.dumps(manifest))
+            limit = ("import resource, runpy, sys; "
+                     "resource.setrlimit(resource.RLIMIT_AS, (48 << 20, 48 << 20)); "
+                     "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", limit, str(ROOT / "bench.py"),
+                 "--package", str(args.package), "--output", str(args.output),
+                 "--source", str(args.source), "--language", args.language,
+                 "--sampler", str(args.sampler), "--idle", "0.1", "--timeout", "2"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((args.output / "report.json").read_text())
+            self.assertTrue(report["ok"])
+            with wrapper.open("rb") as executable:
+                self.assertEqual(report["binary_sha256"],
+                                 hashlib.file_digest(executable, "sha256").hexdigest())
+
+    def test_large_windows_fixture_still_honors_normalized_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            raw = b"\r\n" * BENCH.MAX_SOURCE_BYTES
+            args.source.write_bytes(raw)
+            report = BENCH.run(args)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["source_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual((args.output / "source.txt").stat().st_size, BENCH.MAX_SOURCE_BYTES)
+
+    def test_utf8_evidence_and_manifest_under_ascii_locale(self):
+        env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0",
+                   PYTHONIOENCODING="utf-8")
+        for mode in ("generic-unicode", "content-error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                args = self.fixture(Path(directory), mode)
+                manifest = args.package / "extension.json"
+                spec = json.loads(manifest.read_text(encoding="utf-8"))
+                spec["description"] = "Схема"
+                manifest.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+                args.source.write_text("flowchart LR\n A[Схема]-->B\n", encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, "-B", ROOT / "bench.py", "--package", args.package,
+                     "--source", args.source, "--output", args.output, "--language", "mermaid",
+                     "--sampler", args.sampler, "--root-type", "any", "--idle", "0.1", "--timeout", "0.3"],
+                    env=env, capture_output=True, text=True, encoding="utf-8", timeout=5)
+                self.assertEqual(result.returncode, 0 if mode == "generic-unicode" else 1, result.stderr)
+                self.assertNotIn("Unicode", result.stderr)
+                evidence = json.loads((args.output / "report.json").read_text(encoding="utf-8"))
+                self.assertIs(evidence["ok"], mode == "generic-unicode")
+                if mode == "generic-unicode":
+                    self.assertEqual(evidence["first"]["root_type"], "метка")
+                else:
+                    self.assertEqual(evidence["error"], "content_error returned by renderer (details redacted)")
+
+    @unittest.skipUnless(sys.platform == "linux", "needs /dev/full and Linux process sampler")
+    def test_stderr_evidence_failure_drains_pipe_and_preserves_render_result(self):
+        create = BENCH.Process.__init__
+        for failure in ("open", "write"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                args = self.fixture(Path(directory), "loud")
+                args.timeout = 0.6
+                def blocked_log(child, package, command, output, module, timeout):
+                    path = output / "stderr.log"
+                    if failure == "open":
+                        path.mkdir()
+                    else:
+                        path.symlink_to("/dev/full")
+                    create(child, package, command, output, module, timeout)
+                with mock.patch.object(BENCH.Process, "__init__", blocked_log):
+                    with self.assertRaisesRegex(RuntimeError, "stderr.log:"):
+                        BENCH.run(args)
+                report = json.loads((args.output / "report.json").read_text(encoding="utf-8"))
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["first"]["root_type"], "svg")
+
+    def test_eof_protocol_failure_cannot_pass_a_valid_render_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory), "eof-partial")
+            with self.assertRaisesRegex(RuntimeError, "stdout: renderer stdout exceeds bounded JSONL budget"):
+                BENCH.run(args)
+            report = json.loads((args.output / "report.json").read_text())
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["first"]["root_type"], "svg")
+            root = report["resources"]["per_process_vm_hwm_kib"][0]["pid"]
+            self.assertFalse(Path(f"/proc/{root}").exists())
+
+    def test_eof_valid_final_frame_does_not_fail_the_benchmark(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory), "eof-valid")
+            report = BENCH.run(args)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["after_eof"]["process_count"], 0)
 
     def test_two_views_cache_eof_and_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -70,6 +212,33 @@ class BenchmarkTests(unittest.TestCase):
             # Evidence must not overwrite a previous run.
             with self.assertRaises(FileExistsError):
                 BENCH.run(args)
+
+    def test_current_manifest_supplies_hello_and_report_protocol(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            manifest = args.package / "extension.json"
+            manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), protocol=1)))
+            report = BENCH.run(args)
+            self.assertEqual(report["protocol"], 1)
+            first = json.loads((args.output / "protocol.jsonl").read_text().splitlines()[0])
+            self.assertEqual((first["message"]["type"], first["message"]["protocol"]), ("hello", 1))
+
+    def test_sampled_javascript_survives_loss_of_executable_after_exit(self):
+        process = BENCH.Process.__new__(BENCH.Process)
+        process.javascript_processes = {}
+        node = dict(pid=42, start_ticks=123, name="MainThread", exe="/usr/bin/node",
+                    argv=["node", "not evidence"])
+        process.recorder = mock.Mock()
+        process.recorder.sample.side_effect = [
+            {"processes": [node]},
+            {"processes": [dict(node, exe="", argv=[])]},
+            {"processes": []},
+        ]
+        for _ in range(3):
+            process.sample()
+        self.assertEqual(process.javascript_processes, {
+            (42, 123): dict(pid=42, name="MainThread", exe="/usr/bin/node"),
+        })
 
     def test_cycles_change_source_theme_and_close_views_before_contexts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -256,6 +425,29 @@ class BenchmarkTests(unittest.TestCase):
         self.assertTrue(BENCH.javascript(dict(exe="/usr/bin/node-22", name="node")))
         self.assertFalse(BENCH.javascript(dict(exe="/bin/renderer", name="renderer",
                                               argv=["renderer", "/node/fixture"])))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux renderer benchmark")
+    def test_renderer_stdin_works_when_host_has_many_open_descriptors(self):
+        import resource
+
+        soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft_limit != resource.RLIM_INFINITY and soft_limit < 1050:
+            self.skipTest("requires capacity for at least 1050 file descriptors")
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            args.timeout = 2
+            descriptors = []
+            try:
+                # Like a larger harness, keep other evidence files open while
+                # running this standalone probe in the same Python process.
+                while not descriptors or descriptors[-1] < 1030:
+                    descriptors.append(os.open(os.devnull, os.O_RDONLY))
+                report = BENCH.run(args)
+            finally:
+                for fd in descriptors:
+                    os.close(fd)
+            self.assertTrue(report["ok"])
+            self.assertEqual(len(report["cached"]), args.repeats)
 
     def test_nonreading_process_cannot_block_large_request_forever(self):
         with tempfile.TemporaryDirectory() as directory:

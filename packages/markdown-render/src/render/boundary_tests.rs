@@ -372,3 +372,34 @@ fn long_stream_skips_the_verified_fence_when_screening_footnotes() {
     assert_eq!(full_bytes, 4_205_856);
     assert_eq!(tail_bytes, 10_784);
 }
+
+#[test]
+fn multiline_reference_definitions_match_gfm_across_fences_and_streaming() {
+    for ending in ["\n", "\r", "\r\n"] {
+        for (leading, continuation) in [("", " "), (" ", "\t"), ("", "")] {
+            let label = format!("{leading}Documentation for{ending}{continuation}this feature");
+            let before = format!(
+                "Guide [page][{label}].{ending}{ending}~~~rust{ending}x{ending}~~~{ending}"
+            );
+            let mut document = Document::default();
+            let draft = document.render(&before, &[]).unwrap();
+            assert!(document.prefix.bytes > 0);
+            assert!(!draft.to_string().contains("https://example.com"));
+            for target in ["first", "edited"] {
+                let source = format!(
+                    "{before}{ending}[{label}]: https://example.com/{target}{ending}{ending}[{label}]: https://example.com/duplicate"
+                );
+                let direct =
+                    markdown::to_html_with_options(&source, &markdown::Options::gfm()).unwrap();
+                let link = format!("<a href=\"https://example.com/{target}\">page</a>");
+                let warm = document.render(&source, &[]).unwrap();
+                let cold = Document::default().render(&source, &[]).unwrap();
+                assert_eq!(warm, cold);
+                assert!(direct.contains(&link), "{label:?}: {direct}");
+                let html = warm["children"][0]["html"].as_str().unwrap();
+                assert!(html.contains(&link), "{label:?}: {html}");
+                assert_eq!(warm["children"][1], draft["children"][1]);
+            }
+        }
+    }
+}

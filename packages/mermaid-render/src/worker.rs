@@ -15,6 +15,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 type Reply = Result<(String, Value)>;
 
+pub(super) enum Rendered {
+    Diagram(String, Value),
+    Rejected(String),
+}
+
 pub(super) struct Worker {
     child: Child,
     requests: Option<SyncSender<String>>,
@@ -64,7 +69,7 @@ impl Worker {
         })
     }
 
-    pub fn render(&mut self, line: String) -> Reply {
+    pub fn render(&mut self, line: String) -> Result<Rendered> {
         // &mut self permits one in-flight request. Its reply queue belongs to
         // this worker, not to every individual diagram.
         self.requests
@@ -80,7 +85,19 @@ impl Worker {
                 return Err(error).context("Mermaid worker timed out or stopped");
             }
         };
-        Ok((line, svg_root(result)?))
+        // A complete negative reply is a failed diagram, not a failed worker.
+        // Leave malformed replies and invalid success payloads on the fatal path.
+        if result.get("ok").and_then(Value::as_bool) == Some(false) {
+            if let Some(error) = result.get("error").and_then(Value::as_str) {
+                return Ok(Rendered::Rejected(error.to_owned()));
+            }
+        }
+        Ok(Rendered::Diagram(line, svg_root(result)?))
+    }
+
+    #[cfg(test)]
+    pub(super) fn process_id(&self) -> u32 {
+        self.child.id()
     }
 }
 

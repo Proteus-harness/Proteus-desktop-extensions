@@ -11,6 +11,7 @@ import os
 import shutil
 from pathlib import Path
 import queue
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -301,9 +302,70 @@ def hello_contract(manifest, supplied):
     return {"protocol": version, "features": features}
 
 
+class _StderrPreview:
+    """Drain normal child diagnostics without retaining the whole stream."""
+
+    LIMIT = 8 * 1024
+
+    def __init__(self, stream):
+        self.prefix = bytearray()
+        self.stopping = threading.Event()
+        self.failure = None
+        self.encoding = stream.encoding or "utf-8"
+        if os.name == "posix":
+            os.set_blocking(stream.fileno(), False)
+        self.thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
+        self.thread.start()
+
+    def _drain(self, stream):
+        try:
+            if os.name != "posix":
+                with stream:
+                    while block := stream.buffer.read1(self.LIMIT):
+                        self.prefix.extend(block[:self.LIMIT + 1 - len(self.prefix)])
+                return
+            with stream, selectors.DefaultSelector() as ready:
+                fd = stream.fileno()
+                ready.register(fd, selectors.EVENT_READ)
+                while True:
+                    room = self.LIMIT + 1 - len(self.prefix)
+                    stopping = self.stopping.is_set()
+                    if stopping and not room:
+                        return
+                    try:
+                        data = os.read(fd, room if stopping else self.LIMIT)
+                    except BlockingIOError:
+                        if stopping:
+                            return
+                        ready.select(timeout=0.05)
+                        continue
+                    if not data:
+                        return
+                    self.prefix.extend(data[:room])
+        except OSError as error:
+            self.failure = str(error)
+
+    def finish(self):
+        # The direct child has exited. Capture only available prefix bytes:
+        # a descendant may hold the write end without ever sending EOF.
+        self.stopping.set()
+        self.thread.join(timeout=5)
+        if self.thread.is_alive():
+            raise AssertionError("stderr reader did not stop")
+
+    def excerpt(self):
+        prefix = bytes(self.prefix)
+        diagnostic = prefix[:self.LIMIT].decode(self.encoding, errors="replace")
+        if len(prefix) > self.LIMIT:
+            diagnostic += "\n[stderr truncated]"
+        if self.failure:
+            diagnostic += f"\n[stderr read failed: {self.failure}]"
+        return diagnostic
+
+
 class Process:
     def __init__(self,package,origin,preview=False,*,manifest=None):
-        self.manifest = (json.loads((package/"extension.json").read_text())
+        self.manifest = (json.loads((package/"extension.json").read_text(encoding="utf-8"))
                          if manifest is None else manifest)
         environment=os.environ.copy()
         contract=hello_contract(self.manifest, environment.pop("PROTEUS_TEST_EXTENSION_HELLO", None))
@@ -313,10 +375,27 @@ class Process:
         self.config_home=Path(self.temporary.name)
         environment["XDG_CONFIG_HOME"]=str(self.config_home)
         try:
-            self.process=subprocess.Popen(self.manifest["command"],cwd=package,env=environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            self.process=subprocess.Popen(self.manifest["command"],cwd=package,env=environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf-8")
         except BaseException:
             self.temporary.cleanup()
             raise
+        self.stderr_preview = None
+        self.reader = None
+        try:
+            self._start(contract, origin, preview)
+        except BaseException as error:
+            try:
+                self._release()
+            except Exception as cleanup_error:
+                if hasattr(error, "add_note"):
+                    error.add_note(f"extension cleanup failed: {cleanup_error}")
+            if self.stderr_preview is not None and hasattr(error, "add_note"):
+                if details := self.stderr_preview.excerpt():
+                    error.add_note(details)
+            raise
+
+    def _start(self, contract, origin, preview):
+        self.stderr_preview = _StderrPreview(self.process.stderr)
         self.messages=queue.Queue()
         self.wire=[]
         self.visual_revision=0
@@ -325,7 +404,9 @@ class Process:
         self.reported_reader_failure = False
         def read():
             self.reader_failure = read_frames(self.process.stdout, self.messages, self.wire)
-        self.reader=threading.Thread(target=read,daemon=True);self.reader.start()
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        self.reader = reader
         self.send({"type":"hello",**contract,"workspace":"" if preview else "/workspace",
                    "server":{"origin":origin,"token":"" if preview else "fixture"}})
         if "preferences.visual.v1" in self.features:
@@ -361,7 +442,12 @@ class Process:
                 raise AssertionError(f"{self.manifest['id']}: timed out waiting for an extension response") from error
             if isinstance(message, ValueError):
                 self._fail_reader(message)
-            if message is None: raise AssertionError("Extension exited: "+self.process.stderr.read())
+            if message is None:
+                # EOF on stdout need not mean EOF on stderr.
+                if self.process.poll() is not None:
+                    self.stderr_preview.finish()
+                error = self.stderr_preview.excerpt()
+                raise AssertionError("Extension exited: " + error)
             if message.get("type")=="view" and message["root"].get("tone")=="danger":
                 raise AssertionError(f"{self.manifest['id']}: {message['root']}")
             if predicate(message): return message
@@ -406,18 +492,34 @@ class Process:
         self.reported_reader_failure = True
         raise AssertionError(f"{self.manifest['id']}: extension emitted an invalid NDJSON frame") from error
 
-    def close(self):
+    def _release(self):
         try:
-            self.process.stdin.close()
-            self.process.wait(timeout=10);self.reader.join(timeout=5)
-            error=self.process.stderr.read()
-        finally:
             if self.process.poll() is None:
                 self.process.kill()
                 self.process.wait(timeout=5)
-            self.reader.join(timeout=5)
-            self.process.stdout.close();self.process.stderr.close()
-            self.temporary.cleanup()
+        finally:
+            try:
+                if self.stderr_preview is None:
+                    self.process.stderr.close()
+                else:
+                    self.stderr_preview.finish()
+            finally:
+                try:
+                    if self.reader is not None:
+                        self.reader.join(timeout=5)
+                    with contextlib.suppress(BrokenPipeError):
+                        self.process.stdin.close()
+                    self.process.stdout.close()
+                finally:
+                    self.temporary.cleanup()
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+            self.process.wait(timeout=10)
+        finally:
+            self._release()
+        error = self.stderr_preview.excerpt()
         if self.process.returncode or error: raise AssertionError(f"{self.manifest['id']}: {error}")
         if self.reader_failure is not None and not self.reported_reader_failure:
             self._fail_reader(self.reader_failure)
@@ -430,11 +532,15 @@ def exercise_plan(process, server):
     assert surfaces["badge"]["initially_hidden"] is True and "activity" not in surfaces
     views={"badge", "popup", "page"}
 
+    def settled(message):
+        return message.get("root", {}).get("type") != "loading"
+
     def replies():
         pending=set(views)
         result={}
         while pending:
-            response=process.wait(lambda message: message.get("view") in pending and message["type"] in ("view", "badge"))
+            response=process.wait(lambda message: message.get("view") in pending
+                                  and message["type"] in ("view", "badge") and settled(message))
             pending.remove(response["view"])
             result[response["view"]]=response
         return result
@@ -542,7 +648,7 @@ def exercise_plan(process, server):
     process.send({"type":"close", "view":"popup"})
     server.tool_state=historical_tool_state()
     server.tool_state["tool"]["args"]["plan"][0]["step"]="Fresh after last close"
-    assert texts(process.render("popup"))==["Fresh after last close"]
+    assert texts(process.render("popup", ready=settled))==["Fresh after last close"]
     process.render("badge")
     assert READS[reads:]==[("/history/tool-state", "/session")]*4,READS[reads:]
 
@@ -563,7 +669,7 @@ def exercise_plan(process, server):
         server.tool_state=historical_tool_state()
         server.tool_state["tool"]["args"]["plan"][0]["step"]=scope
         process.send({"type":"render", "context":scope, "session_dir":session, "view":scope, "surface":"popup"})
-        frame=process.wait(lambda m: m["type"]=="view" and m.get("view")==scope)
+        frame=process.wait(lambda m: m["type"]=="view" and m.get("view")==scope and settled(m))
         assert frame["session_dir"]==session,frame
         assert all(row==("/history/tool-state",session) for row in READS[before:]),READS[before:]
         return texts(frame)
@@ -580,7 +686,7 @@ def exercise_plan(process, server):
     # still reloads A. It must neither expire nor reload the mounted B.
     server.tool_state["tool"]["args"]["plan"][0]["step"]="A after own snapshot"
     process.send({"type":"session_snapshot","context":"plan-a","session_dir":"/plan/a","state":state(),"entries":[]})
-    own=process.wait(lambda m: m.get("view")=="plan-a" and m["type"]=="view")
+    own=process.wait(lambda m: m.get("view")=="plan-a" and m["type"]=="view" and settled(m))
     assert texts(own)==["A after own snapshot"],own
     assert scoped_plan("plan-b","/plan/b")==["plan-b"]
     assert READS[start:]==[("/history/tool-state",s) for s in ("/plan/a","/plan/b","/plan/a")],READS[start:]
@@ -884,7 +990,7 @@ def require_ready(packages):
     prepared = []
     for manifest in manifests:
         try:
-            spec = json.loads(manifest.read_text())
+            spec = json.loads(manifest.read_text(encoding="utf-8"))
             command = spec["command"]
             if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
                 raise ValueError("command must be a nonempty string array")
@@ -1297,7 +1403,10 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
             finally:
                 process.close()
                 record(process.wire)
-            if "preview" in process.manifest["surfaces"]:
+            # The result owns only the requested frames, not the closed
+            # process (which also owns any unread frames and its capture).
+            del process
+            if "preview" in manifest["surfaces"]:
                 # A separate process matches the on-demand host lifecycle and
                 # has no token, active session, snapshots or subscription events.
                 reads, writes = len(READS), len(WRITES)
@@ -1319,6 +1428,7 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                     record(preview.wire)
                 assert len(READS)==reads and len(WRITES)==writes, preview.wire
                 assert not any(message["type"] in ("set_session","open_document") for message in preview.wire), preview.wire
+                del preview
     return frame_count if wire is None else wire
 
 
@@ -1344,4 +1454,6 @@ def main(args=None):
 
 
 if __name__ == "__main__":
+    # --wire writes NDJSON for the Rust conformance reader, not locale text.
+    sys.stdout.reconfigure(encoding="utf-8")
     raise SystemExit(main())

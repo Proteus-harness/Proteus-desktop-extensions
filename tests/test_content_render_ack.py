@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import queue
 import subprocess
+import sys
+import tempfile
 import threading
 import unittest
 
@@ -51,11 +53,12 @@ def build_peers():
 
 
 class Peer:
-    def __init__(self, binary):
-        self.process = subprocess.Popen([str(binary)], stdin=subprocess.PIPE,
+    def __init__(self, binary, *args):
+        self.process = subprocess.Popen([str(binary), *map(str, args)], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.lines = queue.Queue()
-        threading.Thread(target=self._read, args=(self.process.stdout,), daemon=True).start()
+        self.reader = threading.Thread(target=self._read, args=(self.process.stdout,), daemon=True)
+        self.reader.start()
 
     def _read(self, stream):
         read_frames(stream, self.lines)
@@ -79,7 +82,16 @@ class Peer:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
+        self.reader.join(timeout=5)
+        if self.reader.is_alive():
+            raise AssertionError("extension stdout did not reach EOF after shutdown")
         self.process.stdout.close()
+        # A fixture can already have read its final expected reply when a
+        # worker emits another completion. Check the drained queue as well.
+        while not self.lines.empty():
+            frame = self.lines.get_nowait()
+            if isinstance(frame, dict) and frame.get("type") == "render_done":
+                raise AssertionError(f"unread render_done: {frame.get('render_request_id')!r}")
 
 
 class PeerReaderTests(unittest.TestCase):
@@ -95,6 +107,29 @@ class PeerReaderTests(unittest.TestCase):
                     peer.receive()
                 self.assertIsInstance(caught.exception.__cause__, cause)
                 self.assertIsNone(peer.lines.get_nowait())
+
+    def test_cleanup_rejects_a_duplicate_done_after_the_last_checked_frame(self):
+        for extra_type in ["view", "render_done"]:
+            with self.subTest(extra_type=extra_type), tempfile.TemporaryDirectory() as temp:
+                script = Path(temp) / "fixture with spaces.py"
+                script.write_text(
+                    "import json, sys\n"
+                    "reply = {'type':'render_done', 'render_request_id':'last-request'}\n"
+                    "print(json.dumps(reply), flush=True)\n"
+                    "sys.stdin.read()\n"
+                    f"tail = reply if {extra_type!r} == 'render_done' else "
+                    "{'type':'view', 'root':{'type':'text', 'text':'legacy'}}\n"
+                    "print(json.dumps(tail), flush=True)\n",
+                    encoding="utf-8",
+                )
+                peer = Peer(sys.executable, script)
+                self.assertEqual(peer.receive()["render_request_id"], "last-request")
+                if extra_type == "render_done":
+                    with self.assertRaisesRegex(AssertionError, "unread render_done.*last-request"):
+                        peer.close()
+                else:
+                    peer.close()
+                self.assertEqual(peer.process.returncode, 0)
 
 
 def hello(advertised):

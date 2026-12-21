@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -33,7 +34,19 @@ MAX_SOURCE_BYTES = 256 * 1024
 
 
 def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_fixture(path, limit, diagnostic):
+    with path.open("rb") as fixture:
+        data = fixture.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(diagnostic)
+    return data
 
 
 def source_text(raw):
@@ -63,6 +76,7 @@ class Process:
         self.module = module
         self.tree = self.recorder = self.trace = None
         self.readers = []
+        self.javascript_processes = {}
         self.saved_root_bytes = 0
         self.child = subprocess.Popen(command, cwd=package, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -74,9 +88,10 @@ class Process:
             self.trace = (output / "protocol.jsonl").open("w", encoding="utf-8")
             self.queue = queue.Queue(maxsize=32)
             self.timeout = timeout
-            self.readers = [threading.Thread(target=self.read_stdout, daemon=True),
-                            threading.Thread(target=self.read_stderr, args=(output,), daemon=True)]
-            self.reader_error = None
+            self.stdout_reader = threading.Thread(target=self.read_stdout, daemon=True)
+            self.stderr_reader = threading.Thread(target=self.read_stderr, args=(output,), daemon=True)
+            self.readers = [self.stdout_reader, self.stderr_reader]
+            self.reader_error = self.stderr_error = None
             os.set_blocking(self.child.stdin.fileno(), False)
             for reader in self.readers:
                 reader.start()
@@ -98,17 +113,31 @@ class Process:
             self.reader_error = f"stdout: {error}"
 
     def read_stderr(self, output):
+        stream = None
         try:
-            with (output / "stderr.log").open("wb") as stream:
-                remaining = 256 * 1024
-                while block := self.child.stderr.read(4096):
-                    if remaining:
+            try:
+                stream = (output / "stderr.log").open("wb")
+            except OSError as error:
+                self.stderr_error = f"stderr.log: {error}"
+            remaining = 256 * 1024 if stream is not None else 0
+            while block := self.child.stderr.read(4096):
+                if remaining:
+                    try:
                         stream.write(block[:remaining])
+                    except OSError as error:
+                        self.stderr_error = f"stderr.log: {error}"
+                        remaining = 0
+                    else:
                         remaining = max(0, remaining - len(block))
-                    # Continue draining after the saved-log bound to avoid a
-                    # blocked renderer; excessive stderr cannot grow evidence.
-        except OSError:
-            pass
+                # Drain even when evidence is at its limit or cannot be saved.
+        except OSError as error:
+            self.stderr_error = self.stderr_error or f"renderer stderr: {error}"
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError as error:
+                    self.stderr_error = self.stderr_error or f"stderr.log: {error}"
 
     def event(self, direction, message):
         safe = dict(message)
@@ -145,21 +174,36 @@ class Process:
         self.event("send", message)
         if payload is None:
             payload = self._wire_payload(message)
+        fd = self.child.stdin.fileno()
+        writable = select.poll()
+        writable.register(fd, select.POLLOUT)
         deadline = time.monotonic() + self.timeout
         while payload:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [self.child.stdin], [], max(0, remaining))[1]:
+            if remaining <= 0 or not writable.poll(math.ceil(remaining * 1000)):
                 raise RuntimeError("renderer stdin timed out")
             try:
-                payload = payload[os.write(self.child.stdin.fileno(), payload):]
+                payload = payload[os.write(fd, payload):]
             except BlockingIOError:
                 continue
+
+    def sample(self):
+        sample = self.recorder.sample()
+        # A final /proc row may have lost the executable at exit. Keep the
+        # observed classification, not argv or a duplicate process history.
+        for row in sample["processes"]:
+            if javascript(row):
+                self.javascript_processes.setdefault(
+                    (row["pid"], row["start_ticks"]),
+                    {key: row[key] for key in ("pid", "name", "exe") if key in row},
+                )
+        return sample
 
     def idle(self, phase, duration):
         self.recorder.mark(phase)
         deadline = time.monotonic() + duration
         while True:
-            sample = self.recorder.sample()
+            sample = self.sample()
             if time.monotonic() >= deadline:
                 return sample
             time.sleep(min(0.05, max(0, deadline - time.monotonic())))
@@ -173,7 +217,7 @@ class Process:
                        source_revision=revision, context=dict(theme=theme))))
         deadline = started + self.timeout
         while time.monotonic() < deadline:
-            self.recorder.sample()
+            self.sample()
             if self.reader_error:
                 raise RuntimeError(self.reader_error)
             try:
@@ -232,6 +276,17 @@ class Process:
             if self.child.poll() is not None and not sample["process_count"] and not self.group_members():
                 if self.child.returncode != 0:
                     raise RuntimeError(f"renderer exited {self.child.returncode}")
+                # The child can exit before the reader checks its final frame.
+                self.stdout_reader.join(timeout=max(0, deadline - time.monotonic()))
+                if self.stdout_reader.is_alive():
+                    raise RuntimeError("renderer stdout did not settle before EOF timeout")
+                if self.reader_error is not None:
+                    raise RuntimeError(self.reader_error)
+                self.stderr_reader.join(timeout=max(0, deadline - time.monotonic()))
+                if self.stderr_reader.is_alive():
+                    raise RuntimeError("renderer stderr did not settle before EOF timeout")
+                if self.stderr_error is not None:
+                    raise RuntimeError(self.stderr_error)
                 return sample
             time.sleep(0.05)
         raise RuntimeError("renderer or its observed children survived EOF")
@@ -335,12 +390,19 @@ def cycles(process, args, source, output, report, *, changed_input):
         report["after_last_context_close"] = item["after_last_context_close"]
 
 
+def ready_protocol(manifest):
+    """Current and historical ready packages advertise their hello version."""
+    protocol = manifest.get("protocol")
+    if type(protocol) is not int or protocol not in (1, 4):
+        raise ValueError(f"{manifest.get('id', 'renderer')}: expected protocol 1 or 4")
+    return protocol
+
+
 def run(args):
     package, output = args.package.resolve(), args.output.resolve()
     manifest_path = package / "extension.json"
-    manifest = json.loads(manifest_path.read_text())
-    if manifest.get("protocol") != 4:
-        raise ValueError("only protocol 4 packages are supported")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    protocol = ready_protocol(manifest)
     command = manifest.get("command")
     if not isinstance(command, list) or not command or not all(isinstance(c, str) for c in command):
         raise ValueError("manifest command must be a nonempty string array")
@@ -348,7 +410,8 @@ def run(args):
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("package executable is missing; build/install it separately")
     # The captured bytes identify exactly the synthetic input we decode.
-    source_bytes = args.source.read_bytes()
+    # CRLF can halve the byte count after normalization; preserve that input.
+    source_bytes = read_fixture(args.source, 2 * MAX_SOURCE_BYTES, "synthetic source exceeds 256 KiB")
     source = source_text(source_bytes)
     if len(source.encode()) > MAX_SOURCE_BYTES:
         raise ValueError("synthetic source exceeds 256 KiB")
@@ -358,9 +421,8 @@ def run(args):
     if not 0 <= cycle_count <= 100:
         raise ValueError("cycles must be 0..100")
     changed_path = getattr(args, "changed_source", None)
-    changed_bytes = changed_path.read_bytes() if changed_path else None
-    if changed_bytes is not None and len(changed_bytes) > MAX_SOURCE_BYTES:
-        raise ValueError("changed synthetic source exceeds 256 KiB")
+    changed_bytes = (read_fixture(changed_path, MAX_SOURCE_BYTES, "changed synthetic source exceeds 256 KiB")
+                     if changed_path else None)
     if changed_path and not cycle_count:
         raise ValueError("--changed-source requires --cycles")
     if cycle_count and not changed_path and len(source.encode()) + 1 + cycle_count > MAX_SOURCE_BYTES:
@@ -373,7 +435,7 @@ def run(args):
     module = sampler(args.sampler.resolve())
     output.mkdir(parents=True, exist_ok=False)
     (output / "source.txt").write_text(source, encoding="utf-8")
-    report = dict(package=manifest["id"], command=command, language=args.language,
+    report = dict(package=manifest["id"], protocol=protocol, command=command, language=args.language,
                   wire_language=language, root_type=root_type, cycle_count=cycle_count,
                   changed_source_mode="fixture" if changed_path else "trailing-whitespace",
                   source_sha256=source_sha256, binary_sha256=sha(executable),
@@ -383,7 +445,7 @@ def run(args):
                   measurement="GUI-free ready-package process; sampled peaks, warm OS cache; no model or backend")
     process = Process(package, command, output, module, args.timeout)
     try:
-        process.send(dict(type="hello", protocol=4,
+        process.send(dict(type="hello", protocol=protocol,
                           features=list(dict.fromkeys([*manifest.get("required_features", []),
                               "surfaces.content.v1", "widgets.svg.v1", "surfaces.content.invalidate.v1"])),
                           server=dict(origin="http://127.0.0.1:1", token="synthetic-unused")))
@@ -417,8 +479,8 @@ def run(args):
             if children(report["after_last_close"], process.child.pid) or process.child.poll() is not None:
                 raise RuntimeError("last close must release children and leave extension alive")
         report["after_eof"] = process.finish()
-        js = [row for row in process.tree.last.values() if javascript(row)]
-        report["javascript_processes"] = [dict(pid=row["pid"], exe=row["exe"], name=row["name"]) for row in js]
+        js = list(process.javascript_processes.values())
+        report["javascript_processes"] = js
         if manifest["id"] in {"mermaid-rust-render", "latex-render"} and js:
             raise RuntimeError("native renderer launched a JavaScript runtime")
         report["ok"] = True
@@ -428,7 +490,7 @@ def run(args):
     finally:
         process.cleanup()
         report["resources"] = process.tree.totals()
-        (output / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        (output / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return report
 
 

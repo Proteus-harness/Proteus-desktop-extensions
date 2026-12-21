@@ -84,16 +84,13 @@ pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<Option<
 
 /// Pick the latest *finished* ordinary request. Missing usage on that request
 /// remains unknown rather than silently displaying an older successful sample.
-pub fn latest(
-    mut snapshot: Value,
-    selected: Option<&Model>,
-) -> Result<Option<Sample>, &'static str> {
+pub fn latest(snapshot: &Value, selected: Option<&Model>) -> Result<Option<Sample>, &'static str> {
     let requests = snapshot
-        .get_mut("requests")
-        .and_then(Value::as_array_mut)
+        .get("requests")
+        .and_then(Value::as_array)
         .ok_or("Журнал скорости недоступен для этого чата.")?;
     let mut latest = None;
-    for request in requests.iter_mut().rev() {
+    for request in requests.iter().rev() {
         if !completed(request) {
             continue;
         }
@@ -116,17 +113,12 @@ pub fn latest(
         return Ok(None);
     };
     let (output, elapsed_ms) = measure(request, request.at("started_at_ms").as_i64(), finished_at)?;
-    // The transport snapshot is no longer needed. Keep only the winner's
-    // owned identity, without copying its provider/model strings.
-    let mut model = request.get_mut("model").and_then(Value::as_object_mut);
-    let mut take = |field| match model.as_mut().and_then(|model| model.swap_remove(field)) {
-        Some(Value::String(name)) => name,
-        _ => String::new(),
-    };
+    // Borrow the SDK snapshot. Only the winner's model identity is retained.
+    let model = request.at("model");
     Ok(Some(Sample {
         model: Model {
-            provider: take("provider"),
-            name: take("model"),
+            provider: model.str("provider").to_owned(),
+            name: model.str("model").to_owned(),
         },
         output,
         elapsed_ms,
@@ -209,7 +201,7 @@ mod tests {
         let mut running = request(10000, json!(999));
         running["status"] = json!("unfinished");
         let sample = latest(
-            json!({"requests":[request(3000,json!(100)),request(2000,json!(90)),helper,running]}),
+            &json!({"requests":[request(3000,json!(100)),request(2000,json!(90)),helper,running]}),
             None,
         )
         .unwrap()
@@ -224,30 +216,30 @@ mod tests {
         for output in [Value::Null, json!(-1), json!(1.5)] {
             assert!(
                 latest(
-                    json!({"requests":[request(2000,json!(100)),request(4000,output)]}),
+                    &json!({"requests":[request(2000,json!(100)),request(4000,output)]}),
                     None
                 )
                 .is_err()
             );
         }
         for end in [1000, 500] {
-            assert!(latest(json!({"requests":[request(end,json!(100))]}), None).is_err());
+            assert!(latest(&json!({"requests":[request(end,json!(100))]}), None).is_err());
         }
         assert_eq!(
-            latest(json!({"requests":[request(2000,json!(0))]}), None)
+            latest(&json!({"requests":[request(2000,json!(0))]}), None)
                 .unwrap()
                 .unwrap()
                 .rate(),
             0.
         );
-        assert!(latest(Value::Null, None).is_err());
+        assert!(latest(&Value::Null, None).is_err());
 
         // The mean accepts fractional times; latest must not reuse the older row.
         let mut row = request(3000, json!(30));
         row["started_at_ms"] = json!(1000.5);
         let v = json!({"requests":[request(2000, json!(60)), row]});
         assert_eq!(mean(&v, None), Some(Some(30.)));
-        assert!(latest(v, None).is_err());
+        assert!(latest(&v, None).is_err());
     }
 
     #[test]
@@ -258,7 +250,7 @@ mod tests {
         };
         assert!(
             latest(
-                json!({"requests":[request(2000,json!(90))]}),
+                &json!({"requests":[request(2000,json!(90))]}),
                 Some(&selected)
             )
             .unwrap()
@@ -280,10 +272,10 @@ mod tests {
         unfinished["finished_at_ms"] = json!(null);
         let snapshot = json!({"requests":[request(3000,json!(50)), other_name,
             request(3000,json!(120)), other_provider, unfinished, request(2500,json!(25))]});
-        let sample = latest(snapshot.clone(), Some(&selected)).unwrap().unwrap();
+        let sample = latest(&snapshot, Some(&selected)).unwrap().unwrap();
         assert_eq!((sample.output, sample.elapsed_ms), (120, 2000));
         assert_eq!(sample.model, selected);
-        let unfiltered = latest(snapshot, None).unwrap().unwrap();
+        let unfiltered = latest(&snapshot, None).unwrap().unwrap();
         assert_eq!((unfiltered.output, unfiltered.elapsed_ms), (500, 4000));
     }
 
@@ -293,17 +285,17 @@ mod tests {
         let mut last = request(i64::MAX, Value::Null);
         last["started_at_ms"] = Value::Null;
         assert_eq!(
-            latest(json!({"requests":[&first, &last]}), None).unwrap_err(),
+            latest(&json!({"requests":[&first, &last]}), None).unwrap_err(),
             "Провайдер не сообщил время начала запроса."
         );
         last["started_at_ms"] = json!(i64::MIN);
         assert_eq!(
-            latest(json!({"requests":[&first, &last]}), None).unwrap_err(),
+            latest(&json!({"requests":[&first, &last]}), None).unwrap_err(),
             "Длительность запроса неизвестна или некорректна."
         );
         last["started_at_ms"] = json!(i64::MAX - 1000);
         assert_eq!(
-            latest(json!({"requests":[&first, &last]}), None).unwrap_err(),
+            latest(&json!({"requests":[&first, &last]}), None).unwrap_err(),
             "Провайдер не сообщил число выходных токенов."
         );
     }

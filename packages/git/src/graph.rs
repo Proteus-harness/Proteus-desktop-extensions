@@ -15,6 +15,11 @@ pub const LANES: usize = 64;
 // lanes and commit offsets stay full width even in very wide merges.
 const _: () = assert!(LANES <= 256 && COLORS <= 256);
 
+#[cfg(test)]
+thread_local! {
+    static VISITED_LINE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn display_lane(column: usize) -> u8 {
     column.min(LANES - 1) as u8
 }
@@ -64,14 +69,60 @@ struct LaneSlot {
     last_commit_end: usize,
 }
 
+// A linear history has exactly one open parent until the next row. Only
+// branching or an unrelated line needs a hash index for multiple parents.
+#[derive(Default)]
+enum ParentRoutes<'a> {
+    #[default]
+    Empty,
+    One(&'a str, usize),
+    Indexed(HashMap<&'a str, InlineList<usize>>),
+}
+
+impl<'a> ParentRoutes<'a> {
+    fn take(&mut self, hash: &str) -> InlineList<usize> {
+        match self {
+            Self::One(parent, lane) if *parent == hash => {
+                let lane = *lane;
+                *self = Self::Empty;
+                InlineList::One(lane)
+            }
+            Self::Indexed(routes) => routes.remove(hash).unwrap_or_default(),
+            _ => InlineList::Empty,
+        }
+    }
+
+    fn push(&mut self, parent: &'a str, lane: usize) {
+        match self {
+            Self::Empty => *self = Self::One(parent, lane),
+            Self::One(first, previous) => {
+                let mut routes = HashMap::from([(*first, InlineList::One(*previous))]);
+                routes.entry(parent).or_default().push(lane);
+                *self = Self::Indexed(routes);
+            }
+            Self::Indexed(routes) => routes.entry(parent).or_default().push(lane),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Indexed(routes) => routes.capacity(),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Graph<'a> {
     lanes: Vec<LaneSlot>,
     // Every lane strictly before this index is active. The candidate itself may be empty.
     first_candidate: usize,
-    parent_to_lanes: HashMap<&'a str, InlineList<usize>>,
+    parent_to_lanes: ParentRoutes<'a>,
     next_color: usize,
     rows: Vec<Row>,
+    #[cfg(test)]
+    vacancy_checks: std::cell::Cell<usize>,
 }
 
 impl<'a> Graph<'a> {
@@ -79,7 +130,11 @@ impl<'a> Graph<'a> {
         let start = self.first_candidate;
         let candidate = self.lanes[start..]
             .iter()
-            .position(|slot| matches!(slot.active, Lane::Empty))
+            .position(|slot| {
+                #[cfg(test)]
+                self.vacancy_checks.set(self.vacancy_checks.get() + 1);
+                matches!(slot.active, Lane::Empty)
+            })
             .map(|offset| start + offset)
             .unwrap_or_else(|| {
                 self.lanes.push(LaneSlot::default());
@@ -99,15 +154,13 @@ impl<'a> Graph<'a> {
 
     fn add(&mut self, hash: &'a str, parents: impl IntoIterator<Item = &'a str>) {
         let row = self.rows.len();
-        let incoming = self.parent_to_lanes.remove(hash).unwrap_or_default();
+        let incoming = self.parent_to_lanes.take(hash);
         let columns = incoming.as_slice();
         let lane = columns
             .iter()
             .min()
             .copied()
             .unwrap_or_else(|| self.first_empty_lane());
-        // Closing incoming lines may make a lower slot available again.
-        self.first_candidate = self.first_candidate.min(lane);
         let color = self.lane_color(lane);
         // Every incoming line ends at this commit. Materialize this row first,
         // then draw closed lines in their original order.
@@ -118,16 +171,26 @@ impl<'a> Graph<'a> {
         });
         for &column in columns {
             self.finish_line(column, lane, row);
+            if column != lane {
+                self.first_candidate = self.first_candidate.min(column);
+            }
         }
         drop(incoming);
+        let mut continues = false;
         for (index, parent) in parents.into_iter().enumerate() {
             let (column, line) = if index == 0 {
+                continues = true;
                 (lane, Lane::First(row))
             } else {
                 (self.first_empty_lane(), Lane::Merge(row))
             };
             self.lanes[column].active = line;
-            self.parent_to_lanes.entry(parent).or_default().push(column);
+            self.parent_to_lanes.push(parent, column);
+        }
+        // The dot's lane stays occupied when it follows a first parent.
+        // Rewind only for a real vacancy, not every visit to a low lane.
+        if !continues {
+            self.first_candidate = self.first_candidate.min(lane);
         }
         self.lanes[lane].last_commit_end = row + 1;
     }
@@ -151,6 +214,8 @@ impl<'a> Graph<'a> {
         } else {
             column
         };
+        #[cfg(test)]
+        VISITED_LINE_ROWS.with(|count| count.set(count.get() + end.saturating_sub(start)));
         for row in start..end {
             let bend = merge && row == start;
             let from = if bend {
@@ -168,8 +233,24 @@ impl<'a> Graph<'a> {
 
     /// Lines to parents outside the loaded commits run off the bottom edge.
     fn finish(mut self) -> Vec<Row> {
+        let bottom = self.rows.len();
+        // After clipping, first-parent endings in the last column have the
+        // same straight segment for each palette color. Remember the suffix
+        // already drawn for that color; merge bends still need their full path.
+        let mut covered_from = [bottom; COLORS];
         for column in 0..self.lanes.len() {
-            self.finish_line(column, column, self.rows.len());
+            let mut end = bottom;
+            if column >= LANES - 1
+                && let Lane::First(start) = self.lanes[column].active
+            {
+                let covered = &mut covered_from[usize::from(self.rows[start].color)];
+                end = *covered;
+                if start >= end {
+                    continue;
+                }
+                *covered = start;
+            }
+            self.finish_line(column, column, end);
         }
         self.rows
     }
@@ -190,11 +271,18 @@ fn put(halves: &mut [Row], index: usize, up: bool, from: usize, to: usize, color
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LAYOUT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Rows of commits listed newest first, each with the hashes of its parents.
 pub fn layout<'a, Parents>(commits: impl IntoIterator<Item = (&'a str, Parents)>) -> Vec<Row>
 where
     Parents: IntoIterator<Item = &'a str>,
 {
+    #[cfg(test)]
+    LAYOUT_BUILDS.set(LAYOUT_BUILDS.get() + 1);
     let commits = commits.into_iter();
     let mut graph = Graph {
         rows: Vec::with_capacity(commits.size_hint().0),
@@ -212,6 +300,102 @@ mod tests {
 
     fn segment(from: u8, to: u8, color: u8) -> Segment {
         Segment { from, to, color }
+    }
+
+    #[test]
+    fn open_clipped_first_parent_lines_do_not_walk_already_drawn_suffixes() {
+        let width = 512;
+        let ids: Vec<_> = (0..width).map(|i| format!("commit-{i}")).collect();
+        let parents: Vec<_> = (0..width).map(|i| format!("unloaded-{i}")).collect();
+        VISITED_LINE_ROWS.with(|count| count.set(0));
+        let rows = layout(ids.iter().zip(&parents).map(|(id, parent)| {
+            (id.as_str(), [parent.as_str()])
+        }));
+        // All 64 display columns still appear, and the clipped column keeps
+        // its full set of palette colors rather than just one straight line.
+        let tail = rows.last().unwrap();
+        assert_eq!(tail.up().len(), LANES - 1 + COLORS);
+        assert_eq!(tail.down().len(), LANES - 1 + COLORS);
+        let clipped = (LANES - 1) as u8;
+        for color in 0..COLORS {
+            assert!(tail.down().contains(&segment(clipped, clipped, color as u8)));
+        }
+        let visited = VISITED_LINE_ROWS.with(std::cell::Cell::get);
+        eprintln!("{width} open first-parent lanes: {visited} visited rows");
+        assert!(visited <= width * (LANES - 1 + COLORS), "walked {visited} line rows");
+    }
+
+    #[test]
+    fn continuing_a_low_branch_does_not_rescan_occupied_lanes() {
+        let main: Vec<_> = (0..=512).map(|i| format!("main-{i}")).collect();
+        let sides: Vec<_> = (0..=1024).map(|i| format!("side-parent-{i}")).collect();
+        let leaves: Vec<_> = (0..=1024).map(|i| format!("side-leaf-{i}")).collect();
+        let mut graph = Graph::default();
+        graph.add(&main[0], [main[1].as_str()]);
+        for i in 0..512 {
+            graph.add(&leaves[i], [sides[i].as_str()]);
+        }
+        graph.vacancy_checks.set(0);
+        for i in 1..512 {
+            graph.add(&main[i], [main[i + 1].as_str()]);
+            graph.add(&leaves[511 + i], [sides[511 + i].as_str()]);
+        }
+        let probes = graph.vacancy_checks.get();
+        assert_eq!(graph.lanes.len(), 1024);
+        assert_eq!(graph.rows[513].lane, 0);
+        assert!(probes <= 511, "511 new lanes inspected {probes} occupied slots");
+        eprintln!("511 new lanes: {probes} vacancy probes");
+    }
+
+    #[test]
+    fn contiguous_linear_history_does_not_allocate_the_parent_index() {
+        let ids: Vec<_> = (0..4096).map(|i| i.to_string()).collect();
+        let mut graph = Graph::default();
+        for (index, id) in ids.iter().enumerate() {
+            graph.add(id, ids.get(index + 1).map(String::as_str));
+            assert_eq!(
+                graph.parent_to_lanes.capacity(),
+                0,
+                "linear routing allocated a hash index at commit {index}"
+            );
+        }
+        let rows = graph.finish();
+        let connection = [segment(0, 0, 0)];
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!((row.lane, row.color), (0, 0));
+            assert_eq!(row.up(), if index == 0 { &[][..] } else { &connection });
+            assert_eq!(
+                row.down(),
+                if index + 1 == rows.len() { &[][..] } else { &connection }
+            );
+        }
+    }
+
+    #[test]
+    fn inline_parent_promotion_preserves_the_indexed_graph_rows() {
+        let ids: Vec<_> = (0..100).map(|i| i.to_string()).collect();
+        for seed in 0..128 {
+            let mut inline = Graph::default();
+            let mut indexed = Graph {
+                parent_to_lanes: ParentRoutes::Indexed(HashMap::new()),
+                ..Graph::default()
+            };
+            for (i, id) in ids[..96].iter().enumerate() {
+                let mut parents = vec![ids[i + 1].as_str()];
+                if i >= seed % 96 {
+                    match (i + seed) % 7 {
+                        0 => parents.clear(), // another history lane
+                        1 => parents[0] = &ids[i + 3], // non-adjacent parent
+                        2 => parents.push(&ids[i + 2]), // merge
+                        3 => parents.push(&ids[i + 1]), // duplicate parent
+                        _ => {}
+                    }
+                }
+                inline.add(id, parents.iter().copied());
+                indexed.add(id, parents.iter().copied());
+            }
+            assert_eq!(inline.finish(), indexed.finish(), "seed {seed}");
+        }
     }
 
     #[test]

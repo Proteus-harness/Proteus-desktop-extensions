@@ -356,3 +356,76 @@ fn eviction_keeps_mounts_alive_until_their_last_close() {
     wait_until(|| !exists(pids[0]));
     h.finish();
 }
+
+#[test]
+fn chat_state_ticks_do_not_resend_mounted_mermaid_diagrams() {
+    let mut h = Harness::new();
+    let session = "/synthetic/session";
+    h.context("ctx", session);
+    let old_source = format!(
+        "flowchart LR\n{}",
+        (0..24)
+            .map(|i| format!(" A{i}[Этап {i:02}]-->A{}\n", i + 1))
+            .collect::<String>()
+    );
+    for view in ["history-left", "history-right"] {
+        let frame = h.render("ctx", session, view, &old_source);
+        assert_eq!(frame["root"]["type"], "svg");
+        assert_eq!(frame["source_revision"], 1);
+    }
+    let starts = h.trace.started();
+    assert_eq!(starts.len(), 1);
+    for turn in 1..=32 {
+        h.send(json!({"type":"session_update", "context":"ctx", "session_dir":session,
+            "update":{"type":"state", "state":{
+                "execution":{"active":{"tick":turn}},
+                "context":{"used":turn * 10,"max":5000},
+                "config":{"model":"synthetic"}
+            }}}));
+    }
+    // This explicit revision is a FIFO barrier after the ordinary state ticks.
+    h.send(json!({"type":"render", "context":"ctx", "session_dir":session,
+        "view":"history-left", "surface":"content", "content":{
+            "language":"mermaid", "source":"flowchart LR\n A[Обновление]-->B", "source_revision":2,
+            "context":{"theme":{
+                "foreground":"#a1b2c3", "background":"#112233", "muted":"#999999",
+                "border":"#555555", "accent":"#99aaff", "danger":"#ff9999",
+                "surface":"#222222", "surface_alt":"#333333",
+                "font_family":"sans-serif", "font_family_mono":"monospace"
+            }}
+        }}));
+    let (mut frames, mut bytes) = (0, 0);
+    let current = loop {
+        let frame = h.receive();
+        assert_eq!(frame["type"], "view", "{frame}");
+        if frame["source_revision"] == 2 {
+            break frame;
+        }
+        assert_eq!(frame["source_revision"], 1);
+        frames += 1;
+        bytes += serde_json::to_vec(&frame).unwrap().len() + 1;
+        assert!(frames <= 64, "ordinary state updates produced extra frames");
+    };
+    eprintln!(
+        "32 state updates across two mounts: {frames} redundant frames, {bytes} compact JSON bytes"
+    );
+    assert_eq!(frames, 0);
+    assert_eq!(current["view"], "history-left");
+    let svg = current["root"]["source"].as_str().unwrap();
+    assert!(svg.contains("Обновление"));
+    assert!(svg.contains("#a1b2c3"));
+
+    // A complete snapshot and an explicitly requested revision keep their
+    // ordinary lifecycle even though incremental state isn't renderer input.
+    h.send(json!({"type":"session_snapshot", "context":"ctx", "session_dir":session,
+        "entries":[], "state":{"config":{"model":"new"}}}));
+    let mut revisions = [h.receive(), h.receive()].map(|frame| {
+        assert_eq!(frame["root"]["type"], "svg");
+        frame["source_revision"].as_u64().unwrap()
+    });
+    revisions.sort_unstable();
+    assert_eq!(revisions, [1, 2]);
+    assert_eq!(h.trace.started(), starts);
+    h.finish();
+    wait_until(|| !exists(starts[0]));
+}

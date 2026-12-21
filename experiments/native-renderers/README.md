@@ -167,3 +167,9 @@ python3 experiments/native-renderers/summarize.py --output target/verification/r
 flowchart: ветвление/слияние, схема сверху вниз с пропуском уровня и обратный
 цикл через ромб. Проверяйте горизонтальные/вертикальные участки, скруглённые
 повороты, подписи и контакт наконечников с фигурами в нативном окне.
+
+
+The ready package's manifest supplies protocol 1 (current) or 4 (historical),
+recorded in the report. JavaScript detection accounts for observed live samples
+even if the final process-table row has lost the executable during exit.
+Short-lived children not observed by the sampler cannot be ruled out.

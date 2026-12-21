@@ -25,6 +25,9 @@ const PREVIEW_TIME: f64 = 1803978000.;
 struct Quota {
     // Only badges and popups can publish a completed quota request.
     live_views: ViewReaders,
+    popup_views: ViewReaders,
+    popup_clock: Option<Instant>,
+    clock_only_poll: Cell<bool>,
     // The SDK owns the session. An active session can have a null model.
     active_config: Option<Rc<Value>>,
     response: Option<std::result::Result<Rc<Value>, String>>,
@@ -103,24 +106,38 @@ impl Extension for Quota {
         if self.expedite_next_poll.take() {
             return Some(Duration::ZERO);
         }
-        if self.request.is_some() {
-            return Some(fetch::POLL);
-        }
-        let left = self.deadline().map_or(Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
-        Some(left.max(fetch::POLL))
+        let now = Instant::now();
+        let network = if self.request.is_some() {
+            fetch::POLL
+        } else {
+            self.deadline()
+                .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+                .max(fetch::POLL)
+        };
+        Some(self.popup_clock.map_or(network, |at| {
+            network.min(at.saturating_duration_since(now))
+        }))
     }
 
     fn poll_ready(&self) -> bool {
-        if let Some(request) = &self.request {
-            return request.pending.begin_poll();
-        }
-        self.due()
+        let network = self
+            .request
+            .as_ref()
+            .map_or_else(|| self.due(), |request| request.pending.begin_poll());
+        let clock = self.popup_clock.is_some_and(|at| Instant::now() >= at);
+        self.clock_only_poll.set(clock && !network);
+        clock || network
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
+        let clock_only = host.is_poll_render() && self.clock_only_poll.get();
+        if clock_only && surface != Surface::Popup {
+            return Ok(());
+        }
         // A view ID can change surface without a close callback.
+        if surface != Surface::Popup {
+            self.release_popup(view);
+        }
         if !live_surface(surface) {
             self.live_views.release(view);
         }
@@ -164,6 +181,7 @@ impl Extension for Quota {
             let opening = self.active_config.as_deref().is_none_or(Value::is_null);
             *self = Quota {
                 live_views: std::mem::take(&mut self.live_views),
+                popup_views: std::mem::take(&mut self.popup_views),
                 ..Quota::default()
             };
             if let Some(config) = active_config
@@ -173,13 +191,23 @@ impl Extension for Quota {
             }
         }
         self.live_views.acquire(host, view);
-        self.refresh(host);
+        if surface == Surface::Popup {
+            self.popup_views.acquire(host, view);
+            self.popup_clock = None;
+        }
+        if !clock_only {
+            self.refresh(host);
+        }
         let reading = self.reading();
         let popup = |children| stack(children).with("gap", "small");
         let message = match reading {
             Reading::Ready(snapshot) => {
                 if surface == Surface::Popup {
-                    host.show(view, popup(view::render(snapshot, now(), hide_zero).0));
+                    let instant = Instant::now();
+                    let wall = now();
+                    let next = view::next_reset_redraw(snapshot, wall);
+                    host.show(view, popup(view::render(snapshot, wall, hide_zero).0));
+                    self.popup_clock = next.map(|wait| instant + wait);
                 } else {
                     Self::present(host, view, snapshot, hide_zero);
                 }
@@ -202,6 +230,7 @@ impl Extension for Quota {
 
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.live_views.release(view);
+        self.release_popup(view);
     }
 
     fn event(&mut self, host: &mut Host, event: &str) {
@@ -251,6 +280,12 @@ impl Extension for Quota {
 }
 
 impl Quota {
+    fn release_popup(&mut self, view: &str) {
+        if self.popup_views.release(view) {
+            self.popup_clock = None;
+        }
+    }
+
     fn restore(&mut self, host: &Host, config: &Value) -> bool {
         let Some(reading) = recent::lookup(host, config) else {
             return false;
@@ -315,9 +350,7 @@ impl Quota {
         let fetch::Reply { received, result } = reply;
         let until = received + REFRESH;
         let result = result.map(Rc::new).map_err(|error| error.to_string());
-        let freshness = share.and_then(|request| {
-            request.publish(self.active_config.as_ref()?, result.as_ref().ok()?, until)
-        });
+        let freshness = share.and_then(|request| request.publish(result.as_ref().ok()?, until));
         self.expiry = Some(freshness.map_or(Expiry::Local(until), Expiry::Reusable));
         self.response = Some(result);
     }

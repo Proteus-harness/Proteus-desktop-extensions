@@ -25,7 +25,7 @@ class BundleTests(unittest.TestCase):
             for folder, executable in ((package, "bin/native"), (other, "outside")):
                 folder.mkdir()
                 (folder / "Cargo.toml").touch()
-                (folder / "extension.json").write_text(json.dumps({"command": [executable, "arg"]}))
+                (folder / "extension.json").write_text(json.dumps({"id": folder.name, "command": [executable, "arg"]}))
             artifact = root / "reported" / "native"
             for build, expected in ((False, root / "custom-target/release/native"), (True, artifact)):
                 reads = []

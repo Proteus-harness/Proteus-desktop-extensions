@@ -44,12 +44,25 @@ pub struct Totals {
     pub output: Option<i64>,
     cache_input: u128,
     cache_hits: u128,
+    cache_unmeasured: usize,
     pub mean: Average,
     pub recent: Average,
     pub last: Option<f64>,
     pub requests: usize,
     /// None until a request can be priced; a known zero is still shown.
-    pub cost: Option<f64>,
+    pub cost: Option<EstimatedCost>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct EstimatedCost {
+    amount: f64,
+    pub requests: usize,
+}
+
+impl EstimatedCost {
+    pub fn display(self) -> String {
+        money(self.amount)
+    }
 }
 
 impl Totals {
@@ -61,6 +74,12 @@ impl Totals {
             })
         };
         summarize(&[row(2400, 180, 1200), row(3100, 90, 2400)])
+    }
+
+    pub(super) fn cache_coverage(&self) -> Option<(usize, usize)> {
+        let measured = self.mean.n;
+        (measured > 0 && self.cache_unmeasured > 0)
+            .then_some((measured, measured + self.cache_unmeasured))
     }
 
     /// Numeric percentage only; each surface chooses its own unit spacing.
@@ -101,8 +120,15 @@ pub fn summarize(requests: &[Value]) -> Totals {
         add_count(&mut total.input, input);
         add_count(&mut total.output, output);
         // Totals above stand on their own; both cache share and pricing need valid input.
-        let Some(input) = input else { continue };
         let raw_cached = count("cached_input_tokens");
+        // Confirmed zero input cannot affect the weighted rate. Missing
+        // input or an unusable cache counter on positive input can.
+        match (input, raw_cached) {
+            (Some(0), _) => {}
+            (Some(input), Some(cached)) if cached <= input => {}
+            _ => total.cache_unmeasured += 1,
+        }
+        let Some(input) = input else { continue };
         if let Some(cached) = raw_cached {
             if cached > input {
                 continue;
@@ -128,7 +154,9 @@ pub fn summarize(requests: &[Value]) -> Totals {
             raw_cached.unwrap_or(0),
             || count("cache_creation_input_tokens").unwrap_or(0),
         ) {
-            *total.cost.get_or_insert(0.) += cost;
+            let estimate = total.cost.get_or_insert_with(EstimatedCost::default);
+            estimate.amount += cost;
+            estimate.requests += 1;
         }
     }
     total
@@ -157,7 +185,7 @@ fn price(
     Some(input + output)
 }
 
-pub fn money(value: f64) -> String {
+fn money(value: f64) -> String {
     let mut text = format!("${value:.6}");
     let point = text.find('.').unwrap_or(text.len());
     while text.ends_with('0') && text.len() > point + 3 {
@@ -186,7 +214,9 @@ mod tests {
         ]);
         let total = summarize(requests.as_array().unwrap());
         assert_eq!((total.input, total.output), (Some(1040), Some(10)));
-        assert_eq!(total.cost.map(money).as_deref(), Some("$0.0056"));
+        let estimate = total.cost.unwrap();
+        assert_eq!(estimate.display(), "$0.0056");
+        assert_eq!((estimate.requests, total.requests), (1, 4));
         assert_eq!(percent(&total).as_deref(), Some("60"));
     }
 

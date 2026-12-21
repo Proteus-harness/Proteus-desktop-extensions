@@ -54,8 +54,6 @@ struct Files {
     git: Git,
     /// Absolute folder of the addressed session.
     cwd: Option<String>,
-    /// Highlighted document; expanding folders does not change it.
-    selected: Option<String>,
     /// Demo selection is local to the settings preview, never the live tree.
     preview_selection: HashMap<String, &'static str>,
     deadline: Option<Instant>,
@@ -106,13 +104,8 @@ impl Extension for Files {
 
     fn event(&mut self, host: &mut Host, event: &str) {
         if event == "navigation_changed"
-            && let Some(document) = host
-                .active_document
-                .as_ref()
-                .and_then(Value::as_str)
-                .filter(|document| !document.is_empty())
+            && let Some(document) = active_document(host)
         {
-            self.selected = Some(document.to_owned());
             self.project.reveal(document);
         }
         if matches!(event, "session_opened" | "run_settled") {
@@ -144,8 +137,6 @@ impl Extension for Files {
         }
         self.preview_selection.remove(view);
         self.finish_mutation(host);
-        self.project
-            .continue_expansion(&mut workspace_listing(host));
         let has_session = host
             .session
             .as_deref()
@@ -160,6 +151,10 @@ impl Extension for Files {
         }
         match surface {
             Surface::Panel => {
+                // Directory traversal belongs to the tree, not its file
+                // previews. Keep the continuation parked until a panel renders.
+                self.project
+                    .continue_expansion(&mut workspace_listing(host));
                 self.refresh(host);
                 let inputs = match self.panel_inputs(host) {
                     Ok(inputs) => inputs,
@@ -217,8 +212,12 @@ impl Extension for Files {
 
 impl Files {
     fn release_panel(&mut self, view: &str) {
-        if self.panel_inputs.remove(view).is_some() && self.panel_inputs.is_empty() {
-            self.project.release_idle_listings(self.selected.as_deref());
+        if let Some(snapshot) = self.panel_inputs.remove(view)
+            && self.panel_inputs.is_empty()
+        {
+            self.project
+                .release_idle_listings(snapshot.inputs.selected.as_deref());
+            self.git.release_folder_colors();
         }
     }
 
@@ -241,7 +240,7 @@ impl Files {
             return;
         }
         match poll_git(&mut self.legacy_git_status) {
-            Ok(git) => self.git = git,
+            Ok(git) => self.git.replace_snapshot(git),
             Err(error) if error.is::<proteus_extension::HttpPending>() => {
                 self.git_pending = true;
                 return;
@@ -312,17 +311,12 @@ impl Files {
             let (line, status) = &mut rows[index];
             *status = git.first_folder(line.id());
         }
-        if self
-            .selected
-            .as_deref()
-            .is_some_and(|selected| !self.project.exists(selected))
-        {
-            self.selected = None;
-        }
         Ok(PanelInputs {
             rows,
             cwd: self.cwd.clone(),
-            selected: self.selected.clone(),
+            // The tree is session-wide, but which document is focused
+            // belongs to the window of this view, including no document.
+            selected: active_document(host).map(str::to_owned),
             error: self.error.clone(),
             repository: self.git.repository,
             truncated,
@@ -520,11 +514,17 @@ impl Files {
                 _ => {}
             }
         } else if matches!(event, "select" | "preview" | "open") && !path.is_empty() {
-            self.selected = Some(path.to_owned());
             self.remember_mode(path, "file");
             host.browse_document(path, event);
         }
     }
+}
+
+fn active_document(host: &Host) -> Option<&str> {
+    host.active_document
+        .as_ref()
+        .and_then(Value::as_str)
+        .filter(|document| !document.is_empty())
 }
 
 fn workspace_listing(host: &Host) -> impl FnMut(&str) -> Result<tree::Listing> + '_ {
@@ -552,11 +552,15 @@ mod tests {
 
     impl Files {
         fn row(&self, line: Line) -> Value {
+            self.row_selected(line, None)
+        }
+
+        fn row_selected(&self, line: Line, selected: Option<&str>) -> Value {
             let status = Self::row_status(&self.git, &line);
             let mut root = Self::panel(&PanelInputs {
                 rows: vec![(line, status)],
                 cwd: self.cwd.clone(),
-                selected: self.selected.clone(),
+                selected: selected.map(str::to_owned),
                 repository: self.git.repository,
                 error: None,
                 truncated: false,
@@ -746,9 +750,116 @@ mod tests {
     }
 
     #[test]
+    fn pending_tree_expansion_waits_until_the_closed_panel_reopens() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let timeout = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    if let Ok((stream, _)) = listener.accept() {
+                        break stream;
+                    }
+                    assert!(Instant::now() < timeout, "expected a fixture request");
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let route = first
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = match route {
+                    "/workspace/diff?path=note.rs" => json!({"patch":"+example"}),
+                    "/workspace/list?path=src" => {
+                        json!({"entries":[{"name":"next","path":"src/next","kind":"directory"}]})
+                    }
+                    "/workspace/list?path=src%2Fnext" => json!({"entries":[]}),
+                    "/workspace/list?path=" => {
+                        json!({"workspace_path":"/fixture","entries":[{"name":"src","path":"src","kind":"directory"}]})
+                    }
+                    _ => panic!("unexpected fixture route {route}"),
+                };
+                log.lock().unwrap().push(route.to_owned());
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut host = Host::default();
+        host.session = Some("/fixture/chat".into());
+        host.server = Some(proteus_extension::Server {
+            origin,
+            token: "fixture".into(),
+        });
+        let mut files = Files::default();
+        files.deadline = Some(Instant::now() + Duration::from_secs(60));
+        files.remember_mode("note.rs", "diff");
+        let old = PanelInputs {
+            cwd: None,
+            selected: None,
+            error: None,
+            repository: false,
+            truncated: false,
+            git_truncated: false,
+            rows: vec![],
+        };
+        assert!(files.panel_root("tree", old, false).is_some());
+        // The last panel closes while the user's Expand all is still waiting.
+        files.project.expand_all("src", &mut |_| {
+            Err(proteus_extension::HttpPending.into())
+        });
+        files.closed(&mut host, "tree");
+        files
+            .render(&mut host, "document", Surface::Document, Some("note.rs"))
+            .unwrap();
+        let while_closed = requests.lock().unwrap().clone();
+        let expanded_while_closed = files.project.is_expanded("src/next");
+        files.render(&mut host, "tree", Surface::Panel, None).unwrap();
+        server.join().unwrap();
+        assert_eq!(while_closed, ["/workspace/diff?path=note.rs"]);
+        assert!(!expanded_while_closed);
+        assert!(files.project.is_expanded("src/next"));
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "/workspace/diff?path=note.rs",
+                "/workspace/list?path=src",
+                "/workspace/list?path=src%2Fnext",
+                "/workspace/list?path=",
+            ]
+        );
+    }
+
+    #[test]
     fn toggling_a_sibling_folder_keeps_the_active_file_highlighted() {
         let mut files = Files::default();
-        files.selected = Some("README.md".into());
         files.project.reveal("src/synthetic.txt");
         let mut load = |path: &str| {
             Ok(tree::Listing::parse(&match path {
@@ -768,12 +879,16 @@ mod tests {
             .unwrap();
 
         // Both actions use the already listed folder and never navigate.
-        let host = Host::default();
+        let mut host = Host::default();
+        host.active_document = Some(json!("README.md"));
         files.file(&host, "src", "select");
         assert!(!files.project.is_expanded("src"));
         files.file(&host, "src", "expand");
         assert!(files.project.is_expanded("src"));
-        let row = files.row(line("README.md", "README.md", LineKind::File));
+        let row = files.row_selected(
+            line("README.md", "README.md", LineKind::File),
+            active_document(&host),
+        );
         assert!(row.bool("selected"));
     }
 
@@ -801,7 +916,7 @@ mod tests {
 
     #[test]
     fn rows_keep_labels_neutral_and_show_status_on_icons() {
-        let mut files = Files {
+        let files = Files {
             cwd: Some("/w/proj".to_owned()),
             git: Git::parse(&json!({"repository": true, "entries": [
                 {"path": "src/main.rs", "status": "modified"},
@@ -846,8 +961,10 @@ mod tests {
                 (clean.str("tone"), clean.str("icon_tone")),
                 (tone, crate::icons::folder_tone("assets"))
             );
-            files.selected = Some("docs".to_owned());
-            let changed = files.row(line("docs", "docs", LineKind::Folder(expanded)));
+            let changed = files.row_selected(
+                line("docs", "docs", LineKind::Folder(expanded)),
+                Some("docs"),
+            );
             assert!(!changed.bool("selected"));
             assert_eq!(
                 (changed.str("tone"), changed.str("icon_tone")),
@@ -859,7 +976,6 @@ mod tests {
             ("README", "README", "default"),
             ("src/main.rs", "main.rs", "warning"),
         ] {
-            files.selected = None;
             let mut expected = files.row(line(path, name, LineKind::File));
             assert_eq!(
                 (expected.str("tone"), expected.str("icon_tone")),
@@ -867,8 +983,10 @@ mod tests {
             );
             assert!(!expected.bool("selected"));
             expected["selected"] = json!(true);
-            files.selected = Some(path.to_owned());
-            assert_eq!(files.row(line(path, name, LineKind::File)), expected);
+            assert_eq!(
+                files.row_selected(line(path, name, LineKind::File), Some(path)),
+                expected
+            );
         }
 
         let root = files.row(Line::labelled(

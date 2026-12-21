@@ -3,6 +3,7 @@ mod cache;
 mod worker;
 
 use std::cell::RefCell;
+use std::io;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -42,6 +43,18 @@ struct Pool {
 }
 
 impl Extension for Mermaid {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        // Diagram input and theme arrive together on the addressed view.
+        // Nothing in a chat snapshot owns a diagram or its worker.
+        Some(|state| *state = Value::Null)
+    }
+
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
+        // Execution, quota and model updates do not change mounted SVGs.
+        // Explicit renders still validate and use their exact input.
+        Some(|_| &Value::Null)
+    }
+
     fn poll(&self) -> Option<Duration> {
         // Only active Content sessions with a server participate in SDK polling.
         // Keep the SVG and its owners; a later cache miss starts a fresh child.
@@ -62,9 +75,11 @@ impl Extension for Mermaid {
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         let mut pool = self.shared.borrow_mut();
-        let root = Self::request_key(host, view, surface)
-            .and_then(|key| pool.root(view, key))
-            .inspect_err(|_| pool.closed(view))?;
+        let root = pool.render_view(
+            view,
+            Self::request(host, view, surface),
+            host.server.is_some(),
+        )?;
         // Content falls back to source; Preview keeps its previous root on failure.
         host.show_transient_root(view, root);
         Ok(())
@@ -76,7 +91,7 @@ impl Extension for Mermaid {
 }
 
 impl Mermaid {
-    fn request_key(host: &Host, view: &str, surface: Surface) -> Result<String> {
+    fn request<'a>(host: &'a Host, view: &str, surface: Surface) -> Result<Request<'a>> {
         ensure!(
             matches!(surface, Surface::Content | Surface::Preview),
             "Mermaid requires a content surface"
@@ -97,24 +112,53 @@ impl Mermaid {
             "Mermaid source exceeds 50,000 bytes"
         );
         let theme = content.and_then(|content| content.context.get("theme"));
-        let key = render_request(source, theme)?;
-        ensure!(key.len() <= 512 * 1024, "Mermaid request is too large");
-        Ok(key)
+        Ok(Request { source, theme })
     }
 }
 
 impl Pool {
+    fn render_view(
+        &mut self,
+        view: &str,
+        request: Result<Request<'_>>,
+        has_server: bool,
+    ) -> Result<Arc<Value>> {
+        let root = request
+            .and_then(|request| self.root_for(view, request))
+            .inspect_err(|_| self.closed(view));
+        // The SDK never polls isolated previews or their nested Content.
+        // Retire compute here, but keep the cached SVG for repeated renders.
+        if !has_server {
+            self.worker.take();
+        }
+        root
+    }
+
+    fn root_for(&mut self, view: &str, request: Request<'_>) -> Result<Arc<Value>> {
+        // A mounted key already passed the request limit and worker validation.
+        // Compare the exact bytes, not hashes or a partial projection of theme.
+        if let Some(root) = self.cache.reuse_mounted(view, |key| request.matches(key)) {
+            return Ok(root);
+        }
+        let key = render_request(request.source, request.theme)?;
+        ensure!(key.len() <= 512 * 1024, "Mermaid request is too large");
+        self.root(view, key)
+    }
+
     fn root(&mut self, view: &str, key: String) -> Result<Arc<Value>> {
         self.cache.resolve(key, view, |key| {
-            // On error the local worker drops here. Only a successful
-            // render starts its next idle period.
+            // Drop the local worker on transport/protocol failure. A completed
+            // negative reply keeps the process reusable, but never caches a view.
             let mut worker = match self.worker.take() {
                 Some((worker, _)) => worker,
                 None => worker::Worker::start(Path::new("worker.mjs"))?,
             };
-            let (key, root) = worker.render(key)?;
+            let rendered = worker.render(key)?;
             self.worker = Some((worker, Instant::now()));
-            Ok((key, Arc::new(root)))
+            match rendered {
+                worker::Rendered::Diagram(key, root) => Ok((key, Arc::new(root))),
+                worker::Rendered::Rejected(message) => Err(anyhow!(message)),
+            }
         })
     }
 
@@ -131,13 +175,40 @@ const SAMPLE: &str = "flowchart LR\n    A[Запрос] --> B{Проверка}\
 
 // Both the worker and the cache use the same compact JSON line. Serialize
 // borrowed fields directly rather than first copying them into a JSON tree.
-fn render_request(source: &str, theme: Option<&Value>) -> serde_json::Result<String> {
-    #[derive(serde::Serialize)]
-    struct Request<'a> {
-        source: &'a str,
-        theme: Option<&'a Value>,
+#[derive(Clone, Copy, serde::Serialize)]
+struct Request<'a> {
+    source: &'a str,
+    theme: Option<&'a Value>,
+}
+
+impl Request<'_> {
+    fn matches(self, key: &str) -> bool {
+        let mut remaining = KeySuffix(key.as_bytes());
+        serde_json::to_writer(&mut remaining, &self).is_ok() && remaining.0.is_empty()
+    }
+}
+
+struct KeySuffix<'a>(&'a [u8]);
+
+impl io::Write for KeySuffix<'_> {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.strip_prefix(chunk).ok_or(io::ErrorKind::InvalidData)?;
+        Ok(chunk.len())
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNED_REQUEST_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn render_request(source: &str, theme: Option<&Value>) -> serde_json::Result<String> {
+    #[cfg(test)]
+    OWNED_REQUEST_ENCODINGS.with(|count| count.set(count.get() + 1));
     serde_json::to_string(&Request { source, theme })
 }
 
@@ -145,6 +216,32 @@ fn render_request(source: &str, theme: Option<&Value>) -> serde_json::Result<Str
 mod preview_tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejected_diagram_leaves_live_worker_available_for_other_views() {
+        let theme = json!({
+            "foreground":"#e8e8ed", "background":"#11131a", "muted":"#8b8d98",
+            "border":"#424454", "accent":"#8aabff", "danger":"#ff7e88",
+            "surface":"#242633", "surface_alt":"#303344"
+        });
+        let mut pool = Pool::default();
+        let first = render_request(SAMPLE, Some(&theme)).unwrap();
+        let old = pool.root("visible", first.clone()).unwrap();
+        let pid = |pool: &Pool| pool.worker.as_ref().map(|(worker, _)| worker.process_id());
+        let initial_pid = pid(&pool);
+        let bad = render_request("not a Mermaid diagram", Some(&theme)).unwrap();
+        assert!(pool.root("rejected", bad).is_err());
+        pool.closed("rejected");
+        assert_eq!(pid(&pool), initial_pid);
+        assert!(Arc::ptr_eq(&old, &pool.root("visible", first).unwrap()));
+        let next = render_request("flowchart LR\n X-->Y", Some(&theme)).unwrap();
+        pool.root("next", next).unwrap();
+        assert_eq!(pid(&pool), initial_pid);
+        pool.closed("visible");
+        pool.closed("next");
+        assert_eq!(pid(&pool), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -173,12 +270,75 @@ mod preview_tests {
     }
 
     #[test]
+    fn serverless_preview_releases_compute_but_keeps_its_svg() {
+        let theme = json!({
+            "foreground": "#eeeeee", "background": "#121212", "muted": "#979797",
+            "border": "#555555", "accent": "#8888ff", "danger": "#ff4444",
+            "surface": "#222222", "surface_alt": "#333333",
+        });
+        let request = Request { source: SAMPLE, theme: Some(&theme) };
+        let mut pool = Pool::default();
+        let first = pool.render_view("preview", Ok(request), false).unwrap();
+        assert!(
+            pool.worker.is_none(),
+            "a serverless preview has no idle poll"
+        );
+        assert!(pool.cache.has_views());
+        let again = pool.render_view("preview", Ok(request), false).unwrap();
+        assert!(
+            pool.worker.is_none(),
+            "an unchanged preview needs no worker"
+        );
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    #[test]
     fn pele_preview_passes_host_theme_through_the_production_request_builder() {
         let theme = json!({"foreground":"#abcdef","background":"#112233","radius_lg":16});
         let request: Value =
             serde_json::from_str(&render_request(SAMPLE, Some(&theme)).unwrap()).unwrap();
         assert_eq!(request["theme"], theme);
         assert_eq!(request["source"], SAMPLE);
+    }
+
+    #[test]
+    fn exact_mounted_request_reuses_svg_without_reallocating_json() {
+        let source = format!("{SAMPLE}%% {}\n", "Заметка 🦀 ".repeat(2_000));
+        let theme = json!({
+            "foreground":"#eeeeee","background":"#111111","muted":"#999999",
+            "border":"#555555","accent":"#99aaff","danger":"#ff9999",
+            "surface":"#222222","surface_alt":"#333333"
+        });
+        let request = Request {
+            source: &source,
+            theme: Some(&theme),
+        };
+        let root = Arc::new(json!({"type":"svg","source":"<svg/>"}));
+        let key = render_request(request.source, request.theme).unwrap();
+        assert!(key.len() > 32 * 1024);
+        let mut pool = Pool::default();
+        pool.cache.insert(key, "diagram", Arc::clone(&root));
+
+        OWNED_REQUEST_ENCODINGS.with(|count| count.set(0));
+        for _ in 0..32 {
+            assert!(Arc::ptr_eq(&pool.root_for("diagram", request).unwrap(), &root));
+        }
+        let encodings = OWNED_REQUEST_ENCODINGS.with(std::cell::Cell::get);
+        assert_eq!(
+            encodings, 0,
+            "already mounted input serialized to {encodings} owned JSON strings"
+        );
+        assert!(pool.worker.is_none());
+
+        // A different mount is still a normal cache lookup, and exact
+        // source/theme changes cannot inherit the previous mount's SVG.
+        assert!(Arc::ptr_eq(&pool.root_for("sibling", request).unwrap(), &root));
+        for (source, theme) in [("# changed", theme.clone()), (&source, json!({"different":true}))] {
+            let request = Request { source, theme: Some(&theme) };
+            let other = Arc::new(json!({"type":"svg","source":"<svg><!-- new --></svg>"}));
+            pool.cache.insert(render_request(source, Some(&theme)).unwrap(), "other", Arc::clone(&other));
+            assert!(Arc::ptr_eq(&pool.root_for("diagram", request).unwrap(), &other));
+        }
     }
 
     #[test]
@@ -192,6 +352,10 @@ mod preview_tests {
             for theme in std::iter::once(None).chain(themes.iter().map(Some)) {
                 let old = json!({"source": source, "theme": theme}).to_string();
                 assert_eq!(render_request(source, theme).unwrap(), old);
+                let request = Request { source, theme };
+                assert!(request.matches(&old));
+                assert!(!request.matches(&format!("{old} ")));
+                assert!(!request.matches(&old[..old.len() - 1]));
             }
         }
     }

@@ -1,11 +1,39 @@
 //! Quota details use the provider's own heading and compact progress rows.
 
+use std::time::Duration;
+
 use proteus_extension::ui::{Node, button, kv, note, progress, row, stack, text};
 use proteus_extension::{Value, ValueExt, local, local_time};
 
 use crate::describe::{
     BucketStatus, bucket_name, credit_caption, decimal_comma, include_window, window_line,
 };
+
+/// Wake at the next change of an already visible reset label, not every tick
+/// of the clock. This deadline is independent of provider freshness.
+pub(super) fn next_reset_redraw(snapshot: &Value, now: f64) -> Option<Duration> {
+    snapshot
+        .list("buckets")
+        .iter()
+        .flat_map(|bucket| bucket.list("windows"))
+        .filter_map(|window| {
+            window.f64("used_percent")?;
+            let left = window.f64("resets_at")? - now;
+            if left <= 0. {
+                return None;
+            }
+            let delay = if left < 60. {
+                left
+            } else if left == 60. {
+                0.
+            } else {
+                let phase = left % 60.;
+                if phase == 0. { 60. } else { phase }
+            };
+            Some(Duration::from_secs_f64(delay.max(0.05)))
+        })
+        .min()
+}
 
 /// Detail nodes and the enforced remainder for a preview's badge.
 pub fn render(snapshot: &Value, now: f64, hide_zero_credits: bool) -> (Vec<Value>, Option<f64>) {
@@ -99,7 +127,15 @@ fn amount(value: &Value) -> Option<Vec<(&'static str, String)>> {
     let used = value.f64("used")?;
     let limit = value.f64("limit")?;
     let unit = value.opt_str("unit")?;
-    let format = |n: f64| decimal_comma(format!("{n:.2} {unit}"));
+    let format = |n: f64| {
+        // Like the percent label, a positive provider amount rounded to
+        // zero is not evidence that nothing was spent or nothing remains.
+        if n > 0. && n < 0.005 {
+            format!("<0,01 {unit}")
+        } else {
+            decimal_comma(format!("{n:.2} {unit}"))
+        }
+    };
     Some(vec![
         ("Потрачено", format(used)),
         ("Лимит", format(limit)),
@@ -111,6 +147,29 @@ fn amount(value: &Value) -> Option<Vec<(&'static str, String)>> {
 mod tests {
     use super::*;
     use proteus_extension::json;
+
+    #[test]
+    fn reset_clock_wakes_only_at_a_visible_label_boundary() {
+        let delay = |left| {
+            next_reset_redraw(&json!({"buckets":[{"windows":[
+                {"used_percent":10,"resets_at":1000. + left},
+                {"resets_at":1000.001},
+                {"used_percent":10,"resets_at":999.},
+            ]}]}), 1000.)
+        };
+        for (left, ms) in [
+            (179.5, 59_500),
+            (120., 60_000),
+            (61., 1_000),
+            (60., 50),
+            (59.5, 59_500),
+            (1.25, 1_250),
+            (0.01, 50),
+        ] {
+            assert_eq!(delay(left), Some(Duration::from_millis(ms)), "{left}");
+        }
+        assert_eq!(delay(0.), None);
+    }
 
     #[test]
     fn credits_diagnostics_do_not_authorize_a_popup_card() {
@@ -193,6 +252,39 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|node| node["text"] == "Лимит исчерпан")
+            );
+        }
+    }
+
+    #[test]
+    fn the_budget_table_distinguishes_sub_cent_values_and_confirmed_zero() {
+        for (used, limit, expected_spent, expected_left) in [
+            (0., 1., "0,00 USD", "1,00 USD"),
+            (0.0004, 1., "<0,01 USD", "1,00 USD"),
+            (0.997, 1., "1,00 USD", "<0,01 USD"),
+            (0.006, 1., "0,01 USD", "0,99 USD"),
+            (1., 1., "1,00 USD", "0,00 USD"),
+            (1.15, 1., "1,15 USD", "0,00 USD"),
+        ] {
+            let snapshot = json!({"buckets":[{"id":"quoted", "windows":[{
+                "id":"budget", "used_percent":100. * used / limit,
+                "amount":{"used":used,"limit":limit,"unit":"USD"}
+            }]}]});
+            let (nodes, remaining) = render(&snapshot, 1_700_000_000., true);
+            let window = &nodes[0]["children"];
+            assert_eq!(window[3]["type"], "table");
+            assert_eq!(
+                window[3]["rows"],
+                json!([
+                    ["Потрачено", expected_spent],
+                    ["Лимит", "1,00 USD"],
+                    ["Осталось", expected_left]
+                ]),
+                "used={used} limit={limit}"
+            );
+            assert_eq!(
+                remaining,
+                Some((100.0_f64 - 100. * used / limit).max(0.))
             );
         }
     }

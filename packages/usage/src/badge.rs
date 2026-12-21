@@ -61,6 +61,14 @@ impl Mode {
         !matches!(self, Self::Title | Self::Icon)
     }
 
+    pub(super) fn cache_notice(self, totals: &Totals) -> Option<String> {
+        if !matches!(self, Self::Cache | Self::All) {
+            return None;
+        }
+        let (measured, eligible) = totals.cache_coverage()?;
+        Some(format!("Cache hit: данные по {measured} из {eligible} запросов."))
+    }
+
     pub(super) fn face(self, preferences: &Preferences, totals: &Totals) -> Value {
         let token_format = || LENGTH.selected(preferences).2;
         let count = |n| token_format()(Some(n));

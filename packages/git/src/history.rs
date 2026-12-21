@@ -10,7 +10,7 @@ use proteus_extension::{Host, Result, Value, ValueExt, json};
 
 use crate::Git;
 use crate::cache::CommitView;
-use crate::graph::{self, Segment};
+use crate::graph::{Row, Segment};
 use crate::history_data::{Log, LogEntry, RefKind, oid_matches};
 use crate::model::Document;
 
@@ -57,11 +57,12 @@ fn segments(segments: &[Segment]) -> Vec<Value> {
 }
 
 /// Project commits newest first into the graph document's lanes widget.
-pub(super) fn graph_widget(entries: &[LogEntry], selected: Option<&str>) -> Value {
-    let layout = graph::layout(entries.iter().map(|entry| {
-        let parents = entry.parents.ids();
-        (entry.hash(), parents)
-    }));
+pub(super) fn graph_widget(log: &mut Log, selected: Option<&str>) -> Value {
+    let (entries, layout) = log.graph_rows();
+    graph_with_layout(entries, &layout, selected)
+}
+
+fn graph_with_layout(entries: &[LogEntry], layout: &[Row], selected: Option<&str>) -> Value {
     let rows = entries
         .iter()
         .zip(layout)
@@ -173,15 +174,25 @@ pub fn panel_contents(entries: &[LogEntry], changes: &Value, now: f64) -> Vec<Va
 pub(super) struct Pages<const ALL: bool> {
     pub(super) loaded: Option<Log>,
     pub(super) pending: bool,
+    cache_generation: u64,
 }
 
 impl<const ALL: bool> Pages<ALL> {
-    fn fetch_log(host: &Host, skip: usize) -> Result<Log> {
+    pub(super) fn invalidate(&mut self) {
+        self.loaded = None;
+        // An offset is scoped to the loaded ordering. Don't revive a cached
+        // page zero (or its tail) during the SDK's short reuse window.
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+    }
+
+    fn fetch_log(host: &Host, skip: usize, cache_generation: u64) -> Result<Log> {
         let (limit, skip) = (PAGE.to_string(), skip.to_string());
         let scope = if ALL { "true" } else { "false" };
-        let page = host.deferred_shared_api(
+        let generation = (cache_generation != 0).then(|| cache_generation.to_string());
+        let page = host.deferred_shared_api_for_revision(
             "/workspace/log",
             &[("limit", &limit), ("skip", &skip), ("all", scope)],
+            generation.as_deref(),
         )?;
         Ok(Log::decode_page(&page, ALL))
     }
@@ -189,22 +200,23 @@ impl<const ALL: bool> Pages<ALL> {
     pub(super) fn load(&mut self, host: &Host) -> Result<&mut Log> {
         Ok(match &mut self.loaded {
             Some(log) => log,
-            slot => slot.insert(Self::fetch_log(host, 0)?),
+            slot => slot.insert(Self::fetch_log(host, 0, self.cache_generation)?),
         })
     }
 
     pub(super) fn more(&mut self, host: &Host) -> Result {
+        let generation = self.cache_generation;
         let log = self.load(host)?;
         // A second click may arrive after the last page removed the button.
         // An exhausted graph has no next offset, just like branch history.
         if !log.more || (!ALL && !log.can_page_branch()) {
             return Ok(());
         }
-        let page = Self::fetch_log(host, log.entries.len())?;
-        if ALL {
-            log.append_page(page);
-        } else {
-            Log::append_branch_page(&mut self.loaded, page);
+        let page = Self::fetch_log(host, log.entries.len(), generation)?;
+        if !log.append_compatible_page::<ALL>(page) {
+            // A different HEAD owns a different offset space. Fence both
+            // the loaded rows and the SDK's cached page zero.
+            self.invalidate();
         }
         Ok(())
     }
@@ -341,12 +353,43 @@ mod tests {
     use super::*;
 
     fn rows(entries: &[LogEntry], selected: Option<&str>) -> Vec<Value> {
-        let mut root = graph_widget(entries, selected);
+        let mut root = graph_with_layout(entries, &crate::history_data::layout(entries), selected);
         assert_eq!((root.str("id"), root.str("action")), ("graph", "graph_log"));
         let Value::Array(rows) = root["rows"].take() else {
             panic!("graph widget must own its projected rows");
         };
         rows
+    }
+
+    #[test]
+    fn graph_redraw_reuses_topology_until_entries_change() {
+        let commit = |i: usize| json!({
+            "hash":format!("node{i}"), "summary":format!("change {i}"),
+            "parents": [format!("node{}", i + 1)]
+        });
+        let mut git = Git::default();
+        let mut log = Log::from_page(json!({"entries":(0..256).map(commit).collect::<Vec<_>>()}));
+        let host = Host::default();
+        git.graph.loaded = Some(log);
+        crate::graph::LAYOUT_BUILDS.set(0);
+        let a = git.graph_document(&host).unwrap();
+        git.graph_query.set("change");
+        let b = git.graph_document(&host).unwrap();
+        assert_ne!(a, b, "the search control still updates");
+        let c = git.graph_document(&host).unwrap();
+        assert_eq!(b, c, "an unchanged graph renders the same widget tree");
+        log = git.graph.loaded.take().unwrap();
+        log.entries.extend(Log::from_page(json!({"entries":[]})).entries);
+        git.graph.loaded = Some(log);
+        assert_eq!(c, git.graph_document(&host).unwrap());
+        let builds = crate::graph::LAYOUT_BUILDS.get();
+        log = git.graph.loaded.take().unwrap();
+        log.entries.extend(Log::from_page(json!({"entries":[commit(256)]})).entries);
+        git.graph.loaded = Some(log);
+        assert_ne!(c, git.graph_document(&host).unwrap(), "new page changes the graph");
+        eprintln!("topology builds: {builds} before append, {} total", crate::graph::LAYOUT_BUILDS.get());
+        assert_eq!(builds, 1);
+        assert_eq!(crate::graph::LAYOUT_BUILDS.get(), 2);
     }
 
     #[test]

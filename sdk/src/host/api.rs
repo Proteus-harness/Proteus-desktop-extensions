@@ -89,6 +89,26 @@ impl Host {
     /// client's resident window. Only a successful `tool:null` means absence;
     /// HTTP 409 remains an [`ApiError`] while the server cache is not ready.
     pub fn latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
+        self.check_tool_state_request(name)?;
+        Self::decode_tool_state(name, self.api("/history/tool-state", &[("name", name)])?)
+    }
+
+    /// The same checked read, without blocking the protocol callback.
+    /// HttpPending wakes the attached views when the scoped reply is ready.
+    pub fn deferred_latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
+        const PATH: &str = "/history/tool-state";
+        self.check_tool_state_request(name)?;
+        let query = [("name", name)];
+        let reply = if self.deferred_http {
+            let shared = self.http_reads.borrow_mut().read_session_only(self, PATH, &query)?;
+            std::sync::Arc::unwrap_or_clone(shared)
+        } else {
+            self.api(PATH, &query)?
+        };
+        Self::decode_tool_state(name, reply)
+    }
+
+    fn check_tool_state_request(&self, name: &str) -> Result<()> {
         if !self.has_feature("session.tool_state.v1") {
             bail!("клиент не поддерживает session.tool_state.v1");
         }
@@ -98,7 +118,10 @@ impl Host {
         if name.is_empty() {
             bail!("имя инструмента не задано");
         }
-        let mut response = self.api("/history/tool-state", &[("name", name)])?;
+        Ok(())
+    }
+
+    fn decode_tool_state(name: &str, mut response: Value) -> Result<Option<Value>> {
         if response.opt_str("revision").is_none_or(str::is_empty) {
             bail!("tool-state: отсутствует revision");
         }

@@ -261,11 +261,52 @@ fn completing_one_history_page_preserves_the_other_request() {
     fake.act("graph_more", Value::Null);
     assert!(fake.git.log.pending);
     assert_eq!(fake.git.graph.loaded.as_ref().unwrap().entries.len(), 2);
-    fake.git.continue_history(&fake.host);
-    assert_eq!(fake.git.log.loaded.as_ref().unwrap().entries.len(), 2);
     let reads = log_reads(&fake);
     fake.git.continue_history(&fake.host);
+    assert_eq!(log_reads(&fake), reads, "no branch read while History is hidden");
+    assert!(fake.git.log.pending);
+    assert_eq!(fake.git.log.loaded.as_ref().unwrap().entries.len(), 1);
+    fake.git.select_panel_tab("test", Some(1));
+    fake.git.panel(&fake.host, "test");
+    assert_eq!(fake.git.log.loaded.as_ref().unwrap().entries.len(), 2);
+    assert!(!fake.git.log.pending);
+    let reads = log_reads(&fake);
+    fake.git.panel(&fake.host, "test");
     assert_eq!(log_reads(&fake), reads, "both requests have settled");
+}
+
+#[test]
+fn graph_pages_do_not_mix_different_heads() {
+    let mut fake = Fake::new();
+    let page = |head: &str, row: &str, more: bool| json!({"head":head,"has_more":more,"entries":[{"hash":row,"summary":row}]});
+    let update = |fake: &Fake, page: Value| {
+        fake.responses
+            .lock()
+            .unwrap()
+            .insert("/workspace/log".into(), page);
+    };
+    let old_head = "a".repeat(40);
+    let new_head = "b".repeat(40);
+    update(&fake, page(&old_head, "old-top", true));
+    fake.git.graph.load(&fake.host).unwrap();
+    update(&fake, page(&new_head, "new-older", false));
+    fake.act("graph_more", Value::Null);
+    assert!(
+        fake.git.graph.loaded.is_none(),
+        "a next page from another HEAD cannot be joined to the old offset"
+    );
+    assert!(!fake.git.graph.pending && fake.git.error.is_none());
+    update(&fake, page(&new_head, "new-top", true));
+    fake.git.graph.load(&fake.host).unwrap();
+    update(&fake, page(&new_head, "new-older", false));
+    fake.act("graph_more", Value::Null);
+    let log = fake.git.graph.loaded.as_ref().unwrap();
+    assert_eq!(
+        log.entries.iter().map(|row| row.hash()).collect::<Vec<_>>(),
+        ["new-top", "new-older"]
+    );
+    assert!(!log.more);
+    assert_eq!(log_reads(&fake), 4);
 }
 
 #[test]
@@ -360,10 +401,10 @@ fn branch_names_release_the_snapshot_and_keep_legacy_blank_rows() {
         true,
     ]});
     let first = response["branches"][0].str("name").as_ptr();
-    let names = crate::branch_names(&response);
+    let names: Vec<_> = crate::branch_names(&response).map(str::to_owned).collect();
     let shared = Arc::new(response);
     let source = Arc::downgrade(&shared);
-    let projected = crate::branch_names(&shared);
+    let projected: Vec<_> = crate::branch_names(&shared).map(str::to_owned).collect();
     assert_eq!(Arc::strong_count(&shared), 1);
     assert_eq!(shared["branches"][0]["upstream"], "unused");
     assert_eq!(shared["branches"][0].str("name").as_ptr(), first);
@@ -372,8 +413,8 @@ fn branch_names_release_the_snapshot_and_keep_legacy_blank_rows() {
     assert!(source.upgrade().is_none());
     assert_eq!(projected, names);
     assert_eq!(names, ["папка/β", "папка/β", "", "", "", "", "", ""]);
-    assert!(crate::branch_names(&json!({"branches":{}})).is_empty());
-    assert!(crate::branch_names(&Value::Null).is_empty());
+    assert!(crate::branch_names(&json!({"branches":{}})).next().is_none());
+    assert!(crate::branch_names(&Value::Null).next().is_none());
 }
 
 #[test]
@@ -470,7 +511,7 @@ fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
         json!({"current":"new","branches":[{"name":"new"},{"name":"main"}]}),
     );
     fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
-    let root = fake.git.branch_picker(&fake.host).unwrap();
+    let root = fake.git.branch_picker(&fake.host, "popup").unwrap().unwrap();
     let picker = find(&root, "picker").unwrap();
     assert_eq!(picker["options"][0]["value"], "new");
     assert_eq!(picker["options"][0]["selected"], true);
@@ -481,7 +522,7 @@ fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
         json!({"current":null,"branches":[{"name":"main"}]}),
     );
     fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
-    let root = fake.git.branch_picker(&fake.host).unwrap();
+    let root = fake.git.branch_picker(&fake.host, "popup").unwrap().unwrap();
     assert_eq!(
         find(&root, "picker").unwrap()["options"][0]["selected"],
         false
@@ -536,6 +577,46 @@ fn external_ref_changes_invalidate_catalog_and_decorations_without_a_head_change
             && fake.git.log.loaded.is_none()
             && fake.git.graph.loaded.is_none()
     );
+}
+
+#[test]
+fn branch_picker_publication_tracks_exact_order_selection_and_truncation() {
+    let mut fake = Fake::new();
+    let route = "/workspace/branches";
+    for (response, unchanged) in [
+        (
+            json!({"current":"main","branches":[{"name":"main"},{"name":"topic"}]}),
+            true,
+        ),
+        (
+            json!({"current":"main","branches":[{"name":"main","extra":true},{"name":"topic"}]}),
+            true,
+        ),
+        (
+            json!({"current":"main","branches":[{"name":"topic"},{"name":"main"}]}),
+            false,
+        ),
+        (
+            json!({"current":"topic","branches":[{"name":"topic"},{"name":"main"}]}),
+            false,
+        ),
+        (
+            json!({"current":"topic","truncated":true,"branches":[{"name":"topic"},{"name":"main"}]}),
+            false,
+        ),
+    ] {
+        for id in ["popup-a", "popup-b"] {
+            assert!(fake.git.branch_picker(&fake.host, id).unwrap().is_some());
+        }
+        fake.git.closed(&mut fake.host, "popup-a");
+        assert!(!fake.git.shown_branches.contains("popup-a"));
+        assert!(fake.git.shown_branches.contains("popup-b"));
+
+        fake.responses.lock().unwrap().insert(route.into(), response);
+        fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
+        fake.git.branch_snapshot(&fake.host).unwrap();
+        assert_eq!(fake.git.shown_branches.contains("popup-b"), unchanged);
+    }
 }
 
 #[test]
@@ -1016,6 +1097,47 @@ fn history_and_documents_render() {
         .document(&fake.host, "test", &crate::model::Document::Graph)
         .unwrap();
     assert!(find(&root, "lanes").is_some());
+}
+
+#[test]
+fn worktree_operation_failure_survives_read_only_navigation_until_retry() {
+    let mut fake = Fake::new();
+    fake.git.branch_snapshot(&fake.host).unwrap();
+    let notice = "nothing is staged to commit";
+    fake.fail.store(true, Ordering::SeqCst);
+    fake.act("stage", json!(["src/a.rs"]));
+    assert_eq!(fake.last().0, "/workspace/stage");
+    assert_eq!(fake.git.error.as_deref(), Some(notice));
+    let initial_requests = fake.calls.lock().unwrap().len();
+    for (action, value) in [
+        ("copy_path", json!("src/a.rs")),
+        ("toggle_editor", Value::Null),
+        ("group", json!("staging")),
+        ("open_commit", json!("abc1234")),
+        ("graph_search", json!("Last")),
+    ] {
+        fake.act(action, value);
+        assert_eq!(
+            fake.git.error.as_deref(),
+            Some(notice),
+            "{action} erased an unrelated worktree error"
+        );
+    }
+    assert_eq!(fake.calls.lock().unwrap().len(), initial_requests);
+    assert!(
+        fake.git.panel(&fake.host, "panel").to_string().contains(notice)
+    );
+
+    fake.fail.store(false, Ordering::SeqCst);
+    fake.act("stage", json!(["src/a.rs"]));
+    assert_eq!(fake.last().0, "/workspace/stage");
+    assert!(fake.git.error.is_none());
+
+    fake.fail.store(true, Ordering::SeqCst);
+    fake.act("stage", json!(["src/a.rs"]));
+    assert_eq!(fake.git.error.as_deref(), Some(notice));
+    fake.act("refresh", Value::Null);
+    assert!(fake.git.error.is_none());
 }
 
 #[test]
@@ -1736,6 +1858,37 @@ fn branch_failure_keeps_the_loaded_worktree_and_editor() {
 }
 
 #[test]
+fn graph_page_failure_stays_in_graph_and_retry_keeps_the_worktree_notice() {
+    let mut fake = panel_view_fixture();
+    fake.git.branches = None;
+    fake.git.branch_snapshot(&fake.host).unwrap();
+    fake.git.graph.loaded = Some(Log::from_page(reply("/workspace/log")));
+    fake.git.error = Some("existing worktree notice".into());
+    fake.fail.store(true, Ordering::SeqCst);
+
+    fake.act("graph_more", Value::Null);
+    let graph = fake.git.graph_document(&fake.host).unwrap();
+    let panel = fake.git.panel(&fake.host, "changes");
+    let contains = |body: &str| body.contains("nothing is staged to commit");
+    let (graph_error, worktree_error) = (
+        contains(&serde_json::to_string(&graph).unwrap()),
+        contains(&panel.to_string()),
+    );
+    eprintln!("paging failure: graph={graph_error}, worktree={worktree_error}");
+    assert!(graph_error);
+    assert!(!worktree_error);
+    assert!(panel.to_string().contains("existing worktree notice"));
+    assert_eq!(fake.git.graph.loaded.as_ref().unwrap().entries.len(), 1);
+
+    fake.fail.store(false, Ordering::SeqCst);
+    fake.act("graph_more", Value::Null);
+    assert_eq!(fake.git.graph.loaded.as_ref().unwrap().entries.len(), 2);
+    let graph = fake.git.graph_document(&fake.host).unwrap();
+    assert!(!contains(&serde_json::to_string(&graph).unwrap()));
+    assert_eq!(fake.git.error.as_deref(), Some("existing worktree notice"));
+}
+
+#[test]
 fn modern_amend_is_bound_to_full_head_not_other_refs() {
     use super::AmendDraft;
     let mut fake = Fake::new();
@@ -1767,4 +1920,45 @@ fn modern_amend_is_bound_to_full_head_not_other_refs() {
     fake.act("amend", Value::Null);
     assert!(!fake.git.amend());
     assert_eq!(&*fake.git.message, "my own");
+}
+
+#[test]
+fn history_keeps_the_changes_count_without_building_its_hidden_file_tree() {
+    let mut fake = panel_view_fixture();
+    let mut status = changes();
+    status["entries"] = Value::Array((0..512)
+        .map(|i| json!({"path":format!("src/file-{i:03}.rs"),
+            "status":"modified","staged":null,"unstaged":"modified","added":3,"deleted":1}))
+        .collect());
+    fake.git.update(status.clone());
+
+    let changes_tab = |root: &Value| find(root, "tabs").unwrap()["tabs"][0].clone();
+    let row_count = |root: &Value| find(root, "tree").map_or(0, |tree| tree.list("rows").len());
+    let before = changes_tab(&fake.git.panel(&fake.host, "right"));
+    assert_eq!(before["count"], 512);
+    assert_eq!(row_count(&before), 513); // 512 files plus the section header.
+
+    select_panel_tab(&mut fake, "left", json!(1));
+    let history_panel = fake.git.panel(&fake.host, "left");
+    let hidden = changes_tab(&history_panel);
+    assert_eq!(hidden["count"], 512);
+    let rows = row_count(&hidden);
+    eprintln!("hidden Changes tab: {rows} rows, {} JSON bytes", hidden.to_string().len());
+    assert_eq!(rows, 0);
+    assert!(find(panel_history(&history_panel), "list").is_some());
+    assert_eq!(changes_tab(&fake.git.panel(&fake.host, "right")), before);
+
+    status["entries"].as_array_mut().unwrap().push(json!({
+        "path":"src/new.rs","status":"modified","staged":null,"unstaged":"modified"
+    }));
+    fake.git.update(status);
+    let hidden = changes_tab(&fake.git.panel(&fake.host, "left"));
+    assert_eq!(hidden["count"], 513);
+    assert_eq!(row_count(&hidden), 0);
+
+    select_panel_tab(&mut fake, "left", json!(0));
+    let restored = changes_tab(&fake.git.panel(&fake.host, "left"));
+    assert_eq!(row_count(&restored), 514);
+    assert_eq!(restored, changes_tab(&fake.git.panel(&fake.host, "right")));
+    assert!(restored.to_string().contains("file:src/new.rs"));
 }

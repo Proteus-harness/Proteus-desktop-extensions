@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import tarfile
+from tempfile import TemporaryDirectory
 import urllib.request
 
 VERSION = "1.12.0"
@@ -43,8 +44,17 @@ def main():
     contents["pele.mjs"] = source.encode()
     if hashlib.sha256(contents["pele.mjs"]).hexdigest() != metadata["files"]["pele.mjs"]["patched_sha256"]:
         raise SystemExit("Pele patched source: SHA-256 mismatch")
-    for filename, payload in contents.items():
-        (root / filename).write_bytes(payload)
+    # Finish writing every payload before touching a working vendored file.
+    with TemporaryDirectory(prefix=".pele-refresh-", dir=root) as temporary:
+        stage = Path(temporary)
+        for filename, payload in contents.items():
+            target = root / filename
+            staged = stage / filename
+            staged.write_bytes(payload)
+            if target.exists():
+                staged.chmod(target.stat().st_mode & 0o777)
+        for filename in contents:
+            (stage / filename).replace(root / filename)
 
 
 if __name__ == "__main__":

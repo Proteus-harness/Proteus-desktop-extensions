@@ -105,6 +105,51 @@ fn context_error_backs_off_and_retry_button_starts_a_fresh_read() {
     ext.read(|frame| frame["view"] == "popup" && frame.to_string().contains("Занято 20 /"));
 }
 
+fn begin_failed_popup(ext: &mut Fixture) {
+    ext.hint(10, true);
+    ext.render("popup", "popup", "/a");
+    reply(
+        ext.request(COMPACT),
+        "500 Internal Server Error",
+        r#"{"error":"fixture failure"}"#,
+    );
+    ext.read(|frame| frame["view"] == "popup" && frame.to_string().contains("Повторить"));
+}
+
+fn retry(ext: &mut Fixture) {
+    ext.send(json!({"type":"action", "context":"window", "view":"popup", "action":"refresh"}));
+}
+
+#[test]
+fn repeated_context_retry_does_not_replace_its_pending_read() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_context"));
+    begin_failed_popup(&mut ext);
+    retry(&mut ext);
+    let pending = ext.request(COMPACT);
+    ext.read(|frame| frame["view"] == "popup" && frame["root"]["type"] == "loading");
+
+    retry(&mut ext);
+    ext.no_request(Duration::from_millis(200));
+    reply(pending, "200 OK", &reading(10));
+    ext.read(|frame| frame["view"] == "popup" && frame.to_string().contains("Занято 10 /"));
+}
+
+#[test]
+fn late_context_retry_does_not_replace_a_recovered_view() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_context"));
+    begin_failed_popup(&mut ext);
+    retry(&mut ext);
+    reply(ext.request(COMPACT), "200 OK", &reading(10));
+    ext.read(|frame| frame["view"] == "popup" && frame.to_string().contains("Занято 10 /"));
+
+    retry(&mut ext);
+    // The sibling render is a protocol fence and should share the recovered report.
+    ext.render("sibling", "popup", "/a");
+    let frame = ext.read(|frame| frame["view"] == "sibling");
+    assert!(frame.to_string().contains("Занято 10 /"), "{frame}");
+    ext.no_request(Duration::from_millis(200));
+}
+
 #[test]
 fn usage_without_limit_stays_live_and_recovers_the_ring_without_http() {
     for supported in [true, false] {
@@ -140,4 +185,67 @@ fn usage_without_limit_stays_live_and_recovers_the_ring_without_http() {
         ext.read(|f| f["face"]["type"] == "ring" && f["face"]["percent"].as_f64() == Some(35.));
         ext.no_request(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn unchanged_context_does_not_republish_mounted_views_during_other_state_updates() {
+    use std::time::Instant;
+
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_context"));
+    ext.hint(10, true);
+    ext.render("indicator", "badge", "/a");
+    ext.read(|f| f["view"] == "indicator" && f["title"] == "Context: 10%");
+    ext.render("popup", "popup", "/a");
+    reply(ext.request(COMPACT), "200 OK", &reading(10));
+    ext.read(|f| f["view"] == "popup" && f.to_string().contains("Занято 10 /"));
+
+    for activity in 0..128 {
+        ext.send(json!({
+            "type":"session_update", "context":"window", "session_dir":"/a",
+            "update":{"type":"state","state":{"context":{"used":10,"max":100},
+                "activity":{"running_runs":activity%3},"execution":{"active":{"run_id":activity}}}}
+        }));
+    }
+    // Same worker, same input pipe: the new view's response follows all 128
+    // state updates, with no sleep required to count their wire output.
+    ext.render("marker", "badge", "/a");
+    let mut updates = 0;
+    let mut bytes = 0;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let frame = ext
+            .frames
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if frame["view"] == "marker" {
+            break;
+        }
+        if frame["view"] == "indicator" || frame["view"] == "popup" {
+            updates += 1;
+            bytes += frame.to_string().len() + 1;
+        }
+    }
+    assert_eq!(
+        updates, 0,
+        "unrelated state emitted {updates} wire frames, {bytes} compact bytes"
+    );
+    ext.no_request(Duration::from_millis(100));
+
+    // A real usage change still redraws existing views and fetches once.
+    ext.hint(20, false);
+    reply(ext.request(COMPACT), "200 OK", &reading(20));
+    ext.read(|f| f["view"] == "popup" && f.to_string().contains("Занято 20 /"));
+
+    // Reordering live context preserves its existing exact cache identity.
+    ext.send(json!({
+        "type":"session_update", "context":"window", "session_dir":"/a",
+        "update":{"type":"state","state":{"context":{"max":100,"used":20}}}
+    }));
+    reply(ext.request(COMPACT), "200 OK", &reading(21));
+    ext.read(|f| f["view"] == "popup" && f.to_string().contains("Занято 21 /"));
+
+    // A run can settle without changing the compact state hint.
+    ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
+    reply(ext.request(COMPACT), "200 OK", &reading(22));
+    ext.read(|f| f["view"] == "popup" && f.to_string().contains("Занято 22 /"));
 }

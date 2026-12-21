@@ -29,6 +29,26 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    pub(super) fn reuse_mounted(
+        &mut self,
+        view: &str,
+        matches: impl FnOnce(&str) -> bool,
+    ) -> Option<Arc<Value>> {
+        let lease = self.mounts.get(view)?.as_ptr();
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| Rc::as_ptr(&entry.leases) == lease)?;
+        if !matches(&self.entries[position].key) {
+            return None;
+        }
+        // A regular hit promotes the same entry and leaves the lease intact.
+        let entry = self.entries.remove(position)?;
+        let root = Arc::clone(&entry.root);
+        self.entries.push_back(entry);
+        Some(root)
+    }
+
     pub(super) fn resolve(
         &mut self,
         key: String,

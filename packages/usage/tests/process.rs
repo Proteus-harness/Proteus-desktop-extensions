@@ -13,6 +13,33 @@ fn ledger(input: u32) -> String {
 }
 
 #[test]
+fn cache_badge_distinguishes_a_measured_subset_from_complete_usage() {
+    let mut ext = Fixture::with_features(env!("CARGO_BIN_EXE_usage"), &["preferences.visual.v1"]);
+    ext.send(json!({"type":"context","context":"window","session_dir":"/a","workspace":"/fixture",
+        "window_visual":{"revision":1,"preferences":{"badge_display":"cache"}}}));
+    ext.render("badge", "badge", "/a");
+    let url = "/usage?session_dir=%2Fa";
+    reply(ext.request(url), "200 OK", &json!({"requests":[
+        {"usage":{"input_tokens":100,"cached_input_tokens":100}},
+        {"usage":{"input_tokens":900}},
+        {"usage":{"input_tokens":0}},
+        {"usage":{"input_tokens":1,"cached_input_tokens":2}},
+        {"usage":null}
+    ]}).to_string());
+    let partial = ext.read(|f| f["view"] == "badge" && f["face"]["text"] == "100%");
+    eprintln!("Cache tooltip over incomplete ledger: {}", partial["lines"]);
+    assert_eq!(partial["lines"], json!(["Cache hit: данные по 1 из 4 запросов."]));
+
+    ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
+    reply(ext.request(url), "200 OK", &json!({"requests":[
+        {"usage":{"input_tokens":100,"cached_input_tokens":60}},
+        {"usage":{"input_tokens":0}}
+    ]}).to_string());
+    let complete = ext.read(|f| f["view"] == "badge" && f["face"]["text"] == "60%");
+    assert_eq!(complete["lines"], json!([]));
+}
+
+#[test]
 fn switching_sessions_cancels_the_previous_ledger_without_holding_the_input_loop() {
     let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
     ext.render("slot", "popup", "/a");
@@ -31,6 +58,64 @@ fn switching_sessions_cancels_the_previous_ledger_without_holding_the_input_loop
         assert!(!frame.to_string().contains("Вход 71"), "{frame}");
         frame["view"] == "slot" && frame.to_string().contains("Вход 92")
     });
+}
+
+#[test]
+fn ledger_timer_does_not_redraw_views_that_never_consume_usage() {
+    let mut ext = Fixture::with_features(
+        env!("CARGO_BIN_EXE_usage"),
+        &["preferences.visual.v1"],
+    );
+    let static_views = [("title", "badge"), ("settings", "page"), ("demo", "preview")];
+    for (view, surface) in static_views {
+        ext.render(view, surface, "/a");
+        ext.read(|frame| frame["view"] == view);
+    }
+
+    let path = "/usage?session_dir=%2Fa";
+    ext.render("usage", "popup", "/a");
+    reply(ext.request(path), "200 OK", &ledger(15));
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 15"));
+    ext.send(json!({"type":"context","context":"metric-window","session_dir":"/a","workspace":"/fixture",
+        "window_visual":{"revision":1,"preferences":{"badge_display":"input"}}}));
+    ext.send(json!({"type":"render","context":"metric-window","view":"metric",
+        "surface":"badge","session_dir":"/a"}));
+    ext.read(|frame| frame["view"] == "metric" && frame["face"]["text"] == "15");
+    let (url, refresh) = ext
+        .requests
+        .recv_timeout(Duration::from_secs(8))
+        .expect("live refresh");
+    assert_eq!(url, path);
+
+    // Hold the timer's GET. A later explicit render in an independent
+    // session fences the outgoing frames without redrawing this one.
+    ext.send(json!({"type":"render","context":"fence","view":"fence","surface":"preview",
+        "session_dir":"/b"}));
+    let mut duplicates = Vec::new();
+    ext.read(|frame| {
+        if static_views.iter().any(|(view, _)| frame["view"] == *view) {
+            duplicates.push(frame["view"].as_str().unwrap().to_owned());
+        }
+        frame["view"] == "fence"
+    });
+    assert!(duplicates.is_empty(), "ledger polling redrew {duplicates:?}");
+
+    reply(refresh, "200 OK", &ledger(34));
+    let (mut updated_popup, mut updated_metric) = (false, false);
+    ext.read(|frame| {
+        updated_popup |= frame["view"] == "usage" && frame.to_string().contains("Вход 34");
+        updated_metric |= frame["view"] == "metric" && frame["face"]["text"] == "34";
+        updated_popup && updated_metric
+    });
+
+    // Changing the window's own presentation still redraws its badge.
+    ext.send(json!({"type":"context","context":"window","session_dir":"/a","workspace":"/fixture",
+        "window_visual":{"revision":1,"preferences":{"badge_display":"icon"}}}));
+    ext.read(|frame| frame["view"] == "title" && frame["face"]["type"] == "icon");
+    for (view, surface) in static_views {
+        ext.render(view, surface, "/a");
+        ext.read(|frame| frame["view"] == view);
+    }
 }
 
 #[test]
@@ -79,4 +164,47 @@ fn visible_totals_advance_without_waiting_for_run_settled() {
     assert_eq!(url, path);
     reply(next, "200 OK", &ledger(73));
     ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 73"));
+}
+
+#[test]
+fn mixed_provider_subtotal_reports_its_coverage_and_never_masquerades_as_total() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
+    let priced = json!({"model":{"model":"gpt-6-astra"},
+        "usage":{"input_tokens":1000,"output_tokens":10,"cached_input_tokens":0}});
+    let unknown = json!({"model":{"model":"unpriced-fixture"},
+        "usage":{"input_tokens":250,"output_tokens":5}});
+    let data = |rows: &[proteus_extension::Value]| json!({"requests":rows}).to_string();
+    let path = "/usage?session_dir=%2Fa";
+    let settled =
+        json!({"type":"event", "context":"window", "event":"run_settled", "session_dir":"/a"});
+    ext.render("usage", "popup", "/a");
+    reply(
+        ext.request(path),
+        "200 OK",
+        &data(&[priced.clone(), unknown.clone()]),
+    );
+    let mixed =
+        ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Выход 15"));
+    let mixed = mixed.to_string();
+    assert!(mixed.contains("Стоимость ≈ $0.0105"), "{mixed}");
+    assert!(
+        mixed.contains("Стоимость оценена для 1 из 2 запросов."),
+        "{mixed}"
+    );
+
+    ext.send(settled.clone());
+    reply(ext.request(path), "200 OK", &data(&[unknown]));
+    let unknown =
+        ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Выход 5"));
+    assert!(!unknown.to_string().contains("Стоимость"), "{unknown}");
+
+    ext.send(settled);
+    reply(ext.request(path), "200 OK", &data(&[priced]));
+    let complete =
+        ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Выход 10"));
+    assert!(
+        complete.to_string().contains("Стоимость ≈ $0.0105"),
+        "{complete}"
+    );
+    assert!(!complete.to_string().contains("оценена для"), "{complete}");
 }

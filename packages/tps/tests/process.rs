@@ -20,6 +20,13 @@ fn serve() -> Api {
 }
 
 fn serve_with_ledger(ledger: Option<mpsc::Sender<TcpStream>>) -> Api {
+    serve_with_delays(ledger, None)
+}
+
+fn serve_with_delays(
+    ledger: Option<mpsc::Sender<TcpStream>>,
+    latest_replies: Option<mpsc::Sender<TcpStream>>,
+) -> Api {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
@@ -54,7 +61,19 @@ fn serve_with_ledger(ledger: Option<mpsc::Sender<TcpStream>>) -> Api {
                 }
                 continue;
             }
-            let (status, body) = if failure.load(Ordering::SeqCst) {
+            if latest && let Some(replies) = &latest_replies {
+                count.fetch_add(1, Ordering::SeqCst);
+                if replies.send(stream).is_err() {
+                    break;
+                }
+                continue;
+            }
+            let (status, body) = if has("session_dir=%2Fdenied") {
+                (
+                    "401 Unauthorized",
+                    json!({"error":"fixture denied"}),
+                )
+            } else if failure.load(Ordering::SeqCst) {
                 (
                     "500 Internal Server Error",
                     json!({"error":"fixture failure"}),
@@ -109,6 +128,53 @@ struct Process {
     child: Child,
     input: ChildStdin,
     messages: Receiver<Value>,
+}
+
+#[test]
+fn only_changed_projected_state_republishes_mounted_tps_views() {
+    // No API server keeps the frame count independent of timers and reads.
+    let mut process = Process::start("");
+    let state = |rate, running, draft: &str| {
+        json!({
+            "config":{"model":{"provider":"fixture","name":"model"}},
+            "activity":{"running_runs":running},
+            "generation_metrics":{
+                "model":{"provider":"fixture","model":"model"},
+                "live_tps":rate,"ttft_ms_sum":1200,"ttft_samples":2
+            },
+            "pending":{"queued_user_messages":[{"text":draft}]}
+        })
+    };
+    let update = |state| {
+        json!({"type":"session_update","context":"fixture","session_dir":"/a",
+               "update":{"type":"state","state":state}})
+    };
+    process.send(json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
+                       "entries":[],"state":state(42,1,"initial")}));
+    process.render("badge", "badge", Some("/a"));
+    process.read(|m| m["view"] == "badge" && m["face"]["text"] == "≈42 TPS");
+    process.render("details", "popup", Some("/a"));
+    process.read(|m| m["view"] == "details" && m.to_string().contains("≈42 TPS"));
+
+    for i in 0..128 {
+        process.send(update(state(42, 1, &format!("queued draft {i}"))));
+    }
+    // A changed metric is an ordered real-output fence for the ignored inputs.
+    process.send(update(state(43, 1, "changed")));
+    let (mut unchanged, mut badge, mut popup) = (0, false, false);
+    process.read(|m| {
+        let widget = m.to_string();
+        unchanged += usize::from(widget.contains("≈42 TPS"));
+        badge |= m["view"] == "badge" && m["face"]["text"] == "≈43 TPS";
+        popup |= m["view"] == "details" && widget.contains("≈43 TPS");
+        badge && popup
+    });
+    assert_eq!(unchanged, 0, "unrelated updates republished identical TPS views");
+
+    process.send(update(state(43, 0, "idle")));
+    let idle = process.read(|m| m["view"] == "badge");
+    assert_eq!(idle["face"]["text"], "— TPS");
+    assert_eq!(idle["hidden"], true);
 }
 
 impl Process {
@@ -171,6 +237,80 @@ impl Drop for Process {
 }
 
 #[test]
+fn tps_tracks_activity_signals_not_active_run_details_or_positive_counts() {
+    let mut process = Process::start("");
+    let state = |rate, running, active| {
+        json!({
+            "config":{"model":{"provider":"fixture","name":"model"}},
+            "execution":{"active":active},
+            "activity":{"running_runs":running},
+            "generation_metrics":{
+                "model":{"provider":"fixture","model":"model"},
+                "live_tps":rate,"ttft_ms_sum":1200,"ttft_samples":2
+            }
+        })
+    };
+    let update = |state| {
+        json!({"type":"session_update","context":"fixture","session_dir":"/a",
+               "update":{"type":"state","state":state}})
+    };
+    let active = |status| json!({
+        "run_id":"run", "options":{"operation":"fixture"}, "status":status, "error":null
+    });
+    process.send(json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
+                       "entries":[],"state":state(42,1,active("running"))}));
+    process.render("badge", "badge", Some("/a"));
+    process.read(|m| m["view"] == "badge" && m["face"]["text"] == "≈42 TPS");
+    process.render("popup", "popup", Some("/a"));
+    process.read(|m| m["view"] == "popup" && m.to_string().contains("≈42 TPS"));
+
+    // Cancellation metadata can change while the run is still active. Other
+    // concurrent requests change the count without changing whether work exists.
+    for i in 0..32 {
+        let status = if i % 2 == 0 { "cancel_requested" } else { "running" };
+        if i < 16 {
+            process.send(update(state(42, 1, active(status))));
+        } else {
+            process.send(update(state(42, if i % 2 == 0 { 2 } else { 1 }, active("running"))));
+        }
+    }
+    process.send(update(state(43, 1, active("running"))));
+    let (mut repeated, mut badge, mut popup) = (0, false, false);
+    process.read(|m| {
+        let frame = m.to_string();
+        repeated += usize::from(frame.contains("≈42 TPS"));
+        badge |= m["view"] == "badge" && m["face"]["text"] == "≈43 TPS";
+        popup |= m["view"] == "popup" && frame.contains("≈43 TPS");
+        badge && popup
+    });
+    assert_eq!(repeated, 0, "metadata emitted {repeated} duplicate live frames");
+
+    process.send(update(state(43, 0, Value::Null)));
+    let idle = process.read(|m| m["view"] == "badge");
+    assert_eq!(idle["face"]["text"], "— TPS");
+    assert_eq!(idle["hidden"], true);
+    process.send(update(state(44, 4, Value::Null)));
+    process.read(|m| m["view"] == "badge" && m["face"]["text"] == "≈44 TPS");
+    process.send(update(state(45, 0, active("running"))));
+    process.read(|m| m["view"] == "badge" && m["face"]["text"] == "≈45 TPS");
+}
+
+#[test]
+fn held_latest_request_does_not_block_settings_or_duplicate_the_read() {
+    let (ready, pending) = mpsc::channel();
+    let api = serve_with_delays(None, Some(ready));
+    let mut process = Process::start(&api.origin);
+    process.render("badge", "badge", Some("/a"));
+    let held = pending.recv_timeout(Duration::from_secs(2)).unwrap();
+    process.render("settings", "page", Some("/a"));
+    process.read(|m| m["view"] == "settings");
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+    reply_ledger(held, "model", 120);
+    process.read(|m| m["view"] == "badge" && m["face"]["text"] == "120 TPS");
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
     let api = serve();
     let mut process = Process::start(&api.origin);
@@ -199,14 +339,14 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
     }
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
     process.render("badge", "badge", Some("/b"));
-    let badge = process.read(|m| m["session_dir"] == "/b");
+    let badge = process.read(|m| m["session_dir"] == "/b" && m["face"]["text"] == "30 TPS");
     assert_eq!(badge["face"]["text"], "30 TPS");
     process.render("badge", "badge", Some("/zero"));
-    let badge = process.read(|m| m["session_dir"] == "/zero");
+    let badge = process.read(|m| m["session_dir"] == "/zero" && m["face"]["text"] == "0 TPS");
     assert_eq!(badge["face"]["text"], "0 TPS");
     assert_eq!(badge["hidden"], false);
     process.render("badge", "badge", Some("/missing"));
-    let badge = process.read(|m| m["session_dir"] == "/missing");
+    let badge = process.read(|m| m["session_dir"] == "/missing" && m["title"] == "Нет данных TPS");
     assert_eq!(badge["face"]["text"], "— TPS");
     assert_eq!(badge["hidden"], true);
     assert_eq!(badge["title"], "Нет данных TPS");
@@ -223,6 +363,35 @@ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
     process.render("failure", "popup", Some("/a"));
     let popup = process.read(|m| m["view"] == "failure");
     assert!(popup.to_string().contains("fixture failure"));
+}
+
+#[test]
+fn idle_tps_recovers_from_transient_http_failure_without_a_run_event() {
+    let api = serve();
+    api.fail.store(true, Ordering::SeqCst);
+    let mut process = Process::start(&api.origin);
+    process.render("badge", "badge", Some("/a"));
+    process.read(|m| m["view"] == "badge" && m["title"] == "Не удалось получить TPS");
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+    api.fail.store(false, Ordering::SeqCst);
+
+    let recovered = process.read(|m| m["view"] == "badge" && m["face"]["text"] == "60 TPS");
+    assert_eq!(recovered["title"], "TPS последнего запроса");
+    assert_eq!(api.requests.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn idle_tps_does_not_retry_an_http_client_refusal() {
+    let api = serve();
+    let mut process = Process::start(&api.origin);
+    process.render("badge", "badge", Some("/denied"));
+    process.read(|m| m["view"] == "badge" && m["title"] == "Не удалось получить TPS");
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+
+    std::thread::sleep(Duration::from_millis(2250));
+    process.render("popup", "popup", Some("/denied"));
+    process.read(|m| m["view"] == "popup" && m.to_string().contains("fixture denied"));
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -265,13 +434,20 @@ fn state_updates_and_extra_surfaces_do_not_refetch_usage_but_settlement_does() {
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
     process
         .send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
-    // A new view acts as a response barrier even when unchanged badge trees are deduplicated.
+    // A new view may show the previous sample while the refresh is in flight.
+    // Observe the actual second GET rather than assuming the first frame was settled.
     process.render("after", "popup", Some("/a"));
     process.read(|m| m["view"] == "after");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while api.requests.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "settlement did not refresh latest TPS");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(api.requests.load(Ordering::SeqCst), 2);
     process.send(json!({"type":"session_update","context":"fixture","session_dir":"/a",
         "update":{"type":"state","state":{"config":{"model":{"provider":"fixture","name":"other"}},"execution":{"active":null}}}}));
-    let badge = process.read(|m| m["view"] == "badge" && m["face"]["text"] == "— TPS");
+    let badge = process.read(|m| m["view"] == "badge" && m["title"] == "Нет данных TPS");
+    assert_eq!(badge["face"]["text"], "— TPS");
     assert_eq!(badge["title"], "Нет данных TPS");
     assert_eq!(badge["hidden"], true);
     assert_eq!(api.requests.load(Ordering::SeqCst), 3);
@@ -292,7 +468,7 @@ fn interleaved_windows_and_unaddressed_popup_keep_their_own_samples() {
             json!({"type":"render", "context":window, "session_dir":session,
             "view":view, "surface":"popup"}),
         );
-        let reply = process.read(|m| m["view"] == view);
+        let reply = process.read(|m| m["view"] == view && m["root"]["children"][0]["text"] == label);
         assert_eq!(reply["root"]["children"][0]["text"], format!("{label}"));
         assert_eq!(api.requests.load(Ordering::SeqCst), reads);
     }
@@ -392,4 +568,56 @@ fn releasing_popup_to_settings_does_not_publish_a_late_session_average() {
         assert!(!text.contains("AVG · 310 TPS"), "{m}");
         m["view"] == "slot" && text.contains("AVG · 60 TPS")
     });
+}
+
+#[test]
+fn unmeasured_latest_does_not_hide_the_average_of_earlier_measured_requests() {
+    let (send, ledger) = mpsc::channel();
+    let api = serve_with_ledger(Some(send));
+    let mut process = Process::start(&api.origin);
+    process.send(json!({
+        "type":"session_snapshot","context":"fixture","session_dir":"/missing",
+        "entries":[],"state":{"config":{"model":{"provider":"fixture","name":"model"}}}
+    }));
+    process.render("badge", "badge", Some("/missing"));
+    let badge = process.read(|m| m["view"] == "badge" && m["title"] == "Нет данных TPS");
+    assert_eq!(badge["face"]["text"], "— TPS");
+    assert!(matches!(ledger.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let reason = "Провайдер не сообщил число выходных токенов.";
+    process.render("popup", "popup", Some("/missing"));
+    process.read(|m| m["view"] == "popup" && m.to_string().contains(reason));
+    let mut stream = ledger
+        .recv_timeout(Duration::from_secs(2))
+        .expect("a missing latest measurement must not suppress the historical ledger");
+    process.render("sibling", "popup", Some("/missing"));
+    process.read(|m| m["view"] == "sibling" && m.to_string().contains(reason));
+    assert!(matches!(ledger.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let request = |model: &str, done, tokens: Value| {
+        json!({"origin":"direct","status":"completed","model":{"provider":"fixture","model":model},
+            "started_at_ms":1000,"finished_at_ms":done,"usage":{"output_tokens":tokens}})
+    };
+    let body = json!({"requests":[request("model", 2000, json!(90)),
+        request("other", 2900, json!(1200)), request("model", 3000, Value::Null)]})
+    .to_string();
+    write!(stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()).unwrap();
+    let (mut popup, mut sibling) = (false, false);
+    process.read(|m| {
+        let body = m.to_string();
+        if body.contains("AVG · 90 TPS") {
+            assert!(body.contains(reason));
+            assert_eq!(m["root"]["children"][0]["text"], "— TPS");
+            popup |= m["view"] == "popup";
+            sibling |= m["view"] == "sibling";
+        }
+        popup && sibling
+    });
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        ledger.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }

@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/git_ui/src/git_graph.rs (render_commit_detail_panel, render_search_bar)
 //! Graph document and its selection inspector. Native controls own columns,
 //! disclosures, tree navigation, scrolling and document preview behavior.
-use crate::history_data::{self, LogEntry};
+use crate::history_data::{self, GraphSearchIndex, Log, LogEntry};
 use crate::inline_list::InlineList;
 use crate::model::line_counts;
 use crate::widgets::{danger, file_status, icon_button};
@@ -12,15 +12,14 @@ use proteus_extension::ui::{
 };
 use proteus_extension::{Host, Result, Value, ValueExt, json};
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 fn files_in<'a>(
     files: impl IntoIterator<Item = &'a Value>,
     prefix: &str,
     depth: usize,
-    hash: &str,
-    closed: &std::collections::HashSet<String>,
+    closed: Option<&HashSet<String>>,
     picked: Option<&str>,
     rows: &mut Vec<Value>,
 ) -> (usize, u64, u64) {
@@ -41,21 +40,18 @@ fn files_in<'a>(
     for ((name, directory), group) in groups {
         let items = group.as_slice();
         if directory {
-            // Reserve the descendant separator in the same path buffer.
-            let mut path = String::with_capacity(prefix.len() + name.len() + 1);
-            path.push_str(prefix);
-            path.push_str(name);
-            let expanded = closed.is_empty() || !closed.contains(&format!("{hash}:{path}"));
-            // Git file paths have no trailing slash. The folder row owns
-            // the same disjoint identity used as its descendant prefix.
-            path.push('/');
+            // split_once above proves the first item already contains the
+            // whole folder prefix and its slash. Only the JSON row owns it;
+            // collapse lookup and recursion borrow the immutable file path.
+            let end = prefix.len() + name.len();
+            let path = &items[0].str("path")[..=end];
+            let expanded = !closed.is_some_and(|closed| closed.contains(&path[..end]));
             rows.push(json!({"id":path,"label":name,"depth":depth,"expanded":expanded}));
             if expanded {
                 let (n, a, d) = files_in(
                     items.iter().copied(),
-                    &path,
+                    path,
                     depth + 1,
-                    hash,
                     closed,
                     picked,
                     rows,
@@ -97,7 +93,12 @@ pub(super) struct GraphQuery {
     text: String,
     folded: OnceCell<Option<String>>,
     case_sensitive: bool,
+    #[cfg(test)]
+    examined: std::cell::Cell<usize>,
 }
+
+const MAX_CACHED_HITS: usize = 4096;
+const MAX_CACHED_QUERY_BYTES: usize = 512;
 
 impl GraphQuery {
     pub(super) fn set(&mut self, text: &str) {
@@ -124,7 +125,67 @@ impl GraphQuery {
             .unwrap_or(&self.text)
     }
 
+    fn with_matches<'a, T>(
+        &'a self,
+        log: &'a mut Log,
+        read: impl FnOnce(&mut dyn Iterator<Item = &'a str>) -> T,
+    ) -> T {
+        if self.text.is_empty()
+            || self.text.len() > MAX_CACHED_QUERY_BYTES
+            || u32::try_from(log.entries.len()).is_err()
+        {
+            log.search_index = None;
+            return read(&mut self.matches(&log.entries));
+        }
+        let entries = &log.entries;
+        if let Some(index) = log.search_index.as_ref().filter(|index| {
+            index.query == self.text
+                && index.case_sensitive == self.case_sensitive
+                && index.entry_count == entries.len()
+        }) {
+            return match index.rows.as_deref() {
+                Some(rows) => read(&mut rows.iter().map(|&index| entries[index as usize].hash())),
+                None => read(&mut self.matches(entries)),
+            };
+        }
+
+        // Build the index during the scan a full render already needs. A
+        // first-hit action remains lazy; partial results never enter the cache.
+        log.search_index = None;
+        let mut rows = Vec::new();
+        let mut finished = false;
+        let mut scan = self.matching_rows(entries);
+        let result = read(&mut std::iter::from_fn(|| match scan.next() {
+            Some((index, entry)) => {
+                if rows.len() <= MAX_CACHED_HITS {
+                    rows.push(index as u32);
+                }
+                Some(entry.hash())
+            }
+            None => {
+                finished = true;
+                None
+            }
+        }));
+        if finished {
+            log.search_index = Some(GraphSearchIndex {
+                query: self.text.clone(),
+                case_sensitive: self.case_sensitive,
+                entry_count: entries.len(),
+                rows: (rows.len() <= MAX_CACHED_HITS).then(|| rows.into_boxed_slice()),
+            });
+        }
+        result
+    }
+
     fn matches<'a>(&'a self, entries: &'a [LogEntry]) -> impl Iterator<Item = &'a str> {
+        self.matching_rows(entries).map(|(_, entry)| entry.hash())
+    }
+
+    fn matching_rows<'a>(
+        &'a self,
+        entries: &'a [LogEntry],
+    ) -> impl Iterator<Item = (usize, &'a LogEntry)> {
         let query = self.needle();
         // Only a literal space can cross the separator between commit fields.
         let separate_fields = self.case_sensitive && !query.contains(' ');
@@ -133,8 +194,11 @@ impl GraphQuery {
         let mut text = String::new();
         entries
             .iter()
+            .enumerate()
             .take(if query.is_empty() { 0 } else { entries.len() })
-            .filter(move |e| {
+            .filter(move |(_, e)| {
+                #[cfg(test)]
+                self.examined.set(self.examined.get() + 1);
                 let hash = e.hash();
                 if separate_fields {
                     return [hash, e.summary(), &e.author, &e.email]
@@ -154,7 +218,6 @@ impl GraphQuery {
                 }
                 text.contains(query)
             })
-            .map(LogEntry::hash)
     }
 }
 
@@ -166,14 +229,16 @@ pub(super) enum GraphHit {
 
 impl Git {
     pub(crate) fn graph_document(&mut self, host: &Host) -> Result<Vec<Value>> {
+        if self.graph.loaded.is_none() {
+            self.graph_page_error = None;
+        }
         let log = self.graph.load(host)?;
         if log.entries.is_empty() {
             return Ok(vec![empty("Коммитов нет")]);
         }
-        let (count, current) = match_position(
-            self.graph_query.matches(&log.entries),
-            self.commit.as_deref(),
-        );
+        let (count, current) = self.graph_query.with_matches(log, |matches| {
+            match_position(matches, self.commit.as_deref())
+        });
         let mut left = vec![bar(vec![
             search(
                 "graph-search",
@@ -202,7 +267,8 @@ impl Git {
             .with("disabled", count == 0),
             note(format!("{current}/{count}")).with("single_line", true),
         ])];
-        left.push(history::graph_widget(&log.entries, self.commit.as_deref()));
+        left.push(history::graph_widget(log, self.commit.as_deref()));
+        left.extend(self.graph_page_error.as_ref().map(danger));
         if log.more {
             left.push(bar(vec![
                 note(format!("{} коммитов", log.entries.len())),
@@ -239,8 +305,7 @@ impl Git {
             files,
             "",
             0,
-            hash,
-            &self.detail_folders,
+            self.detail_folders.get(hash),
             self.commit_files.get(short).map(String::as_str),
             &mut rows,
         );
@@ -313,17 +378,28 @@ impl Git {
             return;
         };
         if let Some(path) = id.strip_suffix('/') {
-            let key = format!("{hash}:{path}");
+            let closed = self.detail_folders.get_mut(hash);
             let open = match event {
                 "expand" => true,
                 "collapse" => false,
-                "select" => self.detail_folders.contains(&key),
+                "select" => closed.as_ref().is_some_and(|paths| paths.contains(path)),
                 _ => return,
             };
-            if open {
-                self.detail_folders.remove(&key);
-            } else {
-                self.detail_folders.insert(key);
+            match (open, closed) {
+                (true, Some(paths)) => {
+                    paths.remove(path);
+                    if paths.is_empty() {
+                        self.detail_folders.remove(hash);
+                    }
+                }
+                (false, Some(paths)) if !paths.contains(path) => {
+                    paths.insert(path.to_owned());
+                }
+                (false, None) => {
+                    self.detail_folders
+                        .insert(hash.to_owned(), HashSet::from([path.to_owned()]));
+                }
+                _ => {}
             }
         } else if matches!(event, "select" | "preview" | "open") {
             let short = self.short_of(hash);
@@ -337,11 +413,13 @@ impl Git {
     /// A changed query starts a new result set. Advancing belongs only to
     /// the explicit previous/next actions, as in Zed's GitGraph::search.
     pub(super) fn select_graph_hit(&mut self, hit: GraphHit) {
-        let Some(log) = &self.graph.loaded else {
+        let Some(log) = &mut self.graph.loaded else {
             return;
         };
         let current = self.commit.as_deref();
-        if let Some(hash) = hit.pick(self.graph_query.matches(&log.entries), current)
+        if let Some(hash) = self
+            .graph_query
+            .with_matches(log, |matches| hit.pick(matches, current))
             && Some(hash) != current
         {
             self.commit = Some(hash.to_owned());
@@ -394,6 +472,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folder_rows_keep_exact_unicode_prefixes_across_disclosures() {
+        let picked = "архив/α β/🧭.md";
+        let files = [
+            json!({"path":picked,"added":3,"deleted":1}),
+            json!({"path":"архив/α β/other.md","added":5,"deleted":2}),
+            json!({"path":"архив/root.md","added":1,"deleted":0}),
+            json!({"path":"архив","added":0,"deleted":4}),
+        ];
+        let collapsed = HashSet::from(["архив/α β".into()]);
+        for (closed, ids) in [
+            (
+                None,
+                vec!["архив", "архив/", "архив/root.md", "архив/α β/", "архив/α β/other.md", picked],
+            ),
+            (Some(&collapsed), vec!["архив", "архив/", "архив/root.md", "архив/α β/"]),
+        ] {
+            let mut rows = Vec::new();
+            assert_eq!(files_in(&files, "", 0, closed, Some(picked), &mut rows), (4, 9, 7));
+            let got: Vec<_> = rows.iter().map(|row| row.str("id")).collect();
+            assert_eq!(got, ids);
+            assert_eq!(rows[3]["label"], "α β");
+            assert_eq!(rows[3]["expanded"], closed.is_none());
+            assert_eq!(
+                rows.iter().filter(|row| row.bool("selected")).count(),
+                usize::from(closed.is_none()),
+            );
+        }
+    }
+
+    #[test]
     fn commit_file_groups_preserve_paths_and_selection_when_expanded() {
         let files = [
             json!({"path":"src/util/b.rs","status":"modified"}),
@@ -405,8 +513,7 @@ mod tests {
             &files,
             "",
             0,
-            "commit",
-            &Default::default(),
+            None,
             Some("src/util/b.rs"),
             &mut rows,
         );
@@ -436,11 +543,11 @@ mod tests {
         ];
         for closed in [
             Default::default(),
-            std::collections::HashSet::from(["c:src".into()]),
+            HashSet::from(["src".into()]),
         ] {
             let mut rows = Vec::new();
             assert_eq!(
-                files_in(&files, "", 0, "c", &closed, None, &mut rows),
+                files_in(&files, "", 0, Some(&closed), None, &mut rows),
                 (3, 11, 7)
             );
             assert_eq!(rows[0]["stats"], stats(0, 2));
@@ -463,8 +570,7 @@ mod tests {
                     files,
                     "",
                     0,
-                    "commit",
-                    &Default::default(),
+                    None,
                     Some("doc/guide"),
                     &mut rows,
                 );
@@ -490,8 +596,7 @@ mod tests {
                     files,
                     "",
                     0,
-                    "commit",
-                    &git.detail_folders,
+                    git.detail_folders.get("commit"),
                     picked,
                     &mut rows,
                 );
@@ -517,8 +622,7 @@ mod tests {
             &files,
             "",
             0,
-            "commit",
-            &git.detail_folders,
+            git.detail_folders.get("commit"),
             None,
             &mut rows,
         );
@@ -533,13 +637,34 @@ mod tests {
 
         let host = Host::default();
         git.detail_file(&host, folder.str("id"), "collapse");
-        assert!(git.detail_folders.contains("commit:src"));
+        assert!(git.detail_folders["commit"].contains("src"));
         git.detail_file(&host, leaf.str("id"), "select");
         assert_eq!(
             git.commit_files.get("commit").map(String::as_str),
             Some("dir:src"),
         );
-        assert!(git.detail_folders.contains("commit:src"));
+        assert!(git.detail_folders["commit"].contains("src"));
+    }
+
+    #[test]
+    fn reopening_the_last_folder_releases_only_its_commit_state() {
+        let host = Host::default();
+        let mut git = Git::default();
+        for commit in ["a", "b"] {
+            git.commit = Some(commit.into());
+            git.detail_file(&host, "src/", "collapse");
+            git.detail_file(&host, "src/", "collapse");
+            assert_eq!(git.detail_folders[commit].len(), 1);
+        }
+
+        // Select toggles the current inspector folder, not a namesake in
+        // another commit; explicit expand is idempotent for a missing entry.
+        git.detail_file(&host, "src/", "select");
+        git.detail_file(&host, "src/", "expand");
+        assert!(!git.detail_folders.contains_key("b"));
+        assert!(git.detail_folders["a"].contains("src"));
+        git.detail_file(&host, "src/", "select");
+        assert!(git.detail_folders["b"].contains("src"));
     }
 
     #[test]
@@ -590,6 +715,79 @@ mod tests {
         assert_eq!(query.matches(&entries).collect::<Vec<_>>(), ["c"]);
         query.set("Fix ALICE");
         assert_eq!(query.matches(&entries).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn graph_navigation_and_render_share_one_exact_search_of_loaded_rows() {
+        let log = |rows: std::ops::Range<usize>| {
+            let entries: Vec<_> = rows
+                .map(|i| json!({"hash":format!("{i:040x}"),"summary":if i % 7 == 0 {
+                    "Fix Σ"
+                } else {
+                    "Other"
+                },"author":"TEAM"}))
+                .collect();
+            history_data::Log::from_page(json!({"entries":entries}))
+        };
+        let mut git = Git::default();
+        git.graph.loaded = Some(log(0..256));
+        git.graph_query.set("fix σ team");
+        let host = Host::default();
+        for (action, expected) in [
+            (GraphHit::First, 0),
+            (GraphHit::Next, 7),
+            (GraphHit::Previous, 0),
+            (GraphHit::Previous, 252),
+            (GraphHit::Next, 0),
+        ] {
+            git.select_graph_hit(action);
+            assert_eq!(git.commit.as_deref(), Some(format!("{expected:040x}").as_str()));
+            git.graph_document(&host).unwrap();
+        }
+        assert_eq!(
+            git.graph_query.examined.get(),
+            257, // one first hit, then one indexed full render
+            "the same graph was searched repeatedly"
+        );
+
+        git.graph.loaded.as_mut().unwrap().entries.extend(log(256..260).entries);
+        git.select_graph_hit(GraphHit::Previous);
+        assert_eq!(git.commit.as_deref(), Some(format!("{:040x}", 259).as_str()));
+        git.graph_query.toggle_case();
+        assert_eq!(
+            git.graph_query.with_matches(git.graph.loaded.as_mut().unwrap(), |matches| matches.count()),
+            0
+        );
+        git.graph.loaded = Some(log(300..306));
+        git.graph_query.toggle_case();
+        git.select_graph_hit(GraphHit::First);
+        assert_eq!(git.commit.as_deref(), Some(format!("{:040x}", 301).as_str()));
+    }
+
+    #[test]
+    fn graph_search_keeps_dense_results_and_long_keys_bounded() {
+        let rows: Vec<_> = (0..MAX_CACHED_HITS + 23)
+            .map(|i| json!({"hash":format!("{i:x}"),"summary":"same word"}))
+            .collect();
+        let mut log = Log::from_page(json!({"entries":rows}));
+        let mut query = GraphQuery::default();
+        query.set("word");
+        assert_eq!(
+            query.with_matches(&mut log, |matches| match_position(matches, Some("2"))),
+            (rows.len(), 3)
+        );
+        assert!(log.search_index.as_ref().unwrap().rows.is_none());
+        // A second dense navigation only scans as far as its first answer.
+        query.examined.set(0);
+        assert_eq!(
+            query.with_matches(&mut log, |matches| GraphHit::First.pick(matches, None)),
+            Some("0")
+        );
+        assert_eq!(query.examined.get(), 1);
+
+        query.set(&"x".repeat(MAX_CACHED_QUERY_BYTES + 1));
+        assert_eq!(query.with_matches(&mut log, |matches| matches.count()), 0);
+        assert!(log.search_index.is_none());
     }
 
     #[test]

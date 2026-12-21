@@ -18,6 +18,8 @@ def badge():
 for line in sys.stdin:
  message=json.loads(line)
  kind=message['type']
+ if kind=='hello' and message['protocol'] != int(sys.argv[1]):
+  raise SystemExit(2)
  if kind=='session_snapshot': state=message['state']
  if kind=='render': live=True; badge()
  if kind=='session_update':
@@ -31,18 +33,19 @@ class ProjectionTests(unittest.TestCase):
     def test_manifest_policy_excludes_payload_but_preserves_live_state(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for name in ('model', 'mode', 'context'):
+            for name, protocol in (('model', 1), ('mode', 4), ('context', 1)):
                 package = root / 'packages' / name
                 package.mkdir(parents=True)
                 (package / 'fake.py').write_text(FAKE)
                 (package / 'extension.json').write_text(json.dumps(dict(
-                    protocol=4, id=name, session_entries=False,
-                    command=[sys.executable, str(package / 'fake.py')]
+                    protocol=protocol, id=name, session_entries=False,
+                    command=[sys.executable, str(package / 'fake.py'), str(protocol)]
                 )))
             def run(full):
                 return bench.run(argparse.Namespace(packages=root/'packages', output=root/str(full),
                     full=full, entries=2, payload_kib=8, idle=.1, timeout=2))
             before, after = run(True), run(False)
+            self.assertEqual([row['protocol'] for row in after['widgets']], [1, 4, 1])
             for old, new in zip(before['widgets'], after['widgets']):
                 self.assertGreater(old['snapshot_encoded_bytes'], 16000)
                 self.assertLess(new['snapshot_encoded_bytes'], 2000)

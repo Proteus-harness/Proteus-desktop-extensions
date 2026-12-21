@@ -67,10 +67,35 @@ pub(super) fn compact_plan_inputs(entries: &mut [Value]) {
         // user boundary: later splices address positions and replace whole rows.
         if update == Update::Rejected {
             *tool = Value::Null;
-        } else if args_key(tool) == "effective_args"
+            continue;
+        }
+        let key = args_key(tool);
+        if key == "effective_args"
             && let Some(original) = tool.get_mut("args")
         {
             *original = Value::Null;
+        }
+        if matches!(update, Update::Accepted | Update::Draft)
+            && let Some(args) = tool.get_mut(key).and_then(Value::as_object_mut)
+        {
+            // The worker renders only step/status. Narrow the decoded copy;
+            // legacy strings stay lazy, and an effective object stays chosen
+            // even when its plan is malformed or empty.
+            args.retain(|field, value| field == "plan" && value.is_array());
+            if let Some(rows) = args.get_mut("plan").and_then(Value::as_array_mut) {
+                rows.retain_mut(|row| {
+                    if step_fields(row).is_none() {
+                        return false;
+                    }
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.retain(|field, _| matches!(field.as_str(), "step" | "status"));
+                    }
+                    true
+                });
+                if rows.len() <= rows.capacity() / 4 {
+                    rows.shrink_to_fit();
+                }
+            }
         }
     }
 }
@@ -88,11 +113,16 @@ fn parsed_args(tool: Cow<'_, Value>) -> Cow<'_, Value> {
     }
 }
 
+fn step_fields(step: &Value) -> Option<(&str, &str)> {
+    Some((step.opt_str("step")?, step.opt_str("status")?))
+}
+
 pub(super) fn borrowed_steps(rows: &[Value]) -> impl Iterator<Item = Step<'_>> {
-    rows.iter().filter_map(move |step| {
+    rows.iter().filter_map(|step| {
+        let (text, status) = step_fields(step)?;
         Some(Step {
-            text: Cow::Borrowed(step.opt_str("step")?),
-            status: Status::parse(step.opt_str("status")?),
+            text: Cow::Borrowed(text),
+            status: Status::parse(status),
         })
     })
 }
@@ -271,4 +301,80 @@ fn counts(rows: &[Value]) -> (usize, usize) {
         .inspect(count_completed(&mut done))
         .count();
     (done, total)
+}
+
+#[cfg(test)]
+mod retained_arguments_tests {
+    use super::*;
+    use proteus_extension::json;
+
+    #[test]
+    fn mounted_plan_keeps_only_the_chosen_visible_rows() {
+        let detail = "unused 🧪".repeat(32_768);
+        let payload = json!({"plan":[
+            {"step":"ready","status":"completed","details":detail},
+            {"step":"next","status":"pending","metadata":{"note":detail}},
+            {"step":"later","status":"custom"},
+            {"status":"completed","discard":detail},
+            {"step":7,"status":"pending"},
+            null
+        ], "explanation":detail});
+        let projected = json!({"plan":[
+            {"step":"ready","status":"completed"},
+            {"step":"next","status":"pending"},
+            {"step":"later","status":"custom"}
+        ]});
+        for (key, input, expected) in [
+            ("args", payload.clone(), projected.clone()),
+            (
+                "args",
+                json!(payload.to_string()),
+                json!(payload.to_string()),
+            ),
+            ("effective_args", payload.clone(), projected.clone()),
+            (
+                "effective_args",
+                json!(payload.to_string()),
+                json!(payload.to_string()),
+            ),
+            ("effective_args", json!("{unfinished"), json!("{unfinished")),
+            (
+                "effective_args",
+                json!({"plan":[{"step":"unfinished"}]}),
+                json!({"plan":[]}),
+            ),
+            ("effective_args", json!([]), json!([])),
+            ("effective_args", json!({"plan":{"unused":detail}}), json!({})),
+        ] {
+            for status in ["running", "done"] {
+                let mut row = json!({"role":"assistant","tool":{
+                    "name":"update_plan","status":status,
+                    "args":{"plan":[{"step":"must not reappear","status":"pending"}]},
+                    "effective_args":null
+                }});
+                row["tool"][key] = input.clone();
+                let before = Snapshot::from_tool(Cow::Borrowed(row.at("tool")));
+                let mut compact = [row.clone()];
+                compact_plan_inputs(&mut compact);
+                assert_eq!(
+                    Snapshot::from_tool(Cow::Borrowed(compact[0].at("tool"))),
+                    before
+                );
+                assert_eq!(args_key(compact[0].at("tool")), key);
+                let retained = &compact[0]["tool"][key];
+                assert!(
+                    retained == &expected,
+                    "stored {key} in {status}: {} bytes, expected {}",
+                    retained.to_string().len(),
+                    expected.to_string().len()
+                );
+                if key == "effective_args" {
+                    assert_eq!(compact[0]["tool"]["args"], Value::Null);
+                }
+                let once = compact.clone();
+                compact_plan_inputs(&mut compact);
+                assert_eq!(compact, once);
+            }
+        }
+    }
 }

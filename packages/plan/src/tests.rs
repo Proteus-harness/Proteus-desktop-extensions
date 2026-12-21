@@ -93,29 +93,29 @@ fn shared_current_tool_rechecks_the_turn_boundary_and_running_eligibility() {
     let mut draft = plan("draft", "pending");
     draft["tool"]["status"] = json!("running");
     let mut rows = vec![user(), plan("saved", "pending"), draft];
-    let mut label = |rows: &mut [Value], epoch, running| {
-        mounted.prepare(1, epoch, rows);
+    let mut label = |rows: &[Value], epoch, running| {
+        mounted.prepare(1, epoch);
         mounted
             .current
             .find(rows, running)
             .with_visible_rows(|rows| model::borrowed_steps(rows).next().unwrap().text.into_owned())
     };
-    assert_eq!(label(&mut rows, 1, true).as_deref(), Some("draft"));
-    assert_eq!(label(&mut rows, 1, false).as_deref(), Some("saved"));
-    assert_eq!(label(&mut rows, 1, true).as_deref(), Some("draft"));
+    assert_eq!(label(&rows, 1, true).as_deref(), Some("draft"));
+    assert_eq!(label(&rows, 1, false).as_deref(), Some("saved"));
+    assert_eq!(label(&rows, 1, true).as_deref(), Some("draft"));
     rows[1] = user();
-    assert_eq!(label(&mut rows, 2, false), None);
+    assert_eq!(label(&rows, 2, false), None);
     rows[1] = plan("replacement", "in_progress");
-    assert_eq!(label(&mut rows, 3, false).as_deref(), Some("replacement"));
+    assert_eq!(label(&rows, 3, false).as_deref(), Some("replacement"));
 
     // Settled first: skip all drafts, but retain the newest for a live view.
     rows.push(plan("latest", "pending"));
     rows[3]["tool"]["status"] = json!("running");
-    assert_eq!(label(&mut rows, 4, false).as_deref(), Some("replacement"));
-    assert_eq!(label(&mut rows, 4, true).as_deref(), Some("latest"));
+    assert_eq!(label(&rows, 4, false).as_deref(), Some("replacement"));
+    assert_eq!(label(&rows, 4, true).as_deref(), Some("latest"));
     rows[2] = user();
-    assert_eq!(label(&mut rows, 5, true).as_deref(), Some("latest"));
-    assert_eq!(label(&mut rows, 5, false), None);
+    assert_eq!(label(&rows, 5, true).as_deref(), Some("latest"));
+    assert_eq!(label(&rows, 5, false), None);
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn current_badge_counts_follow_the_selected_row_and_revision() {
     draft["tool"]["status"] = json!("running");
     let mut entries = [plan("saved", "pending"), draft];
     for _ in 0..2 {
-        mounted.prepare(1, 1, &mut entries);
+        mounted.prepare(1, 1);
         assert_eq!(
             mounted.current.find(&entries, true).summary().as_deref(),
             Some("План 1/2")
@@ -138,7 +138,7 @@ fn current_badge_counts_follow_the_selected_row_and_revision() {
         );
     }
     entries[1] = plan("replacement", "completed");
-    mounted.prepare(1, 2, &mut entries);
+    mounted.prepare(1, 2);
     assert_eq!(
         mounted.current.find(&entries, true).summary().as_deref(),
         Some("План 1/1")
@@ -489,26 +489,29 @@ fn idle_execution_does_not_keep_an_unchanged_running_plan_row() {
 #[test]
 fn live_plan_replacements_release_shadowed_inputs_without_losing_previous_turns() {
     let mut mounted = MountedEntries::default();
+    let project = Plan::project_session_entries().unwrap();
     let mut rows = vec![user(), plan("previous", "pending"), user()];
-    mounted.prepare(1, 1, &mut rows);
+    mounted.prepare(1, 1);
     let mut live = plan("draft", "pending");
     live["tool"]["status"] = json!("running");
     rows.push(live.clone());
-    mounted.prepare(1, 2, &mut rows);
+    project(&mut rows[3..]);
+    mounted.prepare(1, 2);
     assert_eq!(rows[3], live);
     live["tool"]["effective_args"] = json!({"plan":[{"step":"resolved","status":"pending"}]});
     for (epoch, status) in [(3, "running"), (4, "done")] {
         live["tool"]["status"] = json!(status);
         rows[3] = live.clone();
-        mounted.prepare(1, epoch, &mut rows);
+        project(&mut rows[3..]);
+        mounted.prepare(1, epoch);
         assert_eq!(rows[3]["tool"]["args"], Value::Null);
         assert_eq!(current(&rows, true).unwrap().steps[0].text, "resolved");
     }
     rows.truncate(2);
-    mounted.prepare(1, 5, &mut rows);
+    mounted.prepare(1, 5);
     assert_eq!(current(&rows, false).unwrap().steps[0].text, "previous");
     rows.clear();
-    mounted.prepare(1, 6, &mut rows);
+    mounted.prepare(1, 6);
     assert!(current(&rows, true).is_none());
 }
 

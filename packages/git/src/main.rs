@@ -40,10 +40,14 @@ pub struct Git {
     // A summary can refresh the badge, but never satisfies a detailed view.
     badge_summary: Option<BadgeSummary>,
     deadline: Option<Instant>,
+    // Only mounted pickers that have published the clean current inventory.
+    shown_branches: HashSet<String>,
     /// Branch picker has a separate freshness window from the working-tree snapshot.
     branches: Option<BranchSnapshot>,
     /// History of the current branch and, for the graph document, of every ref.
     log: Pages<false>,
+    /// Pagination errors belong to History, not worktree operations.
+    branch_page_error: Option<String>,
     graph: Pages<true>,
     graph_revision: Option<String>,
     graph_deadline: Option<Instant>,
@@ -74,8 +78,11 @@ pub struct Git {
     history_cache: cache::HistoryCache,
     /// File picked in a commit document, by commit hash.
     commit_files: HashMap<String, String>,
-    detail_folders: HashSet<String>,
+    /// Only nondefault folder states, keyed by the exact inspector commit.
+    detail_folders: HashMap<String, HashSet<String>>,
     graph_query: details::GraphQuery,
+    // A read failure in the graph page does not describe worktree mutations.
+    graph_page_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -185,12 +192,8 @@ impl BranchSnapshot {
     }
 }
 
-fn branch_names(reply: &Value) -> Vec<String> {
-    reply
-        .list("branches")
-        .iter()
-        .map(|row| row.str("name").to_owned())
-        .collect()
+fn branch_names(reply: &Value) -> impl Iterator<Item = &str> {
+    reply.list("branches").iter().map(|row| row.str("name"))
 }
 
 /// The settings example owns its sample rows. Grouping, collapsed sections,
@@ -232,6 +235,7 @@ impl Extension for Git {
 
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.panels.remove(view);
+        self.shown_branches.remove(view);
         self.change_pages.remove(view);
         self.diffs.release_reader(view);
     }
@@ -243,6 +247,9 @@ impl Extension for Git {
         surface: Surface,
         argument: Option<&str>,
     ) -> Result {
+        if surface != Surface::Popup {
+            self.shown_branches.remove(view);
+        }
         // Rebinding drops the panel. A fresh mount resets only the host tab.
         if surface != Surface::Panel {
             self.panels.remove(view);
@@ -298,8 +305,9 @@ impl Extension for Git {
             return Ok(());
         }
         if surface == Surface::Popup {
-            let root = self.branch_picker(host)?;
-            host.show(view, root);
+            if let Some(root) = self.branch_picker(host, view)? {
+                host.show(view, root);
+            }
             return Ok(());
         }
         let Some(document) = document else {
@@ -336,7 +344,20 @@ impl Extension for Git {
         if surface == Some(Surface::Preview) || action == "tab" && surface != Some(Surface::Panel) {
             return Ok(());
         }
-        if action != "message" {
+        if action == "more" {
+            // A delayed History click in a rebound/Changes view owns no read
+            // and must not clear a separate worktree error.
+            if surface == Some(Surface::Panel)
+                && self.panels.get(view).is_some_and(|panel| panel.history)
+            {
+                self.branch_page_error = None;
+                self.log.pending = true;
+            }
+            return Ok(());
+        }
+        // Navigation and presentation do not resolve a worktree failure.
+        // Admitted mutations replace their own notice in submit/finish.
+        if matches!(action, "amend" | "more" | "refresh") {
             self.error = None;
         }
         let paths = || -> Vec<&str> {
@@ -477,6 +498,7 @@ impl Extension for Git {
                 if host.surface(view) == Some(Surface::Document)
                     && host.argument(view) == Some(argument)
                 {
+                    self.error = None;
                     self.invalidate_status_read(host);
                 }
                 self.diffs.clear();
@@ -511,8 +533,10 @@ impl Extension for Git {
                     host.open_document(&self.commit_argument(hash), action != "keep_commit", true);
                 }
             }
-            "more" => self.log.request(host, &mut self.error),
-            "graph_more" => self.graph.request(host, &mut self.error),
+            "graph_more" => {
+                self.graph_page_error = None;
+                self.graph.request(host, &mut self.graph_page_error);
+            }
             "refresh" => {
                 self.invalidate_status_read(host);
                 self.invalidate_refs();
@@ -632,11 +656,8 @@ impl Git {
     }
 
     fn continue_history(&mut self, host: &Host) {
-        if self.log.pending {
-            self.log.request(host, &mut self.error);
-        }
         if self.graph.pending {
-            self.graph.request(host, &mut self.error);
+            self.graph.request(host, &mut self.graph_page_error);
         }
     }
 
@@ -690,7 +711,7 @@ impl Git {
 
     fn observe_graph_refs(&mut self, revision: Option<&str>) {
         if self.graph_revision.as_deref() != revision {
-            self.graph.loaded = None;
+            self.graph.invalidate();
             self.graph_revision = revision.map(str::to_owned);
         }
         self.graph_deadline = Some(Instant::now() + POLL);
@@ -712,8 +733,11 @@ impl Git {
             {
                 self.change_pages.clear();
             } else {
+                let same_status = self.changes == changes;
                 for page in self.change_pages.values_mut() {
-                    page.revalidate(after);
+                    if !same_status || !page.reuse_ready(after) {
+                        page.revalidate(after);
+                    }
                 }
             }
         }
@@ -742,12 +766,12 @@ impl Git {
             } else {
                 None
             };
-            self.log.loaded = None;
+            self.log.invalidate();
             self.branches = picker;
             // Older full replies cannot use the shared token; retain their
             // existing branch/HEAD invalidation rule.
             if current_refs.2.as_str().is_none() {
-                self.graph.loaded = None;
+                self.graph.invalidate();
             }
             self.has_detailed_snapshot = true;
         }
@@ -991,14 +1015,26 @@ impl Git {
                         .filter(|name| !name.is_empty()),
                 },
                 _ => None,
+            };
+            let truncated = reply.bool("truncated");
+            let refresh_at = Instant::now() + POLL;
+            if let Some(snapshot) = self.branches.as_mut().filter(|snapshot| {
+                snapshot.current.as_deref() == current
+                    && snapshot.truncated == truncated
+                    && branch_names(&reply).eq(snapshot.names.iter().map(String::as_str))
+            }) {
+                // The timer verified the same inventory; existing pickers
+                // still show its exact order, selection and truncation note.
+                snapshot.refresh_at = refresh_at;
+            } else {
+                self.shown_branches.clear();
+                self.branches = Some(BranchSnapshot {
+                    current: current.map(str::to_owned),
+                    names: branch_names(&reply).map(str::to_owned).collect(),
+                    truncated,
+                    refresh_at,
+                });
             }
-            .map(str::to_owned);
-            self.branches = Some(BranchSnapshot {
-                current,
-                truncated: reply.bool("truncated"),
-                names: branch_names(&reply),
-                refresh_at: Instant::now() + POLL,
-            });
         }
         Ok(self.branches.as_ref().expect("branch catalogue was loaded"))
     }

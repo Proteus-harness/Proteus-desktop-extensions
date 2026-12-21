@@ -5,6 +5,7 @@ mod visual_choice;
 use performance::Rates;
 use visual_choice::Setting;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{Node, badge_preview_with, metric_badge, muted, note, stack, text};
@@ -99,6 +100,17 @@ impl Refresh {
         }
     }
 
+    // A temporarily unavailable backend is not a terminal empty measurement.
+    // Spend the same small idle budget as an empty cache; active runs already
+    // poll, and client refusals never start a new retry.
+    fn failure_retries(self, running: bool, status: Option<u16>) -> u8 {
+        if !running && matches!(status, Some(500 | 502 | 503 | 504)) {
+            self.retries().saturating_sub(1)
+        } else {
+            0
+        }
+    }
+
     fn until_due(self, running: bool) -> Option<Duration> {
         match self {
             Self::Requested => Some(Duration::ZERO),
@@ -146,7 +158,23 @@ fn reads_samples(surface: Surface) -> bool {
     matches!(surface, Surface::Badge | Surface::Popup)
 }
 
+fn has_running_work(activity: &Value) -> bool {
+    activity.i64("running_runs").is_some_and(|count| count > 0)
+}
+
 impl Extension for Tps {
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
+        // The SDK compares this private projection after discarding unrelated
+        // chat state. An unchanged sample need not redraw all mounted views.
+        Some(|state| state)
+    }
+
+    fn poll_during_input() -> bool {
+        // Suppressed redraws are not a timer: a stream of unrelated state
+        // changes must not delay the next scheduled usage read.
+        true
+    }
+
     fn project_session_state() -> Option<fn(&mut Value)> {
         // Snapshots and config replacements can arrive before the first
         // render. Keep the selected model, not the tools and settings catalog.
@@ -158,15 +186,27 @@ impl Extension for Tps {
                         "config" | "execution" | "activity" | "generation_metrics"
                     )
                 });
-                // Polling depends on active work, not the previous run's error
-                // or the individual IDs contributing to the activity count.
+                // Keep the existing predicates, not the active run's options,
+                // diagnostics or exact number of concurrent runs. Projecting
+                // again after a config replacement leaves the signals intact.
                 for (name, field) in [
                     ("config", "model"),
                     ("execution", "active"),
                     ("activity", "running_runs"),
                 ] {
-                    if let Some(fields) = state.get_mut(name).and_then(Value::as_object_mut) {
+                    let Some(value) = state.get_mut(name) else { continue };
+                    let normalized = match name {
+                        "execution" if !value.at(field).is_null() => Some(Value::Bool(true)),
+                        "activity" => Some(u8::from(has_running_work(value)).into()),
+                        _ => None,
+                    };
+                    if let Some(fields) = value.as_object_mut() {
                         fields.retain(|key, _| key == field);
+                        if let Some(value) = normalized
+                            && let Some(current) = fields.get_mut(field)
+                        {
+                            *current = value;
+                        }
                     }
                 }
             }
@@ -240,46 +280,60 @@ impl Extension for Tps {
             self.readers.release(view);
         }
         self.running = !state.at("execution").at("active").is_null()
-            || state
-                .at("activity")
-                .i64("running_runs")
-                .is_some_and(|count| count > 0);
+            || has_running_work(state.at("activity"));
         let mut rates = Rates::read(state, self.model.as_ref(), self.running && addressed);
         let due = self
             .refresh
             .until_due(self.running)
             .is_some_and(|delay| delay.is_zero());
-        if due && can_read {
+        let latest_pending = if due && can_read {
             let retries = match self.usage(host) {
-                Ok(Value::Null) => {
+                Ok(snapshot) if snapshot.is_null() => {
                     let retries = self.refresh.retries().saturating_sub(1);
                     if retries == 0 && matches!(self.measurement, Measurement::Loading) {
                         self.measurement = Measurement::Loaded(None);
                     }
-                    retries
+                    Some(retries)
                 }
                 Ok(snapshot) => {
-                    self.measurement = sample::latest(snapshot, self.model.as_ref())
+                    self.measurement = sample::latest(&snapshot, self.model.as_ref())
                         .map_or_else(Measurement::Unmeasured, Measurement::Loaded);
-                    0
+                    Some(0)
                 }
+                Err(error) if error.is::<proteus_extension::HttpPending>() => None,
                 Err(error) => {
+                    let status = error
+                        .downcast_ref::<proteus_extension::ApiError>()
+                        .map(|error| error.status);
                     self.measurement =
                         Measurement::FetchFailed(format!("Не удалось получить скорость: {error}"));
-                    0
+                    Some(self.refresh.failure_retries(self.running, status))
                 }
             };
-            self.refresh = Refresh::Waiting {
-                until: Instant::now() + POLL,
-                retries,
-            };
-        }
+            if let Some(retries) = retries {
+                self.refresh = Refresh::Waiting {
+                    until: Instant::now() + POLL,
+                    retries,
+                };
+            }
+            retries.is_none()
+        } else {
+            false
+        };
         // SDK coalesces and bounds the background read and wakes only its
         // attached popup views. Draw live and latest rates while it runs.
         if surface == Surface::Popup
             && self.average.is_none()
             && can_read
-            && matches!(self.measurement, Measurement::Loaded(_))
+            // Finishing an average releases the session's SDK snapshots.
+            // Do not invalidate a latest sample that is still in flight.
+            && !latest_pending
+            // A successful API reply without a latest measurement still
+            // permits an average of the earlier measured requests.
+            && matches!(
+                self.measurement,
+                Measurement::Loaded(_) | Measurement::Unmeasured(_)
+            )
             && self.refresh.retries() == 0
         {
             self.average = host
@@ -359,10 +413,10 @@ impl Extension for Tps {
 }
 
 impl Tps {
-    fn usage(&self, host: &Host) -> Result<Value> {
+    fn usage(&self, host: &Host) -> Result<Arc<Value>> {
         let cached = ("source", "cache");
         if let Some(model) = &self.model {
-            host.api(
+            host.deferred_shared_api(
                 "/usage/latest",
                 &[
                     cached,
@@ -371,7 +425,7 @@ impl Tps {
                 ],
             )
         } else {
-            host.api("/usage/latest", &[cached])
+            host.deferred_shared_api("/usage/latest", &[cached])
         }
     }
 }
@@ -387,8 +441,8 @@ mod scope_tests {
             "config":{"model":{"provider":"p","name":"m","custom":42},
                 "model_options":[1,2],"registered_tools":[3],"session_settings":[4]},
             "generation_metrics":{"model":{"provider":"p","model":"m"},"live_tps":12.5},
-            "execution":{"active":false, "last":{"status":"error","error":"diagnostic"}},
-            "activity":{"running_runs":1, "running_run_ids":["other"], "pending_approvals":2},
+            "execution":{"active":{"run_id":"one","options":{"unused":"text"}}},
+            "activity":{"running_runs":3, "running_run_ids":["other"], "pending_approvals":2},
             "pending":{"queued_user_messages":[{"text":"draft"}]},
             "connected":true, "context":{"used":5}
         });
@@ -396,7 +450,7 @@ mod scope_tests {
         let expected = json!({
             "config":{"model":{"provider":"p","name":"m","custom":42}},
             "generation_metrics":{"model":{"provider":"p","model":"m"},"live_tps":12.5},
-            "execution":{"active":false}, "activity":{"running_runs":1}
+            "execution":{"active":true}, "activity":{"running_runs":1}
         });
         assert_eq!(state, expected);
         project(&mut state);
@@ -430,10 +484,25 @@ mod scope_tests {
                 tps.render(&mut host, "slot", Surface::Badge, None).unwrap();
                 assert_eq!(tps.model.is_some(), is_selected);
                 assert_eq!(tps.running, expected_running);
-                assert_eq!(host.state.as_ref().unwrap()["execution"], execution);
-                assert_eq!(host.state.as_ref().unwrap()["activity"], activity);
             }
         }
+    }
+
+    #[test]
+    fn transient_failures_spend_the_existing_idle_budget_without_renewing_it() {
+        let now = Instant::now();
+        let mut refresh = Refresh::Requested;
+        for remaining in (0..CACHED_USAGE_RETRIES).rev() {
+            let retries = refresh.failure_retries(false, Some(503));
+            assert_eq!(retries, remaining);
+            refresh = Refresh::Waiting { until: now, retries };
+            assert_eq!(refresh.until_due(false).is_some(), remaining > 0);
+        }
+        assert_eq!(refresh.failure_retries(false, Some(503)), 0);
+        for status in [None, Some(401), Some(403), Some(404), Some(429), Some(501)] {
+            assert_eq!(Refresh::Requested.failure_retries(false, status), 0);
+        }
+        assert_eq!(Refresh::Requested.failure_retries(true, Some(503)), 0);
     }
 
     #[test]

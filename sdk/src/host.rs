@@ -171,6 +171,7 @@ pub struct Host {
     session_snapshot_epoch: u64,
     mounted_snapshot_epoch: u64,
     project_session_state: Option<fn(&mut Value)>,
+    project_session_entries: Option<fn(&mut [Value])>,
     session_state_render_key: Option<fn(&Value) -> &Value>,
     ordered_render_key: bool,
     pub active_document: Option<Value>,
@@ -884,6 +885,14 @@ impl Host {
         state
     }
 
+    fn take_projected_entries(&self, message: &mut Value) -> Vec<Value> {
+        let mut entries = take_entries(message);
+        if let Some(project) = self.project_session_entries {
+            project(&mut entries);
+        }
+        entries
+    }
+
     fn handle(
         &mut self,
         extension: &mut dyn Extension,
@@ -1001,7 +1010,7 @@ impl Host {
                 self.mounted_snapshot_epoch = self.session_snapshot_epoch;
                 self.awaiting_snapshot = false;
                 self.state = Some(self.take_projected_state(&mut message));
-                self.entries = take_entries(&mut message);
+                self.entries = self.take_projected_entries(&mut message);
                 self.mounted_entries_epoch = self.session_event_epoch;
                 self.render_all(extension);
             }
@@ -1032,7 +1041,7 @@ impl Host {
                                 .min(self.entries.len());
                             let end = (start + update.at("removed").as_u64().unwrap_or(0) as usize)
                                 .min(self.entries.len());
-                            let added = take_entries(update);
+                            let added = self.take_projected_entries(update);
                             if start != end || !added.is_empty() {
                                 if start == 0 && end == self.entries.len() {
                                     // The whole old projection is gone. Park the caller's
@@ -1248,6 +1257,7 @@ pub fn run<E: Extension + Default>(extension: E) {
     let inbox = inbox::start();
     let mut host = Host {
         project_session_state: E::project_session_state(),
+        project_session_entries: E::project_session_entries(),
         session_state_render_key: E::session_state_render_key(),
         ordered_render_key: E::ordered_render_key(),
         #[cfg(feature = "http-api")]

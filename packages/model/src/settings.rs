@@ -113,39 +113,45 @@ fn visible(prefs: &Value, name: &str) -> bool {
     !prefs.list("hidden").iter().any(|id| id == name)
 }
 
-// Reorder versions within each family, keeping the first-seen order of families and
-// unrelated unversioned models. No integer parsing or overflow.
-fn sort_versions<T>(items: &mut [T], name: impl Fn(&T) -> &str) {
-    fn parts(id: &str) -> (&str, &str) {
-        let i = id.find(|c: char| c.is_ascii_digit()).unwrap_or(id.len());
-        let (family, rest) = id.split_at(i);
-        (
-            family,
-            rest.split(|c: char| c != '.' && !c.is_ascii_digit())
-                .next()
-                .unwrap(),
-        )
-    }
-    fn numbers(version: &str) -> impl Iterator<Item = (usize, &str)> {
-        version.split('.').filter(|n| !n.is_empty()).map(|n| {
+fn version_parts(id: &str) -> (&str, &str) {
+    let i = id.find(|c: char| c.is_ascii_digit()).unwrap_or(id.len());
+    let (family, rest) = id.split_at(i);
+    let end = rest
+        .find(|c: char| c != '.' && !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    (family, &rest[..end])
+}
+
+// Compare dotted numeric sections without parsing integers or losing large values.
+struct Version<'a>(&'a str);
+
+impl Version<'_> {
+    fn numbers(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.0.split('.').filter(|n| !n.is_empty()).map(|n| {
             let n = n.trim_start_matches('0');
             (n.len(), n)
         })
     }
-    let mut families = HashMap::new();
-    for (i, item) in items.iter().enumerate() {
-        let (family, _) = parts(name(item));
-        if !families.contains_key(family) {
-            families.insert(family.to_owned(), i);
-        }
+}
+
+impl PartialEq for Version<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
     }
-    items.sort_by(|a, b| {
-        let (a, av) = parts(name(a));
-        let (b, bv) = parts(name(b));
-        families[a]
-            .cmp(&families[b])
-            .then_with(|| numbers(bv).cmp(numbers(av)))
-    });
+}
+
+impl Eq for Version<'_> {}
+
+impl PartialOrd for Version<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Version<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.numbers().cmp(other.numbers())
+    }
 }
 
 pub(super) fn provider_label<'a>(source: Source<'a>, provider: &str) -> Option<&'a str> {
@@ -155,33 +161,41 @@ pub(super) fn provider_label<'a>(source: Source<'a>, provider: &str) -> Option<&
         .filter(|s| !s.trim().is_empty())
 }
 
-pub(super) fn order<T>(
+pub(super) fn order<'a, T>(
     source: Source<'_>,
     provider: &str,
     items: &mut [T],
-    name: impl Fn(&T) -> &str,
+    name: impl Fn(&T) -> &'a str,
 ) {
-    sort_versions(items, &name);
-    let ids = picker(source, provider).list("order");
-    if ids.is_empty() {
+    order_models(items, name, picker(source, provider).list("order"));
+}
+
+fn order_models<'a, T>(items: &mut [T], name: impl Fn(&T) -> &'a str, preferred: &[Value]) {
+    if items.len() < 2 {
         return;
     }
-    let rank: HashMap<_, _> = ids
+    let explicit: HashMap<_, _> = preferred
         .iter()
         .enumerate()
         .filter_map(|(i, id)| Some((id.as_str()?, i)))
         .collect();
-    order_by_rank(items, |row| rank.get(name(row)).copied().unwrap_or(usize::MAX));
-}
-
-fn order_by_rank<T>(items: &mut [T], rank: impl Fn(&T) -> usize) {
-    if items.len() >= 128 {
-        // Resolve each name once rather than hashing it at every comparison.
-        // sort_by_cached_key preserves catalogue order when ranks tie.
-        items.sort_by_cached_key(rank);
-    } else {
-        items.sort_by_key(rank);
+    let mut families = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        let id = name(item);
+        let family = id.find(|c: char| c.is_ascii_digit()).unwrap_or(id.len());
+        families.entry(&id[..family]).or_insert(i);
     }
+    // An explicit rank takes priority. Within that rank keep first-seen
+    // families, descending numeric versions and stable ties, as before.
+    items.sort_by_cached_key(|item| {
+        let id = name(item);
+        let (family, version) = version_parts(id);
+        (
+            explicit.get(id).copied().unwrap_or(usize::MAX),
+            families[family],
+            std::cmp::Reverse(Version(version)),
+        )
+    });
 }
 
 fn hidden_efforts<'a>(source: Source<'a>, model: &SelectedModel<'_>) -> &'a [Value] {
@@ -635,16 +649,13 @@ pub(super) struct FallbackEffort<'a> {
 pub(super) fn fallback_effort<'a>(
     selection: &ModelSelection<'a>,
     control: &'a Value,
-    previous: Option<&(String, String)>,
 ) -> Option<FallbackEffort<'a>> {
     let host = selection.source.live()?;
     let state = host.state.as_ref()?;
     // A connected draft has no activity entry until its first turn.
     if !state.bool("connected")
-        || state
-            .at("activity")
-            .opt_str("status")
-            .is_some_and(|status| status != "idle")
+        // The session-list activity can lag both start and settlement.
+        || crate::Model::busy(host)
         || selection.pending()
         || host.pending_setting("reasoning_effort").is_some()
     {
@@ -652,10 +663,6 @@ pub(super) fn fallback_effort<'a>(
     }
     let model = selection.current.as_ref()?;
     let provider = model.provider?;
-    // Skip repeated attempts before touching the catalog or the offered levels.
-    if previous.is_some_and(|(p, name)| model.matches(p, name)) {
-        return None;
-    }
     let effort = selection.catalog()?.fallback(|| {
         control
             .list("options")
@@ -1073,24 +1080,49 @@ mod hidden_model_tests {
 
 #[cfg(test)]
 mod rank_tests {
-    use super::order_by_rank;
-    use std::cell::Cell;
+    use super::*;
 
     #[test]
-    fn large_order_resolves_each_rank_once_and_preserves_ties() {
-        for size in [0, 17, 127, 128, 4096] {
-            let mut actual: Vec<_> = (0..size).map(|i| ((i * 293) % 43, i)).collect();
+    fn combined_order_matches_two_stable_passes_with_ties() {
+        let names = [
+            "alpha-2",
+            "alpha-10",
+            "alpha-02-old",
+            "beta-1",
+            "beta-1.3",
+            "other",
+        ];
+        let preferred = [
+            Value::from("other"),
+            Value::from("beta-1"),
+            Value::from(42),
+            Value::from("other"),
+        ];
+        for size in [0, 1, 17, 127, 128, 4096] {
+            let mut actual: Vec<_> = (0..size)
+                .map(|i| (names[(i * 5) % names.len()], i))
+                .collect();
             let mut expected = actual.clone();
-            expected.sort_by_key(|row| row.0);
-            let calls = Cell::new(0);
-            order_by_rank(&mut actual, |row| {
-                calls.set(calls.get() + 1);
-                row.0
-            });
-            assert_eq!(actual, expected);
-            if size >= 128 {
-                assert_eq!(calls.get(), size);
+            let mut families = HashMap::new();
+            for (i, (name, _)) in expected.iter().enumerate() {
+                families.entry(version_parts(name).0).or_insert(i);
             }
+            expected.sort_by(|a, b| {
+                let (af, av) = version_parts(a.0);
+                let (bf, bv) = version_parts(b.0);
+                families[af]
+                    .cmp(&families[bf])
+                    .then_with(|| Version(bv).cmp(&Version(av)))
+            });
+            expected.sort_by_key(|row| {
+                preferred
+                    .iter()
+                    .rposition(|item| item.as_str() == Some(row.0))
+                    .unwrap_or(usize::MAX)
+            });
+
+            order_models(&mut actual, |row| row.0, &preferred);
+            assert_eq!(actual, expected);
         }
     }
 }
@@ -1117,4 +1149,39 @@ fn effort_catalog_lookup_belongs_to_the_selected_route_and_this_snapshot() {
     assert!(pending.effort_control().is_none());
     assert_eq!(pending.badge_effort(), Some("high"));
     assert_eq!(selection.catalog().unwrap().default(), Some("low"));
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn large_model_groups_resolve_name_at_most_twice_per_option() {
+        let names: Vec<_> = (0..257)
+            .map(|i| format!("model-family{}-build", (i * 97) % 257))
+            .collect();
+        let mut options: Vec<_> = names.iter().map(String::as_str).collect();
+        let calls = Cell::new(0);
+        order(
+            Source::Example {
+                config: &Value::Null,
+                grouped: true,
+            },
+            "provider",
+            &mut options,
+            |name| {
+                calls.set(calls.get() + 1);
+                name
+            },
+        );
+        assert_eq!(options[0], "model-family256-build");
+        assert_eq!(options[256], "model-family0-build");
+        eprintln!(
+            "{} model name lookups for {} rows",
+            calls.get(),
+            options.len()
+        );
+        assert!(calls.get() <= 2 * options.len());
+    }
 }

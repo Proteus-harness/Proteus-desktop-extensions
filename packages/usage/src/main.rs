@@ -107,11 +107,17 @@ impl Extension for Usage {
             self.read_totals(host, view).unwrap_or(&empty)
         } else {
             self.release_view(host, view);
+            // A session-wide ledger timer has no new inputs for this view.
+            // Explicit renders and preference changes still publish normally.
+            if host.is_poll_render() {
+                return Ok(());
+            }
             &empty
         };
         if let Some(mode) = badge {
             let face = mode.face(host.preferences(), totals);
-            host.badge(view, TITLE, vec![], Some(face));
+            let lines = mode.cache_notice(totals).into_iter().collect();
+            host.badge(view, TITLE, lines, Some(face));
             return Ok(());
         }
         match surface {
@@ -146,10 +152,23 @@ impl Extension for Usage {
 
 fn popup(totals: &report::Totals) -> Value {
     let summary = render_summary(totals);
+    let cost_coverage = totals
+        .cost
+        .filter(|cost| cost.requests < totals.requests)
+        .map(|cost| {
+            note(format!(
+                "Стоимость оценена для {} из {} запросов.",
+                cost.requests, totals.requests
+            ))
+        });
     if totals.requests < 2 || totals.mean.n == 0 {
-        return summary;
+        return match cost_coverage {
+            Some(coverage) => stack(vec![summary, coverage]).with("gap", "small"),
+            None => summary,
+        };
     }
     let mut rows = vec![summary];
+    rows.extend(cost_coverage);
     let line = |name: &str, value: String| row(vec![note(name), text(value).with("size", "small")]);
     let n = totals.mean.n;
     let coverage = if n == totals.requests {
@@ -195,7 +214,7 @@ fn render_summary(totals: &report::Totals) -> Value {
         ),
     ];
     if let Some(cost) = totals.cost {
-        metrics.push(metric("Стоимость", format!("≈ {}", report::money(cost))));
+        metrics.push(metric("Стоимость", format!("≈ {}", cost.display())));
     }
     row(metrics).with("gap", "medium")
 }
@@ -270,7 +289,10 @@ mod tests {
              "metadata":{"usage":{"input_tokens":99},"x":[{"model":null}]}}]}"#;
         let totals = cached_totals(text).unwrap().unwrap();
         assert_eq!((totals.input, totals.output), (Some(5), Some(0)));
-        assert_eq!(totals.cost.map(report::money).as_deref(), Some("$0.00005"));
+        assert_eq!(
+            totals.cost.map(report::EstimatedCost::display).as_deref(),
+            Some("$0.00005")
+        );
         for invalid in [
             r#"{"requests":[{"other":1e999}]}"#,
             r#"{"requests":[{"other":"\ud800"}]}"#,
@@ -304,6 +326,19 @@ mod tests {
                 assert_eq!(metric["text"], value);
             }
         }
+    }
+
+    #[test]
+    fn partial_zero_estimate_has_coverage_without_cache_measurements() {
+        let rows = [
+            json!({"model":{"model":"gpt-6-astra"},"usage":{"input_tokens":0,"output_tokens":0}}),
+            json!({"model":{"model":"unpriced-fixture"},"usage":{"input_tokens":7,"output_tokens":1}}),
+        ];
+        let totals = report::summarize(&rows);
+        assert_eq!(totals.mean.n, 0);
+        let popup = popup(&totals);
+        assert_eq!(popup["children"][0]["children"][3]["text"], "Стоимость ≈ $0.00");
+        assert_eq!(popup["children"][1]["text"], "Стоимость оценена для 1 из 2 запросов.");
     }
 
     #[test]

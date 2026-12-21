@@ -200,6 +200,51 @@ fn state_updates_and_entry_splices_move_nested_payloads_and_keep_range_rules() {
 }
 
 #[test]
+fn entry_projection_visits_only_the_new_rows_even_before_a_view_mounts() {
+    let mut host = Host {
+        project_session_entries: Some(|entries| {
+            for entry in entries {
+                let visits = entry["visits"].as_u64().unwrap_or_default();
+                entry["visits"] = (visits + 1).into();
+            }
+        }),
+        ..Host::default()
+    };
+    let mut extension = Observe::default();
+    host.handle(
+        &mut extension,
+        snapshot(
+            "/one",
+            Value::Null,
+            json!([{"row":"first"},{"row":"old"},{"row":"last"}]),
+        ),
+    )
+    .unwrap();
+    host.handle(
+        &mut extension,
+        json!({"type":"session_update", "context":"fixture", "session_dir":"/one",
+               "update":{"type":"entries", "start":1, "removed":1,
+                         "entries":[{"row":"a"}, {"row":"b"}]}}),
+    )
+    .unwrap();
+    let expected = json!([
+        {"row":"first","visits":1}, {"row":"a","visits":1},
+        {"row":"b","visits":1}, {"row":"last","visits":1}
+    ]);
+    assert_eq!(host.entries, expected.as_array().unwrap().as_slice());
+    // A later view and repeat render see that same already projected slice.
+    for _ in 0..2 {
+        host.handle(
+            &mut extension,
+            json!({"type":"render", "context":"fixture",
+            "session_dir":"/one", "view":"view", "surface":"popup"}),
+        )
+        .unwrap();
+        assert_eq!(extension.observations.last().unwrap()["entries"], expected);
+    }
+}
+
+#[test]
 fn replacing_all_entries_detaches_the_large_window_but_a_partial_update_keeps_its_rows() {
     let (mut host, mut extension) = (Host::default(), Observe::default());
     host.handle(&mut extension, snapshot("/one", Value::Null, json!([null])))

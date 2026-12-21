@@ -59,6 +59,7 @@ class SelectedPackageReview(unittest.TestCase):
             (package / "LICENSE-GPL").write_text("license fixture\n")
             (package / "asset.txt").write_text(f"{name} asset\n")
             (package / "bin" / name).write_bytes(f"old-{name}".encode())
+            (package / "bin" / name).chmod(0o755)
             (self.dist / f"{name}.zip").write_bytes(f"old-{name}-zip".encode())
         self.package = self.packages / "plan"
         self.binary = self.root / "custom-target/aarch64-unknown-linux-gnu/release/plan"
@@ -196,6 +197,65 @@ class SelectedPackageReview(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "plan: expected command bin/plan"):
                 self.invoke("--package", "plan", "--output", str(self.dist))
         self.assert_untouched()
+
+    def test_selected_zip_keeps_previous_archive_if_id_changes_during_build(self):
+        build = self.module.selected_binary
+        manifest = self.package / "extension.json"
+        original = manifest.read_text(encoding="utf-8")
+
+        def update_after_build(**fields):
+            def finish(package):
+                artifact = build(package)
+                manifest.write_text(json.dumps(dict(json.loads(original), **fields)), encoding="utf-8")
+                return artifact
+            return finish
+
+        with (patch.object(self.module, "selected_binary", update_after_build(id="renamed-plan")),
+              self.assertRaisesRegex(SystemExit, "manifest id must equal the package folder")):
+            self.invoke("--package", "plan", "--output", str(self.dist))
+        self.assert_untouched()
+        self.assertFalse(self.stdout.getvalue())
+
+        manifest.write_text(original, encoding="utf-8")
+        with patch.object(self.module, "selected_binary", update_after_build(title="Updated title")):
+            self.invoke("--package", "plan", "--output", str(self.dist))
+        with zipfile.ZipFile(self.dist / "plan.zip") as archive:
+            self.assertIsNone(archive.testzip())
+            copied = json.loads(archive.read("extension.json"))
+            self.assertEqual((copied["id"], copied["title"]), ("plan", "Updated title"))
+        self.assert_untouched(selected_archive=False)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_id_drift_in_last_package_does_not_update_first_user_install(self):
+        base, _, config, root = self.install_fixture()
+        files_package = self.packages / "files"
+        files_binary = files_package / "bin/files"
+        files_binary.chmod(0o755)
+        files_event = dict(self.event, manifest_path=str(files_package / "Cargo.toml"),
+                           target={"kind": ["bin"], "name": "files"}, executable=str(files_binary))
+        select = self.module.selected_set
+
+        def update_after_build(packages):
+            artifacts = select(packages)
+            manifest = self.package / "extension.json"
+            altered = dict(json.loads(manifest.read_text(encoding="utf-8")), id="renamed-plan")
+            manifest.write_text(json.dumps(altered), encoding="utf-8")
+            return artifacts
+
+        earlier = root / "files"
+        (earlier / "bin").mkdir(parents=True)
+        (earlier / "extension.json").write_text('{"id":"files"}')
+        (earlier / "bin/files").write_bytes(b"earlier installed files")
+        previous = self.snapshot(root)
+        with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
+              patch.object(self.module, "selected_set", update_after_build),
+              self.assertRaisesRegex(SystemExit, "plan: invalid extension.json: manifest id")):
+            self.invoke("--package", "files", "--package", "plan", "--install-for", str(base),
+                        events=[files_event, self.event, self.finished])
+        self.assertEqual(self.snapshot(root), previous)
+        self.assertEqual(list(root.iterdir()), [earlier])
+        self.assertNotIn("Installed", self.stdout.getvalue())
+        self.assertEqual(len(self.calls), 1)
 
     def test_selected_zip_uses_one_exact_build_and_actual_artifact(self):
         self.invoke("--package", "plan", "--output", str(self.dist))
@@ -346,6 +406,57 @@ class SelectedPackageReview(unittest.TestCase):
         self.assertEqual(self.snapshot(untouched), {"asset": b"keep"})
 
     @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_install_rechecks_portable_contract_after_build(self):
+        base, record, config, root = self.install_fixture()
+        files_package = self.packages / "files"
+        files_manifest = files_package / "extension.json"
+        manifest = json.loads(files_manifest.read_text())
+        manifest["required_features"] = ["feature.one"]
+        files_manifest.write_text(json.dumps(manifest))
+        files_binary = files_package / "bin/files"
+        files_binary.chmod(0o755)
+        files_event = dict(self.event, manifest_path=str(files_package / "Cargo.toml"),
+                           target={"kind": ["bin"], "name": "files"}, executable=str(files_binary))
+        events = [files_event, self.event, self.finished]
+        installed = root / "plan"
+        installed.mkdir(parents=True)
+        (installed / "extension.json").write_text('{"id":"plan"}')
+        (installed / "note").write_text("do not replace this package")
+        before = self.snapshot(root)
+        select = self.module.selected_set
+        args = ("--package", "plan", "--package", "files", "--install-for", str(base))
+
+        def replace_contract(packages):
+            artifacts = select(packages)
+            replacement = record.with_suffix(".replacement")
+            replacement.write_text(json.dumps(new))
+            replacement.replace(record)
+            return artifacts
+
+        for new, message in [
+            ({"desktop_protocol": 5, "desktop_features": ["feature.one"]}, "protocol 5"),
+            ({"desktop_protocol": 4, "desktop_features": []}, "files: ready Desktop lacks features: feature.one"),
+        ]:
+            with self.subTest(new=new):
+                record.write_text(json.dumps({"desktop_protocol": 4, "desktop_features": ["feature.one"]}))
+                with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
+                      patch.object(self.module, "selected_set", replace_contract),
+                      self.assertRaisesRegex(SystemExit, message)):
+                    self.invoke(*args, events=events)
+                self.assertEqual(self.snapshot(root), before)
+                self.assertNotIn("Installed", self.stdout.getvalue())
+
+        record.write_text(json.dumps({"desktop_protocol": 4, "desktop_features": ["feature.one"]}))
+        new = {"desktop_protocol": 4, "desktop_features": ["feature.one", "feature.extra"]}
+        with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}),
+              patch.object(self.module, "selected_set", replace_contract)):
+            self.invoke(*args, events=events)
+        self.assertEqual((root / "plan" / "bin/plan").read_bytes(), self.binary.read_bytes())
+        self.assertEqual((root / "files" / "bin/files").read_bytes(), files_binary.read_bytes())
+        self.assertIn("Installed ", self.stdout.getvalue())
+        self.assertEqual(len(self.calls), 3)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
     def test_multi_install_keeps_distinct_dependency_feature_profiles(self):
         base, _, config, root = self.install_fixture()
         binary = self.packages / "files/bin/files"
@@ -458,6 +569,36 @@ class SelectedPackageReview(unittest.TestCase):
         self.assertEqual(self.snapshot(self.packages / "files"), self.sibling_before)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux installer")
+    def test_sigint_after_exchange_preserves_installed_batch(self):
+        import signal
+
+        root = self.root / "user"
+        artifacts = {self.packages / name: (self.binary, f"bin/{name}") for name in ("plan", "files")}
+        with redirect_stdout(io.StringIO()):
+            self.module.selected_install(artifacts, root, (4, set()))
+        old = self.snapshot(root)
+        self.binary.write_bytes(b"replacement")
+        exchange = self.module.exchange_directories
+        calls = []
+
+        def interrupt_after_exchange(staged, destination):
+            exchange(staged, destination)
+            calls.append(destination.name)
+            if len(calls) == 1:
+                signal.raise_signal(signal.SIGINT)
+
+        previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous_handler)
+        with (redirect_stdout(io.StringIO()),
+              patch.object(self.module, "exchange_directories", interrupt_after_exchange),
+              self.assertRaises(KeyboardInterrupt)):
+            self.module.selected_install(artifacts, root, (4, set()))
+        self.assertEqual(calls, ["plan", "plan"])
+        self.assertEqual(self.snapshot(root), old)
+        self.assertEqual(sorted(path.name for path in root.iterdir()), ["files", "plan"])
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer")
     def test_late_publication_failure_rolls_back_already_installed_packages(self):
         base, _, config, root = self.install_fixture()
         args = ("--package", "plan", "--package", "files", "--install-for", str(base))
@@ -513,6 +654,93 @@ class SelectedPackageReview(unittest.TestCase):
         self.assertIn(str(backup), str(error.exception))
         self.assertEqual(self.snapshot(backup / "plan"), old)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX launch bits")
+    def test_selected_zip_rejects_nonexecutable_artifact_before_publication(self):
+        self.binary.chmod(0o644)
+        with self.assertRaisesRegex(SystemExit, "plan: expected executable bin/plan"):
+            self.invoke("--package", "plan", "--output", str(self.dist))
+        self.assert_untouched()
+        self.binary.chmod(0o751)
+        self.invoke("--package", "plan", "--output", str(self.dist))
+        with zipfile.ZipFile(self.dist / "plan.zip") as archive:
+            self.assertEqual(archive.getinfo("bin/plan").external_attr >> 16 & 0o777, 0o751)
+
+    @unittest.skipUnless(os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0,
+                         "read-only source requires POSIX permissions as non-root")
+    def test_read_only_source_is_valid_for_zip_and_bundle(self):
+        source = self.package
+        self.binary.write_text("#!/bin/sh\nprintf 'packaged worker\\n'\n")
+        self.binary.chmod(0o751)
+        assets = source / "public"
+        assets.mkdir()
+        (assets / "data.txt").write_text("fixture asset")
+        def restore_mode(path):
+            if path.is_dir():
+                path.chmod(0o755)
+        for directory in (assets, source):
+            self.addCleanup(restore_mode, directory)
+            directory.chmod(0o555)
+        self.invoke("--package", "plan", "--output", str(self.dist))
+        with zipfile.ZipFile(self.dist / "plan.zip") as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.read("bin/plan"), self.binary.read_bytes())
+            self.assertEqual(archive.read("public/data.txt"), b"fixture asset")
+            self.assertEqual(archive.getinfo("bin/plan").external_attr >> 16 & 0o777, 0o751)
+
+        artifact = {source: (self.binary, "bin/plan")}
+        bundle = self.root / "bundle"
+        with patch.object(self.module, "complete_set", return_value=artifact):
+            self.module.assemble(bundle, build=False)
+        destination = bundle / "plan"
+        self.addCleanup(restore_mode, destination / "public")
+        self.addCleanup(restore_mode, destination)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o555)
+        self.assertEqual((destination / "public").stat().st_mode & 0o777, 0o555)
+        self.assertEqual(subprocess.check_output([destination / "bin/plan"], timeout=5), b"packaged worker\n")
+        self.assertEqual(source.stat().st_mode & 0o777, 0o555)
+        self.assertEqual((assets / "data.txt").read_text(), "fixture asset")
+        self.assertEqual((source / "bin/plan").read_bytes(), b"old-plan")
+
+    @unittest.skipUnless(os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0,
+                         "read-only source requires POSIX permissions as non-root")
+    def test_read_only_source_keeps_compound_generated_bin_path(self):
+        program = "bin/tooling/nested/plan"
+        source = self.package
+        manifest = source / "extension.json"
+        spec = json.loads(manifest.read_text())
+        spec["command"] = [program]
+        manifest.write_text(json.dumps(spec))
+        self.binary.write_bytes(b"#!/bin/sh\nprintf 'nested-ready\\n'\n")
+        self.binary.chmod(0o701)
+        self.addCleanup(source.chmod, 0o755)
+        source.chmod(0o555)
+        package, = self.module.stage_packages(self.root / "staging", {source: (self.binary, program)})
+        self.addCleanup(package.chmod, 0o755)
+        staged = package / program
+        self.assertEqual(subprocess.check_output([staged], timeout=5), b"nested-ready\n")
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o701)
+        self.assertEqual(package.stat().st_mode & 0o777, 0o555)
+        self.assertFalse((package / "bin/plan").exists())
+        self.assertEqual((source / "bin/plan").read_bytes(), b"old-plan")
+        self.assertEqual(source.stat().st_mode & 0o777, 0o555)
+
+    def test_complete_bundle_checks_static_manifest_before_publication(self):
+        source = self.packages / "static-demo"
+        source.mkdir()
+        manifest = source / "extension.json"
+        (source / "LICENSE-APACHE").write_text("stand-in license")
+        destination = self.root / "static-bundle"
+        destination.mkdir()
+        with patch.object(self.module, "complete_set", return_value={source: None}):
+            for invalid in ("{", '{"id":"renamed"}', "[]"):
+                manifest.write_text(invalid)
+                with self.assertRaisesRegex(SystemExit, "static-demo: invalid extension.json"):
+                    self.module.assemble(destination, build=False)
+                self.assertEqual(list(destination.iterdir()), [])
+            manifest.write_text('{"id":"static-demo"}')
+            self.module.assemble(destination, build=False)
+        self.assertEqual((destination / "static-demo/extension.json").read_bytes(), manifest.read_bytes())
+
     def test_bundle_and_selected_zip_share_the_installed_layout(self):
         import shutil
 
@@ -531,6 +759,39 @@ class SelectedPackageReview(unittest.TestCase):
                 path = installed / info.filename
                 self.assertEqual(archive.read(info), path.read_bytes(), info.filename)
                 self.assertEqual(info.external_attr >> 16 & 0o777, path.stat().st_mode & 0o777)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0,
+                         "needs ordinary POSIX permission checks")
+    def test_bundle_replaces_an_empty_read_only_destination_without_changing_mode(self):
+        release = self.root / "cached" / "release"
+        release.mkdir(parents=True)
+        for name in ("files", "plan"):
+            binary = release / name
+            binary.write_bytes(b"#!/bin/sh\nprintf 'bundle-ready\\n'\n")
+            binary.chmod(0o751)
+        destination = self.root / "existing-bundle"
+        destination.mkdir()
+        destination.chmod(0o555)
+        previous = destination.stat()
+        children = set(self.root.iterdir())
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(release.parent)}):
+            with (patch.object(os, "replace", side_effect=OSError("test publication refused")),
+                  self.assertRaisesRegex(OSError, "test publication refused")):
+                self.invoke("--bundle", str(destination), "--no-build")
+            self.assertTrue(os.path.samestat(previous, destination.stat()))
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o555)
+            self.assertEqual(list(destination.iterdir()), [])
+            self.assertEqual(set(self.root.iterdir()), children)
+            self.invoke("--bundle", str(destination), "--no-build")
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o555)
+        self.assertEqual(sorted(path.name for path in destination.iterdir()), ["files", "plan"])
+        for name in ("files", "plan"):
+            executable = destination / name / "bin" / name
+            self.assertEqual(executable.read_bytes(), (release / name).read_bytes())
+            self.assertEqual(executable.stat().st_mode & 0o777, 0o751)
+            self.assertEqual(subprocess.check_output([executable], timeout=5), b"bundle-ready\n")
+        self.assertEqual(set(self.root.iterdir()), children)
+        self.assertEqual(self.calls, [])
 
     def full_archive(self, *, failing=False, invalid=False):
         import shutil
@@ -576,6 +837,7 @@ class SelectedPackageReview(unittest.TestCase):
         release.mkdir(parents=True)
         for name in ("files", "plan"):
             (release / name).write_bytes(b"new")
+            (release / name).chmod(0o755)
         replace = os.replace
         for flags in (("--dev",), ("--output", str(self.dist))):
             calls = []
@@ -596,6 +858,42 @@ class SelectedPackageReview(unittest.TestCase):
             self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
             self.assertFalse(self.stdout.getvalue())
             self.assertEqual(list(self.root.rglob(".package-*")), [])
+
+    def test_sigint_after_rename_rolls_back_the_whole_batch(self):
+        import signal
+
+        release = self.root / "cache/release"
+        release.mkdir(parents=True)
+        for name in ("files", "plan"):
+            binary = release / name
+            binary.write_bytes(f"new-{name}".encode())
+            binary.chmod(0o755)
+        replace = os.replace
+        previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous_handler)
+        for flags, first in [
+            (("--output", str(self.dist)), self.dist / "files.zip"),
+            (("--dev",), self.packages / "files/bin/files"),
+        ]:
+            receipts = []
+
+            def interrupt_first(staged, destination):
+                replace(staged, destination)
+                receipts.append((staged.name, destination))
+                if len(receipts) == 1:
+                    signal.raise_signal(signal.SIGINT)
+
+            with (self.subTest(flags=flags),
+                  patch.dict(os.environ, {"CARGO_TARGET_DIR": str(release.parent)}),
+                  patch.object(os, "replace", interrupt_first),
+                  self.assertRaises(KeyboardInterrupt)):
+                self.invoke("--no-build", *flags)
+            self.assertEqual(receipts, [("new", first), ("old", first)])
+            self.assert_untouched()
+            self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
+            self.assertFalse(self.stdout.getvalue())
+            self.assertFalse(list(self.root.rglob(".package-*")))
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
     def test_zip_failed_restore_reports_both_errors_and_keeps_the_old_file(self):
         replace = os.replace
@@ -734,6 +1032,8 @@ class SelectedPackageReview(unittest.TestCase):
                 self.module.built_binaries([self.package], ["cargo", "build"])
         self.assertEqual(error.exception.returncode, 9)
         self.assertEqual(stderr.getvalue(), "first\nlate\n")
+        spawn.assert_called_once_with(["cargo", "build"], cwd=self.root,
+                                      stdout=subprocess.PIPE, encoding="utf-8")
         child.wait.assert_called_once_with()
         child.kill.assert_not_called()
 
@@ -781,6 +1081,72 @@ class SelectedPackageReview(unittest.TestCase):
                     self.invoke("--package", name, "--output", str(self.dist))
                 self.assertEqual(self.calls, [])
                 self.assert_untouched()
+
+    def test_packaged_output_cannot_feed_back_into_its_source(self):
+        nested = self.package / "generated"
+        nested.mkdir()
+        old = nested / "plan.zip"
+        with zipfile.ZipFile(old, "w") as archive:
+            archive.writestr("a.txt", "previous release")
+        snapshot = self.snapshot(self.package)
+        for flags in [
+            ("--package", "plan", "--output", str(nested)),
+            ("--output", str(nested)),
+            ("--bundle", str(self.package / "bundle")),
+        ]:
+            with (self.subTest(flags=flags),
+                  patch.object(self.module, "binaries", side_effect=AssertionError("built before checking destination")),
+                  self.assertRaisesRegex(SystemExit, "inside a package source")):
+                self.invoke(*flags)
+            self.assertEqual(self.snapshot(self.package), snapshot)
+            self.assertFalse((self.package / "bundle").exists())
+        self.assertEqual(self.calls, [])
+        old.unlink()
+        nested.rmdir()
+        sibling = self.packages / "files" / "local-output"
+        for destination in (self.dist, sibling):
+            self.invoke("--package", "plan", "--output", str(destination))
+            with zipfile.ZipFile(destination / "plan.zip") as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertEqual(archive.read("asset.txt"), b"plan asset\n")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_full_publication_modes_are_mutually_exclusive_before_writes(self):
+        release = self.root / "cached" / "release"
+        release.mkdir(parents=True)
+        for name in ("files", "plan"):
+            binary = release / name
+            binary.write_bytes(f"replacement {name}".encode())
+            binary.chmod(0o755)
+        before = self.snapshot(self.packages)
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(release.parent)}):
+            for n in range(3):
+                bundle = self.root / f"requested-bundle-{n}"
+                output = self.root / f"requested-zips-{n}"
+                flags = [
+                    ("--bundle", str(bundle), "--dev"),
+                    ("--bundle", str(bundle), "--output", str(output)),
+                    ("--dev", "--output", str(output)),
+                ][n]
+                with self.subTest(flags=flags):
+                    try:
+                        self.invoke("--no-build", *flags)
+                    except SystemExit as error:
+                        self.assertEqual(error.code, 2)
+                        self.assertIn("not allowed with argument", self.stderr.getvalue())
+                    else:
+                        actual = (self.package / "bin/plan").read_bytes()
+                        self.fail(f"reported success: source={actual!r}, bundle={bundle.exists()}, zip={output.exists()}")
+                    self.assertEqual(self.snapshot(self.packages), before)
+                    self.assertFalse(bundle.exists())
+                    self.assertFalse(output.exists())
+                    self.assert_untouched()
+
+            valid = self.root / "ordinary-bundle"
+            self.invoke("--no-build", "--bundle", str(valid))
+        self.assertEqual((valid / "plan/bin/plan").read_bytes(), b"replacement plan")
+        self.assertEqual(self.snapshot(self.packages), before)
+        self.assertEqual(self.calls, [])
 
     def test_bundle_plus_selection_fails_before_subprocess(self):
         with self.assertRaises(SystemExit):
@@ -852,6 +1218,38 @@ class SelectedPackageReview(unittest.TestCase):
                     original.unlink()
                     target.rename(original)
 
+    def test_dev_does_not_publish_if_manifest_changes_while_staging(self):
+        manifest = self.package / "extension.json"
+        original = manifest.read_text()
+        files = self.packages / "files"
+        files_binary = self.binary.with_name("files")
+        files_binary.write_bytes(b"new-files")
+        files_binary.chmod(0o755)
+        other = dict(self.event, manifest_path=str(files / "Cargo.toml"),
+                     target={"kind": ["bin"], "name": "files"}, executable=str(files_binary))
+        real_copy = self.module.shutil.copy2
+
+        def copy_then_edit(source, destination, *args, **kwargs):
+            result = real_copy(source, destination, *args, **kwargs)
+            if Path(source) == self.binary:
+                record = json.loads(original)
+                record["command"] = ["bin/renamed"]
+                manifest.write_text(json.dumps(record))
+            return result
+
+        for selected in (True, False):
+            with self.subTest(selected=selected):
+                manifest.write_text(original)
+                flags = ["--package", "plan"] if selected else []
+                events = [self.event, self.finished] if selected else [other, self.event, self.finished]
+                with patch.object(self.module.shutil, "copy2", copy_then_edit):
+                    with self.assertRaisesRegex(SystemExit, "plan: expected command bin/plan"):
+                        self.invoke(*flags, "--dev", events=events)
+                self.assert_untouched()
+                self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
+                for package in (files, self.package):
+                    self.assertEqual(sorted(p.name for p in (package / "bin").iterdir()), [package.name])
+
     def test_dev_partial_copy_failure_preserves_old_binary(self):
         def partial_copy(source, destination, *args, **kwargs):
             Path(destination).write_bytes(b"partial output")
@@ -863,11 +1261,33 @@ class SelectedPackageReview(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (self.package / "bin").iterdir()), ["plan"])
         self.assert_untouched()
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX executable mode bits")
+    def test_full_dev_refuses_nonexecutable_cached_worker_and_preserves_batch(self):
+        release = self.root / "custom-cache/release"
+        release.mkdir(parents=True)
+        for name in ("files", "plan"):
+            binary = release / name
+            binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+            binary.chmod(0o751 if name == "files" else 0o640)
+        live = [self.packages / name / "bin" / name for name in ("files", "plan")]
+        previous = [(p.read_bytes(), p.stat().st_mode, p.stat().st_ino) for p in live]
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(release.parent)}):
+            with self.assertRaisesRegex(SystemExit, "plan: expected executable bin/plan"):
+                self.invoke("--dev", "--no-build")
+            self.assertEqual([(p.read_bytes(), p.stat().st_mode, p.stat().st_ino) for p in live], previous)
+            (release / "plan").chmod(0o751)
+            self.invoke("--dev", "--no-build")
+        for worker in live:
+            self.assertEqual(worker.read_bytes(), (release / worker.name).read_bytes())
+            self.assertEqual(worker.stat().st_mode & 0o777, 0o751)
+        self.assertFalse(self.calls)
+
     def test_full_dev_stages_all_copies_before_replacing_running_binaries(self):
         release = self.root / "custom-cache/release"
         release.mkdir(parents=True)
         for name in ("files", "plan"):
             (release / name).write_bytes(b"updated")
+            (release / name).chmod(0o755)
         copy = self.module.shutil.copy2
 
         def fail_second(source, destination):
@@ -906,6 +1326,19 @@ class SelectedPackageReview(unittest.TestCase):
                 self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
                 self.assertEqual(sorted(p.name for p in self.dist.iterdir()), ["files.zip", "plan.zip"])
                 self.assertEqual(sorted(p.name for p in (self.package / "bin").iterdir()), ["plan"])
+
+    def test_source_archive_clamps_timestamps_beyond_zip_range(self):
+        for timestamp, expected in [(0, (1980, 1, 1, 0, 0, 0)),
+                                    (4733510400, (2107, 12, 31, 23, 59, 58))]:
+            with self.subTest(timestamp=timestamp):
+                os.utime(self.binary, (timestamp, timestamp))
+                self.invoke("--package", "plan", "--output", str(self.dist))
+                with zipfile.ZipFile(self.dist / "plan.zip") as archive:
+                    info = archive.getinfo("bin/plan")
+                    self.assertEqual(info.date_time, expected)
+                    self.assertEqual(info.external_attr >> 16 & 0o777, 0o755)
+                    self.assertEqual(archive.read(info), self.binary.read_bytes())
+                    self.assertIsNone(archive.testzip())
 
     def test_source_archive_retains_binary_executable_mode(self):
         self.invoke("--package", "plan", "--output", str(self.dist))
@@ -998,6 +1431,7 @@ class SelectedPackageReview(unittest.TestCase):
         for name in ("plan", "files"):
             binary = self.binary.parent / name
             binary.write_bytes(f"new default {name}".encode())
+            binary.chmod(0o755)
             events.append(dict(self.event, manifest_path=str(self.packages / name / "Cargo.toml"),
                                target={"kind": ["bin"], "name": name}, executable=str(binary)))
         with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}):
@@ -1038,17 +1472,105 @@ class SelectedPackageReview(unittest.TestCase):
                 self.module.binaries()
             cargo.assert_called_once()
 
+    @unittest.skipUnless(os.name == "posix", "Unix worker permission bits")
+    def test_nonexecutable_cached_worker_preserves_every_publication(self):
+        cache = self.root / "release cache"
+        release = cache / "release"
+        release.mkdir(parents=True)
+        for name in ("files", "plan"):
+            binary = release / name
+            binary.write_bytes(f"new {name}".encode())
+            binary.chmod(0o751)
+        bad = release / "plan"
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(cache), "CARGO_BUILD_TARGET": ""}):
+            for mode in (0o644, 0o655):  # An installer runs as the copied file's owner.
+                bundle = self.root / f"bundle-{mode:o}"
+                bundle.mkdir()
+                bad.chmod(mode)
+                for flags in (("--output", str(self.dist)), ("--dev",), ("--bundle", str(bundle))):
+                    with self.subTest(mode=oct(mode), flags=flags):
+                        with self.assertRaisesRegex(SystemExit, "plan: expected executable bin/plan"):
+                            self.invoke("--no-build", *flags)
+                        self.assert_untouched()
+                        self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
+                        self.assertFalse(list(bundle.iterdir()))
+                        self.assertFalse(self.stdout.getvalue())
+                        self.assertFalse(list(self.root.rglob(".package-*")))
+            self.assertEqual(self.calls, [])
+            bad.chmod(0o751)
+            bundle = self.root / "recovered-bundle"
+            self.invoke("--no-build", "--bundle", str(bundle))
+            self.assertEqual((bundle / "plan/bin/plan").read_bytes(), b"new plan")
+            self.assertEqual((bundle / "plan/bin/plan").stat().st_mode & 0o777, 0o751)
+            self.assertEqual(self.calls, [])
+
+    @unittest.skipUnless(os.name == "posix", "Unix worker permission bits")
+    def test_selected_zip_rejects_a_nonexecutable_reported_worker(self):
+        self.binary.chmod(0o644)
+        with self.assertRaisesRegex(SystemExit, "plan: expected executable bin/plan"):
+            self.invoke("--package", "plan", "--output", str(self.dist))
+        self.assert_untouched()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_full_dev_checks_command_shape_before_cargo_or_publication(self):
+        path = self.package / "extension.json"
+        good = json.loads(path.read_text(encoding="utf-8"))
+        for invalid in ([], None, [42], ["bin/plan", 42], ["", "--flag"]):
+            with self.subTest(invalid=invalid):
+                path.write_text(json.dumps(dict(good, command=invalid)), encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, "plan: command must be"):
+                    self.invoke("--dev")
+                self.assertFalse(self.calls)
+                self.assert_untouched()
+                self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
+
     def test_no_build_reuses_complete_set_without_cargo(self):
         target = self.root / "relative cache/release"
         target.mkdir(parents=True)
         for name in ("plan", "files"):
             (target / name).write_bytes(f"cached {name}".encode())
-        with patch.dict(os.environ, {"CARGO_TARGET_DIR": "relative cache"}):
+            (target / name).chmod(0o755)
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": "relative cache", "CARGO_BUILD_TARGET": ""}):
             self.invoke("--no-build", "--output", str(self.dist))
         self.assertEqual(self.calls, [])
         for name in ("plan", "files"):
             with zipfile.ZipFile(self.dist / f"{name}.zip") as archive:
                 self.assertEqual(archive.read(f"bin/{name}"), f"cached {name}".encode())
+
+    def test_no_build_uses_explicit_cargo_target_without_host_fallback(self):
+        cache = self.root / "relative cache"
+        triple = "aarch64-unknown-linux-gnu"
+        selected = cache / triple / "release"
+        selected.mkdir(parents=True)
+        host = cache / "release"
+        host.mkdir()
+        for name in ("plan", "files"):
+            (host / name).write_bytes(f"stale host {name}".encode())
+            (selected / name).write_bytes(f"requested target {name}".encode())
+            (selected / name).chmod(0o755)
+        with patch.dict(os.environ, {"CARGO_BUILD_TARGET": triple, "CARGO_TARGET_DIR": "relative cache"}):
+            self.invoke("--no-build", "--output", str(self.dist))
+            for name in ("plan", "files"):
+                with zipfile.ZipFile(self.dist / f"{name}.zip") as archive:
+                    self.assertEqual(archive.read(f"bin/{name}"), f"requested target {name}".encode())
+            old_archives = self.snapshot(self.dist)
+            (selected / "plan").unlink()
+            with self.assertRaises(FileNotFoundError):
+                self.invoke("--no-build", "--output", str(self.dist))
+        self.assertEqual(self.snapshot(self.dist), old_archives)
+        self.assertEqual(self.calls, [])
+
+    def test_no_build_ambiguous_target_does_not_use_host_cache(self):
+        host = self.root / "target/release"
+        host.mkdir(parents=True)
+        for name in ("plan", "files"):
+            (host / name).write_bytes(f"stale host {name}".encode())
+        for target in ("host-tuple", "targets/custom.json", "aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"):
+            with self.subTest(target=target), patch.dict(os.environ, {"CARGO_BUILD_TARGET": target}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "single explicit Cargo target"):
+                    self.invoke("--no-build", "--output", str(self.dist))
+        self.assert_untouched()
+        self.assertEqual(self.calls, [])
 
     def test_selected_no_build_rejected_before_cargo_or_output(self):
         with self.assertRaises(SystemExit):

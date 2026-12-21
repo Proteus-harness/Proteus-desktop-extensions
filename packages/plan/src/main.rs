@@ -47,16 +47,10 @@ fn show_badge(host: &Host, view: &str, title: Option<&str>, lines: Vec<String>) 
 }
 
 impl MountedEntries {
-    fn prepare(&mut self, snapshot: u64, revision: u64, entries: &mut [Value]) {
-        let start = match self.version {
-            Some(prev) if prev == (snapshot, revision) => return,
-            // Resolving or finishing a live tool replaces its whole row,
-            // including the original args. Revisit only the tail on a splice.
-            Some((epoch, _)) if epoch == snapshot => entries.len().saturating_sub(1),
-            // A fresh snapshot can contain resolved calls anywhere.
-            _ => 0,
-        };
-        model::compact_plan_inputs(&mut entries[start..]);
+    fn prepare(&mut self, snapshot: u64, revision: u64) {
+        if self.version == Some((snapshot, revision)) {
+            return;
+        }
         *self = Self {
             version: Some((snapshot, revision)),
             ..Self::default()
@@ -69,11 +63,15 @@ impl Extension for Plan {
         Some(cache::project_session_state)
     }
 
+    fn project_session_entries() -> Option<fn(&mut [Value])> {
+        Some(model::compact_plan_inputs)
+    }
+
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // Only mounted badges and popups consume a plan. Rebinding a view
         // to a demo or settings page must release its old shared lookup.
         if !matches!(surface, Surface::Badge | Surface::Popup) {
-            self.always.release(view);
+            self.always.release(host, view);
             let root = match surface {
                 Surface::Preview => presentation::details(presentation::DEMO),
                 Surface::Page => settings::page(settings::visibility(host.preferences())),
@@ -85,10 +83,20 @@ impl Extension for Plan {
 
         let snapshot = host.mounted_snapshot_epoch();
         let revision = host.mounted_entries_epoch();
-        self.mounted.prepare(snapshot, revision, &mut host.entries);
+        self.mounted.prepare(snapshot, revision);
         let always = settings::visibility(host.preferences()) == Visibility::Always;
         if always {
-            match (surface, self.always.read_mounted(host, view)) {
+            let Some(saved) = self.always.read_mounted(host, view) else {
+                // Passive refresh keeps a confirmed plan visible. An explicit
+                // retry retires the old error and its button in every popup.
+                if surface == Surface::Popup
+                    && (!host.is_shown(view) || self.always.is_manual_retry())
+                {
+                    host.show(view, ui::loading("Загрузка плана…"));
+                }
+                return Ok(());
+            };
+            match (surface, saved) {
                 (Surface::Badge, Ok(plan)) => {
                     let title = plan.map(|plan| plan.summary());
                     show_badge(host, view, title.as_deref(), Vec::new());
@@ -101,7 +109,7 @@ impl Extension for Plan {
                 (_, Err(message)) => host.show(view, unavailable_details(message)),
             }
         } else {
-            self.always.release(view);
+            self.always.release(host, view);
             let running = host
                 .state
                 .as_ref()
@@ -120,8 +128,8 @@ impl Extension for Plan {
         Ok(())
     }
 
-    fn closed(&mut self, _: &mut Host, view: &str) {
-        self.always.release(view);
+    fn closed(&mut self, host: &mut Host, view: &str) {
+        self.always.release(host, view);
     }
 
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {

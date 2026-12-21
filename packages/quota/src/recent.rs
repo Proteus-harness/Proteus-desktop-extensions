@@ -2,10 +2,10 @@
 //! This stays on the extension's protocol thread and never goes to disk.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     path::Path,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::Instant,
 };
 
@@ -18,12 +18,17 @@ use crate::REFRESH;
 use encoded_byte_budget::EncodedByteBudget;
 
 const MAX_READINGS: usize = 2;
+// More than the transport's four active workers, since an unmounted view
+// can still own a completed response waiting to be observed.
+const MAX_PUBLISHERS: usize = 16;
 const MAX_READING_WIRE_BYTES: usize = 32 * 1024;
 
 #[derive(Default)]
 struct Cache {
     generation: u64,
-    request_sequence: u64,
+    // A weak entry exists only while that source has a live publisher.
+    // Completed readings are still retained only in the bounded LRU below.
+    publishers: VecDeque<Weak<Publisher>>,
     readings: VecDeque<Reading>,
 }
 
@@ -84,6 +89,7 @@ pub(super) fn invalidate() {
     CACHE.with_borrow_mut(|cache| {
         cache.generation = cache.generation.wrapping_add(1);
         cache.readings.clear();
+        cache.publishers.clear();
     });
 }
 
@@ -108,37 +114,59 @@ pub(super) fn lookup(host: &Host, config: &Value) -> Option<Reading> {
 /// but cannot revive a reading invalidated by refresh or run completion.
 pub(super) struct Request {
     generation: u64,
-    request_sequence: u64,
+    publisher: Rc<Publisher>,
+}
+
+struct Publisher {
     origin: Rc<str>,
+    config: Rc<Value>,
+    superseded: Cell<bool>,
 }
 
 impl Request {
-    pub(super) fn start(host: &Host, config: &Value) -> Option<Self> {
+    pub(super) fn start(host: &Host, config: &Rc<Value>) -> Option<Self> {
         let server = host.server.as_ref()?;
         if !eligible(config) {
             return None;
         }
-        let (generation, request_sequence) = CACHE.with_borrow_mut(|cache| {
-            cache.request_sequence = cache.request_sequence.wrapping_add(1);
+        let publisher = Rc::new(Publisher {
+            origin: Rc::from(server.origin.as_str()),
+            config: Rc::clone(config),
+            superseded: Cell::new(false),
+        });
+        let generation = CACHE.with_borrow_mut(|cache| {
             // A failed refresh cannot revive an older answer for its source.
             cache
                 .readings
                 .retain(|reading| !reading.matches(&server.origin, config));
-            (cache.generation, cache.request_sequence)
+            cache.publishers.retain(|claim| {
+                let Some(claim) = claim.upgrade() else {
+                    return false;
+                };
+                if claim.origin == publisher.origin && claim.config == publisher.config {
+                    claim.superseded.set(true);
+                    false
+                } else {
+                    true
+                }
+            });
+            if cache.publishers.len() == MAX_PUBLISHERS
+                && let Some(evicted) = cache.publishers.pop_front().and_then(|item| item.upgrade())
+            {
+                // Still safe to display in its old chat, but no longer
+                // eligible to overwrite a later reusable reading.
+                evicted.superseded.set(true);
+            }
+            cache.publishers.push_back(Rc::downgrade(&publisher));
+            cache.generation
         });
         Some(Self {
             generation,
-            request_sequence,
-            origin: Rc::from(server.origin.as_str()),
+            publisher,
         })
     }
 
-    pub(super) fn publish(
-        self,
-        config: &Rc<Value>,
-        snapshot: &Rc<Value>,
-        deadline: Instant,
-    ) -> Option<Freshness> {
+    pub(super) fn publish(self, snapshot: &Rc<Value>, deadline: Instant) -> Option<Freshness> {
         let wall = crate::now();
         let observed = crate::describe::observed_at(snapshot)?;
         let age = wall - observed;
@@ -173,18 +201,18 @@ impl Request {
                 return None;
             }
             let freshness = Freshness {
-                origin: self.origin,
+                origin: Rc::clone(&self.publisher.origin),
                 generation: self.generation,
                 deadline,
             };
-            if cache.request_sequence == self.request_sequence
-                && within_budget(&freshness.origin, config, snapshot)
+            if !self.publisher.superseded.get()
+                && within_budget(&freshness.origin, &self.publisher.config, snapshot)
             {
                 if cache.readings.len() == MAX_READINGS {
                     cache.readings.pop_back();
                 }
                 cache.readings.push_front(Reading {
-                    config: config.clone(),
+                    config: Rc::clone(&self.publisher.config),
                     snapshot: snapshot.clone(),
                     freshness: freshness.clone(),
                 });
@@ -258,7 +286,7 @@ mod tests {
         let original = Instant::now() + std::time::Duration::from_secs(5);
         Request::start(&host, &config)
             .unwrap()
-            .publish(&config, &snapshot, original)
+            .publish(&snapshot, original)
             .unwrap();
         let other_window = (*config).clone();
         let reading = lookup(&host, &other_window).unwrap();
@@ -286,9 +314,9 @@ mod tests {
         assert!(lookup(&host, &config).is_none());
         let mut other = (*config).clone();
         other["model"]["provider"] = json!("other");
-        assert!(Request::start(&host, &other).is_none());
+        assert!(Request::start(&host, &Rc::new(other)).is_none());
         let anonymous = json!({"model":{"name":"demo","provider":"openai_codex"}});
-        assert!(Request::start(&host, &anonymous).is_none());
+        assert!(Request::start(&host, &Rc::new(anonymous)).is_none());
     }
 
     #[test]
@@ -301,14 +329,13 @@ mod tests {
         let until = Instant::now() + REFRESH;
         Request::start(&host, &personal)
             .unwrap()
-            .publish(&personal, &snapshot(), until)
+            .publish(&snapshot(), until)
             .unwrap();
         let mut near_reset = (*snapshot()).clone();
         near_reset["buckets"][0]["windows"][0]["resets_at"] = json!(crate::now() + 10.);
-        let mut freshness = old_request
-            .publish(&work, &Rc::new(near_reset), until)
-            .unwrap();
-        assert!(lookup(&host, &work).is_none());
+        let mut freshness = old_request.publish(&Rc::new(near_reset), until).unwrap();
+        let reused = lookup(&host, &work).unwrap();
+        assert_eq!(reused.freshness.deadline, freshness.deadline);
         assert!(lookup(&host, &personal).is_some());
         assert!(freshness.is_current(&host));
         assert!(freshness.deadline < Instant::now() + std::time::Duration::from_secs(11));
@@ -344,7 +371,7 @@ mod tests {
         let publish = |config: &Rc<Value>, snapshot: &Rc<Value>| {
             Request::start(&host, config)
                 .unwrap()
-                .publish(config, snapshot, until)
+                .publish(snapshot, until)
                 .unwrap()
         };
         publish(&work, &fresh);
@@ -368,11 +395,11 @@ mod tests {
         let until = Instant::now() + REFRESH;
         let stale = Request::start(&host, &config).unwrap();
         invalidate();
-        assert!(stale.publish(&config, &fresh, until).is_none());
+        assert!(stale.publish(&fresh, until).is_none());
         assert!(lookup(&host, &config).is_none());
         Request::start(&host, &config)
             .unwrap()
-            .publish(&config, &fresh, Instant::now())
+            .publish(&fresh, Instant::now())
             .unwrap();
         assert!(lookup(&host, &config).is_none());
         for (key, value) in [
@@ -389,10 +416,39 @@ mod tests {
             assert!(
                 Request::start(&host, &config)
                     .unwrap()
-                    .publish(&config, &Rc::new(expired), until)
+                    .publish(&Rc::new(expired), until)
                     .is_none()
             );
             assert!(lookup(&host, &config).is_none(), "{key}");
         }
+    }
+
+    #[test]
+    fn same_source_fences_and_the_hard_publisher_budget_do_not_revive_old_readings() {
+        let (host, work) = source();
+        let fresh = snapshot();
+        let until = Instant::now() + REFRESH;
+        let old = Request::start(&host, &work).unwrap();
+        // A later same-source request can fail or be abandoned before publishing.
+        drop(Request::start(&host, &work).unwrap());
+        assert!(old.publish(&fresh, until).is_some());
+        assert!(lookup(&host, &work).is_none());
+
+        let evicted = Request::start(&host, &work).unwrap();
+        let held: Vec<_> = (0..MAX_PUBLISHERS)
+            .map(|index| {
+                let mut other = (*work).clone();
+                other["profile"] = json!(format!("independent-{index}"));
+                Request::start(&host, &Rc::new(other)).unwrap()
+            })
+            .collect();
+        CACHE.with_borrow(|cache| assert_eq!(cache.publishers.len(), MAX_PUBLISHERS));
+        assert!(evicted.publish(&fresh, until).is_some());
+        assert!(lookup(&host, &work).is_none());
+        drop(held);
+        let current = Request::start(&host, &work).unwrap();
+        CACHE.with_borrow(|cache| assert_eq!(cache.publishers.len(), 1));
+        assert!(current.publish(&fresh, until).is_some());
+        assert!(lookup(&host, &work).is_some());
     }
 }
