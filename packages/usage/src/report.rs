@@ -1,4 +1,5 @@
-use proteus_extension::{Value, ValueExt};
+use proteus_extension::{Result, Value, ValueExt, bail};
+use serde::Deserialize;
 
 const RATES: [(&str, [f64; 4]); 5] = [
     ("gpt-6-astra", [10., 1., 12.5, 50.]),
@@ -8,10 +9,15 @@ const RATES: [(&str, [f64; 4]); 5] = [
     ("gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2]),
 ];
 pub const WINDOW: usize = 20;
+pub const SPLIT: i64 = 272_000;
+
+pub fn model_filter() -> String {
+    RATES.map(|(name, _)| name).join(",")
+}
 
 // Only scalar aggregates survive each ledger read. Each reported request
 // contributes one vote to the mean, irrespective of the size of its prompt.
-#[derive(Default)]
+#[derive(Default, Deserialize)]
 pub struct Average {
     sum: f64,
     pub n: usize,
@@ -38,7 +44,7 @@ pub fn rate(ratio: f64) -> String {
     )
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
 pub struct Totals {
     pub input: Option<i64>,
     pub output: Option<i64>,
@@ -50,6 +56,7 @@ pub struct Totals {
     pub last: Option<f64>,
     pub requests: usize,
     /// None until a request can be priced; a known zero is still shown.
+    #[serde(skip)]
     pub cost: Option<EstimatedCost>,
 }
 
@@ -177,12 +184,82 @@ fn price(
     if fresh < 0 {
         return None;
     }
-    let (input_factor, output_factor) = if input > 272_000 { (2., 1.5) } else { (1., 1.) };
+    Some(group_price(
+        rate,
+        input > SPLIT,
+        fresh,
+        cached,
+        written,
+        output,
+    ))
+}
+
+fn group_price(
+    rate: &[f64; 4],
+    long: bool,
+    fresh: i64,
+    cached: i64,
+    written: i64,
+    output: i64,
+) -> f64 {
+    let (input_factor, output_factor) = if long { (2., 1.5) } else { (1., 1.) };
     let input = (fresh as f64 * rate[0] + cached as f64 * rate[1] + written as f64 * rate[2])
         * input_factor
         / 1e6;
     let output = output as f64 * rate[3] * output_factor / 1e6;
-    Some(input + output)
+    input + output
+}
+
+#[derive(Deserialize)]
+struct Group<'a> {
+    model: &'a str,
+    long: bool,
+    requests: usize,
+    fresh: i64,
+    cached: i64,
+    written: i64,
+    output: i64,
+}
+
+// Core groups token counts, never currency. Apply the same tariff as for
+// individual requests, including the per-request long-input threshold.
+pub fn summary(snapshot: &Value) -> Result<Totals> {
+    let mut total = Totals::deserialize(snapshot)?;
+    if total.mean.n > total.requests
+        || total.cache_unmeasured > total.requests - total.mean.n
+        || total.recent.n > WINDOW.min(total.mean.n)
+        || total.cache_hits > total.cache_input
+        || total.cache_input > u64::MAX as u128
+        || total.input.is_some_and(|n| n < 0)
+        || total.output.is_some_and(|n| n < 0)
+        || total.last.is_some_and(|n| !(0.0..=1.0).contains(&n))
+    {
+        bail!("invalid usage totals");
+    }
+    let Some(groups) = snapshot["groups"]
+        .as_array()
+        .filter(|v| v.len() <= RATES.len() * 2)
+    else {
+        bail!("invalid usage groups");
+    };
+    for group in groups {
+        let g = Group::deserialize(group)?;
+        let Some((_, rate)) = RATES.iter().find(|(name, _)| *name == g.model) else {
+            bail!("unrequested usage model");
+        };
+        let estimate = total.cost.get_or_insert_with(EstimatedCost::default);
+        if g.requests == 0
+            || g.requests > total.requests - estimate.requests
+            || [g.fresh, g.cached, g.written, g.output]
+                .iter()
+                .any(|&v| v < 0)
+        {
+            bail!("invalid usage group");
+        }
+        estimate.amount += group_price(rate, g.long, g.fresh, g.cached, g.written, g.output);
+        estimate.requests += g.requests;
+    }
+    Ok(total)
 }
 
 fn money(value: f64) -> String {
@@ -265,4 +342,32 @@ mod tests {
         assert_eq!(price("gpt-6-astra", 5, 1, 6, || 0), None);
         assert_eq!(price("gpt-6-astra", 5, 1, 4, || 2), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_totals_price_the_same_requests_as_the_full_report() {
+    use proteus_extension::json;
+    let rows = json!([
+        {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":272000,"output_tokens":20,"cached_input_tokens":200000,"cache_creation_input_tokens":500}},
+        {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":272001,"output_tokens":32,"cached_input_tokens":1000}},
+        {"model":{"model":"gpt-6-astra"}, "usage":{"input_tokens":500,"output_tokens":40}},
+        {"model":{"model":"unknown"}, "usage":{"input_tokens":1,"output_tokens":10,"cached_input_tokens":2}},
+        {"model":{"model":"gpt-5.6"}, "usage":{"input_tokens":8000,"output_tokens":35,"cached_input_tokens":1234}},
+        {"usage":null}
+    ]);
+    let reference = summarize(rows.as_array().unwrap());
+    let average = json!({"n":3,"sum":200000.0/272000.0+1000.0/272001.0+1234.0/8000.0});
+    let snapshot = json!({
+        "requests":6,"input":552502,"output":137,"cache_input":552001,"cache_hits":202234,
+        "cache_unmeasured":3,"last":null,"mean":average,"recent":average,
+        "groups":[
+            {"model":"gpt-6-astra","long":false,"requests":2,"fresh":72000,"cached":200000,"written":500,"output":60},
+            {"model":"gpt-6-astra","long":true,"requests":1,"fresh":271001,"cached":1000,"written":0,"output":32},
+            {"model":"gpt-5.6","long":false,"requests":1,"fresh":6766,"cached":1234,"written":0,"output":35}
+        ]
+    });
+    let total = summary(&snapshot).unwrap();
+    assert_eq!(super::popup(&total), super::popup(&reference));
+    assert_eq!(total.cache_coverage(), reference.cache_coverage());
 }

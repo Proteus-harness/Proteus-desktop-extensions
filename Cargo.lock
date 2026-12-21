@@ -132,6 +132,7 @@ name = "extension-usage"
 version = "0.2.0"
 dependencies = [
  "proteus-extension",
+ "serde",
 ]
 
 [[package]]

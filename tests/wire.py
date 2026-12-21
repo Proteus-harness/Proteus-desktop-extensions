@@ -182,13 +182,22 @@ class Api(http.server.BaseHTTPRequestHandler):
                 assert models in ((None,None),(["fixture"],["gpt-6-astra"])),models
                 data={"requests":[{key:request[key] for key in ("model","origin","status","started_at_ms","finished_at_ms")} |
                                   {"usage":{"output_tokens":request["usage"]["output_tokens"]}}]}
-        elif path=="/usage":
+        elif path=="/usage/summary":
             USAGE_SOURCES.append(query.get("source", [None])[0])
+            assert query.get("window")==["20"] and query.get("split")==["272000"], query
+            assert "gpt-6-astra" in query["models"][0].split(","), query
             session = query.get("session_dir", [None])[0]
             if session in USAGE_MISSES:
+                assert query.get("if_current")==(["current"] if session=="/session" else None), query
                 data = None
+            elif query.get("if_current")==["current"]:
+                data = {"unchanged":True}
             else:
-                data = {"requests": []} if session == "/empty-metrics" else usage()
+                data = {"revision":"current", "requests":1, "input":10000, "output":1000,
+                        "cache_input":10000, "cache_hits":2000, "cache_unmeasured":0,
+                        "mean":{"sum":0.2,"n":1}, "recent":{"sum":0.2,"n":1}, "last":0.2,
+                        "groups":[{"model":"gpt-6-astra","long":False,"requests":1,
+                                   "fresh":8000,"cached":2000,"written":0,"output":1000}]}
         elif path=="/context":
             view=query.get("view")
             CONTEXT_VIEWS.append(view)
@@ -1194,7 +1203,7 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                         "Вход 10 000", "Выход 1 000", "Cache hit 20 %", "Стоимость ≈ $0.132",
                     ], popup
                     assert all(node["type"] == "text" and node["size"] == "small" for node in popup["children"]), popup
-                    assert READS[read_start:].count(("/usage", "/session")) == 1, READS[read_start:]
+                    assert READS[read_start:].count(("/usage/summary", "/session")) == 1, READS[read_start:]
                     assert USAGE_SOURCES[-1] is None, USAGE_SOURCES
                     assert not any(path == "/context" for path, _ in READS[read_start:]), READS[read_start:]
                     assert "document" not in surfaces, surfaces
@@ -1255,7 +1264,7 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                         badge = restored.render("badge", lambda m: m["face"].get("text") != "Объём")
                         assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
                         restored.render("popup")
-                        assert READS[start:] == [("/usage", "/session")], READS[start:]
+                        assert READS[start:] == [("/usage/summary", "/session")], READS[start:]
                         assert USAGE_SOURCES[source_start:] == [None], USAGE_SOURCES
                         USAGE_MISSES.update(["/session", "/cold-usage"])
                         try:
@@ -1267,7 +1276,7 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                             deadline = time.monotonic() + 5
                             while len(READS) == start and time.monotonic() < deadline:
                                 time.sleep(0.005)
-                            assert READS[start:] == [("/usage", "/session")], READS[start:]
+                            assert READS[start:] == [("/usage/summary", "/session")], READS[start:]
                             assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
                             restored.send({"type":"context", "session_dir":"/cold-usage", "workspace":"/workspace",
                                            "window_visual":{"revision":1,"preferences":{"badge_display":"all"}}})

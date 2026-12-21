@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{Node, note, row, stack, text};
 use proteus_extension::{
-    Extension, Host, HttpPending, Result, Surface, Value, ValueExt, ViewReaders, exact, run,
+    ApiError, Extension, Host, HttpPending, Result, Surface, Value, ValueExt, ViewReaders, exact,
+    run,
 };
 
 const POLL: Duration = Duration::from_secs(5);
@@ -18,6 +19,8 @@ struct Usage {
     views: ViewReaders,
     origin: Option<String>,
     wake: Option<Wake>,
+    revision: Option<String>,
+    legacy: bool,
     // Only derived totals survive a read; a cache miss need not erase them.
     totals: Option<report::Totals>,
 }
@@ -36,6 +39,8 @@ impl Usage {
         self.origin = origin.cloned();
         self.wake = None;
         self.totals = None;
+        self.revision = None;
+        self.legacy = false;
     }
 
     fn release_view(&mut self, host: &Host, view: &str) {
@@ -55,20 +60,64 @@ impl Usage {
             self.reset(host, origin);
         }
         if self.poll().is_none_or(|remaining| remaining.is_zero()) {
-            // The published cache may stay unchanged for a whole multi-request
-            // turn. Ask for the current ledger off the protocol thread.
-            match host.deferred_shared_api("/usage", &[]) {
-                Ok(snapshot) => {
-                    self.update(&snapshot);
-                    // Other visible views share the scalars. Release the SDK's
-                    // temporary ledger immediately after folding it.
-                    host.invalidate_http_reads();
-                }
+            match self.refresh(host) {
+                Ok(()) => host.invalidate_http_reads(),
                 Err(error) if error.is::<HttpPending>() => self.wake = None,
-                Err(_) => self.wake = Some(Wake::Retry(Instant::now() + POLL)),
+                Err(_) => {
+                    host.invalidate_http_reads();
+                    self.wake = Some(Wake::Retry(Instant::now() + POLL));
+                }
             }
         }
         self.totals.as_ref()
+    }
+
+    fn refresh(&mut self, host: &Host) -> Result {
+        if !self.legacy {
+            let window = report::WINDOW.to_string();
+            let split = report::SPLIT.to_string();
+            let models = report::model_filter();
+            let mut query = vec![
+                ("window", window.as_str()),
+                ("split", split.as_str()),
+                ("models", models.as_str()),
+            ];
+            if let Some(revision) = self.revision.as_deref() {
+                query.push(("if_current", revision));
+            }
+            match host.deferred_shared_api("/usage/summary", &query) {
+                Ok(snapshot) => return self.update_summary(&snapshot),
+                // Only an older server lacks this route. Never turn a lost
+                // session or transient failure into a second, unbounded read.
+                Err(error)
+                    if error.downcast_ref::<ApiError>().is_some_and(|e| {
+                        e.status == 404 && e.message == "unknown app-server HTTP endpoint"
+                    }) =>
+                {
+                    self.legacy = true
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.update(host.deferred_shared_api("/usage", &[])?.as_ref());
+        Ok(())
+    }
+
+    fn update_summary(&mut self, snapshot: &Value) -> Result {
+        if snapshot["unchanged"] == true {
+            if self.revision.is_none() || self.totals.is_none() {
+                proteus_extension::bail!("unchanged usage without a prior summary");
+            }
+        } else if !snapshot.is_null() {
+            let totals = report::summary(snapshot)?;
+            self.revision = snapshot
+                .opt_str("revision")
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(str::to_owned);
+            self.totals = Some(totals);
+        }
+        self.wake = Some(Wake::Fresh(Instant::now() + POLL));
+        Ok(())
     }
 
     fn update(&mut self, snapshot: &Value) {
@@ -337,8 +386,14 @@ mod tests {
         let totals = report::summarize(&rows);
         assert_eq!(totals.mean.n, 0);
         let popup = popup(&totals);
-        assert_eq!(popup["children"][0]["children"][3]["text"], "Стоимость ≈ $0.00");
-        assert_eq!(popup["children"][1]["text"], "Стоимость оценена для 1 из 2 запросов.");
+        assert_eq!(
+            popup["children"][0]["children"][3]["text"],
+            "Стоимость ≈ $0.00"
+        );
+        assert_eq!(
+            popup["children"][1]["text"],
+            "Стоимость оценена для 1 из 2 запросов."
+        );
     }
 
     #[test]
