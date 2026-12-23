@@ -7,6 +7,8 @@
   "command": [
     "bin/usage"
   ],
+  "session_events": true,
+  "session_entries": false,
   "surfaces": {
     "badge": {"place": "composer_start"},
     "popup": {"width": 390},
@@ -16,6 +18,7 @@
   "author": "Proteus Project",
   "required_features": [
     "surfaces.preview.v1",
+    "session.state_only.v1",
     "surfaces.page.embedded.v1",
     "widgets.setting_row.v1",
     "preferences.visual.v1"

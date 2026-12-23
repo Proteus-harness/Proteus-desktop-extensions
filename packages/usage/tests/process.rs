@@ -22,13 +22,69 @@ fn summary(input: u32) -> String {
     .to_string()
 }
 
-// Old servers must see just one probe, not an extra 404 on every poll.
-fn legacy(ext: &Fixture) {
+fn signal(ext: &mut Fixture, input: u32, samples: u32, tps: u32) {
+    ext.send(
+        json!({"type":"session_update","context":"window","session_dir":"/a",
+        "update":{"type":"state","state":{"context":{"used":input},
+        "generation_metrics":{"ttft_samples":samples,"live_tps":tps}}}}),
+    );
+}
+
+#[test]
+fn missing_summary_tries_cache_once_and_popup_allows_explicit_summary_retry() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
+    ext.render("usage", "popup", "/a");
     reply(
         ext.request(&url("a", None)),
         "404 Not Found",
+        r#"{"error":"opaque"}"#,
+    );
+    reply(
+        ext.request("/usage?source=cache&session_dir=%2Fa"),
+        "200 OK",
+        "null",
+    );
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Повторить"));
+    ext.render("sibling", "popup", "/a");
+    ext.read(|frame| frame["view"] == "sibling");
+    ext.no_request(Duration::from_millis(150));
+    ext.send(json!({"type":"action", "view":"usage", "action":"refresh", "sequence":1}));
+    reply(ext.request(&url("a", None)), "200 OK", &summary(42));
+    ext.read(|frame| frame["view"] == "sibling" && frame.to_string().contains("Вход 42"));
+}
+
+#[test]
+fn unsupported_method_uses_only_one_cached_ledger_per_session() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
+    ext.render("usage", "popup", "/a");
+    reply(ext.request(&url("a", None)), "405 Method Not Allowed", "{}");
+    reply(
+        ext.request("/usage?source=cache&session_dir=%2Fa"),
+        "200 OK",
+        r#"{"requests":[{"usage":{"input_tokens":72}}]}"#,
+    );
+    ext.read(|frame| frame.to_string().contains("Вход 72"));
+    ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
+    reply(ext.request(&url("a", None)), "404 Not Found", "{}");
+    let failed = ext.read(|frame| frame.to_string().contains("Повторить"));
+    assert!(failed.to_string().contains("Вход 72"));
+    ext.send(json!({"type":"close", "view":"usage"}));
+    ext.render("usage", "popup", "/a");
+    reply(ext.request(&url("a", None)), "404 Not Found", "{}");
+    ext.read(|frame| frame.to_string().contains("Повторить"));
+    ext.no_request(Duration::from_millis(150));
+}
+
+#[test]
+fn server_failure_does_not_trigger_compatibility_by_message() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
+    ext.render("usage", "popup", "/a");
+    reply(
+        ext.request(&url("a", None)),
+        "503 Service Unavailable",
         r#"{"error":"unknown app-server HTTP endpoint"}"#,
     );
+    ext.no_request(Duration::from_millis(350));
 }
 
 #[test]
@@ -39,20 +95,15 @@ fn cache_badge_distinguishes_a_measured_subset_from_complete_usage() {
         "window_visual":{"revision":1,"preferences":{"badge_display":"cache"}}}),
     );
     ext.render("badge", "badge", "/a");
-    legacy(&ext);
-    let url = "/usage?session_dir=%2Fa";
-    reply(
-        ext.request(url),
-        "200 OK",
-        &json!({"requests":[
-            {"usage":{"input_tokens":100,"cached_input_tokens":100}},
-            {"usage":{"input_tokens":900}},
-            {"usage":{"input_tokens":0}},
-            {"usage":{"input_tokens":1,"cached_input_tokens":2}},
-            {"usage":null}
-        ]})
-        .to_string(),
-    );
+    let cached = |hits: u32, missing: u32| {
+        json!({
+            "requests":2 + missing,"input":100,"cache_input":100,"cache_hits":hits,
+            "cache_unmeasured":missing,"mean":{"n":1,"sum":hits as f64 / 100.},
+            "recent":{"n":1,"sum":hits as f64 / 100.},"groups":[]
+        })
+        .to_string()
+    };
+    reply(ext.request(&url("a", None)), "200 OK", &cached(100, 3));
     let partial = ext.read(|f| f["view"] == "badge" && f["face"]["text"] == "100%");
     eprintln!("Cache tooltip over incomplete ledger: {}", partial["lines"]);
     assert_eq!(
@@ -61,15 +112,7 @@ fn cache_badge_distinguishes_a_measured_subset_from_complete_usage() {
     );
 
     ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
-    reply(
-        ext.request(url),
-        "200 OK",
-        &json!({"requests":[
-            {"usage":{"input_tokens":100,"cached_input_tokens":60}},
-            {"usage":{"input_tokens":0}}
-        ]})
-        .to_string(),
-    );
+    reply(ext.request(&url("a", None)), "200 OK", &cached(60, 0));
     let complete = ext.read(|f| f["view"] == "badge" && f["face"]["text"] == "60%");
     assert_eq!(complete["lines"], json!([]));
 }
@@ -96,7 +139,41 @@ fn switching_sessions_cancels_the_previous_ledger_without_holding_the_input_loop
 }
 
 #[test]
-fn ledger_timer_does_not_redraw_views_that_never_consume_usage() {
+fn a_session_switch_with_a_snapshot_and_open_event_starts_only_one_read() {
+    let mut ext = Fixture::with_features(
+        env!("CARGO_BIN_EXE_usage"),
+        &["preferences.visual.v1", "session.state_only.v1"],
+    );
+    let open = |ext: &mut Fixture, session: &str| {
+        ext.send(json!({"type":"context", "context":"window", "workspace":"/fixture",
+            "session_dir":session, "window_visual":{"revision":1,"preferences":{"badge_display":"input"}}}));
+        ext.send(
+            json!({"type":"session_snapshot", "context":"window", "session_dir":session,
+            "state":{"context":{"used":12}}, "entries":[]}),
+        );
+        ext.send(
+            json!({"type":"event", "context":"window", "session_dir":session,
+            "event":"session_opened"}),
+        );
+        ext.render("metric", "badge", session);
+    };
+    open(&mut ext, "/a");
+    reply(ext.request(&url("a", None)), "200 OK", &summary(71));
+    ext.read(|frame| frame["face"]["text"] == "71");
+    open(&mut ext, "/b");
+    let current = ext.request(&url("b", None));
+    ext.read(|frame| frame["session_dir"] == "/b" && frame["face"]["text"] == "Объём");
+    ext.no_request(Duration::from_millis(100));
+    reply(current, "200 OK", &summary(92));
+    ext.read(|frame| {
+        assert_ne!(frame["face"]["text"], "71");
+        frame["session_dir"] == "/b" && frame["face"]["text"] == "92"
+    });
+    ext.no_request(Duration::from_millis(150));
+}
+
+#[test]
+fn shared_completion_updates_badge_and_popup_but_not_static_views() {
     let mut ext = Fixture::with_features(env!("CARGO_BIN_EXE_usage"), &["preferences.visual.v1"]);
     let static_views = [
         ("title", "badge"),
@@ -120,33 +197,23 @@ fn ledger_timer_does_not_redraw_views_that_never_consume_usage() {
         "surface":"badge","session_dir":"/a"}),
     );
     ext.read(|frame| frame["view"] == "metric" && frame["face"]["text"] == "15");
-    let (requested, refresh) = ext
-        .requests
-        .recv_timeout(Duration::from_secs(8))
-        .expect("live refresh");
-    assert_eq!(requested, url("a", Some("15")));
+    signal(&mut ext, 52, 1, 34);
+    let refresh = ext.request(&url("a", Some("15")));
 
-    // Hold the timer's GET. A later explicit render in an independent
-    // session fences the outgoing frames without redrawing this one.
+    // The state update redraws all surfaces. Fence it before completing the
+    // GET: only views waiting for usage should be redrawn by the completion.
     ext.send(
         json!({"type":"render","context":"fence","view":"fence","surface":"preview",
         "session_dir":"/b"}),
     );
-    let mut duplicates = Vec::new();
-    ext.read(|frame| {
-        if static_views.iter().any(|(view, _)| frame["view"] == *view) {
-            duplicates.push(frame["view"].as_str().unwrap().to_owned());
-        }
-        frame["view"] == "fence"
-    });
-    assert!(
-        duplicates.is_empty(),
-        "ledger polling redrew {duplicates:?}"
-    );
-
+    ext.read(|frame| frame["view"] == "fence");
     reply(refresh, "200 OK", &summary(34));
     let (mut updated_popup, mut updated_metric) = (false, false);
     ext.read(|frame| {
+        assert!(
+            !static_views.iter().any(|(view, _)| frame["view"] == *view),
+            "{frame}"
+        );
         updated_popup |= frame["view"] == "usage" && frame.to_string().contains("Вход 34");
         updated_metric |= frame["view"] == "metric" && frame["face"]["text"] == "34";
         updated_popup && updated_metric
@@ -190,7 +257,7 @@ fn malformed_usage_keeps_confirmed_totals_and_limits_retries() {
 
     let (path, next) = ext
         .requests
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(17))
         .expect("scheduled retry");
     assert_eq!(path, url("a", Some("80")));
     reply(next, "200 OK", &summary(93));
@@ -198,38 +265,105 @@ fn malformed_usage_keeps_confirmed_totals_and_limits_retries() {
 }
 
 #[test]
-fn visible_totals_advance_without_waiting_for_run_settled() {
+fn idle_readers_sleep_until_a_new_request_even_with_repeated_state_and_renders() {
+    let mut ext = Fixture::with_features(
+        env!("CARGO_BIN_EXE_usage"),
+        &["preferences.visual.v1", "session.state_only.v1"],
+    );
+    ext.send(
+        json!({"type":"context","context":"window","session_dir":"/a","workspace":"/fixture",
+        "window_visual":{"revision":1,"preferences":{"badge_display":"input"}}}),
+    );
+    let snapshot = json!({"type":"session_snapshot","context":"window","session_dir":"/a",
+        "state":{"context":{"used":10},"generation_metrics":{"ttft_samples":1}}, "entries":[]});
+    ext.send(snapshot.clone());
+    ext.render("metric", "badge", "/a");
+    reply(ext.request(&url("a", None)), "200 OK", &summary(15));
+    ext.read(|frame| frame["face"]["text"] == "15");
+    ext.render("usage", "popup", "/a");
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 15"));
+    for _ in 0..4 {
+        ext.send(snapshot.clone());
+        ext.send(
+            json!({"type":"event","context":"window","session_dir":"/a","event":"session_opened"}),
+        );
+    }
+    signal(&mut ext, 10, 1, 30);
+    signal(&mut ext, 10, 1, 48);
+    ext.send(
+        json!({"type":"event","context":"window","session_dir":"/a","event":"navigation_changed"}),
+    );
+    ext.no_request(Duration::from_millis(5400));
+    ext.render("metric", "badge", "/a");
+    ext.no_request(Duration::from_millis(120));
+
+    signal(&mut ext, 10, 2, 0);
+    reply(ext.request(&url("a", Some("15"))), "200 OK", &summary(73));
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 73"));
+    for input in 42..62 {
+        signal(&mut ext, input, 2, 0);
+    }
+    ext.no_request(Duration::from_secs(2));
+    let (path, next) = ext
+        .requests
+        .recv_timeout(Duration::from_secs(11))
+        .expect("coalesced refresh");
+    assert_eq!(path, url("a", Some("73")));
+    reply(next, "200 OK", &summary(82));
+    ext.read(|frame| frame["face"]["text"] == "82");
+    ext.no_request(Duration::from_millis(150));
+}
+
+#[test]
+fn changes_during_a_slow_read_coalesce_and_cannot_publish_the_obsolete_reply() {
     let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
     ext.render("usage", "popup", "/a");
     reply(ext.request(&url("a", None)), "200 OK", &summary(15));
-    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 15"));
-    let (requested, next) = ext
-        .requests
-        .recv_timeout(Duration::from_secs(8))
-        .expect("live refresh");
-    assert_eq!(requested, url("a", Some("15")));
-    reply(next, "200 OK", &summary(73));
-    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 73"));
+    ext.read(|frame| frame.to_string().contains("Вход 15"));
+    signal(&mut ext, 10, 1, 0);
+    let obsolete = ext.request(&url("a", Some("15")));
+    signal(&mut ext, 20, 2, 0);
+    ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
+    ext.render("sibling", "popup", "/a");
+    ext.read(|frame| frame["view"] == "sibling" && frame.to_string().contains("Вход 15"));
+    ext.no_request(Duration::from_millis(100));
+    reply(obsolete, "200 OK", &summary(39));
+    reply(ext.request(&url("a", Some("15"))), "200 OK", &summary(56));
+    let (mut first, mut second) = (false, false);
+    ext.read(|frame| {
+        assert!(!frame.to_string().contains("Вход 39"), "{frame}");
+        if frame.to_string().contains("Вход 56") {
+            first |= frame["view"] == "usage";
+            second |= frame["view"] == "sibling";
+        }
+        first && second
+    });
+    ext.no_request(Duration::from_millis(100));
 }
 
 #[test]
 fn mixed_provider_subtotal_reports_its_coverage_and_never_masquerades_as_total() {
     let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
-    let priced = json!({"model":{"model":"gpt-6-astra"},
-        "usage":{"input_tokens":1000,"output_tokens":10,"cached_input_tokens":0}});
-    let unknown = json!({"model":{"model":"unpriced-fixture"},
-        "usage":{"input_tokens":250,"output_tokens":5}});
-    let data = |rows: &[proteus_extension::Value]| json!({"requests":rows}).to_string();
-    let path = "/usage?session_dir=%2Fa";
+    let data = |priced: bool, unknown: bool| {
+        let groups = if priced {
+            json!([{"model":"gpt-6-astra","long":false,"requests":1,"fresh":1000,
+                "cached":0,"written":0,"output":10}])
+        } else {
+            json!([])
+        };
+        let measured = u32::from(priced);
+        let missing = u32::from(unknown);
+        json!({"requests":measured + missing,"input":1000 * measured + 250 * missing,
+            "output":10 * measured + 5 * missing, "cache_input":1000 * measured, "cache_hits":0,
+            "cache_unmeasured":missing, "mean":{"n":measured,"sum":0},
+            "recent":{"n":measured,"sum":0}, "groups":groups})
+        .to_string()
+    };
+    let path = url("a", None);
     let settled =
         json!({"type":"event", "context":"window", "event":"run_settled", "session_dir":"/a"});
     ext.render("usage", "popup", "/a");
-    legacy(&ext);
-    reply(
-        ext.request(path),
-        "200 OK",
-        &data(&[priced.clone(), unknown.clone()]),
-    );
+    reply(ext.request(&path), "200 OK", &data(true, true));
     let mixed =
         ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Выход 15"));
     let mixed = mixed.to_string();
@@ -240,13 +374,13 @@ fn mixed_provider_subtotal_reports_its_coverage_and_never_masquerades_as_total()
     );
 
     ext.send(settled.clone());
-    reply(ext.request(path), "200 OK", &data(&[unknown]));
+    reply(ext.request(&path), "200 OK", &data(false, true));
     let unknown =
         ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Выход 5"));
     assert!(!unknown.to_string().contains("Стоимость"), "{unknown}");
 
     ext.send(settled);
-    reply(ext.request(path), "200 OK", &data(&[priced]));
+    reply(ext.request(&path), "200 OK", &data(true, false));
     let complete =
         ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Выход 10"));
     assert!(

@@ -67,6 +67,15 @@ def usage():
     return {"session_id":"session-fixture","revision":1,"latest_turn_id":"turn-1","requests":[request]}
 
 
+def wait_for_usage_reads(count):
+    # The handler records the source after selecting its response. A caller
+    # can then change USAGE_MISSES without racing the previous GET.
+    deadline = time.monotonic() + 5
+    while len(USAGE_SOURCES) < count and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(USAGE_SOURCES) == count, USAGE_SOURCES
+
+
 def context():
     return {"session_dir":"/session","session_id":"00000000-0000-0000-0000-000000000000","workspace_path":"/workspace",
             "activity":{"status":"idle","running_runs":0,"running_run_ids":[],"pending_approvals":0,"pending_user_inputs":0},
@@ -183,7 +192,6 @@ class Api(http.server.BaseHTTPRequestHandler):
                 data={"requests":[{key:request[key] for key in ("model","origin","status","started_at_ms","finished_at_ms")} |
                                   {"usage":{"output_tokens":request["usage"]["output_tokens"]}}]}
         elif path=="/usage/summary":
-            USAGE_SOURCES.append(query.get("source", [None])[0])
             assert query.get("window")==["20"] and query.get("split")==["272000"], query
             assert "gpt-6-astra" in query["models"][0].split(","), query
             session = query.get("session_dir", [None])[0]
@@ -198,6 +206,7 @@ class Api(http.server.BaseHTTPRequestHandler):
                         "mean":{"sum":0.2,"n":1}, "recent":{"sum":0.2,"n":1}, "last":0.2,
                         "groups":[{"model":"gpt-6-astra","long":False,"requests":1,
                                    "fresh":8000,"cached":2000,"written":0,"output":1000}]}
+            USAGE_SOURCES.append(query.get("source", [None])[0])
         elif path=="/context":
             view=query.get("view")
             CONTEXT_VIEWS.append(view)
@@ -422,7 +431,8 @@ class Process:
             self.send({"type":"context", "session_dir":None if preview else "/session",
                        "workspace":"" if preview else "/workspace"})
         if self.manifest.get("session_events") and not preview:
-            self.send({"type":"session_snapshot","session_dir":"/session","state":state(),"entries":[{"role":"user","tool":None,"subagent":None},entry()]})
+            entries = [{"role":"user","tool":None,"subagent":None},entry()] if self.manifest.get("session_entries", True) else []
+            self.send({"type":"session_snapshot","session_dir":"/session","state":state(),"entries":entries})
 
     def send(self,message):
         if message.get("type") in ("context","render","session_snapshot","session_update","event","command_result","visual_preferences_result"):
@@ -1193,6 +1203,8 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                     assert not any(path=="/workspace/changes" and session!="/git-legacy"
                                    for path,session in git_reads),git_reads
                 elif identity=="usage":
+                    assert manifest.get("session_events") is True and manifest.get("session_entries") is False, manifest
+                    assert "session.state_only.v1" in manifest["required_features"], manifest
                     start = len(READS)
                     badge = process.render("badge")
                     assert badge["face"]["text"] == "Объём" and badge["face"]["icon"] is True, badge
@@ -1266,6 +1278,26 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                         restored.render("popup")
                         assert READS[start:] == [("/usage/summary", "/session")], READS[start:]
                         assert USAGE_SOURCES[source_start:] == [None], USAGE_SOURCES
+                        # Reannouncing the same chat and varying only live TPS must
+                        # not turn state-only updates into storage reads.
+                        for tps in (10, 20, 30):
+                            restored.send({"type":"session_snapshot", "session_dir":"/session", "state":state(), "entries":[]})
+                            restored.send({"type":"event", "session_dir":"/session", "event":"session_opened"})
+                            unchanged = state()
+                            unchanged["generation_metrics"] = {"live_tps":tps}
+                            restored.send({"type":"session_update", "session_dir":"/session",
+                                           "update":{"type":"state", "state":unchanged}})
+                        restored.send({"type":"render", "surface":"badge", "view":"state-fence", "session_dir":"/session"})
+                        restored.wait(lambda message: message.get("view") == "state-fence")
+                        assert READS[start:] == [("/usage/summary", "/session")], READS[start:]
+                        # One new request can refresh the shared totals before the run settles.
+                        active = state()
+                        active["generation_metrics"] = {"ttft_samples":1, "live_tps":30}
+                        restored.send({"type":"session_update", "session_dir":"/session",
+                                       "update":{"type":"state", "state":active}})
+                        wait_for_usage_reads(source_start + 2)
+                        assert READS[start:] == [("/usage/summary", "/session")] * 2, READS[start:]
+                        assert USAGE_SOURCES[source_start:] == [None, None], USAGE_SOURCES
                         USAGE_MISSES.update(["/session", "/cold-usage"])
                         try:
                             start = len(READS)
@@ -1273,16 +1305,18 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                             restored.send({"type":"render", "surface":"badge", "view":"still-running", "session_dir":"/session"})
                             badge = restored.wait(lambda message: message["type"] == "badge" and message.get("view") == "still-running")
                             # A stale badge is available before the asynchronous GET returns.
-                            deadline = time.monotonic() + 5
-                            while len(READS) == start and time.monotonic() < deadline:
-                                time.sleep(0.005)
+                            wait_for_usage_reads(source_start + 3)
                             assert READS[start:] == [("/usage/summary", "/session")], READS[start:]
                             assert badge["face"]["text"] == "Cache hit 20% · Вх 10k · Вых 1k", badge
                             restored.send({"type":"context", "session_dir":"/cold-usage", "workspace":"/workspace",
                                            "window_visual":{"revision":1,"preferences":{"badge_display":"all"}}})
+                            restored.send({"type":"session_snapshot", "session_dir":"/cold-usage", "state":state(), "entries":[]})
+                            restored.send({"type":"event", "session_dir":"/cold-usage", "event":"session_opened"})
                             restored.send({"type":"render", "surface":"badge", "view":"cold-badge", "session_dir":"/cold-usage"})
                             badge = restored.wait(lambda message: message["type"] == "badge" and message.get("view") == "cold-badge")
-                            assert badge["face"]["text"] == "Объём", badge
+                            assert badge["session_dir"] == "/cold-usage" and badge["face"]["text"] == "Объём", badge
+                            wait_for_usage_reads(source_start + 4)
+                            assert READS[start:] == [("/usage/summary", "/session"), ("/usage/summary", "/cold-usage")], READS[start:]
                         finally:
                             USAGE_MISSES.difference_update(["/session", "/cold-usage"])
                     finally:

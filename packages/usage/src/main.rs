@@ -3,104 +3,225 @@ mod report;
 #[path = "../../../support/ordered_visual_choice.rs"]
 mod visual_choice;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use proteus_extension::ui::{Node, note, row, stack, text};
+use proteus_extension::ui::{Node, button, note, row, stack, text};
 use proteus_extension::{
     ApiError, Extension, Host, HttpPending, Result, Surface, Value, ValueExt, ViewReaders, exact,
     run,
 };
 
-const POLL: Duration = Duration::from_secs(5);
+// A deadline is armed only by a changed request signal, never by a successful GET.
+const LIVE_INTERVAL: Duration = Duration::from_secs(10);
+const RETRIES: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(60)];
 const TITLE: &str = "Объём сессии";
 
 #[derive(Default)]
 struct Usage {
     views: ViewReaders,
     origin: Option<String>,
-    wake: Option<Wake>,
+    signals: Signals,
+    refresh: Refresh,
+    next_live: Option<Instant>,
+    route: Route,
+    retries: usize,
     revision: Option<String>,
-    legacy: bool,
     // Only derived totals survive a read; a cache miss need not erase them.
     totals: Option<report::Totals>,
 }
 
-// Only a failed read must wait even if another run settles. No wake is
-// scheduled while the SDK owns a pending request.
+// Desktop publishes context usage with TokenUsageUpdated. The first delta of
+// a new request can also advance TTFT samples with the same input token count.
+// Neither counter is itself a usage total. Ignore live TPS and config churn.
+#[derive(Default, Eq, PartialEq)]
+struct Signals {
+    input: Option<u64>,
+    samples: Option<u64>,
+}
+
+impl Signals {
+    fn read(state: &Value) -> Self {
+        Self {
+            input: state["context"]["used"].as_u64(),
+            samples: state["generation_metrics"]["ttft_samples"].as_u64(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Route {
+    #[default]
+    Probe,
+    Summary,
+    CacheOnce,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Wake {
-    Fresh(Instant),
+enum Trigger {
+    Live,
+    Immediate,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Refresh {
+    #[default]
+    Requested,
+    Pending,
+    Superseded(Trigger),
+    Live(Instant),
     Retry(Instant),
+    Idle,
+    Failed,
 }
 
 impl Usage {
-    fn reset(&mut self, host: &Host, origin: Option<&String>) {
-        host.invalidate_http_reads();
-        self.origin = origin.cloned();
-        self.wake = None;
-        self.totals = None;
-        self.revision = None;
-        self.legacy = false;
-    }
-
     fn release_view(&mut self, host: &Host, view: &str) {
         if self.views.release(view) {
-            self.reset(host, None);
+            host.invalidate_http_reads();
+            // Reopening a popup must not replenish the one-shot cache probe.
+            *self = Self {
+                origin: self.origin.take(),
+                route: if self.route == Route::CacheOnce {
+                    Route::Summary
+                } else {
+                    self.route
+                },
+                ..Self::default()
+            };
         }
     }
 
-    fn read_totals(&mut self, host: &Host, view: &str) -> Option<&report::Totals> {
-        if host.session.as_deref().is_none_or(str::is_empty) {
-            self.release_view(host, view);
-            return None;
+    fn changed(&mut self, trigger: Trigger) {
+        match self.refresh {
+            Refresh::Idle | Refresh::Failed | Refresh::Live(_) => {
+                self.retries = 0;
+                self.refresh = match trigger {
+                    Trigger::Immediate => Refresh::Requested,
+                    Trigger::Live => Refresh::Live(self.next_live.unwrap_or_else(Instant::now)),
+                };
+            }
+            // Dropping an SDK waiter doesn't stop a replay on the server.
+            // Drain one obsolete read, then fetch once for all newer signals.
+            Refresh::Pending | Refresh::Superseded(Trigger::Live) => {
+                self.refresh = Refresh::Superseded(trigger);
+            }
+            Refresh::Requested | Refresh::Superseded(Trigger::Immediate) | Refresh::Retry(_) => {}
         }
-        self.views.acquire(host, view);
+    }
+
+    fn failed(&mut self, now: Instant, status: Option<u16>) {
+        let permanent = status
+            .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 409 | 429));
+        self.refresh = match RETRIES.get(self.retries) {
+            Some(delay) if !permanent => {
+                self.retries += 1;
+                Refresh::Retry(now + *delay)
+            }
+            _ => Refresh::Failed,
+        };
+    }
+
+    fn read_totals(&mut self, host: &Host, view: &str) {
         let origin = host.server.as_ref().map(|server| &server.origin);
         if self.origin.as_ref() != origin {
-            self.reset(host, origin);
+            host.invalidate_http_reads();
+            *self = Self {
+                views: std::mem::take(&mut self.views),
+                origin: origin.cloned(),
+                ..Self::default()
+            };
         }
-        if self.poll().is_none_or(|remaining| remaining.is_zero()) {
-            match self.refresh(host) {
-                Ok(()) => host.invalidate_http_reads(),
-                Err(error) if error.is::<HttpPending>() => self.wake = None,
-                Err(_) => {
-                    host.invalidate_http_reads();
-                    self.wake = Some(Wake::Retry(Instant::now() + POLL));
-                }
+        self.views.acquire(host, view);
+        let signals = Signals::read(host.state.as_ref().unwrap_or(&Value::Null));
+        if self.signals != signals {
+            self.signals = signals;
+            self.changed(Trigger::Live);
+        }
+        match self.refresh {
+            Refresh::Idle | Refresh::Failed => return,
+            // The session-wide tick subscribes every reader. An explicit
+            // render of one reader must not consume the others' deadline.
+            Refresh::Retry(_) | Refresh::Live(_) if !host.is_poll_render() => return,
+            Refresh::Live(_) => self.next_live = Some(Instant::now() + LIVE_INTERVAL),
+            _ => {}
+        }
+        // Each rendering reader must join the deferred GET so the SDK wakes
+        // both popup and badge, including after an unrelated explicit render.
+        let reply = self.fetch(host);
+        if reply.as_ref().is_err_and(|e| e.is::<HttpPending>()) {
+            if !matches!(self.refresh, Refresh::Superseded(_)) {
+                self.refresh = Refresh::Pending;
             }
+            return;
         }
-        self.totals.as_ref()
+        host.invalidate_http_reads();
+        let cache = self.route == Route::CacheOnce;
+        self.route = Route::Summary;
+        if let Refresh::Superseded(trigger) = self.refresh
+            && reply.is_ok()
+        {
+            // Do not install even a valid revision from the obsolete read.
+            let now = Instant::now();
+            self.refresh = Refresh::Live(match trigger {
+                Trigger::Immediate => now,
+                Trigger::Live => self.next_live.unwrap_or(now),
+            });
+            return;
+        }
+        if cache {
+            // No retries or unqualified /usage after a cache miss or error.
+            self.refresh = match reply.as_deref().ok().and_then(|v| v["requests"].as_array()) {
+                Some(rows) => {
+                    self.totals = Some(report::summarize(rows));
+                    Refresh::Idle
+                }
+                None => Refresh::Failed,
+            };
+        } else if let Err(error) = reply.and_then(|snapshot| self.update_summary(&snapshot)) {
+            self.failed(
+                Instant::now(),
+                error.downcast_ref::<ApiError>().map(|e| e.status),
+            );
+        } else {
+            self.refresh = Refresh::Idle;
+        }
     }
 
-    fn refresh(&mut self, host: &Host) -> Result {
-        if !self.legacy {
-            let window = report::WINDOW.to_string();
-            let split = report::SPLIT.to_string();
-            let models = report::model_filter();
-            let mut query = vec![
-                ("window", window.as_str()),
-                ("split", split.as_str()),
-                ("models", models.as_str()),
-            ];
-            if let Some(revision) = self.revision.as_deref() {
-                query.push(("if_current", revision));
+    fn fetch(&mut self, host: &Host) -> Result<Arc<Value>> {
+        if self.route != Route::CacheOnce {
+            let result = self.summary(host);
+            // A 404 can also mean session loss. Only the initial probe may use
+            // compatibility mode, never a conditional read or a failed retry.
+            let unsupported = result.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|e| matches!(e.status, 404 | 405))
+            });
+            if self.route != Route::Probe || !unsupported {
+                return result;
             }
-            match host.deferred_shared_api("/usage/summary", &query) {
-                Ok(snapshot) => return self.update_summary(&snapshot),
-                // Only an older server lacks this route. Never turn a lost
-                // session or transient failure into a second, unbounded read.
-                Err(error)
-                    if error.downcast_ref::<ApiError>().is_some_and(|e| {
-                        e.status == 404 && e.message == "unknown app-server HTTP endpoint"
-                    }) =>
-                {
-                    self.legacy = true
-                }
-                Err(error) => return Err(error),
-            }
+            host.invalidate_http_reads();
+            self.route = Route::CacheOnce;
+            self.refresh = Refresh::Requested;
         }
-        self.update(host.deferred_shared_api("/usage", &[])?.as_ref());
-        Ok(())
+        host.deferred_shared_api("/usage", &[("source", "cache")])
+    }
+
+    fn summary(&self, host: &Host) -> Result<Arc<Value>> {
+        let window = report::WINDOW.to_string();
+        let split = report::SPLIT.to_string();
+        let models = report::model_filter();
+        let mut query = vec![
+            ("window", window.as_str()),
+            ("split", split.as_str()),
+            ("models", models.as_str()),
+        ];
+        if let Some(revision) = self.revision.as_deref() {
+            query.push(("if_current", revision));
+        }
+        // Even a missing route is not permission to load the entire ledger.
+        host.deferred_shared_api("/usage/summary", &query)
     }
 
     fn update_summary(&mut self, snapshot: &Value) -> Result {
@@ -108,7 +229,7 @@ impl Usage {
             if self.revision.is_none() || self.totals.is_none() {
                 proteus_extension::bail!("unchanged usage without a prior summary");
             }
-        } else if !snapshot.is_null() {
+        } else {
             let totals = report::summary(snapshot)?;
             self.revision = snapshot
                 .opt_str("revision")
@@ -116,19 +237,28 @@ impl Usage {
                 .map(str::to_owned);
             self.totals = Some(totals);
         }
-        self.wake = Some(Wake::Fresh(Instant::now() + POLL));
         Ok(())
-    }
-
-    fn update(&mut self, snapshot: &Value) {
-        if !snapshot.is_null() {
-            self.totals = Some(report::summarize(snapshot.list("requests")));
-        }
-        self.wake = Some(Wake::Fresh(Instant::now() + POLL));
     }
 }
 
 impl Extension for Usage {
+    fn project_session_state() -> Option<fn(&mut Value)> {
+        Some(|state| {
+            if let Some(state) = state.as_object_mut() {
+                state.retain(|key, _| matches!(key.as_str(), "context" | "generation_metrics"));
+                for (key, field) in [("context", "used"), ("generation_metrics", "ttft_samples")] {
+                    if let Some(fields) = state.get_mut(key).and_then(Value::as_object_mut) {
+                        fields.retain(|key, _| key == field);
+                    }
+                }
+            }
+        })
+    }
+
+    fn session_state_render_key() -> Option<fn(&Value) -> &Value> {
+        Some(|state| state)
+    }
+
     fn poll_during_input() -> bool {
         true
     }
@@ -137,7 +267,9 @@ impl Extension for Usage {
         if self.views.is_empty() {
             return None;
         }
-        let (Wake::Fresh(at) | Wake::Retry(at)) = self.wake?;
+        let (Refresh::Retry(at) | Refresh::Live(at)) = self.refresh else {
+            return None;
+        };
         Some(at.saturating_duration_since(Instant::now()))
     }
 
@@ -147,16 +279,21 @@ impl Extension for Usage {
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // A view ID can be rebound without closing. Only popup and metric
-        // badges own a usage poll; settings, demos and title/icon badges do not.
+        // badges read usage; settings, demos and title/icon badges do not.
         let badge = (surface == Surface::Badge).then(|| badge::Mode::read(host.preferences()));
         // A missing snapshot and an empty ledger look alike, but the cache
         // still distinguishes them: only the latter replaces confirmed data.
         let empty = report::Totals::default();
-        let totals = if surface == Surface::Popup || badge.is_some_and(badge::Mode::needs_usage) {
-            self.read_totals(host, view).unwrap_or(&empty)
+        let reader = surface == Surface::Popup || badge.is_some_and(badge::Mode::needs_usage);
+        let totals = if reader
+            && host.session.as_deref().is_some_and(|s| !s.is_empty())
+            && host.server.is_some()
+        {
+            self.read_totals(host, view);
+            self.totals.as_ref().unwrap_or(&empty)
         } else {
             self.release_view(host, view);
-            // A session-wide ledger timer has no new inputs for this view.
+            // A session-wide tick has no new inputs for this view.
             // Explicit renders and preference changes still publish normally.
             if host.is_poll_render() {
                 return Ok(());
@@ -172,7 +309,19 @@ impl Extension for Usage {
         match surface {
             Surface::Preview => host.show(view, popup(&report::Totals::example())),
             Surface::Page => host.show(view, badge::settings(host.preferences())),
-            Surface::Popup => host.show(view, popup(totals)),
+            Surface::Popup => {
+                let mut body = popup(totals);
+                if self.refresh == Refresh::Failed {
+                    body = stack(vec![
+                        body,
+                        row(vec![
+                            note("Не удалось обновить данные."),
+                            button("Повторить", "refresh").with("icon", "refresh-cw"),
+                        ]),
+                    ]);
+                }
+                host.show(view, body);
+            }
             _ => {}
         }
         Ok(())
@@ -181,16 +330,20 @@ impl Extension for Usage {
     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
         if host.surface(view) == Some(Surface::Page) {
             badge::save(host, action, value)?;
+        } else if host.surface(view) == Some(Surface::Popup)
+            && action == "refresh"
+            && self.refresh == Refresh::Failed
+        {
+            self.changed(Trigger::Immediate);
         }
         Ok(())
     }
 
-    fn event(&mut self, host: &mut Host, event: &str) {
-        if matches!(event, "session_opened" | "run_settled") {
-            host.invalidate_http_reads();
-            if matches!(self.wake, Some(Wake::Fresh(_))) {
-                self.wake = None;
-            }
+    fn event(&mut self, _: &mut Host, event: &str) {
+        // SDK instances and reader lifetime handle chat changes. Desktop
+        // can re-announce the same snapshot and session_opened on a rehost.
+        if event == "run_settled" {
+            self.changed(Trigger::Immediate);
         }
     }
 
@@ -285,9 +438,8 @@ mod tests {
     }
 
     fn cached_totals(text: &str) -> Result<Option<report::Totals>> {
-        let mut cache = Usage::default();
-        cache.update(&text.parse()?);
-        Ok(cache.totals)
+        let snapshot: Value = text.parse()?;
+        Ok((!snapshot.is_null()).then(|| report::summarize(snapshot.list("requests"))))
     }
 
     #[test]
@@ -471,16 +623,20 @@ mod tests {
     }
 
     #[test]
-    fn rebinding_to_settings_releases_only_that_usage_poll() {
+    fn rebinding_to_settings_releases_only_that_usage_reader() {
         let mut host = Host::default();
-        host.session = Some("/fixture".into());
         let mut usage = Usage::default();
         for view in ["a", "b"] {
-            usage.render(&mut host, view, Surface::Popup, None).unwrap();
+            usage.views.acquire(&host, view);
         }
-        usage.update(&telemetry_fixture());
+        usage.totals = Some(report::Totals::example());
+        usage.failed(Instant::now(), None);
         usage.render(&mut host, "a", Surface::Page, None).unwrap();
-        assert!(usage.poll().is_some_and(|remaining| remaining <= POLL));
+        assert!(
+            usage
+                .poll()
+                .is_some_and(|remaining| remaining <= RETRIES[0])
+        );
         assert!(usage.totals.is_some());
         usage.closed(&mut host, "b");
         assert_eq!(usage.poll(), None);
@@ -488,42 +644,88 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_run_invalidates_freshness_without_forgetting_the_display() {
-        let mut usage = Usage::default();
+    fn live_changes_keep_one_deadline_and_settlement_flushes_it() {
         let mut host = Host::default();
-        usage.update(&telemetry_fixture());
-        let fetched = usage.wake;
-        assert!(fetched.is_some());
-        usage.event(&mut host, "navigation_changed");
-        assert_eq!(usage.wake, fetched);
-        usage.event(&mut host, "run_settled");
-        assert!(usage.wake.is_none());
-        assert_eq!(usage.totals.as_ref().unwrap().output, Some(270));
-        let retry = Some(Wake::Retry(Instant::now() + POLL));
-        usage.wake = retry;
-        for event in ["session_opened", "run_settled"] {
-            usage.event(&mut host, event);
-            assert_eq!(usage.wake, retry);
+        let next = Instant::now() + LIVE_INTERVAL;
+        let mut usage = Usage {
+            refresh: Refresh::Idle,
+            next_live: Some(next),
+            ..Usage::default()
+        };
+        usage.views.acquire(&host, "metric");
+        assert_eq!(usage.poll(), None);
+        for _ in 0..50 {
+            usage.changed(Trigger::Live);
+            assert_eq!(usage.refresh, Refresh::Live(next));
         }
-        usage.update(&Value::Null);
-        assert!(usage.wake.is_some());
-        usage.event(&mut host, "session_opened");
-        assert!(usage.wake.is_none());
-        assert_eq!(usage.totals.as_ref().unwrap().output, Some(270));
+        usage.event(&mut host, "run_settled");
+        assert_eq!(usage.refresh, Refresh::Requested);
+        assert_eq!(usage.poll(), None);
     }
 
     #[test]
-    fn a_cache_miss_keeps_the_last_confirmed_totals() {
+    fn retry_budget_survives_redraws_and_stops_until_new_activity() {
+        let mut host = Host::default();
+        let mut usage = Usage::default();
+        usage.views.acquire(&host, "metric");
+        let now = Instant::now();
+        for (error, delay) in [(None, 15), (Some(503), 60)] {
+            usage.failed(now, error);
+            let retry = Refresh::Retry(now + Duration::from_secs(delay));
+            for event in ["navigation_changed", "session_opened", "run_settled"] {
+                usage.event(&mut host, event);
+                assert_eq!(usage.refresh, retry);
+                assert!(usage.poll().is_some());
+            }
+        }
+        usage.failed(now, None);
+        assert_eq!(usage.refresh, Refresh::Failed);
+        usage.event(&mut host, "navigation_changed");
+        assert_eq!(usage.poll(), None);
+        assert_eq!(usage.refresh, Refresh::Failed);
+        usage.event(&mut host, "run_settled");
+        assert_eq!(usage.refresh, Refresh::Requested);
+        usage.failed(now, Some(429));
+        assert_eq!(usage.refresh, Refresh::Retry(now + RETRIES[0]));
+        usage.failed(now, Some(404));
+        assert_eq!(usage.refresh, Refresh::Failed);
+        assert_eq!(usage.poll(), None);
+    }
+
+    #[test]
+    fn projection_keeps_request_signals_but_not_streaming_rates_or_config() {
+        let project = Usage::project_session_state().unwrap();
+        let mut state = json!({"config":{"large":true}, "context":{"used":41,"max":80},
+            "generation_metrics":{"ttft_samples":12, "live_tps":50.8}, "pending":{}});
+        let expected = json!({"context":{"used":41}, "generation_metrics":{"ttft_samples":12}});
+        project(&mut state);
+        assert_eq!(state, expected);
+        state["config"] = json!({"another":true});
+        project(&mut state);
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn a_cache_miss_or_bad_summary_keeps_the_last_confirmed_totals_and_revision() {
         let mut cache = Usage::default();
-        cache.update(&Value::Null);
-        assert!(cache.totals.is_none());
-        cache.update(&telemetry_fixture());
-        cache.update(&Value::Null);
+        let unchanged = json!({"unchanged":true});
+        assert!(cache.update_summary(&unchanged).is_err());
+        cache
+            .update_summary(&json!({"revision":"current", "input":7, "output":270,
+            "requests":1, "cache_input":0,"cache_hits":0,"cache_unmeasured":1,
+            "mean":{"n":0,"sum":0},"recent":{"n":0,"sum":0},"groups":[]}))
+            .unwrap();
+        assert!(cache.update_summary(&Value::Null).is_err());
+        assert!(cache.update_summary(&json!({"revision":"bad"})).is_err());
+        cache.update_summary(&unchanged).unwrap();
         assert_eq!(cache.totals.as_ref().unwrap().output, Some(270));
-        cache.update(&json!({"requests":[{"usage":{"output_tokens":280}}]}));
-        assert_eq!(cache.totals.as_ref().unwrap().output, Some(280));
-        cache.update(&json!({"requests":[]}));
+        assert_eq!(cache.revision.as_deref(), Some("current"));
+        cache
+            .update_summary(&json!({"requests":0, "cache_input":0,"cache_hits":0,
+            "cache_unmeasured":0,"mean":{"n":0,"sum":0},"recent":{"n":0,"sum":0},"groups":[]}))
+            .unwrap();
         assert_eq!(cache.totals.as_ref().unwrap().output, None);
+        assert_eq!(cache.revision, None);
     }
 }
 
