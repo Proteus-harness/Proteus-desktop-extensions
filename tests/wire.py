@@ -176,6 +176,12 @@ class Api(http.server.BaseHTTPRequestHandler):
         elif path=="/config":
             # A model catalogue/configuration outage must not delay Files.
             self.send_error(503, "Synthetic model catalogue unavailable");return
+        elif path=="/usage":
+            # Only the TPS popup needs the cached ledger to compute its mean.
+            assert query.get("source")==["cache"],query
+            data=usage()
+            if query.get("session_dir")==["/empty-metrics"]:
+                data["requests"]=[]
         elif path=="/usage/latest":
             assert query.get("source")==["cache"],query
             session=query.get("session_dir",[""])[0]
@@ -775,6 +781,7 @@ def exercise_metric_widget(process, identity):
             response = badge(session, lambda message: message["title"] == "Не удалось получить TPS")
             assert response["face"]["text"] == expected,response
         assert ("/usage/latest","/session") in READS,READS
+        assert ("/usage","/session") in READS,READS
         assert ("/usage","/tps-legacy") not in READS,READS
         assert ("/usage","/tps-missing") not in READS,READS
 
@@ -1217,7 +1224,7 @@ def exercise(packages=PACKAGES, *, keep_wire=True):
                     assert all(node["type"] == "text" and node["size"] == "small" for node in popup["children"]), popup
                     assert READS[read_start:].count(("/usage/summary", "/session")) == 1, READS[read_start:]
                     assert USAGE_SOURCES[-1] is None, USAGE_SOURCES
-                    assert not any(path == "/context" for path, _ in READS[read_start:]), READS[read_start:]
+                    assert not any(path in ("/context", "/usage") for path, _ in READS[read_start:]), READS[read_start:]
                     assert "document" not in surfaces, surfaces
                     assert surfaces["page"]["embedded"] is True, surfaces
                     settings = Process(package, "", preview=True, manifest=manifest)
