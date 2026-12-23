@@ -832,16 +832,18 @@ mod tests {
         };
         assert!(files.panel_root("tree", old, false).is_some());
         // The last panel closes while the user's Expand all is still waiting.
-        files.project.expand_all("src", &mut |_| {
-            Err(proteus_extension::HttpPending.into())
-        });
+        files
+            .project
+            .expand_all("src", &mut |_| Err(proteus_extension::HttpPending.into()));
         files.closed(&mut host, "tree");
         files
             .render(&mut host, "document", Surface::Document, Some("note.rs"))
             .unwrap();
         let while_closed = requests.lock().unwrap().clone();
         let expanded_while_closed = files.project.is_expanded("src/next");
-        files.render(&mut host, "tree", Surface::Panel, None).unwrap();
+        files
+            .render(&mut host, "tree", Surface::Panel, None)
+            .unwrap();
         server.join().unwrap();
         assert_eq!(while_closed, ["/workspace/diff?path=note.rs"]);
         assert!(!expanded_while_closed);

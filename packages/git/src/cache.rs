@@ -201,7 +201,8 @@ impl WorkingDiff {
 
     fn encoded_response_bytes(&self, limit: usize) -> Option<usize> {
         let fields = self.value.as_object();
-        let Some(fields) = fields.filter(|fields| fields.get("patch").is_some_and(Value::is_string))
+        let Some(fields) =
+            fields.filter(|fields| fields.get("patch").is_some_and(Value::is_string))
         else {
             return encoded_bytes(self.data(), limit);
         };
@@ -209,7 +210,9 @@ impl WorkingDiff {
         // The patch charge also serves the page budget: quotes, escapes and
         // UTF-8 bytes are identical to the same string in a widget.
         let mut budget = EncodedByteBudget::new(0, limit, "JSON size limit exceeded");
-        budget.charge(2 + fields.len() + fields.len().saturating_sub(1)).ok()?;
+        budget
+            .charge(2 + fields.len() + fields.len().saturating_sub(1))
+            .ok()?;
         let mut measured = self.patch_bytes.get();
         for (key, value) in fields {
             serde_json::to_writer(&mut budget, key).ok()?;
@@ -599,7 +602,10 @@ mod tests {
             assert_eq!(diff.patch_bytes.get(), None);
             assert_eq!(diff.encoded_response_bytes(full), Some(full));
             assert_eq!(diff.patch_bytes.get(), patch);
-            assert_eq!(diff.encoded_patch_bytes(usize::MAX), Some(patch.unwrap_or(2)));
+            assert_eq!(
+                diff.encoded_patch_bytes(usize::MAX),
+                Some(patch.unwrap_or(2))
+            );
             assert_eq!(diff.encoded_response_bytes(full), Some(full));
             assert_eq!(diff.encoded_response_bytes(full - 1), None);
         }

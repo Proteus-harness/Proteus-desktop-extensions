@@ -36,7 +36,8 @@ fn queued_provider_switch_keeps_the_old_model_settings_read_only() {
             }
         })
     };
-    let action = |view, name, value| json!({"type":"action","view":view,"action":name,"value":value});
+    let action =
+        |view, name, value| json!({"type":"action","view":view,"action":name,"value":value});
     let target = json!({"provider":"b","model":"new"});
     for frame in [
         json!({"type":"hello","protocol":1,"features":["session.settings.v1","widgets.picker.v4","widgets.steps.state.v1"]}),
@@ -73,20 +74,33 @@ fn queued_provider_switch_keeps_the_old_model_settings_read_only() {
             .unwrap();
         assert!(!queued.to_string().contains("setting:quality"));
         assert!(
-            queued["root"]["children"].as_array().unwrap().iter().all(|node| {
-                node["action"] != "effort" || node["disabled"] == true
-            })
+            queued["root"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| { node["action"] != "effort" || node["disabled"] == true })
         );
     }
-    let edits: Vec<_> = frames.iter().filter(|frame| frame["type"] == "set_session").collect();
+    let edits: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "set_session")
+        .collect();
     let stale: Vec<_> = edits
         .iter()
         .filter(|edit| edit["view"] == "left" && edit["setting"]["id"] != "model")
         .map(|edit| edit["setting"]["id"].as_str().unwrap())
         .collect();
-    assert!(stale.is_empty(), "retired controls sent these settings: {stale:?}");
+    assert!(
+        stale.is_empty(),
+        "retired controls sent these settings: {stale:?}"
+    );
     assert_eq!(
-        json!(edits.iter().map(|edit| &edit["setting"]).collect::<Vec<_>>()),
+        json!(
+            edits
+                .iter()
+                .map(|edit| &edit["setting"])
+                .collect::<Vec<_>>()
+        ),
         json!([
             {"id":"reasoning_effort","value":"effort:high"},
             {"id":"quality","value":"precise"},

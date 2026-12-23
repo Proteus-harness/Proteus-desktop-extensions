@@ -220,10 +220,12 @@ mod tests {
         use proteus_extension::{Extension, Surface};
 
         let changes: Vec<_> = (0..1_000)
-            .map(|index| json!({
-                "path": format!("projects/item-{index}/src/file.rs"),
-                "status": if index == 0 { "conflict" } else { "modified" },
-            }))
+            .map(|index| {
+                json!({
+                    "path": format!("projects/item-{index}/src/file.rs"),
+                    "status": if index == 0 { "conflict" } else { "modified" },
+                })
+            })
             .collect();
         let mut files = Files::default();
         files.git = Git::parse(&json!({"repository":true, "entries":changes}));
@@ -256,7 +258,8 @@ mod tests {
             .render(&mut host, "second", Surface::Preview, None)
             .unwrap();
         assert_eq!(
-            parked(&files), 0,
+            parked(&files),
+            0,
             "the last tree panel released its mounted location, not its derived colors"
         );
         assert_eq!(
@@ -283,9 +286,9 @@ mod tests {
         let mut files = crate::Files::default();
         let mut now = Instant::now();
         let entries: Vec<_> = (0..2048)
-            .map(|index| {
-                json!({"path":format!("src/crate{index}/deep/data.rs"),"status":"deleted"})
-            })
+            .map(
+                |index| json!({"path":format!("src/crate{index}/deep/data.rs"),"status":"deleted"}),
+            )
             .collect();
         let mut response = json!({"repository":true,"entries":entries});
         let first_path = "src/crate0/deep/data.rs";
@@ -320,9 +323,11 @@ mod tests {
                 files.git.row(first_path, false),
                 RowStatus::Changed(Status::parse(latest))
             );
-            let index = files.git.folders.get().expect(
-                "an unchanged folder projection was discarded at refresh"
-            );
+            let index = files
+                .git
+                .folders
+                .get()
+                .expect("an unchanged folder projection was discarded at refresh");
             assert_eq!(index.get_key_value(folder).unwrap().0.as_ptr(), token);
             assert_eq!(
                 files.git.row(folder, true),

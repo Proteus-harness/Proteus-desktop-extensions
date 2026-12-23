@@ -314,7 +314,11 @@ mod tests {
         let mut host = Host::default();
         host.features.insert("session.settings.v1".into());
         host.session = Some("/fixture".into());
-        for pending in [None, Some(("mode", Value::Null)), Some(("behavior_mode", json!("review")))] {
+        for pending in [
+            None,
+            Some(("mode", Value::Null)),
+            Some(("behavior_mode", json!("review"))),
+        ] {
             if let Some((id, ref value)) = pending {
                 host.set_session(id, value.clone()).unwrap();
             }
@@ -324,7 +328,10 @@ mod tests {
                     .collect();
                 host.state = Some(json!({"config":{"session_settings": rows}}));
                 let actual = live_controls(&host);
-                let expected = [Selector::Permission.live(&host), Selector::Behavior.live(&host)];
+                let expected = [
+                    Selector::Permission.live(&host),
+                    Selector::Behavior.live(&host),
+                ];
                 assert_eq!(actual, expected, "{pending:?} layout={encoding}");
             }
         }
@@ -556,7 +563,10 @@ mod tests {
         host.set_session("mode", Value::Null).unwrap();
         assert_eq!(Selector::Permission.live(&host).1, Some(&Value::Null));
         host.set_session("behavior_mode", json!("review")).unwrap();
-        assert_eq!(behavior_control(live_controls(&host)[1]).unwrap().1, "review");
+        assert_eq!(
+            behavior_control(live_controls(&host)[1]).unwrap().1,
+            "review"
+        );
         host.state = None;
         assert_eq!(
             Selector::Behavior.live(&host),

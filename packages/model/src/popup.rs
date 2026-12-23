@@ -135,8 +135,8 @@ pub(super) fn render_selected(
     rows.extend(catalog_notice);
     if pending {
         if style.state
-            && let Some((labels, index)) = selected
-                .and_then(|model| selection.catalog()?.preview(source, model))
+            && let Some((labels, index)) =
+                selected.and_then(|model| selection.catalog()?.preview(source, model))
         {
             rows.push(steps(style, labels, index).with("disabled", true));
         }
@@ -267,8 +267,12 @@ fn grouped_models<'a>(
     // The client groups adjacent rows by displayed text. Reserve visible
     // provider IDs before falling back to them: a friendly title equal to an
     // ID could otherwise join the very group this fallback is separating.
-    let provider_ids = (groups.len() > 1)
-        .then(|| groups.keys().map(|(_, provider)| *provider).collect::<BTreeSet<_>>());
+    let provider_ids = (groups.len() > 1).then(|| {
+        groups
+            .keys()
+            .map(|(_, provider)| *provider)
+            .collect::<BTreeSet<_>>()
+    });
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
     while let Some(((title, provider), mut choices)) = groups.next() {

@@ -220,18 +220,20 @@ fn fallback_provider_ids_cannot_join_the_next_friendly_group() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let options: Vec<_> = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "hidden"]
-        .into_iter()
-        .map(|provider| json!({"provider":provider,"name":"shared","hidden":provider=="hidden"}))
-        .collect();
+    let options: Vec<_> = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "hidden",
+    ]
+    .into_iter()
+    .map(|provider| json!({"provider":provider,"name":"shared","hidden":provider=="hidden"}))
+    .collect();
     let mut input = child.stdin.take().unwrap();
     for frame in [
         json!({"type":"hello","protocol":1,"features":["session.settings.v1","widgets.picker.v4","preferences.visual.v1"]}),
         json!({"type":"context","context":"w","workspace":"/test","session_dir":"/one",
-            "window_visual":{"revision":1,"preferences":{"picker":{
-                "alpha":{"label":"A"}, "bravo":{"label":"A"}, "charlie":{"label":"bravo"},
-                "delta":{"label":"charlie"}, "echo":{"label":"zen"}, "foxtrot":{"label":"hidden"}
-            }}}}),
+        "window_visual":{"revision":1,"preferences":{"picker":{
+            "alpha":{"label":"A"}, "bravo":{"label":"A"}, "charlie":{"label":"bravo"},
+            "delta":{"label":"charlie"}, "echo":{"label":"zen"}, "foxtrot":{"label":"hidden"}
+        }}}}),
         json!({"type":"session_snapshot","context":"w","session_dir":"/one","state":{"config":{
             "model":{"provider":"bravo","name":"shared"}, "model_options":options
         }}}),
@@ -249,14 +251,26 @@ fn fallback_provider_ids_cannot_join_the_next_friendly_group() {
         .find(|frame| frame["root"]["transition"] == "models")
         .unwrap();
     let rows: Vec<_> = menu["root"]["children"][0]["options"]
-        .as_array().unwrap().iter()
-        .map(|row| (
-            row["group"].as_str().unwrap(),
-            row["value"]["provider"].as_str().unwrap(),
-            row["selected"].as_bool().unwrap(),
-        )).collect();
-    assert_eq!(rows, [
-        ("alpha","alpha",false), ("bravo","bravo",true), ("charlie","charlie",false),
-        ("delta","delta",false), ("hidden","foxtrot",false), ("zen","echo",false),
-    ]);
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["group"].as_str().unwrap(),
+                row["value"]["provider"].as_str().unwrap(),
+                row["selected"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("alpha", "alpha", false),
+            ("bravo", "bravo", true),
+            ("charlie", "charlie", false),
+            ("delta", "delta", false),
+            ("hidden", "foxtrot", false),
+            ("zen", "echo", false),
+        ]
+    );
 }

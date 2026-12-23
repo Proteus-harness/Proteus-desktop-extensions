@@ -151,11 +151,14 @@ mod tests {
     #[test]
     fn reset_clock_wakes_only_at_a_visible_label_boundary() {
         let delay = |left| {
-            next_reset_redraw(&json!({"buckets":[{"windows":[
-                {"used_percent":10,"resets_at":1000. + left},
-                {"resets_at":1000.001},
-                {"used_percent":10,"resets_at":999.},
-            ]}]}), 1000.)
+            next_reset_redraw(
+                &json!({"buckets":[{"windows":[
+                    {"used_percent":10,"resets_at":1000. + left},
+                    {"resets_at":1000.001},
+                    {"used_percent":10,"resets_at":999.},
+                ]}]}),
+                1000.,
+            )
         };
         for (left, ms) in [
             (179.5, 59_500),
@@ -282,10 +285,7 @@ mod tests {
                 ]),
                 "used={used} limit={limit}"
             );
-            assert_eq!(
-                remaining,
-                Some((100.0_f64 - 100. * used / limit).max(0.))
-            );
+            assert_eq!(remaining, Some((100.0_f64 - 100. * used / limit).max(0.)));
         }
     }
 

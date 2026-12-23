@@ -296,7 +296,8 @@ impl Files {
                     && host.is_shown(view)
                     && let Some(saved) = self.documents.get(path, mode.key())
                     && owner.as_ref().is_some_and(|owner| {
-                        owner.path.as_ref() == path && owner.shows(&saved.body, toolbar_for(&saved.body))
+                        owner.path.as_ref() == path
+                            && owner.shows(&saved.body, toolbar_for(&saved.body))
                     })
                 {
                     return None;
@@ -789,7 +790,11 @@ mod tests {
             assert!(contains(&files, "shared.rs", "file"));
             assert!(contains(&files, "shared.rs", "diff"));
             assert_eq!(
-                files.modes.get("shared.rs").map(Mode::key).unwrap_or("file"),
+                files
+                    .modes
+                    .get("shared.rs")
+                    .map(Mode::key)
+                    .unwrap_or("file"),
                 mode
             );
             assert_eq!(files.document_views.len(), 2);

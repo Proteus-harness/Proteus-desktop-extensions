@@ -376,15 +376,18 @@ fn chat_state_ticks_do_not_resend_mounted_mermaid_diagrams() {
     let starts = h.trace.started();
     assert_eq!(starts.len(), 1);
     for turn in 1..=32 {
-        h.send(json!({"type":"session_update", "context":"ctx", "session_dir":session,
+        h.send(
+            json!({"type":"session_update", "context":"ctx", "session_dir":session,
             "update":{"type":"state", "state":{
                 "execution":{"active":{"tick":turn}},
                 "context":{"used":turn * 10,"max":5000},
                 "config":{"model":"synthetic"}
-            }}}));
+            }}}),
+        );
     }
     // This explicit revision is a FIFO barrier after the ordinary state ticks.
-    h.send(json!({"type":"render", "context":"ctx", "session_dir":session,
+    h.send(
+        json!({"type":"render", "context":"ctx", "session_dir":session,
         "view":"history-left", "surface":"content", "content":{
             "language":"mermaid", "source":"flowchart LR\n A[Обновление]-->B", "source_revision":2,
             "context":{"theme":{
@@ -393,7 +396,8 @@ fn chat_state_ticks_do_not_resend_mounted_mermaid_diagrams() {
                 "surface":"#222222", "surface_alt":"#333333",
                 "font_family":"sans-serif", "font_family_mono":"monospace"
             }}
-        }}));
+        }}),
+    );
     let (mut frames, mut bytes) = (0, 0);
     let current = loop {
         let frame = h.receive();
@@ -417,8 +421,10 @@ fn chat_state_ticks_do_not_resend_mounted_mermaid_diagrams() {
 
     // A complete snapshot and an explicitly requested revision keep their
     // ordinary lifecycle even though incremental state isn't renderer input.
-    h.send(json!({"type":"session_snapshot", "context":"ctx", "session_dir":session,
-        "entries":[], "state":{"config":{"model":"new"}}}));
+    h.send(
+        json!({"type":"session_snapshot", "context":"ctx", "session_dir":session,
+        "entries":[], "state":{"config":{"model":"new"}}}),
+    );
     let mut revisions = [h.receive(), h.receive()].map(|frame| {
         assert_eq!(frame["root"]["type"], "svg");
         frame["source_revision"].as_u64().unwrap()

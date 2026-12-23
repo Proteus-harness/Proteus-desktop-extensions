@@ -207,7 +207,15 @@ fn collapse_removes_only_the_path_prefixes_inside_its_folded_head() {
 fn expand_all_retries_failed_slots_only_on_an_explicit_action() {
     let folders = workspace(&[
         ("", &[("src", true), ("other", true)]),
-        ("src", &[("kept", true), ("leaf", false), ("failed", true), ("pending", true)]),
+        (
+            "src",
+            &[
+                ("kept", true),
+                ("leaf", false),
+                ("failed", true),
+                ("pending", true),
+            ],
+        ),
         ("src/kept", &[("kept.rs", false)]),
         ("src/failed", &[]),
         ("src/pending", &[("pending.rs", false)]),
@@ -243,13 +251,24 @@ fn expand_all_retries_failed_slots_only_on_an_explicit_action() {
     reads.borrow_mut().clear();
     project.continue_expansion(&mut load);
     project.continue_expansion(&mut load);
-    assert_eq!(*reads.borrow(), ["src/pending"], "passive renders cannot retry terminal reads");
+    assert_eq!(
+        *reads.borrow(),
+        ["src/pending"],
+        "passive renders cannot retry terminal reads"
+    );
     let rows = project.lines("p", &mut load).unwrap();
-    assert!(rows.iter().any(|row| row.path() == "src/pending/pending.rs"));
+    assert!(
+        rows.iter()
+            .any(|row| row.path() == "src/pending/pending.rs")
+    );
 
     reads.borrow_mut().clear();
     project.expand_all("src/failed", &mut load);
-    assert_eq!(*reads.borrow(), ["src/failed"], "a fresh click retries only its target");
+    assert_eq!(
+        *reads.borrow(),
+        ["src/failed"],
+        "a fresh click retries only its target"
+    );
 }
 
 #[test]
@@ -364,7 +383,11 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_descendant_depth() {
 #[test]
 fn folded_label_borrows_exact_path_and_materializes_on_the_first_alias() {
     for (names, paths, suffix) in [
-        (["а", "b", "🦀"], ["dir/а", "dir/а/b", "dir/а/b/🦀"], Some(4)),
+        (
+            ["а", "b", "🦀"],
+            ["dir/а", "dir/а/b", "dir/а/b/🦀"],
+            Some(4),
+        ),
         (["а", "B", "🦀"], ["dir/а", "dir/а/b", "dir/а/b/🦀"], None),
         (["A", "b", "c"], ["dir/a", "dir/a/b", "dir/a/b/c"], None),
         (["a", "b", "C"], ["a", "a/b", "a/b/c"], None),
@@ -381,7 +404,7 @@ fn folded_label_borrows_exact_path_and_materializes_on_the_first_alias() {
                     paths[next + 1].into(),
                     Kind::Directory,
                 )]
-                    .into_boxed_slice()
+                .into_boxed_slice()
             } else {
                 Box::default()
             };
@@ -1401,12 +1424,18 @@ fn batched_removals_keep_the_same_subtrees_and_pending_expansion_as_separate_rem
         ] {
             let fixture = || Project {
                 listings: cached.iter().map(|path| ((*path).into(), Parked)).collect(),
-                expanded: cached.iter().map(|path| ((*path).into(), Some(1))).collect(),
+                expanded: cached
+                    .iter()
+                    .map(|path| ((*path).into(), Some(1)))
+                    .collect(),
                 expanding_subtree: pending.map(str::to_owned),
                 heads: HashMap::new(),
             };
             let (mut expected, mut actual) = (fixture(), fixture());
-            for folder in directories.iter().filter(|folder| !remaining.contains(folder)) {
+            for folder in directories
+                .iter()
+                .filter(|folder| !remaining.contains(folder))
+            {
                 expected.forget_listings_below(folder);
                 expected.clear_expanded_subtree(folder);
             }
@@ -1434,8 +1463,10 @@ fn paused_expansion_does_not_pin_unrelated_collapsed_file_listings() {
     ]);
     let archive = || {
         let entries: Vec<_> = (0..1_000)
-            .map(|i| json!({"name":format!("file-{i}.rs"),
-                "path":format!("src-archive/file-{i}.rs"), "kind":"file"}))
+            .map(|i| {
+                json!({"name":format!("file-{i}.rs"),
+                "path":format!("src-archive/file-{i}.rs"), "kind":"file"})
+            })
             .collect();
         Listing::parse(&json!({"entries":entries}))
     };
@@ -1456,9 +1487,7 @@ fn paused_expansion_does_not_pin_unrelated_collapsed_file_listings() {
     });
     assert_eq!(project.expanding_subtree.as_deref(), Some("src"));
     project.release_idle_listings(Some("kept/selected.rs"));
-    let retained = saved
-        .upgrade()
-        .map_or(0, |listing| listing.entries.len());
+    let retained = saved.upgrade().map_or(0, |listing| listing.entries.len());
     eprintln!("unrelated collapsed file rows retained after close: {retained}");
     assert_eq!(retained, 0);
     assert!(matches!(project.listings["src-archive"], Parked));

@@ -114,9 +114,10 @@ impl Extension for Quota {
                 .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
                 .max(fetch::POLL)
         };
-        Some(self.popup_clock.map_or(network, |at| {
-            network.min(at.saturating_duration_since(now))
-        }))
+        Some(
+            self.popup_clock
+                .map_or(network, |at| network.min(at.saturating_duration_since(now))),
+        )
     }
 
     fn poll_ready(&self) -> bool {

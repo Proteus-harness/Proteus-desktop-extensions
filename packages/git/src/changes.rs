@@ -122,13 +122,17 @@ impl Page {
     fn confirmed(&self, entries: &[Value]) -> bool {
         !self.limited
             && self.start + self.parts.len() == self.boundary(entries.len())
-            && self.parts.iter().zip(entries.iter().skip(self.start)).all(|(part, entry)| {
-                let diff = part.diff.data();
-                diff.opt_str("patch").is_some()
-                    && entry.opt_str("revision").is_some_and(|revision| {
-                        diff.opt_str("revision") == Some(revision)
-                    })
-            })
+            && self
+                .parts
+                .iter()
+                .zip(entries.iter().skip(self.start))
+                .all(|(part, entry)| {
+                    let diff = part.diff.data();
+                    diff.opt_str("patch").is_some()
+                        && entry
+                            .opt_str("revision")
+                            .is_some_and(|revision| diff.opt_str("revision") == Some(revision))
+                })
     }
 
     fn boundary(&self, total: usize) -> usize {

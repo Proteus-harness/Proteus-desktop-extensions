@@ -366,11 +366,14 @@ fn addressed_publications_read_metadata_from_the_live_route() {
     // The next callback uses the same route and its action sequence, but a
     // new source and request. An error outside the callback has no request.
     fixture.0 = "error";
-    host.handle(&mut fixture, render(Some("second"), 8)).unwrap();
+    host.handle(&mut fixture, render(Some("second"), 8))
+        .unwrap();
     host.failed("content:one", "outside the request");
     let sent = frames(&host);
     assert_eq!(
-        sent.iter().map(|frame| frame.str("type")).collect::<Vec<_>>(),
+        sent.iter()
+            .map(|frame| frame.str("type"))
+            .collect::<Vec<_>>(),
         ["view", "content_error", "render_done", "content_error"]
     );
     for frame in [&sent[0], &sent[1], &sent[3]] {

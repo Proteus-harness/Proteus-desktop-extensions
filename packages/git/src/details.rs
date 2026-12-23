@@ -48,14 +48,8 @@ fn files_in<'a>(
             let expanded = !closed.is_some_and(|closed| closed.contains(&path[..end]));
             rows.push(json!({"id":path,"label":name,"depth":depth,"expanded":expanded}));
             if expanded {
-                let (n, a, d) = files_in(
-                    items.iter().copied(),
-                    path,
-                    depth + 1,
-                    closed,
-                    picked,
-                    rows,
-                );
+                let (n, a, d) =
+                    files_in(items.iter().copied(), path, depth + 1, closed, picked, rows);
                 counted += n;
                 added += a;
                 deleted += d;
@@ -484,12 +478,25 @@ mod tests {
         for (closed, ids) in [
             (
                 None,
-                vec!["архив", "архив/", "архив/root.md", "архив/α β/", "архив/α β/other.md", picked],
+                vec![
+                    "архив",
+                    "архив/",
+                    "архив/root.md",
+                    "архив/α β/",
+                    "архив/α β/other.md",
+                    picked,
+                ],
             ),
-            (Some(&collapsed), vec!["архив", "архив/", "архив/root.md", "архив/α β/"]),
+            (
+                Some(&collapsed),
+                vec!["архив", "архив/", "архив/root.md", "архив/α β/"],
+            ),
         ] {
             let mut rows = Vec::new();
-            assert_eq!(files_in(&files, "", 0, closed, Some(picked), &mut rows), (4, 9, 7));
+            assert_eq!(
+                files_in(&files, "", 0, closed, Some(picked), &mut rows),
+                (4, 9, 7)
+            );
             let got: Vec<_> = rows.iter().map(|row| row.str("id")).collect();
             assert_eq!(got, ids);
             assert_eq!(rows[3]["label"], "α β");
@@ -509,14 +516,7 @@ mod tests {
             json!({"path":"src/a.rs","status":"deleted"}),
         ];
         let mut rows = Vec::new();
-        files_in(
-            &files,
-            "",
-            0,
-            None,
-            Some("src/util/b.rs"),
-            &mut rows,
-        );
+        files_in(&files, "", 0, None, Some("src/util/b.rs"), &mut rows);
         let ids: Vec<_> = rows.iter().map(|row| row.str("id")).collect();
         assert_eq!(
             ids,
@@ -541,10 +541,7 @@ mod tests {
             json!({"path":"src/x", "added":3, "deleted":1}),
             json!({"path":"src/y", "added":7}),
         ];
-        for closed in [
-            Default::default(),
-            HashSet::from(["src".into()]),
-        ] {
+        for closed in [Default::default(), HashSet::from(["src".into()])] {
             let mut rows = Vec::new();
             assert_eq!(
                 files_in(&files, "", 0, Some(&closed), None, &mut rows),
@@ -566,14 +563,7 @@ mod tests {
             let child = json!({"path":"doc/guide/start.md","status":child_status});
             for files in [[&leaf, &child], [&child, &leaf]] {
                 let mut rows = Vec::new();
-                files_in(
-                    files,
-                    "",
-                    0,
-                    None,
-                    Some("doc/guide"),
-                    &mut rows,
-                );
+                files_in(files, "", 0, None, Some("doc/guide"), &mut rows);
                 assert_eq!(
                     ids(&rows),
                     ["doc/", "doc/guide", "doc/guide/", "doc/guide/start.md"]
@@ -721,11 +711,13 @@ mod tests {
     fn graph_navigation_and_render_share_one_exact_search_of_loaded_rows() {
         let log = |rows: std::ops::Range<usize>| {
             let entries: Vec<_> = rows
-                .map(|i| json!({"hash":format!("{i:040x}"),"summary":if i % 7 == 0 {
+                .map(|i| {
+                    json!({"hash":format!("{i:040x}"),"summary":if i % 7 == 0 {
                     "Fix Σ"
                 } else {
                     "Other"
-                },"author":"TEAM"}))
+                },"author":"TEAM"})
+                })
                 .collect();
             history_data::Log::from_page(json!({"entries":entries}))
         };
@@ -741,7 +733,10 @@ mod tests {
             (GraphHit::Next, 0),
         ] {
             git.select_graph_hit(action);
-            assert_eq!(git.commit.as_deref(), Some(format!("{expected:040x}").as_str()));
+            assert_eq!(
+                git.commit.as_deref(),
+                Some(format!("{expected:040x}").as_str())
+            );
             git.graph_document(&host).unwrap();
         }
         assert_eq!(
@@ -750,18 +745,31 @@ mod tests {
             "the same graph was searched repeatedly"
         );
 
-        git.graph.loaded.as_mut().unwrap().entries.extend(log(256..260).entries);
+        git.graph
+            .loaded
+            .as_mut()
+            .unwrap()
+            .entries
+            .extend(log(256..260).entries);
         git.select_graph_hit(GraphHit::Previous);
-        assert_eq!(git.commit.as_deref(), Some(format!("{:040x}", 259).as_str()));
+        assert_eq!(
+            git.commit.as_deref(),
+            Some(format!("{:040x}", 259).as_str())
+        );
         git.graph_query.toggle_case();
         assert_eq!(
-            git.graph_query.with_matches(git.graph.loaded.as_mut().unwrap(), |matches| matches.count()),
+            git.graph_query
+                .with_matches(git.graph.loaded.as_mut().unwrap(), |matches| matches
+                    .count()),
             0
         );
         git.graph.loaded = Some(log(300..306));
         git.graph_query.toggle_case();
         git.select_graph_hit(GraphHit::First);
-        assert_eq!(git.commit.as_deref(), Some(format!("{:040x}", 301).as_str()));
+        assert_eq!(
+            git.commit.as_deref(),
+            Some(format!("{:040x}", 301).as_str())
+        );
     }
 
     #[test]

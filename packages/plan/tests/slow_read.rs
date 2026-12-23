@@ -45,8 +45,10 @@ fn slow_saved_plan_does_not_block_other_surfaces_or_publish_a_superseded_reply()
     assert!(frame.to_string().contains("Показывать план"));
     // The same addressed session is visible from another window whose
     // workspace metadata is different. It still shares the same history.
-    ext.send(json!({"type":"context","context":"peer","session_dir":"/a","workspace":"/other-window",
-        "window_visual":{"revision":1,"preferences":{"visibility":"always"}}}));
+    ext.send(
+        json!({"type":"context","context":"peer","session_dir":"/a","workspace":"/other-window",
+        "window_visual":{"revision":1,"preferences":{"visibility":"always"}}}),
+    );
     ext.send(json!({"type":"render","context":"peer","session_dir":"/a","view":"sibling","surface":"popup"}));
     ext.read(|f| f["view"] == "sibling" && f["root"]["type"] == "loading");
     ext.no_request(Duration::from_millis(120));
@@ -77,7 +79,9 @@ fn slow_saved_plan_does_not_block_other_surfaces_or_publish_a_superseded_reply()
     // Retrying a genuine 409 immediately must not reuse the SDK's cached error.
     ext.send(run(3));
     reply(ext.request(ROUTE), "409 Conflict", r#"{"error":"waiting"}"#);
-    both_popups(&ext, |f| f.to_string().contains("История чата ещё не готова."));
+    both_popups(&ext, |f| {
+        f.to_string().contains("История чата ещё не готова.")
+    });
     ext.send(json!({"type":"action","view":"plan","action":"retry_plan"}));
     let retry = ext.request(ROUTE);
 

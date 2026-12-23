@@ -66,7 +66,9 @@ impl Mode {
             return None;
         }
         let (measured, eligible) = totals.cache_coverage()?;
-        Some(format!("Cache hit: данные по {measured} из {eligible} запросов."))
+        Some(format!(
+            "Cache hit: данные по {measured} из {eligible} запросов."
+        ))
     }
 
     pub(super) fn face(self, preferences: &Preferences, totals: &Totals) -> Value {

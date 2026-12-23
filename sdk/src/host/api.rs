@@ -100,7 +100,10 @@ impl Host {
         self.check_tool_state_request(name)?;
         let query = [("name", name)];
         let reply = if self.deferred_http {
-            let shared = self.http_reads.borrow_mut().read_session_only(self, PATH, &query)?;
+            let shared = self
+                .http_reads
+                .borrow_mut()
+                .read_session_only(self, PATH, &query)?;
             std::sync::Arc::unwrap_or_clone(shared)
         } else {
             self.api(PATH, &query)?
@@ -311,11 +314,16 @@ mod tests {
         host.session = Some("/new".into());
         let thread = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut reader = BufReader::new(&mut socket);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert_eq!(line, "GET /fixture?q=%D1%81%D0%BB%D0%BE%D0%B2%D0%BE%20%26&q=two&session_dir=%2Fold%20chat HTTP/1.1\r\n");
+            assert_eq!(
+                line,
+                "GET /fixture?q=%D1%81%D0%BB%D0%BE%D0%B2%D0%BE%20%26&q=two&session_dir=%2Fold%20chat HTTP/1.1\r\n"
+            );
             loop {
                 line.clear();
                 assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -323,7 +331,11 @@ mod tests {
                     break;
                 }
             }
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
         });
         assert_eq!(request().unwrap(), json!({}));
         thread.join().unwrap();

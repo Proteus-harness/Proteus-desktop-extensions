@@ -35,8 +35,10 @@ fn state_churn_does_not_resend_mounted_visualizations() {
     assert_eq!(second["root"]["source"], svg);
 
     for turn in 1..=64 {
-        ext.send(json!({"type":"session_update","context":"window","session_dir":"/chat",
-            "update":{"type":"state","state":{"run":{"turn":turn},"config":{"model":"fixture"}}}}));
+        ext.send(
+            json!({"type":"session_update","context":"window","session_dir":"/chat",
+            "update":{"type":"state","state":{"run":{"turn":turn},"config":{"model":"fixture"}}}}),
+        );
     }
     // Explicit same-source redraws still publish with the requested revision.
     // Read all preceding frames in order; no polling or sleeps.
@@ -67,8 +69,10 @@ fn state_churn_does_not_resend_mounted_visualizations() {
     assert_eq!(changed["root"]["value"], "129");
 
     // Full snapshots still redisplay the current revision, not the old table.
-    ext.send(json!({"type":"session_snapshot","context":"window","session_dir":"/chat",
-        "state":{"config":{"model":"new model"}},"entries":[]}));
+    ext.send(
+        json!({"type":"session_snapshot","context":"window","session_dir":"/chat",
+        "state":{"config":{"model":"new model"}},"entries":[]}),
+    );
     let snapshot = ext.read(|f| f["view"] == "table" && f["source_revision"] == 3);
     assert_eq!(snapshot["root"], changed["root"]);
 }

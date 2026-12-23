@@ -69,10 +69,7 @@ fn serve_with_delays(
                 continue;
             }
             let (status, body) = if has("session_dir=%2Fdenied") {
-                (
-                    "401 Unauthorized",
-                    json!({"error":"fixture denied"}),
-                )
+                ("401 Unauthorized", json!({"error":"fixture denied"}))
             } else if failure.load(Ordering::SeqCst) {
                 (
                     "500 Internal Server Error",
@@ -149,8 +146,10 @@ fn only_changed_projected_state_republishes_mounted_tps_views() {
         json!({"type":"session_update","context":"fixture","session_dir":"/a",
                "update":{"type":"state","state":state}})
     };
-    process.send(json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
-                       "entries":[],"state":state(42,1,"initial")}));
+    process.send(
+        json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
+                       "entries":[],"state":state(42,1,"initial")}),
+    );
     process.render("badge", "badge", Some("/a"));
     process.read(|m| m["view"] == "badge" && m["face"]["text"] == "≈42 TPS");
     process.render("details", "popup", Some("/a"));
@@ -169,7 +168,10 @@ fn only_changed_projected_state_republishes_mounted_tps_views() {
         popup |= m["view"] == "details" && widget.contains("≈43 TPS");
         badge && popup
     });
-    assert_eq!(unchanged, 0, "unrelated updates republished identical TPS views");
+    assert_eq!(
+        unchanged, 0,
+        "unrelated updates republished identical TPS views"
+    );
 
     process.send(update(state(43, 0, "idle")));
     let idle = process.read(|m| m["view"] == "badge");
@@ -254,11 +256,15 @@ fn tps_tracks_activity_signals_not_active_run_details_or_positive_counts() {
         json!({"type":"session_update","context":"fixture","session_dir":"/a",
                "update":{"type":"state","state":state}})
     };
-    let active = |status| json!({
-        "run_id":"run", "options":{"operation":"fixture"}, "status":status, "error":null
-    });
-    process.send(json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
-                       "entries":[],"state":state(42,1,active("running"))}));
+    let active = |status| {
+        json!({
+            "run_id":"run", "options":{"operation":"fixture"}, "status":status, "error":null
+        })
+    };
+    process.send(
+        json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
+                       "entries":[],"state":state(42,1,active("running"))}),
+    );
     process.render("badge", "badge", Some("/a"));
     process.read(|m| m["view"] == "badge" && m["face"]["text"] == "≈42 TPS");
     process.render("popup", "popup", Some("/a"));
@@ -267,11 +273,19 @@ fn tps_tracks_activity_signals_not_active_run_details_or_positive_counts() {
     // Cancellation metadata can change while the run is still active. Other
     // concurrent requests change the count without changing whether work exists.
     for i in 0..32 {
-        let status = if i % 2 == 0 { "cancel_requested" } else { "running" };
+        let status = if i % 2 == 0 {
+            "cancel_requested"
+        } else {
+            "running"
+        };
         if i < 16 {
             process.send(update(state(42, 1, active(status))));
         } else {
-            process.send(update(state(42, if i % 2 == 0 { 2 } else { 1 }, active("running"))));
+            process.send(update(state(
+                42,
+                if i % 2 == 0 { 2 } else { 1 },
+                active("running"),
+            )));
         }
     }
     process.send(update(state(43, 1, active("running"))));
@@ -283,7 +297,10 @@ fn tps_tracks_activity_signals_not_active_run_details_or_positive_counts() {
         popup |= m["view"] == "popup" && frame.contains("≈43 TPS");
         badge && popup
     });
-    assert_eq!(repeated, 0, "metadata emitted {repeated} duplicate live frames");
+    assert_eq!(
+        repeated, 0,
+        "metadata emitted {repeated} duplicate live frames"
+    );
 
     process.send(update(state(43, 0, Value::Null)));
     let idle = process.read(|m| m["view"] == "badge");
@@ -440,7 +457,10 @@ fn state_updates_and_extra_surfaces_do_not_refetch_usage_but_settlement_does() {
     process.read(|m| m["view"] == "after");
     let deadline = Instant::now() + Duration::from_secs(2);
     while api.requests.load(Ordering::SeqCst) < 2 {
-        assert!(Instant::now() < deadline, "settlement did not refresh latest TPS");
+        assert!(
+            Instant::now() < deadline,
+            "settlement did not refresh latest TPS"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(api.requests.load(Ordering::SeqCst), 2);
@@ -468,7 +488,8 @@ fn interleaved_windows_and_unaddressed_popup_keep_their_own_samples() {
             json!({"type":"render", "context":window, "session_dir":session,
             "view":view, "surface":"popup"}),
         );
-        let reply = process.read(|m| m["view"] == view && m["root"]["children"][0]["text"] == label);
+        let reply =
+            process.read(|m| m["view"] == view && m["root"]["children"][0]["text"] == label);
         assert_eq!(reply["root"]["children"][0]["text"], format!("{label}"));
         assert_eq!(api.requests.load(Ordering::SeqCst), reads);
     }

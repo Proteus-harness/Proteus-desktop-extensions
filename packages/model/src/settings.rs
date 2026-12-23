@@ -474,9 +474,9 @@ impl<'a> ModelSelection<'a> {
 
     pub(super) fn catalog(&self) -> Option<CatalogEfforts<'a>> {
         let entries = model_catalog(self.source);
-        let index = *self.catalog_index.get_or_init(|| {
-            catalog_index(entries, self.current.as_ref()?)
-        });
+        let index = *self
+            .catalog_index
+            .get_or_init(|| catalog_index(entries, self.current.as_ref()?));
         index.map(|index| CatalogEfforts(&entries[index]))
     }
 
@@ -751,9 +751,10 @@ impl<'a> ModelSelection<'a> {
             return None;
         }
         let control = self.source.setting("reasoning_effort")?;
-        let hidden = self.current.as_ref().map_or(&[][..], |model| {
-            hidden_efforts(self.source, model)
-        });
+        let hidden = self
+            .current
+            .as_ref()
+            .map_or(&[][..], |model| hidden_efforts(self.source, model));
         Some((control, hidden))
     }
 }
@@ -1054,7 +1055,6 @@ mod fallback_catalog_tests {
     }
 }
 
-
 #[cfg(test)]
 mod hidden_model_tests {
     use super::*;
@@ -1062,17 +1062,25 @@ mod hidden_model_tests {
     #[test]
     fn hidden_model_index_matches_legacy_membership() {
         for count in [0, 1, 15, 16, 17, 1024] {
-            let rows: Vec<_> = (0..count).map(|i| {
-                if i % 3 == 0 { proteus_extension::json!(i) }
-                else { proteus_extension::json!(format!("模型-{i}")) }
-            }).collect();
+            let rows: Vec<_> = (0..count)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        proteus_extension::json!(i)
+                    } else {
+                        proteus_extension::json!(format!("模型-{i}"))
+                    }
+                })
+                .collect();
             let prefs = proteus_extension::json!({"hidden": rows});
             let hidden = hidden_index(prefs.list("hidden"));
             for i in 0..=count {
                 let name = format!("模型-{i}");
                 assert_eq!(hidden.contains(name.as_str()), !visible(&prefs, &name));
                 let numeric = i.to_string();
-                assert_eq!(hidden.contains(numeric.as_str()), !visible(&prefs, &numeric));
+                assert_eq!(
+                    hidden.contains(numeric.as_str()),
+                    !visible(&prefs, &numeric)
+                );
             }
         }
     }

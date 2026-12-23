@@ -316,22 +316,30 @@ fn retained_footnote_marker_is_discarded_when_the_hashed_prefix_changes() {
     // A literal marker inside a code fence still disables prose splitting,
     // matching the existing conservative policy for the whole document.
     let prose = "αβγδ prose ".repeat(230);
-    let header = format!("```text
+    let header = format!(
+        "```text
 {}[^ inside a fence
 ```
 
-", "stable
-".repeat(900));
-    let before = format!("{header}{prose}
+",
+        "stable
+"
+        .repeat(900)
+    );
+    let before = format!(
+        "{header}{prose}
 
 {prose}
 
-Tail.");
+Tail."
+    );
     let appended = format!("{before} 🦀");
     let removed = appended.replacen("[^ inside", "no marker inside", 1);
-    let added = format!("{removed} [^outside]
+    let added = format!(
+        "{removed} [^outside]
 
-[^outside]: restored");
+[^outside]: restored"
+    );
     let mut document = super::Document::default();
     for source in [&before, &appended, &removed, &added] {
         let warm = document.render(source, &[]).unwrap();
@@ -347,7 +355,6 @@ Tail.");
         }
     }
 }
-
 
 #[test]
 fn long_stream_skips_the_verified_fence_when_screening_footnotes() {

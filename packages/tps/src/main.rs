@@ -8,9 +8,9 @@ use visual_choice::Setting;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use proteus_extension::ui::{Node, badge_preview_with, metric_badge, muted, note, stack, text};
 #[cfg(test)]
 use proteus_extension::json;
+use proteus_extension::ui::{Node, badge_preview_with, metric_badge, muted, note, stack, text};
 use proteus_extension::{
     Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, bail, run,
 };
@@ -194,7 +194,9 @@ impl Extension for Tps {
                     ("execution", "active"),
                     ("activity", "running_runs"),
                 ] {
-                    let Some(value) = state.get_mut(name) else { continue };
+                    let Some(value) = state.get_mut(name) else {
+                        continue;
+                    };
                     let normalized = match name {
                         "execution" if !value.at(field).is_null() => Some(Value::Bool(true)),
                         "activity" => Some(u8::from(has_running_work(value)).into()),
@@ -279,8 +281,8 @@ impl Extension for Tps {
         } else {
             self.readers.release(view);
         }
-        self.running = !state.at("execution").at("active").is_null()
-            || has_running_work(state.at("activity"));
+        self.running =
+            !state.at("execution").at("active").is_null() || has_running_work(state.at("activity"));
         let mut rates = Rates::read(state, self.model.as_ref(), self.running && addressed);
         let due = self
             .refresh
@@ -495,7 +497,10 @@ mod scope_tests {
         for remaining in (0..CACHED_USAGE_RETRIES).rev() {
             let retries = refresh.failure_retries(false, Some(503));
             assert_eq!(retries, remaining);
-            refresh = Refresh::Waiting { until: now, retries };
+            refresh = Refresh::Waiting {
+                until: now,
+                retries,
+            };
             assert_eq!(refresh.until_due(false).is_some(), remaining > 0);
         }
         assert_eq!(refresh.failure_retries(false, Some(503)), 0);

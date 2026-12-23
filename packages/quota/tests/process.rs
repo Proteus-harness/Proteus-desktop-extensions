@@ -269,10 +269,14 @@ fn an_open_popup_updates_its_reset_clock_without_a_provider_read() {
     let reset = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs() + 2;
-    reply_json(request, json!({"observed_at":reset - 2,"buckets":[
-        {"id":"quota","windows":[{"id":"rolling","used_percent":25,"resets_at":reset}]}
-    ]}));
+        .as_secs()
+        + 2;
+    reply_json(
+        request,
+        json!({"observed_at":reset - 2,"buckets":[
+            {"id":"quota","windows":[{"id":"rolling","used_percent":25,"resets_at":reset}]}
+        ]}),
+    );
     process.badge(|m| m["view"] == "details" && m.to_string().contains("сброс менее"));
     process.badge(|m| m["view"] == "details" && m.to_string().contains("Время сброса прошло"));
     assert!(matches!(

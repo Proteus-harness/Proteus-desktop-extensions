@@ -9,13 +9,15 @@ use proteus_extension::{Value, json};
 
 fn has_path(frame: &Value, path: &str) -> bool {
     frame["view"] == "tree"
-        && frame["root"]["children"].as_array().is_some_and(|children| {
-            children.iter().any(|child| {
-                child["rows"]
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|row| row["id"] == path))
+        && frame["root"]["children"]
+            .as_array()
+            .is_some_and(|children| {
+                children.iter().any(|child| {
+                    child["rows"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == path))
+                })
             })
-        })
 }
 
 #[test]
@@ -37,7 +39,11 @@ fn expand_all_retries_after_a_transient_listing_error() {
         }
     }
     let src = "/workspace/list?path=src&session_dir=%2Fa";
-    reply(ext.request(src), "503 Service Unavailable", r#"{"error":"standby"}"#);
+    reply(
+        ext.request(src),
+        "503 Service Unavailable",
+        r#"{"error":"standby"}"#,
+    );
     ext.read(|frame| has_path(frame, "src"));
 
     // Keep the established SDK one-second negative-cache TTL. Passive

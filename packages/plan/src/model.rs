@@ -344,7 +344,11 @@ mod retained_arguments_tests {
                 json!({"plan":[]}),
             ),
             ("effective_args", json!([]), json!([])),
-            ("effective_args", json!({"plan":{"unused":detail}}), json!({})),
+            (
+                "effective_args",
+                json!({"plan":{"unused":detail}}),
+                json!({}),
+            ),
         ] {
             for status in ["running", "done"] {
                 let mut row = json!({"role":"assistant","tool":{

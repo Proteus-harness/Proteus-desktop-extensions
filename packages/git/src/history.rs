@@ -363,10 +363,12 @@ mod tests {
 
     #[test]
     fn graph_redraw_reuses_topology_until_entries_change() {
-        let commit = |i: usize| json!({
-            "hash":format!("node{i}"), "summary":format!("change {i}"),
-            "parents": [format!("node{}", i + 1)]
-        });
+        let commit = |i: usize| {
+            json!({
+                "hash":format!("node{i}"), "summary":format!("change {i}"),
+                "parents": [format!("node{}", i + 1)]
+            })
+        };
         let mut git = Git::default();
         let mut log = Log::from_page(json!({"entries":(0..256).map(commit).collect::<Vec<_>>()}));
         let host = Host::default();
@@ -379,15 +381,24 @@ mod tests {
         let c = git.graph_document(&host).unwrap();
         assert_eq!(b, c, "an unchanged graph renders the same widget tree");
         log = git.graph.loaded.take().unwrap();
-        log.entries.extend(Log::from_page(json!({"entries":[]})).entries);
+        log.entries
+            .extend(Log::from_page(json!({"entries":[]})).entries);
         git.graph.loaded = Some(log);
         assert_eq!(c, git.graph_document(&host).unwrap());
         let builds = crate::graph::LAYOUT_BUILDS.get();
         log = git.graph.loaded.take().unwrap();
-        log.entries.extend(Log::from_page(json!({"entries":[commit(256)]})).entries);
+        log.entries
+            .extend(Log::from_page(json!({"entries":[commit(256)]})).entries);
         git.graph.loaded = Some(log);
-        assert_ne!(c, git.graph_document(&host).unwrap(), "new page changes the graph");
-        eprintln!("topology builds: {builds} before append, {} total", crate::graph::LAYOUT_BUILDS.get());
+        assert_ne!(
+            c,
+            git.graph_document(&host).unwrap(),
+            "new page changes the graph"
+        );
+        eprintln!(
+            "topology builds: {builds} before append, {} total",
+            crate::graph::LAYOUT_BUILDS.get()
+        );
         assert_eq!(builds, 1);
         assert_eq!(crate::graph::LAYOUT_BUILDS.get(), 2);
     }

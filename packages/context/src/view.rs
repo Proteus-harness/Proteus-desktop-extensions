@@ -20,11 +20,16 @@ impl Report {
             occupancy,
             maximum: usage.i64("max_input_tokens").filter(|limit| *limit > 0),
             trigger: occupancy.and_then(|_| {
-                usage.i64("compaction_trigger_tokens").filter(|limit| *limit > 0)
+                usage
+                    .i64("compaction_trigger_tokens")
+                    .filter(|limit| *limit > 0)
             }),
             // History is a separate estimate, not a sample of the model's input.
             history: if occupancy.is_none() {
-                snapshot.at("history").i64("estimated_tokens").filter(|n| *n >= 0)
+                snapshot
+                    .at("history")
+                    .i64("estimated_tokens")
+                    .filter(|n| *n >= 0)
             } else {
                 None
             },
@@ -36,7 +41,8 @@ impl Report {
     }
 
     fn reads_categories(&self) -> bool {
-        self.occupancy.is_some_and(|occupancy| occupancy.tokens() > 0)
+        self.occupancy
+            .is_some_and(|occupancy| occupancy.tokens() > 0)
     }
 
     pub(super) fn shared_root(self, snapshot: Arc<Value>, can_hide_legend: bool) -> Value {
@@ -77,7 +83,12 @@ fn take_categories(mut snapshot: Value) -> Vec<Value> {
 }
 
 fn rows(report: Report, categories: Vec<Value>, can_hide_legend: bool) -> Vec<Value> {
-    let Report { occupancy, maximum, trigger, history } = report;
+    let Report {
+        occupancy,
+        maximum,
+        trigger,
+        history,
+    } = report;
     let Some(occupancy) = occupancy else {
         let mut body = vec![
             text(format!("Занято — / {}", exact(maximum))),
@@ -176,10 +187,13 @@ mod tests {
                     "unrelated":"x".repeat(1024 * 1024)
                 }));
                 let projected = Report::read(&snapshot).shared_root(Arc::clone(&snapshot), legend);
-                let unique = Arc::new(json!({"latest_usage":usage,"history":{"estimated_tokens":12}}));
+                let unique =
+                    Arc::new(json!({"latest_usage":usage,"history":{"estimated_tokens":12}}));
                 assert_eq!(
                     projected.to_string(),
-                    Report::read(&unique).shared_root(unique, legend).to_string()
+                    Report::read(&unique)
+                        .shared_root(unique, legend)
+                        .to_string()
                 );
                 assert_eq!(snapshot["unrelated"].as_str().unwrap().len(), 1024 * 1024);
                 assert_eq!(Arc::strong_count(&snapshot), 1);

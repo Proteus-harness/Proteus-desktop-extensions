@@ -303,7 +303,6 @@ fn graph_errors_precede_property_errors_but_field_errors_stay_in_document_order(
     assert_eq!(error(&input), "some elements are unreachable from the root");
 }
 
-
 #[test]
 fn named_tabs_check_authored_labels_and_children_but_emit_native_wrappers() {
     let mut source = json!({"root":"root","elements":{
@@ -321,7 +320,9 @@ fn named_tabs_check_authored_labels_and_children_but_emit_native_wrappers() {
     source["elements"]["a"]["children"][0] = json!("missing");
     source["elements"]["root"]["props"]["labels"][0] = json!(12);
     assert_eq!(
-        render_document(source.clone(), true).unwrap_err().to_string(),
+        render_document(source.clone(), true)
+            .unwrap_err()
+            .to_string(),
         "tab label must be a string"
     );
     source["elements"]["root"]["props"]["labels"][0] = json!("Alpha");
@@ -331,8 +332,11 @@ fn named_tabs_check_authored_labels_and_children_but_emit_native_wrappers() {
     );
     assert_eq!(
         render_json(
-            r#"{"type":"tabs","tabs":[{"label":"Alpha","count":-1,"children":[]}]}"#, true
-        ).unwrap_err().to_string(),
+            r#"{"type":"tabs","tabs":[{"label":"Alpha","count":-1,"children":[]}]}"#,
+            true
+        )
+        .unwrap_err()
+        .to_string(),
         "tab count must be a non-negative integer or null"
     );
 }

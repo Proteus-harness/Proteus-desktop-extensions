@@ -101,11 +101,7 @@ impl Host {
         // belongs to this snapshot, without cloning or rotating the list.
         let mut preferred = None;
         let mut others = Vec::new();
-        for (view, _) in self
-            .routes
-            .iter()
-            .filter(|(_, route)| matches(self, route))
-        {
+        for (view, _) in self.routes.iter().filter(|(_, route)| matches(self, route)) {
             if first == Some(view.as_ref()) {
                 preferred = first;
             } else {

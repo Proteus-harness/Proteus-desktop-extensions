@@ -291,7 +291,14 @@ impl Reads {
         inspector: bool,
         revision: Option<&str>,
     ) -> Result<Arc<Value>> {
-        self.read_in_workspace(host, path, query, inspector, revision, host.workspace.as_deref())
+        self.read_in_workspace(
+            host,
+            path,
+            query,
+            inspector,
+            revision,
+            host.workspace.as_deref(),
+        )
     }
 
     /// An explicitly addressed history read belongs to its session, not the

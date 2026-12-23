@@ -96,7 +96,10 @@ fn allocate(parts: &mut [Part], total: u8) -> f64 {
     // Only initially multi-cell categories can donate. A recipient
     // gets one cell, so it can never join this set. Build the queue only
     // when a positive category would otherwise be invisible.
-    if let Some(first) = parts.iter().position(|part| part.value > 0. && part.cells == 0) {
+    if let Some(first) = parts
+        .iter()
+        .position(|part| part.value > 0. && part.cells == 0)
+    {
         let mut donors: BinaryHeap<_> = remainders
             .into_iter()
             .filter_map(|(index, _)| {

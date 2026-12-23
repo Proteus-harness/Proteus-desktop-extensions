@@ -269,7 +269,8 @@ impl PopupRead {
             Ok((snapshot, report)) => {
                 // Once projected, this session's views only need the root.
                 host.invalidate_http_reads();
-                let root = Arc::new(report.shared_root(snapshot, host.has_feature(OPTIONAL_LEGEND)));
+                let root =
+                    Arc::new(report.shared_root(snapshot, host.has_feature(OPTIONAL_LEGEND)));
                 self.phase = PopupPhase::Ready(Arc::clone(&root));
                 root
             }

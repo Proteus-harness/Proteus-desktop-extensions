@@ -192,7 +192,10 @@ struct KeySuffix<'a>(&'a [u8]);
 
 impl io::Write for KeySuffix<'_> {
     fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.strip_prefix(chunk).ok_or(io::ErrorKind::InvalidData)?;
+        self.0 = self
+            .0
+            .strip_prefix(chunk)
+            .ok_or(io::ErrorKind::InvalidData)?;
         Ok(chunk.len())
     }
 
@@ -276,7 +279,10 @@ mod preview_tests {
             "border": "#555555", "accent": "#8888ff", "danger": "#ff4444",
             "surface": "#222222", "surface_alt": "#333333",
         });
-        let request = Request { source: SAMPLE, theme: Some(&theme) };
+        let request = Request {
+            source: SAMPLE,
+            theme: Some(&theme),
+        };
         let mut pool = Pool::default();
         let first = pool.render_view("preview", Ok(request), false).unwrap();
         assert!(
@@ -321,7 +327,10 @@ mod preview_tests {
 
         OWNED_REQUEST_ENCODINGS.with(|count| count.set(0));
         for _ in 0..32 {
-            assert!(Arc::ptr_eq(&pool.root_for("diagram", request).unwrap(), &root));
+            assert!(Arc::ptr_eq(
+                &pool.root_for("diagram", request).unwrap(),
+                &root
+            ));
         }
         let encodings = OWNED_REQUEST_ENCODINGS.with(std::cell::Cell::get);
         assert_eq!(
@@ -332,12 +341,28 @@ mod preview_tests {
 
         // A different mount is still a normal cache lookup, and exact
         // source/theme changes cannot inherit the previous mount's SVG.
-        assert!(Arc::ptr_eq(&pool.root_for("sibling", request).unwrap(), &root));
-        for (source, theme) in [("# changed", theme.clone()), (&source, json!({"different":true}))] {
-            let request = Request { source, theme: Some(&theme) };
+        assert!(Arc::ptr_eq(
+            &pool.root_for("sibling", request).unwrap(),
+            &root
+        ));
+        for (source, theme) in [
+            ("# changed", theme.clone()),
+            (&source, json!({"different":true})),
+        ] {
+            let request = Request {
+                source,
+                theme: Some(&theme),
+            };
             let other = Arc::new(json!({"type":"svg","source":"<svg><!-- new --></svg>"}));
-            pool.cache.insert(render_request(source, Some(&theme)).unwrap(), "other", Arc::clone(&other));
-            assert!(Arc::ptr_eq(&pool.root_for("diagram", request).unwrap(), &other));
+            pool.cache.insert(
+                render_request(source, Some(&theme)).unwrap(),
+                "other",
+                Arc::clone(&other),
+            );
+            assert!(Arc::ptr_eq(
+                &pool.root_for("diagram", request).unwrap(),
+                &other
+            ));
         }
     }
 

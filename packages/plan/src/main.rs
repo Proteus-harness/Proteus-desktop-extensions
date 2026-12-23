@@ -119,8 +119,10 @@ impl Extension for Plan {
                 show_badge(host, view, turn.summary().as_deref(), Vec::new());
             } else {
                 let root = self.mounted.popup.root(running, || {
-                    turn.with_visible_rows(|rows| presentation::details(model::borrowed_steps(rows)))
-                        .unwrap_or_else(|| ui::stack(Vec::new()))
+                    turn.with_visible_rows(|rows| {
+                        presentation::details(model::borrowed_steps(rows))
+                    })
+                    .unwrap_or_else(|| ui::stack(Vec::new()))
                 });
                 host.show_shared_root(view, root);
             }

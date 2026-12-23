@@ -859,13 +859,17 @@ impl Host {
         match (old, new) {
             (Value::Object(old), Value::Object(new)) => {
                 old.len() == new.len()
-                    && old.iter().zip(new.iter()).all(|((a, x), (b, y))| {
-                        a == b && Self::same_render_key(x, y)
-                    })
+                    && old
+                        .iter()
+                        .zip(new.iter())
+                        .all(|((a, x), (b, y))| a == b && Self::same_render_key(x, y))
             }
             (Value::Array(old), Value::Array(new)) => {
                 old.len() == new.len()
-                    && old.iter().zip(new).all(|(x, y)| Self::same_render_key(x, y))
+                    && old
+                        .iter()
+                        .zip(new)
+                        .all(|(x, y)| Self::same_render_key(x, y))
             }
             (Value::Number(old), Value::Number(new)) if old.is_f64() && new.is_f64() => {
                 old.as_f64().map(f64::to_bits) == new.as_f64().map(f64::to_bits)

@@ -308,9 +308,11 @@ mod tests {
         let ids: Vec<_> = (0..width).map(|i| format!("commit-{i}")).collect();
         let parents: Vec<_> = (0..width).map(|i| format!("unloaded-{i}")).collect();
         VISITED_LINE_ROWS.with(|count| count.set(0));
-        let rows = layout(ids.iter().zip(&parents).map(|(id, parent)| {
-            (id.as_str(), [parent.as_str()])
-        }));
+        let rows = layout(
+            ids.iter()
+                .zip(&parents)
+                .map(|(id, parent)| (id.as_str(), [parent.as_str()])),
+        );
         // All 64 display columns still appear, and the clipped column keeps
         // its full set of palette colors rather than just one straight line.
         let tail = rows.last().unwrap();
@@ -318,11 +320,17 @@ mod tests {
         assert_eq!(tail.down().len(), LANES - 1 + COLORS);
         let clipped = (LANES - 1) as u8;
         for color in 0..COLORS {
-            assert!(tail.down().contains(&segment(clipped, clipped, color as u8)));
+            assert!(
+                tail.down()
+                    .contains(&segment(clipped, clipped, color as u8))
+            );
         }
         let visited = VISITED_LINE_ROWS.with(std::cell::Cell::get);
         eprintln!("{width} open first-parent lanes: {visited} visited rows");
-        assert!(visited <= width * (LANES - 1 + COLORS), "walked {visited} line rows");
+        assert!(
+            visited <= width * (LANES - 1 + COLORS),
+            "walked {visited} line rows"
+        );
     }
 
     #[test]
@@ -343,7 +351,10 @@ mod tests {
         let probes = graph.vacancy_checks.get();
         assert_eq!(graph.lanes.len(), 1024);
         assert_eq!(graph.rows[513].lane, 0);
-        assert!(probes <= 511, "511 new lanes inspected {probes} occupied slots");
+        assert!(
+            probes <= 511,
+            "511 new lanes inspected {probes} occupied slots"
+        );
         eprintln!("511 new lanes: {probes} vacancy probes");
     }
 
@@ -366,7 +377,11 @@ mod tests {
             assert_eq!(row.up(), if index == 0 { &[][..] } else { &connection });
             assert_eq!(
                 row.down(),
-                if index + 1 == rows.len() { &[][..] } else { &connection }
+                if index + 1 == rows.len() {
+                    &[][..]
+                } else {
+                    &connection
+                }
             );
         }
     }
@@ -384,8 +399,8 @@ mod tests {
                 let mut parents = vec![ids[i + 1].as_str()];
                 if i >= seed % 96 {
                     match (i + seed) % 7 {
-                        0 => parents.clear(), // another history lane
-                        1 => parents[0] = &ids[i + 3], // non-adjacent parent
+                        0 => parents.clear(),           // another history lane
+                        1 => parents[0] = &ids[i + 3],  // non-adjacent parent
                         2 => parents.push(&ids[i + 2]), // merge
                         3 => parents.push(&ids[i + 1]), // duplicate parent
                         _ => {}

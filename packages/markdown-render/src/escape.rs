@@ -46,5 +46,8 @@ fn each_destination_escapes_only_its_own_markup_with_literal_unicode() {
     push::<REFERENCE>(source, &mut reference, "");
     assert_eq!(text, "prefix Ж🧭&amp;&lt;&gt;\"\\\n\r\t</span>");
     assert_eq!(attribute, "prefix Ж🧭&amp;&lt;&gt;&quot;\\\n\r\t</div>");
-    assert_eq!(reference, "prefix Ж🧭&amp;&lt;&gt;&quot;&#92;&#10;&#13;&#9;");
+    assert_eq!(
+        reference,
+        "prefix Ж🧭&amp;&lt;&gt;&quot;&#92;&#10;&#13;&#9;"
+    );
 }

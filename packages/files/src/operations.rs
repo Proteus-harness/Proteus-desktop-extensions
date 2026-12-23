@@ -204,11 +204,7 @@ impl Files {
         Ok(())
     }
 
-    fn moved_documents(
-        &mut self,
-        from: &str,
-        to: &str,
-    ) -> BTreeMap<Rc<str>, Rc<str>> {
+    fn moved_documents(&mut self, from: &str, to: &str) -> BTreeMap<Rc<str>, Rc<str>> {
         let mut changes: BTreeMap<Rc<str>, Rc<str>> = BTreeMap::new();
         if from.is_empty() || to.is_empty() {
             return changes;
@@ -304,7 +300,10 @@ mod tests {
         assert_eq!(changed["src/deep/b.rs"].as_ref(), "lib/deep/b.rs");
         assert_eq!(files.document_views["other"].path.as_ref(), "srcs/a.rs");
         for view in ["one", "two"] {
-            assert!(Rc::ptr_eq(&files.document_views[view].path, &changed["src/a.rs"]));
+            assert!(Rc::ptr_eq(
+                &files.document_views[view].path,
+                &changed["src/a.rs"]
+            ));
         }
         assert!(Rc::ptr_eq(
             &files.document_views["nested"].path,

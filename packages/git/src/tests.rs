@@ -263,7 +263,11 @@ fn completing_one_history_page_preserves_the_other_request() {
     assert_eq!(fake.git.graph.loaded.as_ref().unwrap().entries.len(), 2);
     let reads = log_reads(&fake);
     fake.git.continue_history(&fake.host);
-    assert_eq!(log_reads(&fake), reads, "no branch read while History is hidden");
+    assert_eq!(
+        log_reads(&fake),
+        reads,
+        "no branch read while History is hidden"
+    );
     assert!(fake.git.log.pending);
     assert_eq!(fake.git.log.loaded.as_ref().unwrap().entries.len(), 1);
     fake.git.select_panel_tab("test", Some(1));
@@ -413,7 +417,11 @@ fn branch_names_release_the_snapshot_and_keep_legacy_blank_rows() {
     assert!(source.upgrade().is_none());
     assert_eq!(projected, names);
     assert_eq!(names, ["папка/β", "папка/β", "", "", "", "", "", ""]);
-    assert!(crate::branch_names(&json!({"branches":{}})).next().is_none());
+    assert!(
+        crate::branch_names(&json!({"branches":{}}))
+            .next()
+            .is_none()
+    );
     assert!(crate::branch_names(&Value::Null).next().is_none());
 }
 
@@ -511,7 +519,11 @@ fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
         json!({"current":"new","branches":[{"name":"new"},{"name":"main"}]}),
     );
     fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
-    let root = fake.git.branch_picker(&fake.host, "popup").unwrap().unwrap();
+    let root = fake
+        .git
+        .branch_picker(&fake.host, "popup")
+        .unwrap()
+        .unwrap();
     let picker = find(&root, "picker").unwrap();
     assert_eq!(picker["options"][0]["value"], "new");
     assert_eq!(picker["options"][0]["selected"], true);
@@ -522,7 +534,11 @@ fn branch_only_picker_uses_its_own_snapshot_and_does_not_scan_changes() {
         json!({"current":null,"branches":[{"name":"main"}]}),
     );
     fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
-    let root = fake.git.branch_picker(&fake.host, "popup").unwrap().unwrap();
+    let root = fake
+        .git
+        .branch_picker(&fake.host, "popup")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         find(&root, "picker").unwrap()["options"][0]["selected"],
         false
@@ -612,7 +628,10 @@ fn branch_picker_publication_tracks_exact_order_selection_and_truncation() {
         assert!(!fake.git.shown_branches.contains("popup-a"));
         assert!(fake.git.shown_branches.contains("popup-b"));
 
-        fake.responses.lock().unwrap().insert(route.into(), response);
+        fake.responses
+            .lock()
+            .unwrap()
+            .insert(route.into(), response);
         fake.git.branches.as_mut().unwrap().refresh_at = std::time::Instant::now();
         fake.git.branch_snapshot(&fake.host).unwrap();
         assert_eq!(fake.git.shown_branches.contains("popup-b"), unchanged);
@@ -1125,7 +1144,10 @@ fn worktree_operation_failure_survives_read_only_navigation_until_retry() {
     }
     assert_eq!(fake.calls.lock().unwrap().len(), initial_requests);
     assert!(
-        fake.git.panel(&fake.host, "panel").to_string().contains(notice)
+        fake.git
+            .panel(&fake.host, "panel")
+            .to_string()
+            .contains(notice)
     );
 
     fake.fail.store(false, Ordering::SeqCst);
@@ -1926,10 +1948,14 @@ fn modern_amend_is_bound_to_full_head_not_other_refs() {
 fn history_keeps_the_changes_count_without_building_its_hidden_file_tree() {
     let mut fake = panel_view_fixture();
     let mut status = changes();
-    status["entries"] = Value::Array((0..512)
-        .map(|i| json!({"path":format!("src/file-{i:03}.rs"),
-            "status":"modified","staged":null,"unstaged":"modified","added":3,"deleted":1}))
-        .collect());
+    status["entries"] = Value::Array(
+        (0..512)
+            .map(|i| {
+                json!({"path":format!("src/file-{i:03}.rs"),
+            "status":"modified","staged":null,"unstaged":"modified","added":3,"deleted":1})
+            })
+            .collect(),
+    );
     fake.git.update(status.clone());
 
     let changes_tab = |root: &Value| find(root, "tabs").unwrap()["tabs"][0].clone();
@@ -1943,7 +1969,10 @@ fn history_keeps_the_changes_count_without_building_its_hidden_file_tree() {
     let hidden = changes_tab(&history_panel);
     assert_eq!(hidden["count"], 512);
     let rows = row_count(&hidden);
-    eprintln!("hidden Changes tab: {rows} rows, {} JSON bytes", hidden.to_string().len());
+    eprintln!(
+        "hidden Changes tab: {rows} rows, {} JSON bytes",
+        hidden.to_string().len()
+    );
     assert_eq!(rows, 0);
     assert!(find(panel_history(&history_panel), "list").is_some());
     assert_eq!(changes_tab(&fake.git.panel(&fake.host, "right")), before);

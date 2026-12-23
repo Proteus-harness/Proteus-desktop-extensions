@@ -257,7 +257,11 @@ impl Log {
         let rows = layout(entries);
         // Bound both the row slots and the spill vectors (their largest
         // capacity for eight segments is eight). Keep dense graphs transient.
-        if rows.len() <= 1024 && rows.iter().all(|r| r.up().len() <= 8 && r.down().len() <= 8) {
+        if rows.len() <= 1024
+            && rows
+                .iter()
+                .all(|r| r.up().len() <= 8 && r.down().len() <= 8)
+        {
             self.graph_rows = rows;
             (entries, Cow::Borrowed(&self.graph_rows))
         } else {
@@ -291,7 +295,11 @@ impl Log {
 }
 
 pub(super) fn layout(entries: &[LogEntry]) -> Vec<graph::Row> {
-    graph::layout(entries.iter().map(|entry| (entry.hash(), entry.parents.ids())))
+    graph::layout(
+        entries
+            .iter()
+            .map(|entry| (entry.hash(), entry.parents.ids())),
+    )
 }
 
 /// Missing commit metadata is not a timestamp at the Unix epoch.
@@ -333,8 +341,13 @@ mod tests {
         assert!(matches!(first, Cow::Borrowed(_)));
         assert_eq!(first.len(), 1024);
         assert_eq!(std::mem::size_of::<graph::Segment>(), 3);
-        eprintln!("graph row slots: {} bytes each",std::mem::size_of::<graph::Row>());
-        history.entries.push(LogEntry::from(proteus_extension::json!({"hash":"n1024"})));
+        eprintln!(
+            "graph row slots: {} bytes each",
+            std::mem::size_of::<graph::Row>()
+        );
+        history
+            .entries
+            .push(LogEntry::from(proteus_extension::json!({"hash":"n1024"})));
         let (_, expanded) = history.graph_rows();
         assert!(matches!(expanded, Cow::Owned(_)));
         assert_eq!(expanded.len(), 1025);
@@ -348,7 +361,11 @@ mod tests {
             })).collect::<Vec<_>>()
         }));
         let (_, geometry) = dense.graph_rows();
-        assert!(geometry.iter().any(|r| r.up().len() > 8 || r.down().len() > 8));
+        assert!(
+            geometry
+                .iter()
+                .any(|r| r.up().len() > 8 || r.down().len() > 8)
+        );
         assert!(matches!(geometry, Cow::Owned(_)));
         assert!(dense.graph_rows.is_empty());
     }

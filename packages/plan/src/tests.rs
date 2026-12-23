@@ -82,7 +82,9 @@ fn current(entries: &[Value], running: bool) -> Option<Snapshot<'_>> {
     assert_eq!(turn.summary(), summary);
     assert_eq!(
         badge.with_visible_rows(|rows| presentation::details(model::borrowed_steps(rows))),
-        popup.as_ref().map(|snapshot| presentation::details(&snapshot.steps)),
+        popup
+            .as_ref()
+            .map(|snapshot| presentation::details(&snapshot.steps)),
     );
     popup
 }
@@ -98,7 +100,13 @@ fn shared_current_tool_rechecks_the_turn_boundary_and_running_eligibility() {
         mounted
             .current
             .find(rows, running)
-            .with_visible_rows(|rows| model::borrowed_steps(rows).next().unwrap().text.into_owned())
+            .with_visible_rows(|rows| {
+                model::borrowed_steps(rows)
+                    .next()
+                    .unwrap()
+                    .text
+                    .into_owned()
+            })
     };
     assert_eq!(label(&rows, 1, true).as_deref(), Some("draft"));
     assert_eq!(label(&rows, 1, false).as_deref(), Some("saved"));
