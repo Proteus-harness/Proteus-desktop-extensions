@@ -40,6 +40,24 @@ class ReadinessTests(unittest.TestCase):
                 wire.exercise(self.packages)
             build.assert_not_called()
 
+    @unittest.skipUnless(wire.os.name == "posix", "POSIX subprocess PATH search")
+    def test_relative_and_empty_search_paths_are_checked_in_the_workers_cwd(self):
+        command = "proteus-relative-path-fixture"
+        (self.package / "extension.json").write_text(json.dumps({"id": "sample", "protocol": 1, "command": [command]}))
+        for lookup in ("bin", ""):
+            with self.subTest(path=lookup):
+                launcher = self.package / lookup / command
+                launcher.parent.mkdir(exist_ok=True)
+                launcher.write_text("#!/bin/sh\nread hello; printf '%s\\n' '{\"type\":\"ready\"}'; /bin/cat >/dev/null\n")
+                launcher.chmod(0o755)
+                with patch.dict(wire.os.environ, {"PATH": lookup}):
+                    ((package, manifest),) = wire.require_ready(self.packages)
+                    child = wire.Process(package, "http://127.0.0.1:1", manifest=manifest)
+                    try:
+                        child.wait(lambda message: message.get("type") == "ready")
+                    finally:
+                        child.close()
+
     def test_ready_executable_and_execute_permission(self):
         binary = self.package / "bin/sample"
         binary.parent.mkdir()
@@ -49,6 +67,37 @@ class ReadinessTests(unittest.TestCase):
             wire.require_ready(self.packages)
         binary.chmod(0o755)
         wire.require_ready(self.packages)
+
+    def test_stdout_read_failure_after_valid_reply_is_not_clean_eof(self):
+        read_frames = wire.read_frames
+        failure = OSError("fixture stdout read failed")
+
+        def broken_reader(stream, inbox, capture):
+            def broken_stream():
+                yield next(stream)
+                raise failure
+            return read_frames(broken_stream(), inbox, capture)
+
+        spec = {"id": "sample", "protocol": 1, "command": [
+            sys.executable, "-c",
+            'import sys; sys.stdin.readline(); print(\"{\\\"type\\\":\\\"ready\\\"}\", flush=True)',
+        ]}
+        for inspect_at_close in (False, True):
+            with (self.subTest(inspect_at_close=inspect_at_close),
+                patch.object(wire, "read_frames", broken_reader),
+                patch.object(wire.threading, "excepthook"),
+                patch.object(wire, "TEST_WIRE", self.root / "wire"),
+            ):
+                child = wire.Process(self.package, "http://127.0.0.1:1", manifest=spec)
+                try:
+                    child.wait(lambda message: message.get("type") == "ready")
+                    check = child.close if inspect_at_close else lambda: child.wait(lambda _: False)
+                    with self.assertRaisesRegex(AssertionError, "extension stdout read failed") as caught:
+                        check()
+                    self.assertIs(caught.exception.__cause__, failure)
+                finally:
+                    if not inspect_at_close:
+                        child.close()
 
     def test_regular_and_preview_use_one_checked_manifest(self):
         manifest = self.package / "extension.json"

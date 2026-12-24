@@ -263,6 +263,9 @@ impl Files {
     ) -> Option<Vec<Arc<Value>>> {
         // A plain preview needs the change list for its toolbar even if the
         // tree is closed. A diff already has its own endpoint and a back button.
+        // A diff tab can switch back to the file without remounting. It
+        // keeps the toolbar metadata, but does not refresh it until needed.
+        self.git_readers.acquire(host, view);
         if self.modes.get(path) != Some(&Mode::Diff) {
             self.refresh(host);
         }

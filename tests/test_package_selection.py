@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -741,6 +742,47 @@ class SelectedPackageReview(unittest.TestCase):
             self.module.assemble(destination, build=False)
         self.assertEqual((destination / "static-demo/extension.json").read_bytes(), manifest.read_bytes())
 
+    def test_rust_distribution_omits_only_root_development_tests(self):
+        for path, data in [("tests/process.rs", "test fixture"),
+                           ("vendor/tests/examples.json", "runtime asset")]:
+            asset = self.package / path
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.write_text(data, encoding="utf-8")
+        installed = self.module.stage_package(
+            self.root / "staged", self.package, (self.binary, "bin/plan"))
+        self.assertFalse((installed / "tests").exists())
+        self.assertEqual((installed / "vendor/tests/examples.json").read_text(), "runtime asset")
+        self.assertTrue((self.package / "tests/process.rs").is_file())
+        self.assertEqual((installed / "bin/plan").read_bytes(), self.binary.read_bytes())
+
+        # Non-Cargo packages may use a root tests directory as an asset path.
+        static = self.packages / "static"
+        (static / "tests").mkdir(parents=True)
+        (static / "tests/runtime.txt").write_text("asset")
+        (static / "LICENSE").write_text("fixture")
+        packaged = self.module.stage_package(self.root / "staged", static, None)
+        self.assertEqual((packaged / "tests/runtime.txt").read_text(), "asset")
+
+    def test_bundle_preserves_the_shipped_launcher_of_a_non_cargo_extension(self):
+        script = self.packages / "script"
+        (script / "bin").mkdir(parents=True)
+        launcher = script / "bin" / "launch"
+        launcher.write_bytes(b"#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o755)
+        (script / "LICENSE").write_text("fixture")
+        (script / "extension.json").write_text(json.dumps({
+            "protocol": 4, "id": "script", "command": ["bin/launch"],
+        }))
+        plan_artifact = (self.binary, "bin/plan")
+        destination = self.root / "bundle"
+        with patch.object(self.module, "binaries", return_value={self.package: plan_artifact}):
+            self.module.assemble(destination, build=False)
+        bundled = destination / "script/bin/launch"
+        self.assertTrue(bundled.is_file())
+        self.assertEqual(bundled.read_bytes(), launcher.read_bytes())
+        self.assertEqual((destination / "plan/bin/plan").read_bytes(), self.binary.read_bytes())
+        self.assertEqual((self.package / "bin/plan").read_bytes(), b"old-plan")
+
     def test_bundle_and_selected_zip_share_the_installed_layout(self):
         import shutil
 
@@ -992,6 +1034,9 @@ class SelectedPackageReview(unittest.TestCase):
         other_binary.write_bytes(b"second artifact")
         other["executable"] = str(other_binary)
         self.assert_selection_failure(events=[self.event, other, self.finished])
+
+    def test_artifact_after_build_finished_is_not_published(self):
+        self.assert_selection_failure(events=[self.finished, self.event])
 
     def test_successful_json_does_not_override_nonzero_cargo_exit(self):
         self.assert_selection_failure(status=9)
@@ -1315,6 +1360,24 @@ class SelectedPackageReview(unittest.TestCase):
                 self.invoke("--package", "plan", "--output", str(self.dist))
         self.assert_untouched()
         self.assertEqual(sorted(p.name for p in self.dist.iterdir()), ["files.zip", "plan.zip"])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes require POSIX")
+    def test_selected_publication_does_not_replace_non_package_file(self):
+        for options, destination in (
+            (("--output", str(self.dist)), self.dist / "plan.zip"),
+            (("--dev",), self.package / "bin/plan"),
+        ):
+            with self.subTest(options=options):
+                destination.unlink()
+                os.mkfifo(destination)
+                previous = destination.lstat()
+                with self.assertRaisesRegex(OSError, "Not a package file"):
+                    self.invoke("--package", "plan", *options)
+                self.assertTrue(stat.S_ISFIFO(destination.lstat().st_mode))
+                self.assertTrue(os.path.samestat(previous, destination.lstat()))
+                self.assertFalse(list(destination.parent.glob(".package-*")))
+        self.assertEqual((self.dist / "files.zip").read_bytes(), b"old-files-zip")
+        self.assertEqual(self.sibling_before, self.snapshot(self.packages / "files"))
 
     def test_failed_atomic_replace_preserves_old_outputs(self):
         for dev in (False, True):

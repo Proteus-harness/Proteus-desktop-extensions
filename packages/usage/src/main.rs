@@ -3,6 +3,7 @@ mod report;
 #[path = "../../../support/ordered_visual_choice.rs"]
 mod visual_choice;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,8 @@ struct Usage {
     revision: Option<String>,
     // Only derived totals survive a read; a cache miss need not erase them.
     totals: Option<report::Totals>,
+    totals_epoch: u64,
+    popup_publications: HashMap<String, (u64, bool)>,
 }
 
 // Desktop publishes context usage with TokenUsageUpdated. The first delta of
@@ -76,7 +79,15 @@ enum Refresh {
 }
 
 impl Usage {
+    fn set_totals(&mut self, totals: report::Totals) {
+        if self.totals.as_ref() != Some(&totals) {
+            self.totals = Some(totals);
+            self.totals_epoch = self.totals_epoch.wrapping_add(1);
+        }
+    }
+
     fn release_view(&mut self, host: &Host, view: &str) {
+        self.popup_publications.remove(view);
         if self.views.release(view) {
             host.invalidate_http_reads();
             // Reopening a popup must not replenish the one-shot cache probe.
@@ -173,7 +184,7 @@ impl Usage {
             // No retries or unqualified /usage after a cache miss or error.
             self.refresh = match reply.as_deref().ok().and_then(|v| v["requests"].as_array()) {
                 Some(rows) => {
-                    self.totals = Some(report::summarize(rows));
+                    self.set_totals(report::summarize(rows));
                     Refresh::Idle
                 }
                 None => Refresh::Failed,
@@ -205,7 +216,7 @@ impl Usage {
             self.route = Route::CacheOnce;
             self.refresh = Refresh::Requested;
         }
-        host.deferred_shared_api("/usage", &[("source", "cache")])
+        host.deferred_cached_usage()
     }
 
     fn summary(&self, host: &Host) -> Result<Arc<Value>> {
@@ -221,7 +232,7 @@ impl Usage {
             query.push(("if_current", revision));
         }
         // Even a missing route is not permission to load the entire ledger.
-        host.deferred_shared_api("/usage/summary", &query)
+        host.deferred_usage_summary(&query)
     }
 
     fn update_summary(&mut self, snapshot: &Value) -> Result {
@@ -235,7 +246,7 @@ impl Usage {
                 .opt_str("revision")
                 .filter(|s| !s.is_empty() && s.len() <= 256)
                 .map(str::to_owned);
-            self.totals = Some(totals);
+            self.set_totals(totals);
         }
         Ok(())
     }
@@ -285,6 +296,9 @@ impl Extension for Usage {
         // still distinguishes them: only the latter replaces confirmed data.
         let empty = report::Totals::default();
         let reader = surface == Surface::Popup || badge.is_some_and(badge::Mode::needs_usage);
+        if surface != Surface::Popup {
+            self.popup_publications.remove(view);
+        }
         let totals = if reader
             && host.session.as_deref().is_some_and(|s| !s.is_empty())
             && host.server.is_some()
@@ -310,6 +324,14 @@ impl Extension for Usage {
             Surface::Preview => host.show(view, popup(&report::Totals::example())),
             Surface::Page => host.show(view, badge::settings(host.preferences())),
             Surface::Popup => {
+                // An unchanged total may still need to show or clear Retry.
+                let stamp = (self.totals_epoch, self.refresh == Refresh::Failed);
+                if host.is_background_render()
+                    && host.is_shown(view)
+                    && self.popup_publications.get(view) == Some(&stamp)
+                {
+                    return Ok(());
+                }
                 let mut body = popup(totals);
                 if self.refresh == Refresh::Failed {
                     body = stack(vec![
@@ -321,6 +343,11 @@ impl Extension for Usage {
                     ]);
                 }
                 host.show(view, body);
+                if let Some(previous) = self.popup_publications.get_mut(view) {
+                    *previous = stamp;
+                } else {
+                    self.popup_publications.insert(view.to_owned(), stamp);
+                }
             }
             _ => {}
         }

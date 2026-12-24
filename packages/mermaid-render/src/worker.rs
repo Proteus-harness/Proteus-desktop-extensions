@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -11,6 +11,9 @@ use proteus_extension_line_frame as line_frame;
 use serde_json::Value;
 
 const MAX_REPLY: usize = 2 * 1024 * 1024 + 64 * 1024;
+// A warm worker often emits several diagrams larger than its pipe reader.
+// Keep only ordinary assembly space, not the high-water mark of a large SVG.
+const KEEP_REPLY_CAPACITY: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 type Reply = Result<(String, Value)>;
@@ -46,13 +49,13 @@ impl Worker {
         let (requests, receiver) = mpsc::sync_channel::<String>(1);
         let (reply, replies) = mpsc::sync_channel::<Reply>(1);
         let io_thread = thread::spawn(move || {
+            let mut assembly = Vec::new();
             while let Ok(line) = receiver.recv() {
                 let result = (|| {
-                    writeln!(stdin, "{line}")?;
-                    stdin.flush()?;
+                    write_request(&mut stdin, &line)?;
                     // Return the request allocation with the decoded reply:
                     // the renderer keeps that same line as its exact cache key.
-                    let value = read_reply(&mut stdout)?;
+                    let value = read_worker_reply(&mut stdout, &mut assembly)?;
                     Ok((line, value))
                 })();
                 let failed = result.is_err();
@@ -85,20 +88,24 @@ impl Worker {
                 return Err(error).context("Mermaid worker timed out or stopped");
             }
         };
-        // A complete negative reply is a failed diagram, not a failed worker.
-        // Leave malformed replies and invalid success payloads on the fatal path.
-        if result.get("ok").and_then(Value::as_bool) == Some(false) {
-            if let Some(error) = result.get("error").and_then(Value::as_str) {
-                return Ok(Rendered::Rejected(error.to_owned()));
-            }
-        }
-        Ok(Rendered::Diagram(line, svg_root(result)?))
+        render_reply(line, result)
     }
 
     #[cfg(test)]
     pub(super) fn process_id(&self) -> u32 {
         self.child.id()
     }
+}
+
+fn render_reply(line: String, mut result: Value) -> Result<Rendered> {
+    // A complete negative reply is a failed diagram, not a failed worker.
+    // Leave malformed replies and invalid success payloads on the fatal path.
+    if result.get("ok").and_then(Value::as_bool) == Some(false)
+        && let Some(Value::String(error)) = result.get_mut("error").map(Value::take)
+    {
+        return Ok(Rendered::Rejected(error));
+    }
+    Ok(Rendered::Diagram(line, svg_root(result)?))
 }
 
 fn svg_root(mut result: Value) -> Result<Value> {
@@ -142,10 +149,27 @@ impl Drop for Worker {
     }
 }
 
+fn write_request(writer: &mut impl Write, line: &str) -> io::Result<()> {
+    // Send the frame and separator together without copying the cache key.
+    let mut parts = [IoSlice::new(line.as_bytes()), IoSlice::new(b"\n")];
+    let mut remaining = &mut parts[..];
+    while !remaining.is_empty() {
+        match writer.write_vectored(remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    writer.flush()
+}
+
 // Decode a short frame in place; only a fragmented frame needs scratch.
-fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
-    let frame = line_frame::read(
+fn read_worker_reply(reader: &mut impl BufRead, assembly: &mut Vec<u8>) -> Result<Value> {
+    let frame = line_frame::read_with_buffer(
         reader,
+        assembly,
+        KEEP_REPLY_CAPACITY,
         MAX_REPLY,
         true,
         "Mermaid worker response is too large",
@@ -157,6 +181,139 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
+        read_worker_reply(reader, &mut Vec::new())
+    }
+
+    #[test]
+    fn request_write_uses_one_vector_and_preserves_fragmented_utf8_bytes() {
+        #[derive(Default)]
+        struct Pipe {
+            bytes: Vec<u8>,
+            calls: usize,
+            step: usize,
+            flushes: usize,
+        }
+
+        impl Write for Pipe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(bytes)])
+            }
+
+            fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.step == 1 && self.calls == 1 {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let mut written = 0;
+                let limit = match self.step {
+                    0 => usize::MAX,
+                    1 => 3,
+                    _ => 0,
+                };
+                for part in parts {
+                    let count = part.len().min(limit - written);
+                    self.bytes.extend_from_slice(&part[..count]);
+                    written += count;
+                    if written == limit {
+                        break;
+                    }
+                }
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let payload = r#"{"source":"A → Б 🧪"}"#;
+        let expected = format!("{payload}\n");
+        let mut ready = Pipe::default();
+        write_request(&mut ready, payload).unwrap();
+        assert_eq!(ready.bytes, expected.as_bytes());
+        assert_eq!((ready.calls, ready.flushes), (1, 1));
+
+        let mut partial = Pipe { step: 1, ..Pipe::default() };
+        write_request(&mut partial, payload).unwrap();
+        assert_eq!(partial.bytes, expected.as_bytes());
+        assert_eq!(partial.flushes, 1);
+
+        let mut closed = Pipe { step: 2, ..Pipe::default() };
+        assert_eq!(write_request(&mut closed, payload).unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(closed.flushes, 0);
+    }
+
+    #[test]
+    fn interrupted_pipe_read_preserves_a_partial_reply_and_its_successor() {
+        use std::io::{self, Read};
+
+        struct Pipe<'a> {
+            bytes: &'a [u8],
+            reads: usize,
+        }
+        impl Read for Pipe<'_> {
+            fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 2 {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.bytes.read(target)
+            }
+        }
+
+        let pipe = Pipe {
+            bytes: b"{\"ok\":true,\"svg\":\"first\"}\n{\"ok\":false,\"error\":\"next\"}\n",
+            reads: 0,
+        };
+        let mut input = BufReader::with_capacity(4, pipe);
+        let mut assembly = Vec::new();
+        let first = read_worker_reply(&mut input, &mut assembly).unwrap();
+        assert_eq!(first["svg"], "first");
+        let next = read_worker_reply(&mut input, &mut assembly).unwrap();
+        assert_eq!(next["error"], "next");
+    }
+
+    #[test]
+    fn worker_reuses_medium_reply_assembly_but_drops_a_spike() {
+        let medium = format!("{{\"svg\":\"{}\"}}\n", "a".repeat(24 * 1024));
+        let large = format!("{{\"svg\":\"{}\"}}\n", "b".repeat(96 * 1024));
+        let input = format!("{}{large}{{\"ok\":true}}\n", medium.repeat(24));
+        let mut reader = BufReader::with_capacity(8 * 1024, input.as_bytes());
+        let mut assembly = Vec::new();
+        let mut warm = 0;
+        let mut address = std::ptr::null();
+        for _ in 0..24 {
+            assert_eq!(
+                read_worker_reply(&mut reader, &mut assembly).unwrap()["svg"]
+                    .as_str()
+                    .unwrap()
+                    .len(),
+                24 * 1024
+            );
+            if assembly.capacity() != 0 && assembly.as_ptr() == address {
+                warm += 1;
+            }
+            address = assembly.as_ptr();
+        }
+        assert_eq!(
+            read_worker_reply(&mut reader, &mut assembly).unwrap()["svg"]
+                .as_str()
+                .unwrap()
+                .len(),
+            96 * 1024
+        );
+        assert_eq!(assembly.capacity(), 0);
+        assert_eq!(
+            read_worker_reply(&mut reader, &mut assembly).unwrap()["ok"],
+            true
+        );
+        assert_eq!(assembly.capacity(), 0);
+        eprintln!("medium reply backing reuse: {warm}/23");
+        assert_eq!(warm, 23);
+    }
 
     #[test]
     fn reply_decoder_consumes_one_frame_even_when_json_is_invalid() {
@@ -205,6 +362,32 @@ mod tests {
                 read_reply(&mut bytes.as_slice()).unwrap_err()
             };
             assert_eq!(error.to_string(), "Mermaid worker response is too large");
+        }
+    }
+
+    #[test]
+    fn rejected_diagram_moves_the_decoded_diagnostic_without_copying_it() {
+        let diagnostic = "Диагностика 🧪\r\n".repeat(16_384);
+        let frame = format!("{}\n", serde_json::json!({"ok":false,"error":diagnostic}));
+        let mut reader = BufReader::with_capacity(8192, frame.as_bytes());
+        let decoded = read_worker_reply(&mut reader, &mut Vec::new()).unwrap();
+        let original = decoded["error"].as_str().unwrap().as_ptr() as usize;
+        let Rendered::Rejected(message) = render_reply("request".into(), decoded).unwrap() else {
+            panic!("diagnostic should reject just this diagram");
+        };
+        assert_eq!(message, diagnostic);
+        eprintln!(
+            "decoded diagnostic bytes: {}; reused allocation: {}",
+            message.len(),
+            message.as_ptr() as usize == original,
+        );
+        assert_eq!(message.as_ptr() as usize, original);
+        for error in [serde_json::Value::Null, serde_json::json!(17)] {
+            let result = render_reply(
+                "request".into(),
+                serde_json::json!({"ok":false,"error":error}),
+            );
+            assert_eq!(result.err().unwrap().to_string(), "Mermaid rendering failed");
         }
     }
 

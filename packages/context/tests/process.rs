@@ -116,6 +116,48 @@ fn begin_failed_popup(ext: &mut Fixture) {
     ext.read(|frame| frame["view"] == "popup" && frame.to_string().contains("Повторить"));
 }
 
+#[test]
+fn retry_timer_only_republishes_the_context_popup() {
+    use std::time::Instant;
+
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_context"));
+    begin_failed_popup(&mut ext);
+    ext.render("indicator", "badge", "/a");
+    ext.read(|f| f["view"] == "indicator" && f["title"] == "Context: 10%");
+    ext.render("preferences", "page", "/a");
+    ext.read(|f| f["view"] == "preferences");
+
+    let (path, pending) = ext.requests.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert_eq!(path, COMPACT);
+    reply(pending, "200 OK", &reading(10));
+    ext.render("marker", "preview", "/a");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut redundant = Vec::new();
+    let mut popup_ready = false;
+    loop {
+        let frame = ext
+            .frames
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if frame["view"] == "marker" {
+            break;
+        }
+        popup_ready |= frame["view"] == "popup" && frame.to_string().contains("Занято 10 /");
+        if let Some(view @ ("indicator" | "preferences")) = frame["view"].as_str() {
+            redundant.push(view.to_owned());
+        }
+    }
+    assert!(redundant.is_empty(), "retry republished {redundant:?}");
+    // The marker may be processed before the HTTP worker's completion.
+    if !popup_ready {
+        ext.read(|f| f["view"] == "popup" && f.to_string().contains("Занято 10 /"));
+    }
+    ext.render("indicator", "badge", "/a");
+    ext.read(|f| f["view"] == "indicator" && f["title"] == "Context: 10%");
+    ext.render("preferences", "page", "/a");
+    ext.read(|f| f["view"] == "preferences");
+}
+
 fn retry(ext: &mut Fixture) {
     ext.send(json!({"type":"action", "context":"window", "view":"popup", "action":"refresh"}));
 }
@@ -248,4 +290,32 @@ fn unchanged_context_does_not_republish_mounted_views_during_other_state_updates
     ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
     reply(ext.request(COMPACT), "200 OK", &reading(22));
     ext.read(|f| f["view"] == "popup" && f.to_string().contains("Занято 22 /"));
+}
+
+#[test]
+fn two_workspace_windows_share_the_addressed_context_report() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_context"));
+    ext.hint(12, true);
+    ext.render("left", "popup", "/a");
+    let compact = ext.request(COMPACT);
+    ext.send(json!({"type":"context","context":"peer","session_dir":"/a","workspace":"/other-window"}));
+    ext.send(json!({"type":"render","context":"peer","session_dir":"/a","view":"right","surface":"popup"}));
+    ext.read(|frame| frame["view"] == "right" && frame["root"]["type"] == "loading");
+    ext.no_request(Duration::from_millis(150));
+
+    // An older Core can reject the compact view; both popups still need only
+    // one complete report, including when the fallback reply arrives later.
+    reply(compact, "404 Not Found", "{}");
+    let full = ext.request(FULL);
+    ext.no_request(Duration::from_millis(150));
+    reply(full, "200 OK", &reading(12));
+    let (mut left, mut right) = (false, false);
+    ext.read(|frame| {
+        if frame.to_string().contains("Занято 12 /") {
+            left |= frame["view"] == "left";
+            right |= frame["view"] == "right";
+        }
+        left && right
+    });
+    ext.no_request(Duration::from_millis(150));
 }

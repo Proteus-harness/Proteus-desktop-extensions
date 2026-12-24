@@ -527,6 +527,17 @@ impl HistoryCache {
             self.insert_commit_value(requested, value, CommitView::Full)
         })
     }
+    pub(crate) fn can_own_inspector_reply(&self, raw_bytes: usize, labels: [&str; 3]) -> bool {
+        // The nested inspector record is no larger than the SDK's full wire
+        // reply. Charging repeated aliases conservatively avoids a second walk.
+        self.retention.entry_limit > 0
+            && labels.iter().any(|label| !label.is_empty())
+            && labels
+                .iter()
+                .try_fold(raw_bytes, |bytes, label| bytes.checked_add(label.len()))
+                .is_some_and(|bytes| bytes <= self.retention.byte_limit)
+    }
+
     pub(crate) fn insert_projected(
         &mut self,
         requested: &str,

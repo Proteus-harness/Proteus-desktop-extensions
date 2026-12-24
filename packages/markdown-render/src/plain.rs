@@ -12,35 +12,58 @@ pub(super) fn render(id: &str, source: &str) -> Result<Value> {
     let links = links(source)?;
     const OPEN: &str = "<div style=\"white-space: pre-wrap\">";
     const CLOSE: &str = "</div>";
-    // Even when escaping and links enlarge the result, this entire minimum
-    // is needed. Ordinary messages fit without growing a header-only String.
-    let mut html = String::with_capacity(OPEN.len() + source.len() + CLOSE.len());
+    const LINK_OPEN: &str = "<a href=\"";
+    const LINK_BODY: &str = "\">";
+    const LINK_CLOSE: &str = "</a>";
+    // Escape-heavy logs would repeatedly grow a large scratch buffer before
+    // the widget tightens it. Count the escaping expansion only for large
+    // messages; small messages still need no additional pass.
+    let large = source.len() >= 16 * 1024;
+    let mut payload_bytes = source.len();
+    if large {
+        payload_bytes += attribute_escape_extra(source);
+    }
+    for range in &links {
+        // Each URL appears as both href and visible text.
+        payload_bytes += LINK_OPEN.len() + range.len() + LINK_BODY.len() + LINK_CLOSE.len();
+        if large {
+            payload_bytes += attribute_escape_extra(&source[range.clone()]);
+        }
+    }
+    let mut html = String::with_capacity(OPEN.len() + payload_bytes + CLOSE.len());
     html.push_str(OPEN);
     let mut cursor = 0;
     for range in links {
         escape(&source[cursor..range.start], &mut html, "");
-        html.push_str("<a href=\"");
+        html.push_str(LINK_OPEN);
         let escaped_start = html.len();
         escape(&source[range.clone()], &mut html, "");
         let escaped_end = html.len();
-        html.push_str("\">");
+        html.push_str(LINK_BODY);
         html.extend_from_within(escaped_start..escaped_end);
-        html.push_str("</a>");
+        html.push_str(LINK_CLOSE);
         cursor = range.end;
     }
     escape(&source[cursor..], &mut html, CLOSE);
+    #[cfg(test)]
+    HTML_SIZE.set((html.len(), html.capacity()));
     Ok(ui::rich_text(id, html))
+}
+
+// Extra encoded bytes for escape::push::<ATTRIBUTE>. This is only a size
+// hint; the renderer still escapes both attributes and text in one place.
+fn attribute_escape_extra(source: &str) -> usize {
+    source.bytes().map(|byte| match byte {
+        b'"' => 5,      // &quot;
+        b'&' => 4,      // &amp;
+        b'<' | b'>' => 3, // &lt; or &gt;
+        _ => 0,
+    }).sum()
 }
 
 fn links(source: &str) -> Result<Vec<Range<usize>>> {
     const MIN_GAP: usize = 8 * 1024;
-    // Keep LF precedence even in mixed messages. In CRLF pairs the first
-    // LF precedes the full second line ending; keep that ending intact.
-    let blank_line = |text: &str| {
-        ["\n\n", "\n\r\n"]
-            .into_iter()
-            .find_map(|mark| text.find(mark).map(|at| (mark, at)))
-    };
+    const LINE_ENDINGS: [char; 2] = ['\r', '\n'];
     // Only a literal lowercase HTTP(S) prefix can pass collect's source check.
     let is_http = |end| {
         let prefix = &source[..end];
@@ -50,42 +73,48 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
         return Ok(Vec::new());
     };
     let mut ranges = Vec::new();
-    let Some((blank, _)) = blank_line(source) else {
-        // No paragraph boundary can crop the message or split its interior.
-        full_links(source, 0..source.len(), &mut ranges)?;
-        return Ok(ranges);
-    };
     let last = source
         .rmatch_indices("://")
         .find(|&(end, _)| is_http(end))
         .map_or(first, |(end, _)| end)
         + 3;
-    // With only the literal autolink construct, a blank line cannot
-    // continue a link. Keep a leading real line ending (not a fresh document BOM)
-    // and the trailing blank line (not a synthetic EOF after punctuation).
-    let start = source[..first].rfind(blank).map_or(0, |i| i + 1);
+    // Literal autolinks cannot span line endings. Use the local line
+    // around each candidate, even when an unrelated blank line exists.
+    // Preserve complete CRLF and actual boundaries on both sides.
+    let start = source[..first]
+        .rfind(LINE_ENDINGS)
+        .map_or(0, |at| line_ending_start(source, at));
     let end = source[last..]
-        .find(blank)
-        .map_or(source.len(), |i| last + i + blank.len());
-    // Both the outer crop and sparse interior cuts use message offsets.
-    // Keep one blank line on each side; a URL cannot cross either cut.
+        .find(LINE_ENDINGS)
+        .map_or(source.len(), |at| line_ending_end(source, last + at));
+    // Only discard a gap between HTTP candidates when both sides include
+    // an actual line ending and a substantial interior would be skipped.
     let mut part = start;
     if end - start >= MIN_GAP {
         let mut previous_end = None;
         for (relative, _) in source[start..end].match_indices("://") {
             let next = start + relative;
+            // Other schemes are never rendered as links. Do not split a
+            // sparse HTTP gap at every literal file or build-log location.
+            if !is_http(next) {
+                continue;
+            }
             let Some(gap_start) = previous_end.replace(next + 3) else {
                 continue;
             };
             let gap = &source[gap_start..next];
-            if gap.len() >= MIN_GAP
-                && let Some((mark, left)) = blank_line(gap)
-                && let Some(right) = gap.rfind(mark)
-                && right.saturating_sub(left + 1) >= MIN_GAP
+            if gap.len() < MIN_GAP {
+                continue;
+            }
+            let cuts = gap
+                .find(LINE_ENDINGS)
+                .zip(gap.rfind(LINE_ENDINGS))
+                .map(|(left, right)| (line_ending_end(gap, left), line_ending_start(gap, right)));
+            if let Some((left, right)) = cuts
+                && right.saturating_sub(left) >= MIN_GAP
             {
-                let cut = gap_start + left + mark.len();
-                full_links(source, part..cut, &mut ranges)?;
-                part = gap_start + right + 1;
+                full_links(source, part..gap_start + left, &mut ranges)?;
+                part = gap_start + right;
             }
         }
     }
@@ -93,7 +122,25 @@ fn links(source: &str) -> Result<Vec<Range<usize>>> {
     Ok(ranges)
 }
 
+fn line_ending_start(source: &str, at: usize) -> usize {
+    let bytes = source.as_bytes();
+    at - usize::from(at > 0 && bytes[at] == b'\n' && bytes[at - 1] == b'\r')
+}
+
+fn line_ending_end(source: &str, at: usize) -> usize {
+    let bytes = source.as_bytes();
+    at + 1 + usize::from(bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n'))
+}
+
+#[cfg(test)]
+thread_local! {
+    static HTML_SIZE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn full_links(message: &str, span: Range<usize>, ranges: &mut Vec<Range<usize>>) -> Result<()> {
+    #[cfg(test)]
+    PARSED_BYTES.set(PARSED_BYTES.get() + span.len());
     let source = &message[span.clone()];
     // No emphasis, escapes, code, HTML, images or authored Markdown links are
     // interpreted. Autolink literal is the only enabled construct.
@@ -176,6 +223,38 @@ mod tests {
     }
 
     #[test]
+    fn escaped_json_log_and_query_use_exact_html_capacity() {
+        let raw = r#"{"msg":"Ж<&>","status":"ok"}"#;
+        let encoded = "{&quot;msg&quot;:&quot;Ж&lt;&amp;&gt;&quot;,&quot;status&quot;:&quot;ok&quot;}";
+        let url = "https://example.org/log?a=10&b=20";
+        let escaped_url = "https://example.org/log?a=10&amp;b=20";
+        let source = format!("{}{url}", format!("{raw}\r\n").repeat(8192));
+        let rendered = render("json-log", &source).unwrap();
+        let expected = format!(
+            "<div style=\"white-space: pre-wrap\">{}<a href=\"{escaped_url}\">{escaped_url}</a></div>",
+            format!("{encoded}\r\n").repeat(8192),
+        );
+        assert_eq!(rendered["html"].as_str(), Some(expected.as_str()));
+        let (len, capacity) = HTML_SIZE.get();
+        assert_eq!(len, expected.len());
+        assert_eq!(capacity, len, "escaped log left HTML scratch slack");
+    }
+
+    #[test]
+    fn a_link_at_the_end_of_a_long_build_log_needs_no_geometric_html_growth() {
+        let log = "Compiling crate package 09 🧭\n".repeat(36_000);
+        let url = "https://example.org/log/123";
+        let source = format!("{log}{url}");
+        let rendered = render("log", &source).unwrap();
+        let expected = format!(r#"<div style="white-space: pre-wrap">{log}<a href="{url}">{url}</a></div>"#);
+        assert_eq!(rendered["html"], expected);
+        let (len, capacity) = HTML_SIZE.get();
+        assert_eq!(len, expected.len());
+        assert!(len > 1024 * 1024);
+        assert_eq!(capacity, len, "plain HTML needed {len} bytes but grew to {capacity}");
+    }
+
+    #[test]
     fn plain_message_only_marks_urls_and_keeps_markdown_html_and_whitespace_literal() {
         let source = "  **жирный** `код` <b>&amp;</b>\n\n[текст](https://example.com/a?q=1&b=2)\nhttps://example.org/path).  ";
         let ranges = links(source).unwrap();
@@ -222,6 +301,21 @@ mod tests {
         assert_eq!(ranges, reference(&source));
         assert_eq!(ranges.len(), 3);
         assert!(ranges.iter().all(|r| source[r.clone()].starts_with("http")));
+    }
+
+    #[test]
+    fn non_http_source_locations_do_not_force_parsing_a_large_log_between_links() {
+        let gap = "Сборка file://fixture/file.rs · ftp://artifacts/source\r\n".repeat(1800);
+        let message = format!(
+            "https://example.com/start\r\n\r\n{gap}\r\n\r\nhttp://example.org/end)."
+        );
+        let expected = reference(&message);
+        PARSED_BYTES.set(0);
+        assert_eq!(links(&message).unwrap(), expected);
+        assert_eq!(expected.len(), 2);
+        let parsed = PARSED_BYTES.get();
+        assert!(parsed < 128, "parsed {parsed} unnecessary bytes of a non-HTTP log");
+        eprintln!("plaintext link parser: {} total bytes, {parsed} parsed", message.len());
     }
 
     #[test]
@@ -289,5 +383,109 @@ mod tests {
             render("plain", "<script>alert(1)</script>").unwrap()["html"],
             "<div style=\"white-space: pre-wrap\">&lt;script&gt;alert(1)&lt;/script&gt;</div>"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_log_line_with_links_does_not_parse_other_lines_when_no_blank_line_exists() {
+    let prelude = "обычная строка журнала /workspace/output.rs\r\n".repeat(4096);
+    let suffix = "следующая строка без ссылок \u{feff}\r\n".repeat(4096);
+    let message = format!("{prelude}🦀 (https://example.com/α?q=1&b=2), http://example.org/b).\r\n{suffix}");
+    let mut expected = Vec::new();
+    full_links(&message, 0..message.len(), &mut expected).unwrap();
+    assert_eq!(expected.len(), 2);
+    PARSED_BYTES.set(0);
+    assert_eq!(links(&message).unwrap(), expected);
+    let parsed = PARSED_BYTES.get();
+    assert!(parsed < 256, "read {parsed} bytes for one log line");
+    eprintln!("plain linker: {} -> {parsed} parser input bytes", message.len());
+}
+
+#[cfg(test)]
+#[test]
+fn single_link_line_crop_matches_full_parser_at_unicode_and_line_boundaries() {
+    for line_end in ["\n", "\r\n", "\r"] {
+        for before in ["", "prefix 🦀", "\u{feff}first \tline"] {
+            for after in ["", "suffix 🍵", "\u{feff}tail"] {
+                for link_line in [
+                    "\u{feff}(http://example.org/α?q=1&b=2).",
+                    "  word: https://example.org/б?! trailing",
+                    "nothttp://example.org/absent and http://example.com/path).",
+                    "\t[https://example.com/a](https://example.com/b)",
+                ] {
+                    let source = format!("{before}{line_end}{link_line}{line_end}{after}");
+                    let mut expected = Vec::new();
+                    full_links(&source, 0..source.len(), &mut expected).unwrap();
+                    assert_eq!(links(&source).unwrap(), expected, "{source:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn separate_link_lines_skip_long_log_regions_without_blank_lines() {
+    let leading = "Cargo: compiled another ordinary target 🦀\r\n".repeat(4096);
+    let between = "workspace: file://fixtures/repo build: complete\n".repeat(4096);
+    let trailing = "warning: build trace ended 🦀\r\n".repeat(4096);
+    let source = format!(
+        "{leading}🦀 see https://example.com/α?q=a&b=c).\r\n{between}more at http://example.net/tail.\n{trailing}"
+    );
+    let mut reference = Vec::new();
+    full_links(&source, 0..source.len(), &mut reference).unwrap();
+    assert_eq!(reference.len(), 2);
+    PARSED_BYTES.set(0);
+    assert_eq!(links(&source).unwrap(), reference);
+    let parsed = PARSED_BYTES.get();
+    assert!(parsed < 256, "sent {parsed} log bytes to the link parser");
+    eprintln!("multi-line plain links: {} -> {parsed} parser input bytes", source.len());
+}
+
+#[cfg(test)]
+#[test]
+fn carriage_return_progress_log_crops_ordinary_http_candidates() {
+    let progress = "Building target: retained progress frame 🦀\r".repeat(2048);
+    let source = format!("{progress}See https://example.org/α?q=a&b=c).\r{progress}Details: http://example.net/tail\r{progress}");
+    let mut reference = Vec::new();
+    full_links(&source, 0..source.len(), &mut reference).unwrap();
+    assert_eq!(reference.len(), 2);
+    PARSED_BYTES.set(0);
+    assert_eq!(links(&source).unwrap(), reference);
+    let parsed = PARSED_BYTES.get();
+    eprintln!("CR progress log: {} bytes total, {parsed} bytes parsed", source.len());
+    assert!(parsed < 256);
+}
+
+#[cfg(test)]
+#[test]
+fn a_blank_line_does_not_send_the_remaining_plain_log_to_the_link_parser() {
+    for eol in ["\n", "\r\n", "\r"] {
+        let log = format!("Compiling · file://build/α{eol}").repeat(4096);
+        let source = format!(
+            "Build log\n\n{log}\u{feff}(https://example.org/α?q=1&b=2).{eol}{log}See http://example.net/б!{eol}{log}"
+        );
+        let mut expected = Vec::new();
+        full_links(&source, 0..source.len(), &mut expected).unwrap();
+        assert_eq!(expected.len(), 2);
+        PARSED_BYTES.set(0);
+        let rendered = render("log", &source).unwrap();
+        let html = rendered["html"].as_str().unwrap();
+        let mut cursor = 0;
+        let mut expected_html = String::from("<div style=\"white-space: pre-wrap\">");
+        for range in expected {
+            escape::push::<ATTRIBUTE>(&source[cursor..range.start], &mut expected_html, "");
+            let url = &source[range.clone()];
+            expected_html.push_str("<a href=\"");
+            escape::push::<ATTRIBUTE>(url, &mut expected_html, "\">");
+            escape::push::<ATTRIBUTE>(url, &mut expected_html, "</a>");
+            cursor = range.end;
+        }
+        escape::push::<ATTRIBUTE>(&source[cursor..], &mut expected_html, "</div>");
+        assert_eq!(html, expected_html);
+        let parsed = PARSED_BYTES.get();
+        eprintln!("mixed plain log ({eol:?}): {} total bytes, {parsed} parsed", source.len());
+        assert!(parsed < 256, "sent {parsed} log bytes to the link parser");
     }
 }

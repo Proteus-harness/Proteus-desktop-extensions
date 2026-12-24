@@ -15,7 +15,7 @@ def read_frames(stream, inbox, capture=None):
             if capture is not None:
                 capture.append(frame)
             inbox.put(frame)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         inbox.put(error)
         return error
     finally:

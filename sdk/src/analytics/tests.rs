@@ -238,6 +238,12 @@ fn picking_a_report_reuses_the_global_roster_until_explicit_refresh() {
         analytics.fetch(&host, "/usage", &[], false).unwrap()["requests"],
         json!([2])
     );
+    let before = analytics.fetch_shared(&host, "/usage", &[], false).unwrap();
+    for _ in 0..8 {
+        assert!(!analytics.action("session", &json!("/second")));
+        let after = analytics.fetch_shared(&host, "/usage", &[], false).unwrap();
+        assert!(Arc::ptr_eq(&before, &after), "reselecting must keep the loaded report");
+    }
     assert!(!analytics.action("refresh", &Value::Null));
     assert_eq!(
         analytics.session_picker(&host).unwrap(),
@@ -248,4 +254,49 @@ fn picking_a_report_reuses_the_global_roster_until_explicit_refresh() {
         json!([3])
     );
     server.join().unwrap();
+}
+
+#[test]
+fn analytics_admission_retires_expired_payloads_before_evicting_live_reports() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut host = Host::default();
+    host.server = Some(crate::Server {
+        origin: format!("http://{}", listener.local_addr().unwrap()),
+        token: "fixture".into(),
+    });
+    host.session = Some("/saved".into());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        assert_ne!(request.read_line(&mut line).unwrap(), 0);
+        assert!(line.starts_with("GET /analysis?"), "{line:?}");
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" { break; }
+        }
+        let body = r#"{"turn":3}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+
+    let ttl = Duration::from_secs(10);
+    let mut analytics = Analytics::new(Some(ttl));
+    analytics.cache.entry_limit = 2;
+    let old = analytics.cache.remember(key(1), json!({"text":"x".repeat(64*1024)}));
+    let retired = Arc::downgrade(&old);
+    drop(old);
+    let fresh = analytics.cache.remember(key(2), json!({"turn":2}));
+    assert!(cached(&mut analytics, 1).is_some(), "promote the first entry in LRU order");
+    analytics.cache.entries.back_mut().unwrap().fetched = Instant::now() - ttl;
+    let next = analytics.fetch_shared(&host, "/analysis", &[("turn_id", "3")], false).unwrap();
+    server.join().unwrap();
+    assert_eq!(*next, json!({"turn":3}));
+    assert!(retired.upgrade().is_none(), "expired payload unnecessarily retained");
+    assert!(Arc::ptr_eq(&fresh, &cached(&mut analytics, 2).expect("fresh report evicted")));
+    assert!(Arc::ptr_eq(&next, &cached(&mut analytics, 3).unwrap()));
 }

@@ -289,3 +289,18 @@ fn queued_setting_discards_caller_reservations_and_matches_the_sent_frame() {
     };
     assert_eq!(text.capacity(), text.len());
 }
+
+#[test]
+fn individually_oversized_setting_is_not_a_retryable_admission_failure() {
+    let mut host = fixture();
+    let before = (host.counter, host.sent.borrow().len(), host.pending.len());
+    let error = host
+        .set_session("preset", Value::String("x".repeat(1024 * 1024)))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "pending session settings exceed 1 MiB");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::Other
+    );
+    assert_eq!(before, (host.counter, host.sent.borrow().len(), host.pending.len()));
+}

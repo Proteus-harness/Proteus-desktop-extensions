@@ -135,18 +135,22 @@ impl Pool {
     }
 
     fn root_for(&mut self, view: &str, request: Request<'_>) -> Result<Arc<Value>> {
-        // A mounted key already passed the request limit and worker validation.
+        // A cached key already passed the request limit and worker validation.
         // Compare the exact bytes, not hashes or a partial projection of theme.
-        if let Some(root) = self.cache.reuse_mounted(view, |key| request.matches(key)) {
+        let source_len = request.source.len();
+        if let Some(root) = self
+            .cache
+            .reuse_request(view, source_len, |key| request.matches(key))
+        {
             return Ok(root);
         }
         let key = render_request(request.source, request.theme)?;
         ensure!(key.len() <= 512 * 1024, "Mermaid request is too large");
-        self.root(view, key)
+        self.root(view, key, Some(source_len))
     }
 
-    fn root(&mut self, view: &str, key: String) -> Result<Arc<Value>> {
-        self.cache.resolve(key, view, |key| {
+    fn root(&mut self, view: &str, key: String, source_len: Option<usize>) -> Result<Arc<Value>> {
+        self.cache.resolve(key, view, source_len, |key| {
             // Drop the local worker on transport/protocol failure. A completed
             // negative reply keeps the process reusable, but never caches a view.
             let mut worker = match self.worker.take() {
@@ -230,16 +234,16 @@ mod preview_tests {
         });
         let mut pool = Pool::default();
         let first = render_request(SAMPLE, Some(&theme)).unwrap();
-        let old = pool.root("visible", first.clone()).unwrap();
+        let old = pool.root("visible", first.clone(), None).unwrap();
         let pid = |pool: &Pool| pool.worker.as_ref().map(|(worker, _)| worker.process_id());
         let initial_pid = pid(&pool);
         let bad = render_request("not a Mermaid diagram", Some(&theme)).unwrap();
-        assert!(pool.root("rejected", bad).is_err());
+        assert!(pool.root("rejected", bad, None).is_err());
         pool.closed("rejected");
         assert_eq!(pid(&pool), initial_pid);
-        assert!(Arc::ptr_eq(&old, &pool.root("visible", first).unwrap()));
+        assert!(Arc::ptr_eq(&old, &pool.root("visible", first, None).unwrap()));
         let next = render_request("flowchart LR\n X-->Y", Some(&theme)).unwrap();
-        pool.root("next", next).unwrap();
+        pool.root("next", next, None).unwrap();
         assert_eq!(pid(&pool), initial_pid);
         pool.closed("visible");
         pool.closed("next");
@@ -339,20 +343,19 @@ mod preview_tests {
         );
         assert!(pool.worker.is_none());
 
-        // A different mount is still a normal cache lookup, and exact
-        // source/theme changes cannot inherit the previous mount's SVG.
-        assert!(Arc::ptr_eq(
-            &pool.root_for("sibling", request).unwrap(),
-            &root
-        ));
-        for (source, theme) in [
-            ("# changed", theme.clone()),
-            (&source, json!({"different":true})),
-        ] {
-            let request = Request {
-                source,
-                theme: Some(&theme),
-            };
+        // Siblings displaying the same diagram also avoid a fresh request
+        // allocation while this is the sole reusable cached entry.
+        for index in 0..32 {
+            let view = format!("sibling-{index}");
+            assert!(Arc::ptr_eq(&pool.root_for(&view, request).unwrap(), &root));
+        }
+        let encodings = OWNED_REQUEST_ENCODINGS.with(std::cell::Cell::get);
+        assert_eq!(encodings, 0, "sibling mounts rebuilt the owned request");
+        pool.closed("diagram");
+        assert!(Arc::ptr_eq(&pool.root_for("sibling-0", request).unwrap(), &root));
+        // Exact source/theme changes cannot inherit an earlier mount's SVG.
+        for (source, theme) in [("# changed", theme.clone()), (&source, json!({"different":true}))] {
+            let request = Request { source, theme: Some(&theme) };
             let other = Arc::new(json!({"type":"svg","source":"<svg><!-- new --></svg>"}));
             pool.cache.insert(
                 render_request(source, Some(&theme)).unwrap(),
@@ -364,6 +367,54 @@ mod preview_tests {
                 &other
             ));
         }
+    }
+
+    #[test]
+    fn sibling_with_several_mounted_diagrams_does_not_encode_an_owned_request() {
+        let long = format!("{SAMPLE}%% {}\n", "large note ".repeat(3000));
+        let other = "flowchart LR\n C --> D";
+        let theme = json!({
+            "foreground":"#eeeeee","background":"#111111","muted":"#999999",
+            "border":"#555555","accent":"#99aaff","danger":"#ff9999",
+            "surface":"#222222","surface_alt":"#333333"
+        });
+        let request = |source| Request { source, theme: Some(&theme) };
+        let mut pool = Pool::default();
+        let original = pool.render_view("first", Ok(request(&long)), true).unwrap();
+        let additional = pool.render_view("other", Ok(request(other)), true).unwrap();
+        assert!(!Arc::ptr_eq(&original, &additional));
+
+        OWNED_REQUEST_ENCODINGS.set(0);
+        for i in 0..32 {
+            let sibling = pool
+                .render_view(&format!("sibling-{i}"), Ok(request(&long)), true)
+                .unwrap();
+            assert!(Arc::ptr_eq(&original, &sibling));
+        }
+        let encodings = OWNED_REQUEST_ENCODINGS.get();
+        eprintln!("32 sibling mounts with another live diagram: {encodings} owned encodings");
+        assert_eq!(encodings, 0);
+        pool.closed("first");
+        assert!(Arc::ptr_eq(
+            &pool.render_view("sibling-0", Ok(request(&long)), true).unwrap(),
+            &original,
+        ));
+        // A new same-length source must not match the borrowed key.
+        let changed = long.replacen("large note", "other note", 1);
+        assert_eq!(changed.len(), long.len());
+        let replaced = pool.render_view("sibling-0", Ok(request(&changed)), true).unwrap();
+        assert!(!Arc::ptr_eq(&original, &replaced));
+        assert!(Arc::ptr_eq(
+            &pool.render_view("sibling-1", Ok(request(&long)), true).unwrap(),
+            &original,
+        ));
+
+        // With two same-size candidates, choose by one exact owned key
+        // rather than guessing or re-encoding into each candidate separately.
+        OWNED_REQUEST_ENCODINGS.set(0);
+        let exact = pool.render_view("new sibling", Ok(request(&changed)), true).unwrap();
+        assert!(Arc::ptr_eq(&replaced, &exact));
+        assert_eq!(OWNED_REQUEST_ENCODINGS.get(), 1);
     }
 
     #[test]

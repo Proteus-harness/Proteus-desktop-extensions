@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
@@ -124,6 +125,7 @@ struct ViewRoute {
     // A rehost moves the entire route; closing it drops the source as well.
     content: Option<Arc<Content>>,
     publication: Publication,
+    background_panel_root: Cell<bool>,
 }
 
 impl ViewRoute {
@@ -172,11 +174,14 @@ pub struct Host {
     mounted_snapshot_epoch: u64,
     project_session_state: Option<fn(&mut Value)>,
     project_session_entries: Option<fn(&mut [Value])>,
+    ignores_projected_null_tail: bool,
     session_state_render_key: Option<fn(&Value) -> &Value>,
+    session_state_render_compare: Option<fn(&Value, &Value) -> bool>,
     ordered_render_key: bool,
     pub active_document: Option<Value>,
     pub command_error: Option<String>,
     poll_render: bool,
+    background_render: bool,
     // The public SDK can show before a route arrives. Move this fallback
     // into the route on its first mount; it cannot admit actions or closes.
     unbound_roots: HashMap<String, Shown>,
@@ -195,6 +200,7 @@ pub struct Host {
     contexts: HashMap<Arc<str>, Scope>,
     sessions: HashMap<Option<String>, SessionContext>,
     sessions_need_prune: bool,
+    session_prune_epoch: u64,
     // One owner also provides the ordered iteration used for rendering.
     routes: BTreeMap<Arc<str>, ViewRoute>,
     #[cfg(test)]
@@ -377,11 +383,19 @@ impl Host {
         if E::poll_badges_last() {
             views.sort_by_key(|(view, _)| self.surface(view) == Some(Surface::Badge));
         }
+        self.background_render = true;
         for (view, polled) in views {
             self.poll_render = polled;
             self.render_view(extension, &view);
         }
         self.poll_render = false;
+        self.background_render = false;
+    }
+
+    /// True for background refresh callbacks (timer or HTTP completion),
+    /// never for an explicit render, action, or incoming state event.
+    pub fn is_background_render(&self) -> bool {
+        self.background_render
     }
 
     /// True in render callbacks started by the idle refresh timer. A package
@@ -423,9 +437,10 @@ impl Host {
         self.session_event_epoch
     }
 
-    /// Last SDK-installed snapshot or nonempty splice of this session’s entries.
-    /// Metadata updates, view switches and writes in other sessions do not
-    /// invalidate projections that only depend on these entries.
+    /// Last SDK-installed snapshot or effective splice of this session’s entries.
+    /// A projected one-slot null replacement, metadata updates, view switches
+    /// and writes in other sessions leave entry-derived projections valid.
+    /// Opted-in projections also keep the epoch for null-only tail splices.
     pub fn mounted_entries_epoch(&self) -> u64 {
         self.mounted_entries_epoch
     }
@@ -837,7 +852,8 @@ impl Host {
             .as_ref()
             .and_then(|id| self.contexts.get_mut(id))
         {
-            context.session = self.session.clone();
+            let previous = std::mem::replace(&mut context.session, self.session.clone());
+            self.retire_orphan_http_reads(previous.as_deref());
         }
         for view in closing {
             self.routes
@@ -1032,7 +1048,9 @@ impl Host {
                             redraw = self.session_state_render_key.is_none_or(|key| {
                                 let old = key(self.state.as_ref().unwrap_or(&Value::Null));
                                 let new = key(&next);
-                                if self.ordered_render_key {
+                                if let Some(equal) = self.session_state_render_compare {
+                                    !equal(old, new)
+                                } else if self.ordered_render_key {
                                     !Self::same_render_key(old, new)
                                 } else {
                                     old != new
@@ -1046,7 +1064,24 @@ impl Host {
                             let end = (start + update.at("removed").as_u64().unwrap_or(0) as usize)
                                 .min(self.entries.len());
                             let added = self.take_projected_entries(update);
-                            if start != end || !added.is_empty() {
+                            // Tool-filtered Desktop sessions replace an
+                            // unrelated tool update with null at the same
+                            // index. Keep row-derived caches and the mounted
+                            // entries revision when that slot is already null.
+                            // The input epoch and render callback still run.
+                            let same_discarded_slot = self.project_session_entries.is_some()
+                                && end == start + 1
+                                && matches!(added.as_slice(), [Value::Null])
+                                && self.entries[start].is_null();
+                            if !same_discarded_slot && (start != end || !added.is_empty()) {
+                                // For opted-in projections a null tail changes no
+                                // meaningful row, index or boundary. Still install
+                                // it so subsequent splices address the real window.
+                                let inert_tail = self.ignores_projected_null_tail
+                                    && self.project_session_entries.is_some()
+                                    && end == self.entries.len()
+                                    && self.entries[start..end].iter().all(Value::is_null)
+                                    && added.iter().all(Value::is_null);
                                 if start == 0 && end == self.entries.len() {
                                     // The whole old projection is gone. Park the caller's
                                     // new buffer, not the previous session high-water mark.
@@ -1054,14 +1089,17 @@ impl Host {
                                 } else {
                                     let old_len = self.entries.len();
                                     self.entries.splice(start..end, added);
-                                    // A surviving prefix or suffix can pin an entire old
-                                    // window. Reclaim only after a large contraction and
-                                    // leave room for a new tail without reallocating.
-                                    if self.entries.len() <= old_len / 4 {
-                                        self.entries.shrink_to(self.entries.len() * 2);
+                                    // A series of small deletions can pin the old window
+                                    // just like one large deletion. Measure slack against
+                                    // capacity and leave room for a new tail.
+                                    let len = self.entries.len();
+                                    if len < old_len && len <= self.entries.capacity() / 4 {
+                                        self.entries.shrink_to(len * 2);
                                     }
                                 }
-                                self.mounted_entries_epoch = self.session_event_epoch;
+                                if !inert_tail {
+                                    self.mounted_entries_epoch = self.session_event_epoch;
+                                }
                             }
                         }
                         _ => {}
@@ -1116,9 +1154,15 @@ impl Host {
                     // A reused ID is not evidence that its new route has shown a root.
                     route.publication = Publication::default();
                 }
+                #[cfg(feature = "http-api")]
+                if hidden {
+                    // The view survives for later reuse, but is no longer
+                    // a deferred-read subscriber or redraw recipient.
+                    self.http_reads.get_mut().retire_view(view);
+                }
                 if changed_session {
                     self.render_all_from(extension, Some(view));
-                } else {
+                } else if !hidden {
                     self.render_view(extension, view);
                 }
             }
@@ -1211,7 +1255,7 @@ impl Host {
 
     fn close_callback(&mut self, extension: &mut dyn Extension, view: &str) {
         #[cfg(feature = "http-api")]
-        self.http_reads.get_mut().forget_view(view);
+        self.http_reads.get_mut().retire_view(view);
         let addressed = Callback::Addressed(self.view_address(view));
         self.with_callback(Some(addressed), |host| {
             if let Err(error) = guard(|| {
@@ -1262,7 +1306,9 @@ pub fn run<E: Extension + Default>(extension: E) {
     let mut host = Host {
         project_session_state: E::project_session_state(),
         project_session_entries: E::project_session_entries(),
+        ignores_projected_null_tail: E::ignores_projected_null_tail(),
         session_state_render_key: E::session_state_render_key(),
+        session_state_render_compare: E::session_state_render_compare(),
         ordered_render_key: E::ordered_render_key(),
         #[cfg(feature = "http-api")]
         deferred_http: true,

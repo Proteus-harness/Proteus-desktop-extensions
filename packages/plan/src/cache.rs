@@ -93,6 +93,11 @@ fn input_key(host: &Host, previous: Option<&Attempt>) -> (Key, u64) {
         .map_or_else(|| entries_fingerprint(host), |attempt| attempt.key.entries);
     let mut fingerprint = DefaultHasher::new();
     let execution = host.state.as_ref().map(|state| state.at("execution"));
+    // The compact projection can leave an active object with no retained
+    // fields. Entering or leaving that state still invalidates a saved read.
+    execution
+        .is_some_and(|execution| !execution.at("active").is_null())
+        .hash(&mut fingerprint);
     for run in RUNS {
         for field in RUN_FIELDS {
             let value = execution
@@ -223,14 +228,18 @@ impl Cache {
                 event_epoch,
                 outcome: None,
             });
-            let response = host.deferred_latest_tool_state("update_plan");
+            let response = host.deferred_take_latest_tool_state("update_plan");
             if response
                 .as_ref()
                 .is_err_and(|error| error.is::<HttpPending>())
             {
                 return None;
             }
-            host.invalidate_http_reads();
+            if response.is_err() {
+                // Failed reads remain cached by the SDK; the retry button
+                // must make a fresh request, not replay a cached error.
+                host.invalidate_http_reads();
+            }
             Some(response)
         };
         Some(self.lookup(input, event_epoch, || response.expect("new Plan read")))

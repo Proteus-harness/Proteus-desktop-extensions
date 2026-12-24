@@ -23,15 +23,15 @@ pub fn details<'a>(steps: impl IntoIterator<Item = impl Into<Step<'a>>>) -> Valu
                     Status::Pending => ("minus", "muted", "default"),
                     Status::Unknown => ("triangle-alert", "warning", "default"),
                 };
-                let mut content = vec![
-                    ui::icon(icon).with("tone", icon_tone),
-                    ui::text("")
-                        .with("text", label.into_owned())
-                        .with("tone", text_tone),
-                ];
-                if status == Status::Unknown {
-                    content.push(ui::muted("Статус неизвестен"));
-                }
+                let glyph = ui::icon(icon).with("tone", icon_tone);
+                let label = ui::text("")
+                    .with("text", label.into_owned())
+                    .with("tone", text_tone);
+                let content = if status == Status::Unknown {
+                    vec![glyph, label, ui::muted("Статус неизвестен")]
+                } else {
+                    vec![glyph, label]
+                };
                 ui::bar(content).with("border", false)
             })
             .collect(),
@@ -69,4 +69,36 @@ fn owned_and_borrowed_rows_match_without_copying_owned_text() {
         .as_str()
         .unwrap();
     assert_eq!(text.as_ptr(), original);
+}
+
+#[cfg(test)]
+#[test]
+fn wide_plan_reserves_exact_child_slots_in_each_detail_row() {
+    let statuses = [
+        Status::Unknown,
+        Status::Completed,
+        Status::InProgress,
+        Status::Pending,
+    ];
+    let rows = details((0..512).map(|i| Step {
+        text: Cow::Borrowed("Найти причину"),
+        status: statuses[i % statuses.len()],
+    }));
+    let rows = rows["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 512);
+    for (i, row) in rows.iter().enumerate() {
+        let children = row["children"].as_array().unwrap();
+        let unknown = i % statuses.len() == 0;
+        let count = if unknown { 3 } else { 2 };
+        assert_eq!(children.len(), count);
+        assert_eq!(children[1]["text"], "Найти причину");
+        if unknown {
+            assert_eq!(children[2]["text"], "Статус неизвестен");
+        }
+        assert_eq!(
+            children.capacity(),
+            count,
+            "retained child slots on row {i}"
+        );
+    }
 }

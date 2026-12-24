@@ -465,7 +465,7 @@ class Process:
                 message = self.messages.get(timeout=remaining)
             except queue.Empty as error:
                 raise AssertionError(f"{self.manifest['id']}: timed out waiting for an extension response") from error
-            if isinstance(message, ValueError):
+            if isinstance(message, (OSError, ValueError)):
                 self._fail_reader(message)
             if message is None:
                 # EOF on stdout need not mean EOF on stderr.
@@ -515,7 +515,9 @@ class Process:
 
     def _fail_reader(self, error):
         self.reported_reader_failure = True
-        raise AssertionError(f"{self.manifest['id']}: extension emitted an invalid NDJSON frame") from error
+        detail = ("extension stdout read failed" if isinstance(error, OSError)
+                  else "extension emitted an invalid NDJSON frame")
+        raise AssertionError(f"{self.manifest['id']}: {detail}") from error
 
     def _release(self):
         try:
@@ -1025,7 +1027,15 @@ def require_ready(packages):
                 program = program if program.is_absolute() else manifest.parent / program
                 ready = program.is_file() and os.access(program, os.X_OK)
             else:
-                ready = shutil.which(command[0]) is not None
+                search_path = None
+                if os.name == "posix":
+                    # Popen changes to the package directory before exec.
+                    # A relative (or empty) PATH entry is relative to that cwd.
+                    search_path = os.pathsep.join(
+                        str(manifest.parent.absolute() / directory)
+                        for directory in os.get_exec_path()
+                    )
+                ready = shutil.which(command[0], path=search_path) is not None
             if not ready:
                 raise ValueError(f"missing executable {command[0]}")
         except (OSError, ValueError, KeyError, TypeError) as error:

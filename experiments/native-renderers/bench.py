@@ -220,12 +220,17 @@ class Process:
             self.sample()
             if self.reader_error:
                 raise RuntimeError(self.reader_error)
+            # Process sampling itself takes time. Do not let the last queue
+            # wait run past the deadline, or accept a reply the reader saw late.
+            remaining = max(0.0, deadline - time.monotonic())
             try:
-                received, response = self.queue.get(timeout=0.05)
+                received, response = self.queue.get(timeout=min(0.05, remaining))
             except queue.Empty:
                 if self.child.poll() is not None:
                     raise RuntimeError(f"renderer exited before view: {self.child.returncode}")
                 continue
+            if received > deadline:
+                break
             self.event("receive", response)
             if response.get("type") not in {"view", "content_error"}:
                 continue  # Some SDKs acknowledge hello; others do not.

@@ -96,7 +96,7 @@ fn folded_expand_all_refreshes_intermediate_folders_when_the_shape_changes() {
         project.invalidate(full);
         let mut reads = Vec::new();
         let rows = project
-            .lines("p", &mut |path| {
+            .lines("p", &mut |path: &str| {
                 reads.push(path.to_owned());
                 loader(&after)(path)
             })
@@ -308,7 +308,7 @@ fn recorded_folded_head_needs_no_extra_reads_after_cache_invalidation() {
     assert!(std::ptr::eq(row.id(), project.heads[row.path()].as_ref()));
     project.invalidate(true); // The last rendered heads are deliberately retained.
     let mut reads = Vec::new();
-    project.expand_all("outer/a/b", &mut |path| {
+    project.expand_all("outer/a/b", &mut |path: &str| {
         reads.push(path.to_owned());
         Ok(Listing::default())
     });
@@ -329,7 +329,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_listing_budget() {
     let mut project = Project::default();
     project.heads.insert(path.into(), "outer/a".into());
     let mut reads = Vec::new();
-    project.expand_all(path, &mut |folder| {
+    project.expand_all(path, &mut |folder: &str| {
         reads.push(folder.to_owned());
         Ok(Listing {
             workspace_path: None,
@@ -362,7 +362,7 @@ fn folded_ancestors_do_not_spend_or_extend_expand_all_descendant_depth() {
     let mut project = Project::default();
     project.heads.insert(path.into(), "a".into());
     let mut reads = Vec::new();
-    project.expand_all(path, &mut |folder| {
+    project.expand_all(path, &mut |folder: &str| {
         reads.push(folder.to_owned());
         Ok(Listing {
             workspace_path: None,
@@ -488,7 +488,7 @@ fn expanding_a_maximally_folded_row_opens_its_last_folder_not_the_next_one() {
         if length > CHAIN {
             project.listings.insert(path.to_string(), Failed);
         }
-        project.expand(path, &mut |_| {
+        project.expand(path, &mut |_: &str| {
             panic!("expand should not list beyond the folded row")
         });
         let opened = project.lines("p", &mut load).unwrap();
@@ -777,7 +777,7 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
     project.reveal("a/β/visible.rs");
     let mut reads = Vec::new();
     let rows = project
-        .lines("p", &mut |path| {
+        .lines("p", &mut |path: &str| {
             reads.push(path.to_owned());
             loader(&before)(path)
         })
@@ -788,7 +788,7 @@ fn lookahead_and_recursion_keep_rows_ordered_and_do_not_pin_refreshed_listings()
         ["p", "first.rs", "a/β", "visible.rs", "sub", "last.rs"]
     );
     let warm = project
-        .lines("p", &mut |_| panic!("warm render should not list folders"))
+        .lines("p", &mut |_: &str| panic!("warm render should not list folders"))
         .unwrap();
     assert_eq!(rows, warm);
     // No allocation for the file path on either projection. The lifetime of
@@ -851,7 +851,7 @@ fn open_branches_keep_their_rows_and_types_while_each_replacement_is_pending() {
 
     let mut reads = Vec::new();
     let pending = project
-        .lines("p", &mut |path| {
+        .lines("p", &mut |path: &str| {
             reads.push(path.to_owned());
             Err(proteus_extension::HttpPending.into())
         })
@@ -867,7 +867,7 @@ fn open_branches_keep_their_rows_and_types_while_each_replacement_is_pending() {
         Ok(listing)
     };
     let a_ready = project
-        .lines("p", &mut |path| match path {
+        .lines("p", &mut |path: &str| match path {
             "" => Ok(data[""].clone()),
             "a" => without_first("a"),
             "b" => Err(proteus_extension::HttpPending.into()),
@@ -885,7 +885,7 @@ fn open_branches_keep_their_rows_and_types_while_each_replacement_is_pending() {
     assert!(!project.exists("a/file-000") && project.exists("b/file-000"));
 
     let both_ready = project
-        .lines("p", &mut |path| match path {
+        .lines("p", &mut |path: &str| match path {
             "b" => without_first("b"),
             _ => panic!("only the unresolved directory should be read"),
         })
@@ -978,7 +978,7 @@ fn an_open_branch_reads_before_earlier_unopened_siblings() {
     let mut project = Project::default();
     project.reveal("opened/file");
     project
-        .lines("p", &mut |path| {
+        .lines("p", &mut |path: &str| {
             reads.push(path.to_owned());
             match path {
                 "" => Ok(root.clone()),
@@ -1002,7 +1002,7 @@ fn a_confirmed_removal_drops_cached_descendants_and_their_open_state() {
     project.lines("p", &mut loader(&data)).unwrap();
     project.invalidate(false);
     let rows = project
-        .lines("p", &mut |path| match path {
+        .lines("p", &mut |path: &str| match path {
             "" => Ok(Listing::default()),
             _ => panic!("a confirmed missing subtree must never be listed"),
         })
@@ -1065,7 +1065,7 @@ fn listing_names_share_an_exact_path_suffix_and_keep_original_labels() {
         ]
     );
     let rows = Project::default()
-        .lines("project", &mut |path| {
+        .lines("project", &mut |path: &str| {
             Ok(if path.is_empty() {
                 listed.clone()
             } else {
@@ -1219,7 +1219,7 @@ fn root_label_and_rows_share_the_same_listing_and_retry_on_error() {
     let mut project = Project::default();
     let result = project.visit_lines(
         |_| panic!("failed root must not resolve a label"),
-        &mut |_| Err(proteus_extension::anyhow!("root temporarily unavailable")),
+        &mut |_: &str| Err(proteus_extension::anyhow!("root temporarily unavailable")),
         |_| panic!("failed root must not publish a row"),
     );
     assert_eq!(
@@ -1315,7 +1315,7 @@ fn collapsing_only_cancels_overlapping_deferred_expansions() {
     for cut in ["", "src", "src/dir", "src/dir/deep", "src2", "other"] {
         for subtree in [false, true] {
             let mut project = Project::default();
-            project.expand_all("src/dir", &mut |_| {
+            project.expand_all("src/dir", &mut |_: &str| {
                 Err(proteus_extension::HttpPending.into())
             });
             if subtree {
@@ -1324,7 +1324,7 @@ fn collapsing_only_cancels_overlapping_deferred_expansions() {
                 project.collapse(cut);
             }
             let mut reads = Vec::new();
-            project.continue_expansion(&mut |folder| {
+            project.continue_expansion(&mut |folder: &str| {
                 reads.push(folder.to_owned());
                 Ok(Listing::parse(&json!({"entries":[]})))
             });
@@ -1346,7 +1346,7 @@ fn parking_collapsed_file_listings_keeps_fold_shape_until_the_user_opens_the_fol
         ("kept", &[("selected.rs", false)]),
     ]);
     let rows = project
-        .lines("fixture", &mut |p| Ok(data[p].clone()))
+        .lines("fixture", &mut |p: &str| Ok(data[p].clone()))
         .unwrap();
     let cached = Rc::downgrade(project.listings["src"].body().unwrap());
     project.expanding_subtree = Some("src".into());
@@ -1360,12 +1360,12 @@ fn parking_collapsed_file_listings_keeps_fold_shape_until_the_user_opens_the_fol
     assert_eq!(project.kind("kept/selected.rs"), Some(Kind::File));
     assert_eq!(
         project
-            .lines("fixture", &mut |_| panic!("panel reopened"))
+            .lines("fixture", &mut |_: &str| panic!("panel reopened"))
             .unwrap(),
         rows
     );
     let mut reads = Vec::new();
-    project.expand("src", &mut |p| {
+    project.expand("src", &mut |p: &str| {
         reads.push(p.to_owned());
         Ok(data[p].clone())
     });
@@ -1472,7 +1472,7 @@ fn paused_expansion_does_not_pin_unrelated_collapsed_file_listings() {
     };
     let mut project = Project::default();
     project
-        .lines("fixture", &mut |path| match path {
+        .lines("fixture", &mut |path: &str| match path {
             "src-archive" => Ok(archive()),
             _ => loader(&folders)(path),
         })
@@ -1481,7 +1481,7 @@ fn paused_expansion_does_not_pin_unrelated_collapsed_file_listings() {
     assert_eq!(saved.upgrade().unwrap().entries.len(), 1_000);
     let revision = Rc::downgrade(project.cached("src").unwrap());
 
-    project.expand_all("src", &mut |path| {
+    project.expand_all("src", &mut |path: &str| {
         assert_eq!(path, "src/waiting");
         Err(proteus_extension::HttpPending.into())
     });
@@ -1512,7 +1512,7 @@ fn paused_expansion_does_not_pin_unrelated_collapsed_file_listings() {
     project.reveal("src-archive/file-0.rs");
     let mut selected_reads = Vec::new();
     project
-        .lines("fixture", &mut |path| {
+        .lines("fixture", &mut |path: &str| {
             selected_reads.push(path.to_owned());
             assert_eq!(path, "src-archive");
             Ok(archive())
@@ -1520,4 +1520,120 @@ fn paused_expansion_does_not_pin_unrelated_collapsed_file_listings() {
         .unwrap();
     assert_eq!(selected_reads, ["src-archive"]);
     assert_eq!(project.kind("src-archive/file-0.rs"), Some(Kind::File));
+}
+
+#[test]
+fn expand_all_pending_passes_borrow_the_cached_folder_paths_in_fifo_order() {
+    let mut project = Project::default();
+    let rows: Vec<_> = (0..255)
+        .map(|i| json!({"name":format!("piece-{i:03}"),
+            "path":format!("piece-{i:03}-{}", "component-".repeat(16)), "kind":"directory"}))
+        .collect();
+    let root = Listing::parse(&json!({"entries":rows}));
+    let mut root = Some(root);
+    let mut pending = |path: &str| {
+        if path.is_empty() {
+            Ok(root.take().expect("one root read"))
+        } else {
+            Err(proteus_extension::HttpPending.into())
+        }
+    };
+    project.expand_all("", &mut pending);
+    let paths: Vec<_> = project.cached("").unwrap().entries.iter()
+        .map(|entry| Rc::clone(&entry.path)).collect();
+    assert_eq!(paths.len(), 255);
+    for _ in 0..3 {
+        let mut index = 0;
+        project.continue_expansion(&mut |folder: &str| {
+            assert_eq!(folder, paths[index].as_ref());
+            assert_eq!(folder.as_ptr(), paths[index].as_ptr(), "copied cached path");
+            index += 1;
+            Err(proteus_extension::HttpPending.into())
+        });
+        assert_eq!(index, 255);
+        assert_eq!(project.open_paths().len(), 256);
+        assert_eq!(project.expanding_subtree.as_deref(), Some(""));
+    }
+    let mut index = 0;
+    project.continue_expansion(&mut |folder: &str| {
+        assert_eq!(folder, paths[index].as_ref());
+        index += 1;
+        Ok(Listing::default())
+    });
+    assert_eq!(index, 255);
+    assert!(project.expanding_subtree.is_none());
+}
+
+#[test]
+fn unchanged_directory_refresh_keeps_the_listing_shared_with_mounted_rows() {
+    let entries: Vec<_> = (0..1000).map(|index| {
+        let name = format!("project-generated-component-{index:04}-source.rs");
+        json!({"name":name,"path":name,"kind":"file"})
+    }).collect();
+    let response = json!({"workspace_path":"/fixture","entries":entries});
+    let mut tree = Project::default();
+    let mounted = tree.lines("fixture", &mut |_: &str| Ok(Listing::parse(&response))).unwrap();
+    let first = tree.cached("").unwrap().clone();
+    assert_eq!(mounted.len(), 1001);
+
+    tree.invalidate(false);
+    let revalidated = tree.lines("fixture", &mut |_: &str| Ok(Listing::parse(&response))).unwrap();
+    let refreshed = tree.cached("").unwrap().clone();
+    assert_eq!(mounted, revalidated);
+    // A mounted panel keeps its row paths; equality alone won't make a
+    // freshly decoded second set of path allocations stop being retained.
+    let shared = mounted.iter().skip(1).zip(&refreshed.entries)
+        .filter(|(row, entry)| Rc::ptr_eq(&row.path, &entry.path)).count();
+    eprintln!("{shared} mounted paths shared after an equal refresh");
+    assert_eq!(shared, 1000);
+    assert!(Rc::ptr_eq(&first, &refreshed));
+
+    // A changed row label with the exact same normalized path is not equal.
+    let mut changed = response;
+    changed["entries"][0]["name"] = json!("new display name");
+    tree.invalidate(false);
+    let (fresh, _) = tree.read_listing("", &mut |_: &str| Ok(Listing::parse(&changed)));
+    let fresh = fresh.unwrap();
+    assert!(!Rc::ptr_eq(&refreshed, &fresh));
+    assert_eq!(fresh.entries[0].name(), "new display name");
+}
+
+#[test]
+fn closing_a_wide_leaf_releases_rows_only_after_its_document_owner_leaves() {
+    use proteus_extension::Host;
+
+    let mut files = crate::Files::default();
+    let host = Host::default();
+    let data = workspace(&[
+        ("", &[("build", true)]),
+        ("build", &[("placeholder.rs", false)]),
+    ]);
+    files.project.lines("repo", &mut loader(&data)).unwrap();
+    let entries: Vec<_> = (0..512)
+        .map(|i| {
+            let name = format!("artifact-{i:04}.rs");
+            json!({"name":name,"path":format!("build/{name}"),"kind":"file"})
+        })
+        .collect();
+    let long = Rc::new(Listing::parse(&json!({"entries":entries})));
+    let weak = Rc::downgrade(&long);
+    files.project.listings.insert("build".into(), Fresh(long));
+    files.project.mark_open("build".into());
+    files.track_document_view("other-window", Some("build/artifact-0017.rs"));
+    files.file(&host, "build", "collapse");
+    assert!(
+        weak.upgrade().is_some(),
+        "mounted document still uses this directory"
+    );
+    assert!(!files.project.is_expanded("build"));
+
+    files.track_document_view("other-window", None);
+    files.project.mark_open("build".into());
+    files.file(&host, "build", "collapse");
+    assert!(
+        weak.upgrade().is_none(),
+        "collapsed folder pinned all 512 listing rows"
+    );
+    assert!(matches!(files.project.listings.get("build"), Some(Parked)));
+    assert!(!files.project.is_expanded("build"));
 }

@@ -102,10 +102,31 @@ pub trait Extension {
         None
     }
 
+    /// With entry projection enabled, keep the derived-entry epoch for
+    /// appending or removing only null rows at the tail. Opt in only if these
+    /// rows cannot affect derived data. Positions, callbacks and the general
+    /// input epoch are unchanged.
+    fn ignores_projected_null_tail() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Optional borrowed key for rendering incremental session state updates.
     /// An unchanged key suppresses only the state-driven render; session
     /// snapshots, explicit renders, actions, and timer ticks are unchanged.
     fn session_state_render_key() -> Option<fn(&Value) -> &Value>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Optional equality for projected render keys. Use this when a view
+    /// presents a coarser value while still retaining the accurate state.
+    /// Only an incremental state-driven render can be suppressed.
+    fn session_state_render_compare() -> Option<fn(&Value, &Value) -> bool>
     where
         Self: Sized,
     {

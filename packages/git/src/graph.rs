@@ -69,23 +69,24 @@ struct LaneSlot {
     last_commit_end: usize,
 }
 
-// A linear history has exactly one open parent until the next row. Only
-// branching or an unrelated line needs a hash index for multiple parents.
+// One open parent needs no index, even if several lanes reach it.
+// Keep small indexes for nearby branches; retire an oversized index once
+// the current row leaves at most one target.
 #[derive(Default)]
 enum ParentRoutes<'a> {
     #[default]
     Empty,
-    One(&'a str, usize),
+    One(&'a str, InlineList<usize>),
     Indexed(HashMap<&'a str, InlineList<usize>>),
 }
 
 impl<'a> ParentRoutes<'a> {
     fn take(&mut self, hash: &str) -> InlineList<usize> {
         match self {
-            Self::One(parent, lane) if *parent == hash => {
-                let lane = *lane;
+            Self::One(parent, lanes) if *parent == hash => {
+                let lanes = std::mem::take(lanes);
                 *self = Self::Empty;
-                InlineList::One(lane)
+                lanes
             }
             Self::Indexed(routes) => routes.remove(hash).unwrap_or_default(),
             _ => InlineList::Empty,
@@ -94,13 +95,26 @@ impl<'a> ParentRoutes<'a> {
 
     fn push(&mut self, parent: &'a str, lane: usize) {
         match self {
-            Self::Empty => *self = Self::One(parent, lane),
-            Self::One(first, previous) => {
-                let mut routes = HashMap::from([(*first, InlineList::One(*previous))]);
+            Self::Empty => *self = Self::One(parent, InlineList::One(lane)),
+            Self::One(first, lanes) if *first == parent => lanes.push(lane),
+            Self::One(first, lanes) => {
+                let mut routes = HashMap::from([(*first, std::mem::take(lanes))]);
                 routes.entry(parent).or_default().push(lane);
                 *self = Self::Indexed(routes);
             }
             Self::Indexed(routes) => routes.entry(parent).or_default().push(lane),
+        }
+    }
+
+    fn release_wide_index(&mut self) {
+        if let Self::Indexed(routes) = self
+            && routes.len() <= 1
+            && routes.capacity() > LANES
+        {
+            *self = std::mem::take(routes)
+                .into_iter()
+                .next()
+                .map_or(Self::Empty, |(parent, lanes)| Self::One(parent, lanes));
         }
     }
 
@@ -169,8 +183,9 @@ impl<'a> Graph<'a> {
             color,
             ..Row::default()
         });
+        let mut covered_from = None;
         for &column in columns {
-            self.finish_line(column, lane, row);
+            self.finish_clipped_line(column, lane, row, &mut covered_from);
             if column != lane {
                 self.first_candidate = self.first_candidate.min(column);
             }
@@ -192,6 +207,9 @@ impl<'a> Graph<'a> {
         if !continues {
             self.first_candidate = self.first_candidate.min(lane);
         }
+        // Do this after opening outgoing lines. A new wide merge should
+        // reuse the old allocation rather than discard and immediately refill it.
+        self.parent_to_lanes.release_wide_index();
         self.lanes[lane].last_commit_end = row + 1;
     }
 
@@ -231,26 +249,42 @@ impl<'a> Graph<'a> {
         }
     }
 
+    // For the same destination, clipped first-parent lines of the same
+    // color draw an identical suffix, including the final bend. A newly
+    // visible prefix stays straight until it joins the suffix already drawn.
+    fn finish_clipped_line(
+        &mut self,
+        column: usize,
+        parent: usize,
+        end: usize,
+        covered_from: &mut Option<[usize; COLORS]>,
+    ) {
+        if column >= LANES - 1
+            && let Lane::First(start) = self.lanes[column].active
+        {
+            let covered = &mut covered_from.get_or_insert_with(|| [end; COLORS])
+                [usize::from(self.rows[start].color)];
+            if start >= *covered {
+                self.lanes[column].active = Lane::Empty;
+                return;
+            }
+            let join = std::mem::replace(covered, start);
+            if join < end {
+                self.finish_line(column, column, join);
+                return;
+            }
+        }
+        self.finish_line(column, parent, end);
+    }
+
     /// Lines to parents outside the loaded commits run off the bottom edge.
     fn finish(mut self) -> Vec<Row> {
         let bottom = self.rows.len();
-        // After clipping, first-parent endings in the last column have the
-        // same straight segment for each palette color. Remember the suffix
-        // already drawn for that color; merge bends still need their full path.
-        let mut covered_from = [bottom; COLORS];
+        // Unloaded destinations in clipped lanes look like one common
+        // straight destination, so their visible suffixes can also be shared.
+        let mut covered_from = None;
         for column in 0..self.lanes.len() {
-            let mut end = bottom;
-            if column >= LANES - 1
-                && let Lane::First(start) = self.lanes[column].active
-            {
-                let covered = &mut covered_from[usize::from(self.rows[start].color)];
-                end = *covered;
-                if start >= end {
-                    continue;
-                }
-                *covered = start;
-            }
-            self.finish_line(column, column, end);
+            self.finish_clipped_line(column, column, bottom, &mut covered_from);
         }
         self.rows
     }
@@ -334,6 +368,42 @@ mod tests {
     }
 
     #[test]
+    fn closed_clipped_first_parent_lines_share_their_suffix_and_keep_the_final_bend() {
+        let width = 512;
+        let ids: Vec<_> = (0..width).map(|i| format!("branch-{i}")).collect();
+        VISITED_LINE_ROWS.with(|count| count.set(0));
+        let rows = layout(
+            ids.iter()
+                .map(|id| (id.as_str(), Some("common-parent")))
+                .chain([("common-parent", None)]),
+        );
+        let edge = display_lane(LANES - 1);
+        for (index, row) in rows[..width].iter().enumerate() {
+            let visible = |columns: usize| {
+                (0..columns.min(LANES - 1 + COLORS))
+                    .map(|column| {
+                        let lane = display_lane(column);
+                        segment(lane, lane, (column % COLORS) as u8)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(row.up(), visible(index), "row {index} up");
+            assert_eq!(row.down(), visible(index + 1), "row {index} down");
+        }
+        let target = &rows[width];
+        assert_eq!(target.lane, 0);
+        assert!(target.down().is_empty());
+        let expected: Vec<_> = (0..LANES - 1 + COLORS)
+            .map(|column| segment(display_lane(column), 0, (column % COLORS) as u8))
+            .collect();
+        assert_eq!(target.up(), expected);
+        assert_eq!(target.up().iter().filter(|line| line.from == edge).count(), COLORS);
+        let visited = VISITED_LINE_ROWS.with(std::cell::Cell::get);
+        eprintln!("{width} closed first-parent lanes: {visited} visited rows");
+        assert!(visited <= width * (LANES - 1 + COLORS), "walked {visited} line rows");
+    }
+
+    #[test]
     fn continuing_a_low_branch_does_not_rescan_occupied_lanes() {
         let main: Vec<_> = (0..=512).map(|i| format!("main-{i}")).collect();
         let sides: Vec<_> = (0..=1024).map(|i| format!("side-parent-{i}")).collect();
@@ -384,6 +454,36 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn wide_merge_releases_parent_index_when_the_history_becomes_linear() {
+        let ids: Vec<_> = (0..512).map(|i| format!("branch-{i}")).collect();
+        let mut graph = Graph::default();
+        graph.add("merge", ids.iter().map(String::as_str));
+        let wide_capacity = graph.parent_to_lanes.capacity();
+        assert!(wide_capacity >= ids.len());
+        for id in &ids {
+            graph.add(id, ["tail"]);
+        }
+        assert_eq!(graph.lanes.len(), ids.len());
+        eprintln!(
+            "parent index: wide capacity {wide_capacity}, after merge {}",
+            graph.parent_to_lanes.capacity()
+        );
+        assert_eq!(graph.parent_to_lanes.capacity(), 0);
+        graph.add("tail", ["last"]);
+        assert_eq!(graph.parent_to_lanes.capacity(), 0);
+        graph.add("last", []);
+        let rows = graph.finish();
+        assert_eq!((rows[513].lane, rows[514].lane), (0, 0));
+        assert!(
+            rows[513]
+                .up()
+                .contains(&segment((LANES - 1) as u8, 0, (COLORS - 1) as u8))
+        );
+        assert_eq!(rows[513].down(), [segment(0, 0, 0)]);
+        assert_eq!(rows[514].up(), [segment(0, 0, 0)]);
     }
 
     #[test]

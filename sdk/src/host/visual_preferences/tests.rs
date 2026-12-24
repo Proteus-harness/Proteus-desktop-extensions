@@ -417,3 +417,59 @@ fn visual_reset_keeps_map_order_and_queued_null_is_not_a_reset() {
     assert_eq!(second["values"].to_string(), values.to_string());
     assert_eq!(second["expected_revision"], 9);
 }
+
+#[test]
+fn closing_the_sender_waits_for_its_authoritative_revision_before_the_sibling_write() {
+    for error in [
+        None,
+        Some("visual preferences target a closed or moved view"),
+    ] {
+        let (mut host, mut extension) = setup();
+        host.handle(
+            &mut extension,
+            json!({"type":"render","context":"a","view":"sibling","surface":"page",
+                "session_dir":"/same-session"}),
+        )
+        .unwrap();
+        action(&mut host, &mut extension, "a", "submitted");
+        action(&mut host, &mut extension, "a", "discard this unsent edit");
+        action(&mut host, &mut extension, "sibling", "surviving edit");
+        let first = writes(&host).pop().unwrap();
+        host.handle(&mut extension, json!({"type":"close","view":"a"}))
+            .unwrap();
+        assert_eq!(
+            writes(&host).len(),
+            1,
+            "closing the sender dispatched a sibling edit early"
+        );
+
+        let revision = if error.is_some() { 3 } else { 4 };
+        ack(
+            &mut host,
+            &mut extension,
+            &first,
+            revision,
+            json!({"visibility":"authoritative","preserve":"from desktop"}),
+            error,
+        );
+        let sent = writes(&host);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["view"], "sibling");
+        assert_eq!(sent[1]["expected_revision"], revision);
+        assert_eq!(
+            sent[1]["values"],
+            json!({"visibility":"surviving edit","preserve":"from desktop"})
+        );
+        assert_eq!(host.visual_preferences_error(), None);
+        ack(
+            &mut host,
+            &mut extension,
+            &sent[1],
+            revision + 1,
+            sent[1]["values"].clone(),
+            None,
+        );
+        assert_eq!(writes(&host).len(), 2);
+        assert!(host.contexts["a"].visual.pending.is_empty());
+    }
+}

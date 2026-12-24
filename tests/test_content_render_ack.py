@@ -69,6 +69,8 @@ class Peer:
 
     def receive(self):
         result = self.lines.get(timeout=10)
+        if isinstance(result, OSError):
+            raise AssertionError("extension stdout read failed") from result
         if isinstance(result, ValueError):
             raise AssertionError("extension emitted an invalid NDJSON frame") from result
         if result is None:

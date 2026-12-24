@@ -140,7 +140,7 @@ impl Extension for Quota {
             self.release_popup(view);
         }
         if !live_surface(surface) {
-            self.live_views.release(view);
+            self.release_live(view);
         }
         let hide_zero = hide_zero_credits(host);
         if surface == Surface::Preview {
@@ -230,7 +230,7 @@ impl Extension for Quota {
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
-        self.live_views.release(view);
+        self.release_live(view);
         self.release_popup(view);
     }
 
@@ -238,7 +238,11 @@ impl Extension for Quota {
         if event == "run_settled" {
             recent::invalidate();
             self.stale = true;
-        } else if event == "session_opened" && self.request.is_none() && !self.stale {
+        } else if event == "session_opened"
+            && !self.live_views.is_empty()
+            && self.request.is_none()
+            && !self.stale
+        {
             // Desktop announces the snapshot before its open event.
             let current = quota_config(host.state.as_ref().unwrap_or(&Value::Null));
             if self.active_config.as_deref() == Some(current)
@@ -281,6 +285,20 @@ impl Extension for Quota {
 }
 
 impl Quota {
+    fn release_live(&mut self, view: &str) {
+        if self.live_views.release(view)
+            && self.request.is_none()
+            && matches!(&self.response, Some(Ok(snapshot)) if !snapshot.is_null())
+        {
+            // Settings and previews do not own a settled provider payload.
+            // A bounded shared reading may still be restored on reopening;
+            // an in-flight fetch keeps the existing park/resume contract.
+            self.active_config = None;
+            self.response = None;
+            self.expiry = None;
+        }
+    }
+
     fn release_popup(&mut self, view: &str) {
         if self.popup_views.release(view) {
             self.popup_clock = None;
@@ -326,16 +344,21 @@ impl Quota {
             self.finish(result);
         }
         if self.due() && host.session.is_some() && host.server.is_some() {
-            // Preserve the local deadline but revoke reuse, even if this attempt must wait.
+            // Preserve the local deadline while this surface waits to refresh.
             self.expiry = self.deadline().map(Expiry::Local);
-            let share = self
-                .active_config
-                .as_ref()
-                .and_then(|config| recent::Request::start(host, config));
             let started = fetch::start(host);
             self.stale = false;
             match started {
-                Ok(Some(pending)) => self.request = Some(Refresh { pending, share }),
+                Ok(Some(pending)) => {
+                    // A full transport queue did not admit a newer read.
+                    // Leave the actual in-flight publisher eligible until
+                    // a replacement request has really started.
+                    let share = self
+                        .active_config
+                        .as_ref()
+                        .and_then(|config| recent::Request::start(host, config));
+                    self.request = Some(Refresh { pending, share });
+                }
                 Ok(None) => {
                     // Request slots are shared by all live views in the process.
                     // Recheck the current model when a bounded slot opens.
@@ -455,6 +478,32 @@ fn showing_an_old_reply_does_not_restart_its_freshness_window() {
 
 #[cfg(test)]
 #[test]
+fn the_last_live_reader_releases_its_settled_local_payload() {
+    let mut host = Host::default();
+    let mut quota = Quota::default();
+    quota.active_config = Some(Rc::new(json!({"model":{"name":"fixture"}})));
+    let snapshot = Rc::new(json!({"detail":"x".repeat(1024 * 1024)}));
+    let observed = Rc::downgrade(&snapshot);
+    quota.response = Some(Ok(snapshot));
+    quota.expiry = Some(Expiry::Local(Instant::now() + REFRESH));
+    for view in ["badge", "popup"] {
+        quota.live_views.acquire(&host, view);
+    }
+    quota.closed(&mut host, "badge");
+    assert!(
+        observed.upgrade().is_some(),
+        "the popup still owns the payload"
+    );
+    quota.closed(&mut host, "popup");
+    assert!(
+        observed.upgrade().is_none(),
+        "no live view owns the payload"
+    );
+    assert!(quota.deadline().is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn narrowing_preserves_the_exact_model_key_even_with_unknown_fields() {
     let project = Quota::project_session_state().unwrap();
     for mut state in [
@@ -474,4 +523,101 @@ fn narrowing_preserves_the_exact_model_key_even_with_unknown_fields() {
         assert!(state.get("execution").is_none());
         assert!(state.at("config").get("session_settings").is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn waiting_for_a_fetch_slot_does_not_displace_an_admitted_quota_reading() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let accept = || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match server.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                    && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("quota fixture did not receive a request: {error}"),
+            }
+        }
+    };
+    let mut host = Host::default();
+    host.session = Some("/chat".into());
+    host.server = Some(proteus_extension::Server {
+        origin: format!("http://{}", server.local_addr().unwrap()),
+        token: "fixture".into(),
+    });
+    let config = Rc::new(json!({
+        "model":{"provider":"openai_codex","name":"fixture"},
+        "profile":"fixture","config_path":"/fixture/config.toml","module_epoch":1
+    }));
+    let mut admitted = Quota {
+        active_config: Some(Rc::clone(&config)),
+        ..Quota::default()
+    };
+    admitted.refresh(&host);
+    let mut socket = accept();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut route = String::new();
+    BufReader::new(&socket).read_line(&mut route).unwrap();
+    assert!(route.starts_with("GET /model/quota?"), "{route}");
+
+    // Three unrelated reads occupy the other real transport slots.
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push((fetch::start(&host).unwrap().unwrap(), accept()));
+    }
+    let mut waiting = Quota {
+        active_config: Some(Rc::clone(&config)),
+        ..Quota::default()
+    };
+    waiting.refresh(&host);
+    assert!(
+        waiting.request.is_none(),
+        "the fifth request must not be admitted"
+    );
+
+    let body = json!({
+        "observed_at":now(),"buckets":[{"id":"codex","windows":[{"used_percent":20}]}]
+    })
+    .to_string();
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    drop(socket);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !admitted.poll_ready() {
+        assert!(Instant::now() < deadline, "admitted request did not become ready");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let reply = admitted
+        .request
+        .as_mut()
+        .unwrap()
+        .pending
+        .take_for_poll()
+        .unwrap();
+    admitted.finish(reply);
+
+    let mut reopened = Quota::default();
+    assert!(
+        reopened.restore(&host, &config),
+        "a request that never reached HTTP displaced the admitted reusable reading"
+    );
+    assert!(matches!(reopened.reading(), Reading::Ready(_)));
+    reopened.refresh(&host);
+    assert!(reopened.request.is_none(), "reopening did not need a fifth GET");
+    drop(held);
 }

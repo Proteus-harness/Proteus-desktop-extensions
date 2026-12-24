@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak as WeakRoot};
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{Node, fill, muted, text};
-use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
+use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, json, run};
 
 use git::Git;
 use tree::{Kind, Line, LineKind, Project};
@@ -52,12 +52,13 @@ impl PanelSnapshot {
 struct Files {
     project: Project,
     git: Git,
+    git_readers: ViewReaders,
     /// Absolute folder of the addressed session.
     cwd: Option<String>,
     /// Demo selection is local to the settings preview, never the live tree.
     preview_selection: HashMap<String, &'static str>,
     deadline: Option<Instant>,
-    git_pending: bool,
+    git_needs_read: bool,
     /// The next refresh lists every folder again, not only the open ones.
     stale: bool,
     /// Failure of the last file operation, shown above the tree.
@@ -129,6 +130,7 @@ impl Extension for Files {
             self.release_panel(view);
         }
         if surface == Surface::Preview {
+            self.release_git_reader(view);
             host.show(
                 view,
                 Self::preview(self.preview_selection.get(view).copied()),
@@ -146,11 +148,13 @@ impl Extension for Files {
             (has_session && surface == Surface::Document).then_some(argument.unwrap_or("")),
         );
         if !has_session {
+            self.release_git_reader(view);
             host.show(view, muted("Нет активной сессии."));
             return Ok(());
         }
         match surface {
             Surface::Panel => {
+                self.git_readers.acquire(host, view);
                 // Directory traversal belongs to the tree, not its file
                 // previews. Keep the continuation parked until a panel renders.
                 self.project
@@ -159,7 +163,9 @@ impl Extension for Files {
                 let inputs = match self.panel_inputs(host) {
                     Ok(inputs) => inputs,
                     Err(error) => {
-                        self.panel_inputs.remove(view);
+                        // Failed publications retire the same owner as a
+                        // close/rebind, including its derived tree caches.
+                        self.release_panel(view);
                         return Err(error);
                     }
                 };
@@ -172,7 +178,7 @@ impl Extension for Files {
                     host.show_shared_fill(view, children);
                 }
             }
-            _ => {}
+            _ => self.release_git_reader(view),
         }
         Ok(())
     }
@@ -205,12 +211,22 @@ impl Extension for Files {
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.forget_create_target(view);
         self.release_panel(view);
+        self.release_git_reader(view);
         self.preview_selection.remove(view);
         self.track_document_view(view, None);
     }
 }
 
 impl Files {
+    fn release_git_reader(&mut self, view: &str) {
+        if self.git_readers.release(view) {
+            self.git = Git::default();
+            // A reopened status consumer may read before the directory
+            // refresh is due. Do not invalidate the directory cache.
+            self.git_needs_read = true;
+        }
+    }
+
     fn release_panel(&mut self, view: &str) {
         if let Some(snapshot) = self.panel_inputs.remove(view)
             && self.panel_inputs.is_empty()
@@ -231,23 +247,27 @@ impl Files {
         self.refresh_with(Instant::now(), |legacy| Git::poll(host, legacy));
     }
 
-    fn refresh_with(&mut self, now: Instant, poll_git: impl FnOnce(&mut bool) -> Result<Git>) {
+    fn refresh_with(
+        &mut self,
+        now: Instant,
+        poll_git: impl FnOnce(&mut bool) -> Result<Arc<Value>>,
+    ) {
         // File discovery must not wait for optional Git decorations.
         if self.deadline.is_none_or(|deadline| now >= deadline) {
             self.project.invalidate(std::mem::take(&mut self.stale));
             self.deadline = Some(now + POLL);
-        } else if !self.git_pending {
+        } else if !self.git_needs_read {
             return;
         }
         match poll_git(&mut self.legacy_git_status) {
-            Ok(git) => self.git.replace_snapshot(git),
+            Ok(changes) => self.git.apply_snapshot(&changes),
             Err(error) if error.is::<proteus_extension::HttpPending>() => {
-                self.git_pending = true;
+                self.git_needs_read = true;
                 return;
             }
             Err(_) => self.git = Git::default(),
         }
-        self.git_pending = false;
+        self.git_needs_read = false;
     }
 
     fn root_label(folder: Option<&str>) -> String {
@@ -285,10 +305,15 @@ impl Files {
         let mut first_folder = None;
         let truncated = self.project.visit_lines(
             |workspace_path| {
-                if cwd.is_none() {
-                    *cwd = workspace_path
-                        .map(str::to_owned)
-                        .or_else(|| Self::legacy_workspace_path(host));
+                // The server's latest root owns absolute display paths.
+                // Older replies omit it; keep the last known root rather
+                // than clearing it or repeating legacy discovery.
+                match workspace_path {
+                    Some(path) if cwd.as_deref() != Some(path) => {
+                        *cwd = Some(path.to_owned());
+                    }
+                    None if cwd.is_none() => *cwd = Self::legacy_workspace_path(host),
+                    _ => {}
                 }
                 Self::root_label(cwd.as_deref().or(host.workspace.as_deref()))
             },
@@ -508,8 +533,9 @@ impl Files {
             let open = self.project.is_expanded(&path);
             match event {
                 // Zed toggles a folder on click and on Enter.
-                "select" | "open" if open => self.project.collapse(&path),
+                "select" | "open" if open => self.collapse_folder(host, &path),
                 "select" | "open" | "expand" => self.project.expand(&path, &mut load),
+                "collapse" if open => self.collapse_folder(host, &path),
                 "collapse" => self.project.collapse(&path),
                 _ => {}
             }
@@ -517,6 +543,18 @@ impl Files {
             self.remember_mode(path, "file");
             host.browse_document(path, event);
         }
+    }
+
+    fn collapse_folder(&mut self, host: &Host, path: &str) {
+        self.project.collapse(path);
+        // A document may still use a path's metadata even if this tree
+        // no longer shows its rows. Keep those owned listings.
+        if active_document(host).is_some_and(|document| paths::parent(document) == path)
+            || self.document_views.values().any(|owner| paths::parent(&owner.path) == path)
+        {
+            return;
+        }
+        self.project.park_large_closed_listing(path);
     }
 }
 
@@ -527,11 +565,8 @@ fn active_document(host: &Host) -> Option<&str> {
         .filter(|document| !document.is_empty())
 }
 
-fn workspace_listing(host: &Host) -> impl FnMut(&str) -> Result<tree::Listing> + '_ {
-    |path| {
-        host.deferred_shared_api("/workspace/list", &[("path", path)])
-            .map(|reply| tree::Listing::parse(&reply))
-    }
+fn workspace_listing(host: &Host) -> impl tree::Loader + '_ {
+    host
 }
 
 fn tight_text(value: String) -> Value {
@@ -614,7 +649,7 @@ mod tests {
             let truncated = project
                 .visit_lines(
                     |_| "Проект".into(),
-                    &mut |path| {
+                    &mut |path: &str| {
                         assert!(path.is_empty(), "the fixture lists the root only");
                         Ok(tree::Listing::parse(&snapshot))
                     },
@@ -653,7 +688,7 @@ mod tests {
                 .project
                 .visit_lines(
                     |_| "root".into(),
-                    &mut |_| {
+                    &mut |_: &str| {
                         *reads += 1;
                         Ok(tree::Listing::parse(&json!({"entries": [
                             {"name": file, "path": file, "kind": "file"}
@@ -667,7 +702,7 @@ mod tests {
         let now = Instant::now();
         let mut files = Files::default();
         let mut reads = 0;
-        files.refresh_with(now, |_| Ok(Git::parse(&json!({"repository": true}))));
+        files.refresh_with(now, |_| Ok(Arc::new(json!({"repository": true}))));
         assert_eq!(rows(&mut files, "old", &mut reads), ["", "old"]);
 
         files.project.clear_listings();
@@ -676,7 +711,7 @@ mod tests {
         assert_eq!(rows(&mut files, "new", &mut reads), ["", "new"]);
         assert!(files.git.repository);
 
-        files.refresh_with(now, |_| Ok(Git::default()));
+        files.refresh_with(now, |_| Ok(Arc::new(Value::Null)));
         assert!(!files.git.repository);
         files.refresh_with(now, |_| panic!("Git already completed for this interval"));
         assert_eq!(rows(&mut files, "ignored", &mut reads), ["", "new"]);
@@ -832,9 +867,9 @@ mod tests {
         };
         assert!(files.panel_root("tree", old, false).is_some());
         // The last panel closes while the user's Expand all is still waiting.
-        files
-            .project
-            .expand_all("src", &mut |_| Err(proteus_extension::HttpPending.into()));
+        files.project.expand_all("src", &mut |_: &str| {
+            Err(proteus_extension::HttpPending.into())
+        });
         files.closed(&mut host, "tree");
         files
             .render(&mut host, "document", Surface::Document, Some("note.rs"))

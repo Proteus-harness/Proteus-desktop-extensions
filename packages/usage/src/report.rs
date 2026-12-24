@@ -17,7 +17,7 @@ pub fn model_filter() -> String {
 
 // Only scalar aggregates survive each ledger read. Each reported request
 // contributes one vote to the mean, irrespective of the size of its prompt.
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 pub struct Average {
     sum: f64,
     pub n: usize,
@@ -27,6 +27,11 @@ impl Average {
     fn add(&mut self, ratio: f64) {
         self.sum += ratio;
         self.n += 1;
+    }
+
+    fn valid(&self) -> bool {
+        // Each measured request contributes one fraction in [0, 1].
+        (0.0..=self.n as f64).contains(&self.sum)
     }
 
     pub fn percent(&self) -> String {
@@ -44,7 +49,7 @@ pub fn rate(ratio: f64) -> String {
     )
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 pub struct Totals {
     pub input: Option<i64>,
     pub output: Option<i64>,
@@ -60,7 +65,7 @@ pub struct Totals {
     pub cost: Option<EstimatedCost>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct EstimatedCost {
     amount: f64,
     pub requests: usize,
@@ -120,6 +125,7 @@ pub fn summarize(requests: &[Value]) -> Totals {
         requests: requests.len(),
         ..Default::default()
     };
+    let mut recent_tariffs = [None; 2];
     for (index, request) in requests.iter().enumerate() {
         let usage = request.at("usage");
         let count = |field| usage.i64(field).filter(|count| *count >= 0);
@@ -154,8 +160,24 @@ pub fn summarize(requests: &[Value]) -> Totals {
             }
         }
         let Some(output) = output else { continue };
+        // A legacy ledger can interleave the main model and a helper.
+        // Reuse two borrowed lookups (including unknown models), but keep
+        // pricing each row separately in the original summation order.
+        let model = request.at("model").str("model");
+        let rate = match recent_tariffs {
+            [Some((name, rate)), _] if name == model => rate,
+            [_, Some((name, rate))] if name == model => {
+                recent_tariffs.swap(0, 1);
+                rate
+            }
+            _ => {
+                let rate = tariff(model);
+                recent_tariffs = [Some((model, rate)), recent_tariffs[0]];
+                rate
+            }
+        };
         if let Some(cost) = price(
-            request.at("model").str("model"),
+            rate,
             input,
             output,
             raw_cached.unwrap_or(0),
@@ -169,14 +191,20 @@ pub fn summarize(requests: &[Value]) -> Totals {
     total
 }
 
+fn tariff(model: &str) -> Option<&'static [f64; 4]> {
+    #[cfg(test)]
+    TARIFF_LOOKUPS.set(TARIFF_LOOKUPS.get() + 1);
+    RATES.iter().find_map(|(name, rate)| (*name == model).then_some(rate))
+}
+
 fn price(
-    model: &str,
+    rate: Option<&[f64; 4]>,
     input: i64,
     output: i64,
     cached: i64,
     written: impl FnOnce() -> i64,
 ) -> Option<f64> {
-    let (_, rate) = RATES.iter().find(|(name, _)| *name == model)?;
+    let rate = rate?;
     // This field is only used for pricing. Unknown models still contribute
     // displayed token totals without examining their cache-write counter.
     let written = written();
@@ -225,7 +253,9 @@ struct Group<'a> {
 // individual requests, including the per-request long-input threshold.
 pub fn summary(snapshot: &Value) -> Result<Totals> {
     let mut total = Totals::deserialize(snapshot)?;
-    if total.mean.n > total.requests
+    if !total.mean.valid()
+        || !total.recent.valid()
+        || total.mean.n > total.requests
         || total.cache_unmeasured > total.requests - total.mean.n
         || total.recent.n > WINDOW.min(total.mean.n)
         || total.cache_hits > total.cache_input
@@ -242,11 +272,21 @@ pub fn summary(snapshot: &Value) -> Result<Totals> {
     else {
         bail!("invalid usage groups");
     };
+    // Core emits one bucket per (model, long input). A replayed bucket
+    // can pass the total request bound when other requests are unpriced.
+    let mut seen = [[false; 2]; RATES.len()];
     for group in groups {
         let g = Group::deserialize(group)?;
-        let Some((_, rate)) = RATES.iter().find(|(name, _)| *name == g.model) else {
+        let Some((index, (_, rate))) = RATES
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| *name == g.model)
+        else {
             bail!("unrequested usage model");
         };
+        if std::mem::replace(&mut seen[index][usize::from(g.long)], true) {
+            bail!("duplicate usage group");
+        }
         let estimate = total.cost.get_or_insert_with(EstimatedCost::default);
         if g.requests == 0
             || g.requests > total.requests - estimate.requests
@@ -278,6 +318,56 @@ mod tests {
 
     fn percent(total: &Totals) -> Option<String> {
         total.cache_hit_percent().map(|n| n.to_string())
+    }
+
+    #[test]
+    fn compact_summary_rejects_impossible_measured_cache_averages() {
+        let baseline = json!({
+            "requests":2,"input":100,"output":3,"cache_input":100,"cache_hits":75,
+            "cache_unmeasured":0,"last":1,
+            "mean":{"n":2,"sum":1.5},"recent":{"n":1,"sum":1},"groups":[]
+        });
+        let valid = summary(&baseline).unwrap();
+        assert_eq!(valid.mean.percent(), "75 %");
+        assert_eq!(valid.recent.percent(), "100 %");
+        for (field, average) in [
+            ("mean", json!({"n":2,"sum":2.5})),
+            ("mean", json!({"n":2,"sum":-1})),
+            ("recent", json!({"n":1,"sum":1.5})),
+            ("recent", json!({"n":0,"sum":0.5})),
+        ] {
+            let mut snapshot = baseline.clone();
+            snapshot[field] = average;
+            assert!(summary(&snapshot).is_err(), "accepted inconsistent {field}: {snapshot}");
+        }
+    }
+
+    #[test]
+    fn compact_summary_rejects_duplicated_tariff_buckets_without_merging_long_and_short() {
+        let group = |model, long, fresh| json!({
+            "model":model, "long":long, "requests":1,
+            "fresh":fresh, "cached":0, "written":0, "output":7
+        });
+        let mut snapshot = json!({
+            "requests":4, "input":1_300_000, "output":28,
+            "cache_input":0, "cache_hits":0, "cache_unmeasured":4, "last":null,
+            "mean":{"n":0,"sum":0}, "recent":{"n":0,"sum":0}, "groups":[
+                group("gpt-6-astra", false, 1000),
+                group("gpt-5.6", false, 2000),
+                group("gpt-6-astra", true, 300_000)
+            ]
+        });
+        let valid = summary(&snapshot).unwrap().cost.unwrap();
+        assert_eq!(valid.requests, 3);
+        assert_eq!(valid.display(), "$6.019015");
+        for duplicate in [
+            group("gpt-6-astra", false, 1000),
+            group("gpt-6-astra", true, 300_000),
+        ] {
+            snapshot["groups"].as_array_mut().unwrap().push(duplicate);
+            assert!(summary(&snapshot).is_err(), "accepted a replayed pricing bucket");
+            snapshot["groups"].as_array_mut().unwrap().pop();
+        }
     }
 
     #[test]
@@ -336,11 +426,11 @@ mod tests {
     #[test]
     fn long_context_keeps_tariff_and_invalid_cache_has_no_price() {
         assert_eq!(
-            money(price("gpt-6-astra", 300_000, 100, 0, || 0).unwrap()),
+            money(price(tariff("gpt-6-astra"), 300_000, 100, 0, || 0).unwrap()),
             "$6.0075"
         );
-        assert_eq!(price("gpt-6-astra", 5, 1, 6, || 0), None);
-        assert_eq!(price("gpt-6-astra", 5, 1, 4, || 2), None);
+        assert_eq!(price(tariff("gpt-6-astra"), 5, 1, 6, || 0), None);
+        assert_eq!(price(tariff("gpt-6-astra"), 5, 1, 4, || 2), None);
     }
 }
 
@@ -370,4 +460,67 @@ fn compact_totals_price_the_same_requests_as_the_full_report() {
     let total = summary(&snapshot).unwrap();
     assert_eq!(super::popup(&total), super::popup(&reference));
     assert_eq!(total.cache_coverage(), reference.cache_coverage());
+}
+
+#[cfg(test)]
+thread_local! {
+    static TARIFF_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn long_legacy_ledger_reuses_consecutive_tariff_lookups() {
+    let mut rows = Vec::new();
+    for model in ["gpt-5.6-luna", "external-unknown", "gpt-6-astra"] {
+        rows.extend((0..1024).map(|_| proteus_extension::json!({"model":{"model":model},
+            "usage":{"input_tokens":120,"cached_input_tokens":20,"output_tokens":10}})));
+    }
+    TARIFF_LOOKUPS.set(0);
+    let totals = summarize(&rows);
+    assert_eq!(totals.requests, rows.len());
+    assert_eq!(totals.input, Some(120 * 3072));
+    assert_eq!(totals.output, Some(10 * 3072));
+    assert_eq!(totals.cost.unwrap().requests, 2048);
+    let lookups = TARIFF_LOOKUPS.get();
+    eprintln!("3072 legacy ledger rows: {lookups} tariff table scans");
+    assert_eq!(lookups, 3);
+}
+
+#[cfg(test)]
+#[test]
+fn interleaved_legacy_model_rows_only_resolve_each_recurrent_tariff_once() {
+    // A main chat and a helper can alternate entries in the same ledger.
+    let (first, first_rate) = RATES[0];
+    let (second, second_rate) = RATES[4];
+    for model in [Some((second, &second_rate)), None] {
+        let other = model.map_or("external-unknown", |(name, _)| name);
+        let mut expected = 0.;
+        let mut rows = Vec::new();
+        for index in 0..4096 {
+            let (name, rate) = if index % 2 == 0 {
+                (first, Some(&first_rate))
+            } else {
+                (other, model.map(|(_, rate)| rate))
+            };
+            let input = if index % 3 == 0 { SPLIT + 29 } else { 193 };
+            let output = 10 + (index % 11) as i64;
+            if let Some(cost) = price(rate, input, output, 9, || 2) {
+                expected += cost;
+            }
+            rows.push(proteus_extension::json!({"model":{"model":name},"usage":{
+                "input_tokens":input,"output_tokens":output,"cached_input_tokens":9,
+                "cache_creation_input_tokens":2,
+            }}));
+        }
+
+        TARIFF_LOOKUPS.set(0);
+        let totals = summarize(&rows);
+        let cost = totals.cost.unwrap();
+        assert_eq!(totals.requests, rows.len());
+        assert_eq!(cost.requests, if model.is_some() { 4096 } else { 2048 });
+        assert_eq!(cost.amount.to_bits(), expected.to_bits(), "price order changed");
+        let lookups = TARIFF_LOOKUPS.get();
+        eprintln!("4096 alternating legacy rows: {lookups} tariff scans");
+        assert_eq!(lookups, 2);
+    }
 }

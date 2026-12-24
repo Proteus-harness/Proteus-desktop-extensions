@@ -57,12 +57,19 @@ pub(super) fn args_key(tool: &Value) -> &'static str {
 
 pub(super) fn compact_plan_inputs(entries: &mut [Value]) {
     for entry in entries {
-        let Some(tool) = entry.get_mut("tool") else {
+        let Some(update) = Update::read(entry.at("tool")) else {
+            // Plan only reads its own tool rows and the position of each user
+            // turn. Keep other positions for splices, not their transcript data.
+            if entry.str("role") == "user"
+                && let Value::Object(fields) = entry
+            {
+                fields.retain(|key, _| key == "role");
+            } else {
+                *entry = Value::Null;
+            }
             continue;
         };
-        let Some(update) = Update::read(tool) else {
-            continue;
-        };
+        let tool = &mut entry["tool"];
         // Neither reader can select a rejected update. Keep the row and
         // user boundary: later splices address positions and replace whole rows.
         if update == Update::Rejected {

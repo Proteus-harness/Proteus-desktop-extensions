@@ -25,7 +25,8 @@ pub fn file(path: &str, symlink: bool) -> &'static str {
     let Some((stem, ext)) = name.rsplit_once('.').filter(|(_, ext)| !ext.is_empty()) else {
         return file_name_icon(name).unwrap_or("file");
     };
-    let suffix = crate::paths::catalog_suffix(ext);
+    let mut scratch = [0; 16];
+    let suffix = crate::paths::catalog_suffix(ext, &mut scratch);
     let suffix = suffix.as_ref();
     if matches!(suffix, "yaml" | "yml")
         && (name.starts_with("docker-compose.")

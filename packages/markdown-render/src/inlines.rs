@@ -25,6 +25,9 @@ fn literal_paragraph(source: &str) -> bool {
     bytes.iter().enumerate().all(|(i, &byte)| match byte {
         // GFM also links bare www. names, including mixed case.
         b'.' => i < 3 || !bytes[i - 3..i].eq_ignore_ascii_case(b"www"),
+        // File paths are literal; keep protocol and double-slash names
+        // on the GFM path, where the parser owns their interpretation.
+        b'/' => bytes.get(i + 1) != Some(&b'/'),
         b' ' | b',' | b'!' | b'?' | b':' | b';' | b'-' | b'(' | b')' => true,
         _ => !byte.is_ascii() || byte.is_ascii_alphanumeric(),
     })
@@ -67,7 +70,13 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<O
     // trees are excluded), and retain punctuation at the original boundaries.
     // The GFM compiler continues to suppress all authored raw HTML.
     let prefix = token_prefix(source);
-    let mut rewritten = String::with_capacity(source.len());
+    // GFM only needs short placeholders, not the formula bodies. The
+    // parser gave us non-overlapping spans and at most MAX_INLINES of them.
+    let rewritten_len = maths.iter().enumerate().fold(source.len(), |len, (index, math)| {
+        let digits = index.max(1).ilog10() as usize + 1;
+        len - math.range.len() + prefix.len() + digits + 1
+    });
+    let mut rewritten = String::with_capacity(rewritten_len);
     let mut end = 0;
     for (index, math) in maths.iter().enumerate() {
         rewritten.push_str(&source[end..math.range.start]);
@@ -75,6 +84,8 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<O
         end = math.range.end;
     }
     rewritten.push_str(&source[end..]);
+    #[cfg(test)]
+    REWRITTEN_SIZE.set((rewritten.len(), rewritten.capacity()));
     let html = compile(&rewritten)?.into_boxed_str();
     // Expansion can grow the final HTML back to the original source size
     // or larger. It only needs the compiled HTML and the original slices.
@@ -82,35 +93,41 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<O
     // HTML order may differ from source order (GFM footnotes). Unreferenced
     // footnote definitions emit nothing. Scan once and retain only visible
     // slots instead of assuming all parser nodes survive in source order.
-    let mut output = String::new();
+    let math_count = maths.len();
+    let placeholders = html.match_indices(&prefix).filter_map(|(start, token)| {
+        let index_start = start + token.len();
+        let length = html[index_start..].find(':')?;
+        let end = index_start + length + 1;
+        let index = html[index_start..end - 1].parse::<usize>().ok()?;
+        (index < math_count).then_some((start..end, index))
+    });
+    // Size only the fallbacks that actually reached the compiled HTML.
+    // Unreferenced footnotes do not require any body or output allocation.
+    let expanded_len = placeholders.clone().fold(html.len(), |len, (token, index)| {
+        let text = &source[maths[index].range.clone()];
+        len - token.len() + fallback_len(index, text)
+    });
+    let mut output = String::with_capacity(if expanded_len == html.len() {
+        0
+    } else {
+        expanded_len
+    });
     let mut cursor = 0;
     let mut slot_count = 0;
-    for (start, _) in html.match_indices(&prefix) {
-        let index_start = start + prefix.len();
-        let Some(length) = html[index_start..].find(':') else {
-            continue;
-        };
-        let Ok(index) = html[index_start..index_start + length].parse::<usize>() else {
-            continue;
-        };
-        let Some(math) = maths.get_mut(index) else {
-            continue;
-        };
-        // Unreferenced footnotes may yield no slots at all. In that case keep
-        // the compiled HTML and the empty wire array without a slot buffer.
-        if cursor == 0 {
-            output.reserve_exact(html.len());
-        }
+    for (token, index) in placeholders {
+        let math = &mut maths[index];
         let slot = math.slot.get_or_insert_with(|| {
             slot_count += 1;
             format!("inline-{index}").into_boxed_str()
         });
-        output.push_str(&html[cursor..start]);
+        output.push_str(&html[cursor..token.start]);
         push_inline_fallback(&mut output, slot, &source[math.range.clone()]);
-        cursor = index_start + length + 1;
+        cursor = token.end;
     }
     let html = if cursor != 0 {
         output.push_str(&html[cursor..]);
+        #[cfg(test)]
+        EXPANDED_SIZE.set((output.len(), output.capacity()));
         drop(html);
         output
     } else {
@@ -161,12 +178,17 @@ fn unescaped_dollars(source: &str) -> impl Iterator<Item = usize> + '_ {
 fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     // Escaped/currency-only input needs no buffer. The common single complete
     // formula also needs no context tree: its delimiters bound the whole input.
-    if unescaped_dollars(source).nth(1).is_none() {
+    let mut dollars = unescaped_dollars(source);
+    let Some((open, close)) = dollars.next().zip(dollars.next()) else {
         return Ok(None);
-    }
-    if inline_body(source).is_some_and(|body| !body.contains(['$', '\r', '\n'])) {
+    };
+    if inline_body(source).is_some_and(|body| !body.contains(['$', '\r', '\n']))
+        || plain_formula_paragraph(source, open, close)
+    {
         return Ok(Some(Cow::Borrowed(source)));
     }
+    #[cfg(test)]
+    GUARDED_GFM_PARSE_COUNT.set(GUARDED_GFM_PARSE_COUNT.get() + 1);
     let root = markdown::to_mdast(source, &markdown::ParseOptions::gfm())
         .map_err(|error| anyhow!("{error}"))?;
     // An all-formula prefix needs no offsets. Keep accepted delimiters only
@@ -222,6 +244,25 @@ fn guarded_source(source: &str) -> Result<Option<Cow<'_, str>>> {
     Ok(Some(guarded))
 }
 
+// A single formula embedded in one plain paragraph needs no preliminary
+// GFM tree: the same two delimiters necessarily live in a text node.
+// Keep this deliberately narrow; links, escape sequences, any other
+// dollar, punctuation with Markdown semantics and additional lines use
+// the original parser. The subsequent math parse still owns the spans.
+fn plain_formula_paragraph(source: &str, open: usize, close: usize) -> bool {
+    source.starts_with(char::is_alphabetic)
+        && inline_body(&source[open..=close]).is_some()
+        && !source
+            .as_bytes()
+            .get(close + 1)
+            .is_some_and(u8::is_ascii_digit)
+        && source.char_indices().all(|(offset, ch)| match ch {
+            '$' => offset == open || offset == close,
+            ' ' | ',' | '!' | '?' | ':' | ';' | '(' | ')' | '-' | '+' | '^' | '=' => true,
+            ch => ch.is_alphanumeric(),
+        })
+}
+
 fn token_prefix(source: &str) -> String {
     const MARKER: &str = ":PROTEUSINLINE";
     // Collect authored numeric namespaces in one source scan. Appending X's
@@ -241,7 +282,14 @@ fn token_prefix(source: &str) -> String {
     format!("{MARKER}{nonce}X")
 }
 
+#[cfg(test)]
+thread_local! {
+    static INLINE_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn compile(source: &str) -> Result<String> {
+    #[cfg(test)]
+    INLINE_COMPILES.set(INLINE_COMPILES.get() + 1);
     markdown::to_html_with_options(source, &markdown::Options::gfm())
         .map_err(|error| anyhow!("{error}"))
 }
@@ -270,15 +318,32 @@ fn math_span(math: &InlineMath, source: &str) -> Option<Math> {
     Some(Math { range, slot: None })
 }
 
+const FALLBACK_OPEN: &str = "<span data-content=\"";
+const FALLBACK_BODY: &str = "\">";
+const FALLBACK_CLOSE: &str = "</span>";
+
+fn fallback_len(index: usize, source: &str) -> usize {
+    let slot_len = "inline-".len() + index.max(1).ilog10() as usize + 1;
+    // TEXT escaping expands only these ASCII bytes, independent of UTF-8.
+    let extra = source.bytes().map(|byte| match byte {
+        b'&' => 4,
+        b'<' | b'>' => 3,
+        _ => 0,
+    }).sum::<usize>();
+    FALLBACK_OPEN.len() + slot_len + FALLBACK_BODY.len() + source.len() + extra + FALLBACK_CLOSE.len()
+}
+
 fn push_inline_fallback(html: &mut String, slot: &str, source: &str) {
-    const OPEN: &str = "<span data-content=\"";
-    const BODY: &str = "\">";
-    const CLOSE: &str = "</span>";
-    html.push_str(OPEN);
+    html.push_str(FALLBACK_OPEN);
     html.push_str(slot);
-    html.push_str(BODY);
+    html.push_str(FALLBACK_BODY);
     super::escape::push::<{ super::escape::TEXT }>(source, html, "");
-    html.push_str(CLOSE);
+    html.push_str(FALLBACK_CLOSE);
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPANDED_SIZE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -286,6 +351,79 @@ mod tests {
     use super::*;
     fn math(source: &str) -> Arc<Value> {
         render("prose-0", source, Some("latex")).unwrap().unwrap()
+    }
+
+    #[test]
+    fn long_formulas_do_not_reserve_their_source_size_for_gfm_placeholders() {
+        let expression = format!("{}x", "x+".repeat(8191));
+        let source = format!("Given ${expression}$ then ").repeat(64);
+        let widget = math(&source);
+        let slots = widget["inlines"].as_array().unwrap();
+        assert_eq!(slots.len(), 64);
+        assert!(slots.iter().all(|slot| slot["source"] == expression));
+        assert!(widget["html"].as_str().unwrap().contains(r#"data-content="inline-63""#));
+        let (len, capacity) = REWRITTEN_SIZE.get();
+        assert!(source.len() > 1024 * 1024 && len < 4096);
+        assert_eq!(capacity, len, "GFM placeholder buffer reserved {capacity} bytes for {len}");
+    }
+
+    #[test]
+    fn visible_inline_fallbacks_do_not_keep_geometric_html_slack() {
+        let expression = "x + α < β & x > γ + ".repeat(640) + "ζ";
+        let source = format!("Given ${expression}$ then ").repeat(53);
+        let widget = math(&source);
+        let slots = widget["inlines"].as_array().unwrap();
+        assert_eq!(slots.len(), 53);
+        assert!(slots.iter().all(|slot| slot["source"] == expression));
+        let html = widget["html"].as_str().unwrap();
+        assert!(html.contains("x + α &lt; β &amp; x &gt; γ"));
+        assert_eq!(html.matches("data-content=").count(), 53);
+        let (len, capacity) = EXPANDED_SIZE.get();
+        assert_eq!(len, html.len());
+        assert!(len > 1024 * 1024);
+        eprintln!("inline fallback HTML: {len} bytes, capacity {capacity}");
+        assert_eq!(capacity, len);
+    }
+
+    #[test]
+    fn plain_prose_keeps_one_inline_slot_without_building_a_preflight_tree() {
+        let mut renders = 0;
+        GUARDED_GFM_PARSE_COUNT.set(0);
+        for (left, right) in [
+            ("This gives ", " as the result"),
+            ("Итого ", " на строке"),
+            ("Answer: ", " !"),
+        ] {
+            for body in ["x", "x^2 + y^2 = 1", "F(x) = 42"] {
+                let source = format!("{left}${body}${right}");
+                let widget = math(&source);
+                assert_eq!(widget["inlines"].as_array().unwrap().len(), 1);
+                assert_eq!(widget["inlines"][0]["source"], body);
+                assert!(widget["html"].as_str().unwrap().contains("inline-0"));
+                renders += 1;
+            }
+        }
+        let parses = GUARDED_GFM_PARSE_COUNT.get();
+        eprintln!("{renders} ordinary formula renders, preflight GFM trees built: {parses}");
+        assert_eq!(parses, 0);
+    }
+
+    #[test]
+    fn link_and_markup_contexts_keep_gfm_preflight() {
+        let inputs = [
+            "See [label $10](https://example.org) and $x$",
+            "See `$example$` and $x$",
+            "Price $100 then $2",
+            "See $x$2",
+            "See $x$\nnext",
+            "See $x$ and www.example.org",
+            "See $x$ then $y$",
+        ];
+        GUARDED_GFM_PARSE_COUNT.set(0);
+        for source in inputs {
+            guarded_source(source).unwrap();
+        }
+        assert_eq!(GUARDED_GFM_PARSE_COUNT.get(), inputs.len());
     }
 
     #[test]
@@ -540,4 +678,46 @@ mod link_regressions {
         assert!(!html.contains("href=\"https://code.example"));
         assert!(html.contains("href=\"/tmp/fixture.rs:12\""));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REWRITTEN_SIZE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static GUARDED_GFM_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn plain_paths_keep_the_literal_prose_projection() {
+    let long = format!("Файлы {}готовы", "src/crates/main.rs, ".repeat(4096));
+    let inputs = [
+        "Открой src/crates/main.rs потом doc/setup.md",
+        "Release 09/2026 включает docs/install",
+        "Use example.test/path without an explicit protocol",
+        "Локальный путь /usr/share/app, затем том",
+        long.as_str(),
+    ];
+    INLINE_COMPILES.set(0);
+    for input in inputs {
+        let root = render("fixture", input, None).unwrap().unwrap();
+        let expected = markdown::to_html_with_options(input, &markdown::Options::gfm()).unwrap();
+        assert_eq!(root["html"], expected);
+    }
+    let compiles = INLINE_COMPILES.get();
+    eprintln!("{} path paragraphs used {compiles} Markdown compiles", inputs.len());
+    assert_eq!(compiles, 0);
+
+    for authored in [
+        "Open https://example.test/path",
+        "Ссылка HTTP://example.test/path",
+        "Рядом www.example.test/path",
+        "Опция **docs/path**",
+        "Строка <test/>",
+        "Путь //server/share",
+    ] {
+        let root = render("fixture", authored, None).unwrap().unwrap();
+        let expected = markdown::to_html_with_options(authored, &markdown::Options::gfm()).unwrap();
+        assert_eq!(root["html"], expected, "{authored}");
+    }
+    assert_eq!(INLINE_COMPILES.get(), 6, "links and ambiguous markup still go through GFM");
 }

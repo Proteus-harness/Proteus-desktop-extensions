@@ -1219,6 +1219,46 @@ fn retained_render_fanout_preserves_scope_and_freezes_membership_before_callback
 }
 
 #[test]
+fn state_redraw_does_not_snapshot_hidden_panel_addresses() {
+    #[derive(Default)]
+    struct Probe {
+        frames: usize,
+        hidden_refs: usize,
+        inspect: bool,
+    }
+    impl Extension for Probe {
+        fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
+            if self.inspect {
+                assert_eq!(view, "a-visible");
+                self.frames += 1;
+                self.hidden_refs += host.routes.iter()
+                    .filter(|(_, route)| route.hidden)
+                    .map(|(id, _)| Arc::strong_count(id) - 1)
+                    .sum::<usize>();
+            }
+            Ok(())
+        }
+    }
+    let mut host = Host::default();
+    let mut probe = Probe::default();
+    for index in 0..128 {
+        scoped_message(&mut host, &mut probe, json!({"type":"render","context":"window",
+            "session_dir":"/chat","surface":"panel","view":format!("z-hidden-{index:03}"),
+            "hidden":true}));
+    }
+    scoped_message(&mut host, &mut probe, json!({"type":"render","context":"window",
+        "session_dir":"/chat","surface":"panel","view":"a-visible"}));
+    probe.inspect = true;
+    for n in 0..64 {
+        scoped_message(&mut host, &mut probe, json!({"type":"session_update","context":"window",
+            "session_dir":"/chat","update":{"type":"state","state":{"turn":n}}}));
+    }
+    assert_eq!(probe.frames, 64);
+    assert_eq!(probe.hidden_refs, 0, "redraw snapshotted hidden view IDs");
+    assert_eq!(host.routes.len(), 129, "hidden routes must stay mounted");
+}
+
+#[test]
 fn hidden_panel_keeps_its_route_and_sequence_while_other_views_poll() {
     #[derive(Default)]
     struct Probe;
@@ -1853,4 +1893,124 @@ fn render_and_close_share_a_scoped_address_and_restore_the_outer_action() {
     assert_eq!(frames[2]["view"], "inner");
     assert_eq!(frames[2]["argument"], "close.txt");
     assert_eq!(frames[2]["context"], "b");
+}
+
+#[test]
+fn projected_null_to_null_splices_keep_the_mounted_entries_revision() {
+    fn keep_tool_projection(_: &mut [Value]) {}
+    let mut host = Host {
+        // The stock Plan worker opts into an index-preserving projection
+        // and Desktop sends null for updates of unrelated visible tools.
+        project_session_entries: Some(keep_tool_projection),
+        ..Host::default()
+    };
+    let mut extension = Flaky::default();
+    host.handle(
+        &mut extension,
+        json!({"type":"session_snapshot","context":"window","session_dir":"/chat",
+            "state":{},"entries":vec![Value::Null;50_000]}),
+    )
+    .unwrap();
+    host.handle(
+        &mut extension,
+        json!({"type":"render","context":"window","session_dir":"/chat",
+            "view":"plan","surface":"popup"}),
+    )
+    .unwrap();
+    let update = |start, removed, entries| json!({
+        "type":"session_update","context":"window","session_dir":"/chat",
+        "update":{"type":"entries","start":start,"removed":removed,"entries":entries}
+    });
+    let installed = host.mounted_entries_epoch();
+    let event = host.session_event_epoch();
+    let draws = host.sent.borrow().len();
+    let mut invalidations = 0;
+    for index in 49_936..50_000 {
+        let old = host.mounted_entries_epoch();
+        host.handle(&mut extension, update(index, 1, json!([null]))).unwrap();
+        invalidations += usize::from(old != host.mounted_entries_epoch());
+    }
+    eprintln!("{invalidations} projection revisions for 64 unchanged tool slots");
+    assert_eq!(invalidations, 0);
+    assert_eq!(host.mounted_entries_epoch(), installed);
+    assert_eq!(
+        host.session_event_epoch(),
+        event + 64,
+        "metadata still reaches retries"
+    );
+    assert_eq!(
+        host.sent.borrow().len(),
+        draws + 64,
+        "package callbacks are preserved"
+    );
+
+    host.handle(&mut extension, update(49_999, 1, json!([{"role":"user"}])))
+        .unwrap();
+    let changed = host.mounted_entries_epoch();
+    assert_ne!(changed, installed);
+    host.handle(&mut extension, update(50_000, 0, json!([null]))).unwrap();
+    assert_ne!(host.mounted_entries_epoch(), changed, "new slots are real edits");
+    assert_eq!(host.entries.len(), 50_001);
+}
+
+#[test]
+fn an_inert_projected_null_tail_keeps_entry_caches_and_advances_input() {
+    let mut host = Host {
+        project_session_entries: Some(|_| {}),
+        ignores_projected_null_tail: true,
+        ..Host::default()
+    };
+    let mut extension = Flaky::default();
+    host.handle(
+        &mut extension,
+        json!({
+            "type":"session_snapshot","context":"window","session_dir":"/chat",
+            "state":{}, "entries":vec![Value::Null;50_000]
+        }),
+    )
+    .unwrap();
+    host.handle(
+        &mut extension,
+        json!({"type":"render","context":"window",
+        "session_dir":"/chat","view":"plan","surface":"popup"}),
+    )
+    .unwrap();
+    let update = |start, removed, entries| {
+        json!({
+            "type":"session_update","context":"window","session_dir":"/chat",
+            "update":{"type":"entries","start":start,"removed":removed,"entries":entries}
+        })
+    };
+    let installed = host.mounted_entries_epoch();
+    let event = host.session_event_epoch();
+    let draws = host.sent.borrow().len();
+    let mut invalidations = 0;
+    for n in 0..128 {
+        let before = host.mounted_entries_epoch();
+        host.handle(&mut extension, update(50_000 + n, 0, json!([null])))
+            .unwrap();
+        invalidations += usize::from(before != host.mounted_entries_epoch());
+    }
+    assert_eq!(host.entries.len(), 50_128);
+    assert_eq!(
+        invalidations, 0,
+        "each null appended invalidated the whole entries cache"
+    );
+    assert_eq!(host.mounted_entries_epoch(), installed);
+    assert_eq!(host.session_event_epoch(), event + 128);
+    assert_eq!(host.sent.borrow().len(), draws + 128);
+
+    host.handle(&mut extension, update(50_000, 128, json!([])))
+        .unwrap();
+    assert_eq!(host.entries.len(), 50_000);
+    assert_eq!(host.mounted_entries_epoch(), installed);
+    host.handle(&mut extension, update(50_000, 0, json!([{"role":"user"}])))
+        .unwrap();
+    let changed = host.mounted_entries_epoch();
+    assert_ne!(changed, installed);
+    // This insertion shifts the user row's index, unlike an append.
+    host.handle(&mut extension, update(49_999, 0, json!([null])))
+        .unwrap();
+    assert_ne!(host.mounted_entries_epoch(), changed);
+    assert_eq!(host.entries[50_001]["role"], "user");
 }

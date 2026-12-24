@@ -46,6 +46,12 @@ fn control<T: Copy + Into<Value>>(
     select_owned(key, label, options, &id.into(), key)
 }
 
+fn offers_ring_display(host: &Host, configurable_ring: bool) -> bool {
+    // A renderer may support every mode while an older client displays only
+    // the default ring. Don't advertise or dispatch a setting it can't use.
+    configurable_ring && host.has_feature(DISPLAY_FEATURE)
+}
+
 pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
     const HIDDEN: (bool, &str) = (true, "Скрывать");
     const SHOWN: (bool, &str) = (false, "Показывать");
@@ -60,7 +66,7 @@ pub fn page(host: &Host, default_hide: bool, configurable_ring: bool) -> Value {
         (hide != default_hide).then(|| setting_reset("reset_hide_when_empty")),
     );
     let mut rows = vec![visibility];
-    if configurable_ring {
+    if offers_ring_display(host, configurable_ring) {
         let selected = host
             .preferences()
             .get(DISPLAY)
@@ -95,7 +101,7 @@ pub fn action(
             }
         }
         "reset_hide_when_empty" => host.set_visual_preference(HIDE, None)?,
-        DISPLAY if configurable_ring => {
+        DISPLAY if offers_ring_display(host, configurable_ring) => {
             if let Some((display, _)) = known_format(value) {
                 host.set_visual_preference(
                     DISPLAY,
@@ -103,8 +109,29 @@ pub fn action(
                 )?;
             }
         }
-        "reset_ring_display" if configurable_ring => host.set_visual_preference(DISPLAY, None)?,
+        "reset_ring_display" if offers_ring_display(host, configurable_ring) => {
+            host.set_visual_preference(DISPLAY, None)?;
+        }
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn older_hosts_do_not_offer_an_unusable_ring_format() {
+    let mut host = Host::default();
+    let layout = page(&host, true, true);
+    let rows = layout["children"].as_array().unwrap();
+    let display = rows.iter().any(|row| row["id"] == "badge-display");
+    let unsupported_change = action(&mut host, DISPLAY, &json!("number"), true, true);
+    let unsupported_reset = action(&mut host, "reset_ring_display", &Value::Null, true, true);
+    assert_eq!(rows[0]["id"], "badge-visibility");
+    assert_eq!(ring(&host, 50., "warning"),
+        json!({"type":"ring","percent":50.,"tone":"warning"}));
+    assert_eq!(
+        (display, unsupported_change.is_ok(), unsupported_reset.is_ok()),
+        (false, true, true),
+        "older host exposed a ring control or tried to write its setting",
+    );
 }

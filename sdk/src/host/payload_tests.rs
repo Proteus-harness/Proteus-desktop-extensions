@@ -299,6 +299,41 @@ fn partial_collapse_releases_spare_slots_without_shrinking_each_edit() {
 }
 
 #[test]
+fn gradual_history_contraction_releases_the_old_window_high_water_mark() {
+    let (mut host, mut extension) = (Host::default(), Observe::default());
+    let entries = (0..32_768).map(|row| json!(row)).collect();
+    host.handle(
+        &mut extension,
+        snapshot("/one", Value::Null, Value::Array(entries)),
+    )
+    .unwrap();
+    let initial = host.entries.capacity();
+    let tail_edit = |start, removed, entries: Vec<Value>| {
+        json!({"type":"session_update", "context":"fixture", "session_dir":"/one",
+            "update":{"type":"entries","start":start,"removed":removed,"entries":entries}})
+    };
+    for step in 1..=6 {
+        let remaining = 32_768 - step * 4096;
+        host.handle(&mut extension, tail_edit(remaining, 4096, vec![]))
+            .unwrap();
+        assert_eq!(host.entries.len(), remaining);
+        if step < 6 {
+            assert_eq!(host.entries.capacity(), initial);
+        }
+    }
+    assert_eq!(host.entries[0], json!(0));
+    assert_eq!(host.entries[8191], json!(8191));
+    let slots = host.entries.capacity();
+    assert!(slots <= 16_384, "old slots retained: {slots}");
+    let head = host.entries.as_ptr();
+    host.handle(&mut extension, tail_edit(8192, 0, vec![json!(8192)]))
+        .unwrap();
+    assert_eq!(host.entries.as_ptr(), head);
+    assert_eq!(host.entries.capacity(), slots);
+    assert_eq!(host.entries[8192], json!(8192));
+}
+
+#[test]
 fn missing_and_mistyped_projections_keep_permissive_input_semantics() {
     let (mut host, mut extension) = (Host::default(), Observe::default());
     for state in [

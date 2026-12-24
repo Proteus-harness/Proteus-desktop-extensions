@@ -163,7 +163,7 @@ fn repeated_appends_keep_the_completed_segment_buffer_in_place() {
     source.push_str("Tail");
     let mut document = Document::default();
     document
-        .render_shared(&super::test_input(&source), std::iter::empty())
+        .render_shared(&super::test_input(&source))
         .unwrap();
     let prefix = document.prefix.bytes;
     assert_eq!(document.prefix.segments, 799);
@@ -172,7 +172,7 @@ fn repeated_appends_keep_the_completed_segment_buffer_in_place() {
     for _ in 0..32 {
         source.push_str(" word");
         document
-            .render_shared(&super::test_input(&source), std::iter::empty())
+            .render_shared(&super::test_input(&source))
             .unwrap();
         assert_eq!(document.segments.as_ptr(), storage);
         assert_eq!(document.parsed_bytes, source.len() - prefix);
@@ -362,7 +362,7 @@ fn long_stream_skips_the_verified_fence_when_screening_footnotes() {
     let mut source = format!("{stable}\n\nTail");
     let mut document = Document::default();
     document
-        .render_shared(&super::test_input(&source), std::iter::empty())
+        .render_shared(&super::test_input(&source))
         .unwrap();
     let mut full_bytes = 0;
     let mut tail_bytes = 0;
@@ -373,7 +373,7 @@ fn long_stream_skips_the_verified_fence_when_screening_footnotes() {
         full_bytes += source.len();
         tail_bytes += source.len() - document.prefix.footnote_search_start(&source);
         document
-            .render_shared(&super::test_input(&source), std::iter::empty())
+            .render_shared(&super::test_input(&source))
             .unwrap();
     }
     assert_eq!(full_bytes, 4_205_856);

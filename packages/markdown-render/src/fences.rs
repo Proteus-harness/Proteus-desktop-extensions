@@ -10,22 +10,15 @@ pub(super) struct Fence<'a> {
     pub range: Range<usize>,
     pub language: String,
     pub body: Body<'a>,
+    complete: bool,
 }
 
 /// Only a completed, registered fence may delegate to a child renderer.
 /// Indented code and unfinished fences use the parser's normalized buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Body<'a> {
-    // Borrow only from a verified closed fence; the parser owns its
-    // normalized buffer for indented or unfinished code.
     Code(Cow<'a, str>),
-    Child(&'a str),
-}
-
-impl Body<'_> {
-    pub(super) fn completed(&self) -> bool {
-        matches!(self, Self::Code(Cow::Borrowed(_)) | Self::Child(_))
-    }
+    Child(Cow<'a, str>),
 }
 
 /// A prose cut also ends a run of zero or more routed blocks. Record its
@@ -65,10 +58,10 @@ pub(super) fn parse<'a>(
     languages: &RenderLanguages<'_>,
     check_prose_start: bool,
 ) -> Parsed<'a> {
-    // A single line starting with a letter can only open a paragraph.
-    // Inline Markdown is still rendered by the HTML parser. With no line
-    // break this cannot contain a subsequent block or a prose split.
-    if check_prose_start && text.starts_with(char::is_alphabetic) && !text.contains(['\r', '\n']) {
+    // If every nonempty line starts with a letter and there is no blank
+    // separator, this is ordinary wrapped prose, not another routed block.
+    // Inline Markdown still goes through the HTML renderer.
+    if check_prose_start && only_letter_started_lines(text) {
         return Parsed {
             prose_at_start: true,
             ..Parsed::default()
@@ -88,9 +81,18 @@ pub(super) fn parse<'a>(
     {
         return Parsed::default();
     }
+    // Inline fence/definition spellings can unnecessarily trigger the
+    // marker preflight on an initial render, too. After that cheap check,
+    // prove there is only wrapped prose before constructing the routing AST.
+    // Unlike a continuation, an initial parse does not report prose_at_start.
+    if !check_prose_start && only_letter_started_lines(text) {
+        return Parsed::default();
+    }
     let mut options = markdown::ParseOptions::gfm();
     // Block routing uses display math; prose handles inline math independently.
     options.constructs.math_flow = true;
+    #[cfg(test)]
+    ROUTING_TREES.set(ROUTING_TREES.get() + 1);
     let Ok(root) = markdown::to_mdast(text, &options) else {
         return Parsed::default();
     };
@@ -122,9 +124,7 @@ pub(super) fn parse<'a>(
             if let Some(block) = fence(text, node, languages, ordinal) {
                 start = block.range.end;
                 // A completed fence at EOF can still change on the next append.
-                if block.body.completed()
-                    && matches!(text.as_bytes().get(start), Some(b'\r' | b'\n'))
-                {
+                if block.complete && matches!(text.as_bytes().get(start), Some(b'\r' | b'\n')) {
                     parsed.retain_through(start);
                 }
                 parsed.blocks.push(block);
@@ -164,12 +164,33 @@ fn fence<'a>(
     let range = position.start.offset..position.end.offset;
     let raw = text.get(range.clone())?;
     let closed = closed_source(raw).map(|source| &raw[source]);
-    let (language, body) = if let Node::Code(code) = node {
+    let indented_opening = position.start.column > 1 || raw.starts_with(' ');
+    let (language, body) = if let Node::Code(mut code) = node {
         let mut language = code.lang.unwrap_or_default();
         language.make_ascii_lowercase();
         let body = match closed {
-            Some(source) if languages.can_embed(&language) => Body::Child(source),
-            Some(source) => Body::Code(Cow::Borrowed(source)),
+            Some(source) => {
+                let source = if indented_opening {
+                    // CommonMark removes at most the opening fence's indentation
+                    // from each content line. The parser has already done this,
+                    // including tabs; restore the final physical break it omits.
+                    if source.ends_with("\r\n") {
+                        code.value.push_str("\r\n");
+                    } else if source.ends_with('\n') {
+                        code.value.push('\n');
+                    } else if source.ends_with('\r') {
+                        code.value.push('\r');
+                    }
+                    Cow::Owned(code.value)
+                } else {
+                    Cow::Borrowed(source)
+                };
+                if languages.can_embed(&language) {
+                    Body::Child(source)
+                } else {
+                    Body::Code(source)
+                }
+            }
             None => Body::Code(Cow::Owned(code.value)),
         };
         (language, body)
@@ -178,7 +199,7 @@ fn fence<'a>(
         // unfinished formula in prose, including its opening delimiter.
         let source = closed?;
         match languages.math {
-            Some(language) => (language.to_owned(), Body::Child(source)),
+            Some(language) => (language.to_owned(), Body::Child(Cow::Borrowed(source))),
             None => ("latex".to_owned(), Body::Code(Cow::Borrowed(source))),
         }
     };
@@ -187,6 +208,7 @@ fn fence<'a>(
         range,
         language,
         body,
+        complete: closed.is_some(),
     })
 }
 
@@ -200,6 +222,21 @@ fn after_line_ending(text: &str) -> Option<&str> {
 
 fn after_next_line_ending(text: &str) -> Option<&str> {
     after_line_ending(&text[text.find(LINE_ENDINGS)?..])
+}
+
+fn only_letter_started_lines(mut text: &str) -> bool {
+    loop {
+        if !text.starts_with(char::is_alphabetic) {
+            return false;
+        }
+        let Some(rest) = after_next_line_ending(text) else {
+            return true;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        text = rest;
+    }
 }
 
 fn has_blank_line(mut text: &str) -> bool {
@@ -241,9 +278,15 @@ fn is_prose(node: &markdown::mdast::Node) -> bool {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static OPENING_LINE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn closed_source(raw: &str) -> Option<Range<usize>> {
-    let first_end = raw.len() - after_next_line_ending(raw)?.len();
-    let opening = raw[..first_end].trim_start_matches(' ');
+    // Indented code can have a very long ordinary first line. Identify
+    // a possible opening marker before searching for the line ending.
+    let opening = raw.trim_start_matches(' ');
     let marker = opening.as_bytes().first().copied()?;
     if !matches!(marker, b'`' | b'~' | b'$') {
         return None;
@@ -252,6 +295,9 @@ fn closed_source(raw: &str) -> Option<Range<usize>> {
     if length < if marker == b'$' { 2 } else { 3 } {
         return None;
     }
+    #[cfg(test)]
+    OPENING_LINE_SEARCHES.set(OPENING_LINE_SEARCHES.get() + 1);
+    let first_end = raw.len() - after_next_line_ending(raw)?.len();
     let end = raw.trim_end_matches(LINE_ENDINGS);
     let closing_start = end.rfind(LINE_ENDINGS)? + 1;
     if closing_start < first_end {
@@ -274,6 +320,30 @@ fn closed_source(raw: &str) -> Option<Range<usize>> {
 #[cfg(test)]
 mod line_ending_tests {
     use super::{Body, RenderLanguages, closed_source, parse};
+
+    #[test]
+    fn indented_fences_remove_only_the_opening_indentation() {
+        let registered = ["mermaid".into()];
+        let languages = RenderLanguages::new(&registered);
+        for newline in ["\n", "\r\n", "\r"] {
+            for language in ["mermaid", "python"] {
+                let text = ["  ~~~", "  a", "    b", " c", "  ~~~", ""]
+                    .join(newline)
+                    .replacen("~~~", &format!("~~~{language}"), 1);
+                let parsed = parse(&text, 0, &languages, false);
+                assert_eq!(parsed.blocks.len(), 1, "{text:?}");
+                let body = match &parsed.blocks[0].body {
+                    Body::Code(source) => source.as_ref(),
+                    Body::Child(source) => &source[..],
+                };
+                assert_eq!(body, ["a", "  b", "c", ""].join(newline), "{text:?}");
+                assert!(
+                    parsed.retained_end > 0,
+                    "closed fence must remain cacheable"
+                );
+            }
+        }
+    }
 
     #[test]
     fn single_line_prose_fast_path_matches_gfm_block_parser() {
@@ -314,6 +384,25 @@ mod line_ending_tests {
     }
 
     #[test]
+    fn indented_code_with_a_long_first_line_needs_no_fence_line_scan() {
+        let policy = RenderLanguages::new(&["mermaid"]);
+        let payload = "данные 🧪 ".repeat(16_384);
+        let source = format!("    {payload}");
+        super::OPENING_LINE_SEARCHES.set(0);
+        let parsed = parse(&source, 1, &policy, false);
+        let [block] = parsed.blocks.as_slice() else { panic!("missing indented code") };
+        assert!(matches!(&block.body, Body::Code(std::borrow::Cow::Owned(code)) if code == &payload));
+        let scans = super::OPENING_LINE_SEARCHES.get();
+        eprintln!("{}-byte indented code: {scans} fence line scans", source.len());
+        assert_eq!(scans, 0);
+
+        let valid = "   ```mermaid\r\nΑ-->β\r\n```";
+        let parsed = parse(valid, 1, &policy, false);
+        assert_eq!(parsed.blocks[0].body, Body::Child("Α-->β\r\n".into()));
+        assert_eq!(super::OPENING_LINE_SEARCHES.get(), 1);
+    }
+
+    #[test]
     fn registered_fences_keep_parser_offsets_and_original_payload() {
         for separator in ["\n", "\r\n", "\r"] {
             let source = format!("```MeRmAiD{separator}α --> β{separator}```");
@@ -326,7 +415,10 @@ mod line_ending_tests {
             assert_eq!(document.blocks.len(), 1);
             let fence = &document.blocks[0];
             assert_eq!(fence.language, "mermaid");
-            assert_eq!(fence.body, Body::Child(&format!("α --> β{separator}")));
+            assert_eq!(
+                fence.body,
+                Body::Child(std::borrow::Cow::Owned(format!("α --> β{separator}")))
+            );
             assert_eq!(&source[fence.range.clone()], source);
         }
     }
@@ -529,4 +621,64 @@ mod unsplit_prose_tests {
             assert!(routed.prose_breaks.is_empty());
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROUTING_TREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn wrapped_prose_continuation_needs_no_block_routing_tree() {
+    let languages = RenderLanguages::new(&["rust"]);
+    let paragraph = "A long wrapped response with **formatting**.\nЖивой текст с $x$.\r\nNext soft line.\r".repeat(64);
+    ROUTING_TREES.set(0);
+    for end in ["", "Final words.", "末尾の行。"] {
+        let source = format!("{paragraph}{end}");
+        let parsed = parse(&source, 128, &languages, true);
+        assert!(parsed.prose_at_start);
+        assert!(parsed.blocks.is_empty() && parsed.prose_breaks.is_empty());
+        assert!(parsed.definitions.is_empty());
+    }
+    let trees = ROUTING_TREES.get();
+    eprintln!("3 wrapped continuation parses built {trees} routing trees");
+    assert_eq!(trees, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn routed_block_and_table_boundaries_still_require_the_parser() {
+    let languages = RenderLanguages::new(&["rust"]);
+    ROUTING_TREES.set(0);
+    for source in [
+        "A | B\n-- | --\nC | D",
+        "Answer\n\nAnother paragraph",
+        "Answer\n```rust\na();\n```",
+        "Answer\r\n > quote",
+        "Answer\n[ref]: https://example.test",
+    ] {
+        parse(source, 128, &languages, true);
+    }
+    assert_eq!(ROUTING_TREES.get(), 5);
+}
+
+#[cfg(test)]
+#[test]
+fn initial_wrapped_prose_with_inline_markers_needs_no_routing_tree() {
+    let languages = RenderLanguages::new(&["rust", "latex"]);
+    let source = "Answer with `~~~` and four    spaces.\r\nЖивой текст with ```, $$ and ]:.\r"
+        .repeat(4096);
+    ROUTING_TREES.set(0);
+    let parsed = parse(&source, 128, &languages, false);
+    assert!(parsed.blocks.is_empty() && parsed.prose_breaks.is_empty());
+    assert!(parsed.definitions.is_empty());
+    assert!(!parsed.prose_at_start);
+    assert_eq!(ROUTING_TREES.get(), 0, "built a block-routing tree for inline text");
+
+    let actual = format!("{source}\n```rust\nfn main() {{}}\n```\n");
+    let parsed = parse(&actual, 128, &languages, false);
+    assert_eq!(parsed.blocks.len(), 1);
+    assert_eq!(parsed.blocks[0].body, Body::Child("fn main() {}\n".into()));
+    assert_eq!(ROUTING_TREES.get(), 1);
 }

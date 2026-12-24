@@ -15,6 +15,7 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 struct Entry {
     key: Box<str>,
+    source_len: Option<usize>,
     root: Arc<Value>,
     bytes: usize,
     leases: Rc<()>,
@@ -29,21 +30,51 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn reuse_mounted(
+    pub(super) fn reuse_request(
         &mut self,
         view: &str,
-        matches: impl FnOnce(&str) -> bool,
+        source_len: usize,
+        matches: impl Fn(&str) -> bool,
     ) -> Option<Arc<Value>> {
-        let lease = self.mounts.get(view)?.as_ptr();
-        let position = self
-            .entries
-            .iter()
-            .position(|entry| Rc::as_ptr(&entry.leases) == lease)?;
-        if !matches(&self.entries[position].key) {
-            return None;
-        }
-        // A regular hit promotes the same entry and leaves the lease intact.
+        let lease = self.mounts.get(view).map(Weak::as_ptr);
+        let preferred = if self.entries.len() == 1 {
+            Some(0)
+        } else {
+            self.entries
+                .iter()
+                .position(|entry| Some(Rc::as_ptr(&entry.leases)) == lease)
+        };
+        let position = if let Some(position) = preferred
+            && matches(&self.entries[position].key)
+        {
+            position
+        } else {
+            // A new pane can reuse another live diagram's exact request
+            // without allocating it. Length is only a cheap candidate filter.
+            // On ambiguous lengths keep the single owned serialization rather
+            // than streaming the same long request into several comparisons.
+            let mut candidates = self.entries.iter().enumerate().filter(|(position, entry)| {
+                Some(*position) != preferred && entry.source_len == Some(source_len)
+            });
+            let (position, entry) = candidates.next()?;
+            if candidates.next().is_some() || !matches(&entry.key) {
+                return None;
+            }
+            position
+        };
+        self.mount(position, view)
+    }
+
+    fn mount(&mut self, position: usize, view: &str) -> Option<Arc<Value>> {
         let entry = self.entries.remove(position)?;
+        if let Some(current) = self.mounts.get_mut(view) {
+            if current.as_ptr() != Rc::as_ptr(&entry.leases) {
+                *current = Rc::downgrade(&entry.leases);
+                self.prune();
+            }
+        } else {
+            self.mounts.insert(view.into(), Rc::downgrade(&entry.leases));
+        }
         let root = Arc::clone(&entry.root);
         self.entries.push_back(entry);
         Some(root)
@@ -53,43 +84,30 @@ impl Cache {
         &mut self,
         key: String,
         view: &str,
+        source_len: Option<usize>,
         render: impl FnOnce(String) -> Result<(String, Arc<Value>)>,
     ) -> Result<Arc<Value>> {
-        let hit = self
+        if let Some(position) = self
             .entries
             .iter()
             .position(|entry| entry.key.as_ref() == key)
-            .and_then(|position| self.entries.remove(position));
-        if let Some(entry) = hit {
-            let mount = Rc::downgrade(&entry.leases);
-            if let Some(current) = self.mounts.get_mut(view) {
-                if !Weak::ptr_eq(current, &mount) {
-                    *current = mount;
-                    self.prune();
-                }
-            } else {
-                self.mounts.insert(view.into(), mount);
-            }
-            let root = Arc::clone(&entry.root);
-            self.entries.push_back(entry);
+            && let Some(root) = self.mount(position, view)
+        {
             return Ok(root);
         }
 
         // Release the previous root before starting a fallible render.
         self.closed(view);
         let (key, root) = render(key)?;
-        let mut counter =
-            EncodedByteBudget::new(key.len(), usize::MAX, "cache byte count overflow");
-        if serde_json::to_writer(&mut counter, root.as_ref()).is_err()
-            || counter.bytes() > MAX_BYTES
-        {
+        let Some(bytes) = entry_bytes(key.len(), root.as_ref()) else {
             self.mounts.insert(view.into(), Weak::new());
             return Ok(root);
-        }
+        };
         let entry = Entry {
             key: key.into_boxed_str(),
+            source_len,
             root: Arc::clone(&root),
-            bytes: counter.bytes(),
+            bytes,
             leases: Rc::new(()),
         };
         self.mounts
@@ -113,6 +131,14 @@ impl Cache {
     pub fn closed(&mut self, view: &str) {
         if self.mounts.remove(view).is_some() {
             self.prune();
+            let live = self.mounts.len();
+            // One long-lived diagram should not pin the table from all
+            // the adjacent panes a history window once mounted. Leave
+            // space for ordinary churn and shrink only geometrically.
+            // The renderer drops the whole cache when the last pane closes.
+            if live > 0 && self.mounts.capacity() > live.saturating_mul(4).max(28) {
+                self.mounts.shrink_to(live.saturating_mul(2).max(16));
+            }
         }
     }
 
@@ -123,14 +149,23 @@ impl Cache {
     }
 }
 
+fn entry_bytes(key_len: usize, root: &impl serde::Serialize) -> Option<usize> {
+    // Stop the accounting walk once this rendered result cannot be retained.
+    // The caller still delivers the result to the current view.
+    let mut counter = EncodedByteBudget::new(0, MAX_BYTES, "render exceeds cache budget");
+    counter.charge(key_len).ok()?;
+    serde_json::to_writer(&mut counter, root).ok()?;
+    Some(counter.bytes())
+}
+
 #[cfg(test)]
 impl Cache {
     pub(super) fn insert(&mut self, key: String, view: &str, root: Arc<Value>) {
-        self.resolve(key, view, |key| Ok((key, root))).unwrap();
+        self.resolve(key, view, None, |key| Ok((key, root))).unwrap();
     }
 
     pub(super) fn get(&mut self, key: &str, view: &str) -> Option<Arc<Value>> {
-        self.resolve(key.to_owned(), view, |_| anyhow::bail!("test cache miss"))
+        self.resolve(key.to_owned(), view, None, |_| anyhow::bail!("test cache miss"))
             .ok()
     }
 }
@@ -140,6 +175,36 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write as _;
+
+    #[test]
+    fn cache_accounting_stops_before_the_tail_of_a_large_render() {
+        use serde::ser::{Serialize, SerializeSeq, Serializer};
+        use std::cell::Cell;
+
+        struct Render<'a> {
+            text: &'a str,
+            tail_visits: Cell<usize>,
+        }
+        impl Serialize for Render<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(5))?;
+                seq.serialize_element(self.text)?;
+                for _ in 0..4 {
+                    self.tail_visits.set(self.tail_visits.get() + 1);
+                    seq.serialize_element(&"tail")?;
+                }
+                seq.end()
+            }
+        }
+
+        let text = "x".repeat(MAX_BYTES);
+        let root = Render {
+            text: &text,
+            tail_visits: Cell::new(0),
+        };
+        assert_eq!(entry_bytes(1, &root), None);
+        assert_eq!(root.tail_visits.get(), 0);
+    }
 
     #[test]
     fn byte_accounting_matches_compact_json_for_escaped_and_utf8_values() {
@@ -288,6 +353,31 @@ mod tests {
         cache.closed("left");
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.entries[0].key.as_ref(), "unrelated");
+    }
+
+    #[test]
+    fn closing_many_diagram_panes_reclaims_the_shared_lease_table() {
+        let mut cache = Cache::default();
+        let kept = Arc::new(json!({"svg":"still open"}));
+        cache.insert("same".into(), "remaining", Arc::clone(&kept));
+        for n in 0..4096 {
+            let view = format!("diagram-{n}");
+            let attached = cache.get("same", &view).unwrap();
+            assert!(Arc::ptr_eq(&attached, &kept));
+        }
+        let high = cache.mounts.capacity();
+        assert!(high >= 4096);
+        for n in 0..4096 {
+            cache.closed(&format!("diagram-{n}"));
+        }
+        assert_eq!(cache.mounts.len(), 1);
+        let low = cache.mounts.capacity();
+        assert!(low <= 28, "closed panes left capacity {low} after {high}");
+        assert!(Arc::ptr_eq(&cache.get("same", "remaining").unwrap(), &kept));
+        cache.closed("remaining");
+        assert!(cache.entries.is_empty());
+        assert!(cache.mounts.capacity() <= 28);
+        eprintln!("Mermaid lease storage {high} -> {low} slots with one surviving view");
     }
 
     #[test]

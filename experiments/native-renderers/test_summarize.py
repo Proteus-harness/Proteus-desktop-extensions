@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -25,7 +26,7 @@ class SummaryTests(unittest.TestCase):
         self.binary = self.root / "package/bin/renderer"
         self.binary.parent.mkdir(parents=True)
         self.binary.write_bytes(b"inert synthetic binary; never executed")
-        manifest = dict(id="mermaid-rust-render", command=["bin/renderer"])
+        manifest = dict(id="mermaid-rust-render", protocol=4, command=["bin/renderer"])
         self.manifest = self.binary.parent.parent / "extension.json"
         self.manifest.write_text(json.dumps(manifest))
         self.hashes = dict(benchmark_sha256="benchmark", sampler_sha256="sampler")
@@ -79,6 +80,68 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["memory_phase_medians_mib"]["two-view-idle"]["pss_mib"], 8 / 1024)
         self.assertEqual(result["after_eof_process_count"], 0)
         SUMMARY.portable(result)
+
+    def set_protocol(self, protocol):
+        manifest = json.loads(self.manifest.read_text())
+        self.manifest.write_text(json.dumps(dict(manifest, protocol=protocol)))
+        self.report["manifest_sha256"] = SUMMARY.digest(self.manifest.read_bytes())
+        path = self.case / "protocol.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        records[0]["message"]["protocol"] = protocol
+        self.write_jsonl("protocol.jsonl", records)
+        self.report["protocol"] = protocol
+
+    def test_current_protocol_exports_while_preserving_provenance(self):
+        self.set_protocol(1)
+        _, params, _, _ = self.collect()
+        self.assertEqual(params["protocol"], 1)
+
+    def test_protocol_trace_must_match_manifest(self):
+        self.set_protocol(1)
+        path = self.case / "protocol.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        records[0]["message"]["protocol"] = 4
+        self.write_jsonl("protocol.jsonl", records)
+        with self.assertRaisesRegex(ValueError, "handshake"):
+            self.collect()
+
+    def test_protocol_report_must_match_manifest(self):
+        self.set_protocol(1)
+        self.report["protocol"] = 4
+        with self.assertRaisesRegex(ValueError, "report protocol"):
+            self.collect()
+
+    def test_case_rechecks_large_evidence_without_reloading_raw_bytes(self):
+        padded = dict(self.events[0], diagnostic="ordinary sample data " * (256 * 1024))
+        self.events.insert(0, padded)
+        self.write_jsonl("samples.jsonl", self.events)
+        with mock.patch.object(SUMMARY, "read", wraps=SUMMARY.read) as reader:
+            result, _, _, _ = self.collect()
+        expected = {"report.json", "samples.jsonl", "protocol.jsonl", "source.txt"}
+        reads = {name: [] for name in expected}
+        for call in reader.call_args_list:
+            name = Path(call.args[0]).name
+            if name in reads:
+                reads[name].append(call.kwargs.get("digest_only", False))
+        self.assertEqual(reads, dict.fromkeys(expected, [False, True]))
+        self.assertEqual(result["samples"], len(self.events) - 1)
+
+    def test_streamed_case_recheck_still_rejects_a_concurrent_same_size_edit(self):
+        source = self.case / "source.txt"
+        original = SUMMARY.read
+        seen = 0
+
+        def read(path, *args, **kwargs):
+            nonlocal seen
+            if path == source:
+                seen += 1
+                if seen == 2:
+                    source.write_bytes(self.source.replace(b"A-->B", b"A-->C"))
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(SUMMARY, "read", side_effect=read):
+            with self.assertRaisesRegex(ValueError, "case changed during export"):
+                self.collect()
 
     def test_ambiguous_and_nonfinite_json_is_rejected(self):
         for raw in ('{"a":1,"a":2}', '{"nested":{"a":1,"a":2}}', "NaN", "Infinity", "-Infinity"):

@@ -39,11 +39,22 @@ struct Transfer<T> {
 
 impl<T: Send + 'static> Transfer<T> {
     fn start(request: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Option<Self>> {
-        let Some(slot) = Slot::claim(&IN_FLIGHT, MAX_IN_FLIGHT) else {
+        Self::start_with_discard(&IN_FLIGHT, move |_| request)
+    }
+
+    fn start_with_discard<F>(
+        in_flight: &'static AtomicUsize,
+        prepare: impl FnOnce(&Arc<AtomicBool>) -> F,
+    ) -> Result<Option<Self>>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        let Some(slot) = Slot::claim(in_flight, MAX_IN_FLIGHT) else {
             return Ok(None);
         };
         let discarded = Arc::new(AtomicBool::new(false));
-        let response = slot.spawn("extension-http", Some(discarded.clone()), request)?;
+        let request = prepare(&discarded);
+        let response = slot.spawn("extension-http", Some(Arc::clone(&discarded)), request)?;
         Ok(Some(Self {
             response,
             discarded,
@@ -86,6 +97,25 @@ struct ReadKey {
     query: Vec<(String, String)>,
 }
 
+impl ReadKey {
+    fn matches(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        session: Option<&str>,
+        workspace: Option<&str>,
+        inspector: bool,
+        revision: Option<&str>,
+    ) -> bool {
+        self.path == path
+            && self.inspector == inspector
+            && self.session.as_deref() == session
+            && self.workspace.as_deref() == workspace
+            && self.revision.as_deref() == revision
+            && self.query.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq(query.iter().copied())
+    }
+}
+
 // Only cached GETs need the encoded size. Keep that walk on the worker;
 // one-shot POST replies go straight to their caller without re-encoding.
 type ReadTransfer = Transfer<(Value, usize)>;
@@ -94,12 +124,33 @@ impl ReadTransfer {
     fn start_read(
         request: impl FnOnce() -> Result<Value> + Send + 'static,
     ) -> Result<Option<Self>> {
-        Self::start(move || {
-            let value = request()?;
-            // Only Reads::tick knows the remaining shared cache budget.
-            let mut count = EncodedByteBudget::new(0, usize::MAX, "HTTP snapshot size overflow");
-            serde_json::to_writer(&mut count, &value)?;
-            Ok((value, count.bytes()))
+        Self::start_read_accounted(&IN_FLIGHT, request, Self::response_bytes)
+    }
+
+    fn response_bytes(value: &Value) -> Result<usize> {
+        // Only Reads::tick knows the remaining shared cache budget.
+        let mut count = EncodedByteBudget::new(0, usize::MAX, "HTTP snapshot size overflow");
+        serde_json::to_writer(&mut count, value)?;
+        Ok(count.bytes())
+    }
+
+    fn start_read_accounted(
+        in_flight: &'static AtomicUsize,
+        request: impl FnOnce() -> Result<Value> + Send + 'static,
+        account: impl FnOnce(&Value) -> Result<usize> + Send + 'static,
+    ) -> Result<Option<Self>> {
+        Self::start_with_discard(in_flight, move |discarded| {
+            let owner = Arc::clone(discarded);
+            move || {
+                let value = request()?;
+                // A close/invalidation may retire this GET while HTTP is in
+                // flight. There is no next cache to charge in that case.
+                if owner.load(Ordering::Acquire) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                }
+                let bytes = account(&value)?;
+                Ok((value, bytes))
+            }
         })
     }
 }
@@ -117,6 +168,30 @@ enum ReadEntry {
 impl ReadEntry {
     fn expired(&self, now: Instant) -> bool {
         matches!(self, Self::Cached { deadline, .. } if *deadline <= now)
+    }
+
+    fn reuse(
+        &self,
+        host: &Host,
+        waiting_views: &mut BTreeMap<Arc<str>, Vec<Wake>>,
+        now: Instant,
+    ) -> Option<Result<Arc<Value>>> {
+        match self {
+            Self::Cached { deadline, result, .. } if now < *deadline => {
+                Some(match result {
+                    Ok(value) => Ok(Arc::clone(value)),
+                    Err(error) if error.is::<ApiError>() => {
+                        Err(error.downcast_ref::<ApiError>().unwrap().clone().into())
+                    }
+                    Err(error) => Err(anyhow!("{error:#}")),
+                })
+            }
+            Self::Pending(_, wake) => {
+                subscribe(waiting_views, host, wake);
+                Some(Err(HttpPending.into()))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -145,6 +220,8 @@ fn subscribe(waiting_views: &mut BTreeMap<Arc<str>, Vec<Wake>>, host: &Host, wak
 #[derive(Default)]
 pub(super) struct Reads {
     requests: HashMap<ReadKey, ReadEntry>,
+    #[cfg(test)]
+    owned_keys: usize,
     retry: Option<Wake>,
     first_expiry: Option<Instant>,
     waiting_views: BTreeMap<Arc<str>, Vec<Wake>>,
@@ -187,7 +264,41 @@ impl Reads {
     }
 
     pub(super) fn forget_view(&mut self, view: &str) {
-        self.waiting_views.remove(view);
+        // A visible redraw is about to replace this view's subscriptions;
+        // a re-registered read must still see the same admitted transfer.
+        self.remove_waiter(view, false);
+    }
+
+    pub(super) fn retire_view(&mut self, view: &str) {
+        self.remove_waiter(view, true);
+    }
+
+    fn remove_waiter(&mut self, view: &str, retiring: bool) {
+        let Some(removed) = self.waiting_views.remove(view) else {
+            return;
+        };
+        let waiters = &self.waiting_views;
+        let orphaned = |wake: &Wake| {
+            !wake.without_view.load(Ordering::Relaxed)
+                && removed.iter().any(|old| Arc::ptr_eq(old, wake))
+                && !waiters
+                    .values()
+                    .flatten()
+                    .any(|other| Arc::ptr_eq(other, wake))
+        };
+        if self.retry.as_ref().is_some_and(&orphaned) {
+            // Admission retries have no transfer to reap.
+            self.retry = None;
+        }
+        // Forget only transfers whose final subscriber was just removed.
+        // A running socket may still finish, but its abandoned reply is
+        // neither cached nor reused by a later owner of this address.
+        if retiring {
+            self.requests.retain(|_, entry| match entry {
+                ReadEntry::Pending(_, wake) => !orphaned(wake),
+                ReadEntry::Cached { .. } => true,
+            });
+        }
     }
 
     fn retain_requests(&mut self, mut keep: impl FnMut(&ReadKey, &ReadEntry) -> bool) {
@@ -312,6 +423,19 @@ impl Reads {
         self.read_in_workspace(host, path, query, false, None, None)
     }
 
+    /// Consume just this completed reading, so its decoded allocation can
+    /// move into a one-shot projection. An independently shared reply remains valid.
+    pub(super) fn take_session_only(
+        &mut self,
+        host: &Host,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value> {
+        let reply = self.read_session_only(host, path, query)?;
+        self.requests.retain(|key, _| !key.matches(path, query, host.session.as_deref(), None, false, None));
+        Ok(Arc::unwrap_or_clone(reply))
+    }
+
     fn read_in_workspace(
         &mut self,
         host: &Host,
@@ -322,6 +446,21 @@ impl Reads {
         workspace: Option<&str>,
     ) -> Result<Arc<Value>> {
         let now = Instant::now();
+        // A package often has one active reading. Compare its borrowed
+        // address before copying workspace paths, revision and query pairs.
+        // A previously wide table stays on the normal hashed lookup path.
+        if self.requests.len() == 1
+            && self.requests.capacity() <= 7
+            && let Some((key, entry)) = self.requests.iter().next()
+            && key.matches(path, query, host.session.as_deref(), workspace, inspector, revision)
+            && let Some(result) = entry.reuse(host, &mut self.waiting_views, now)
+        {
+            return result;
+        }
+        #[cfg(test)]
+        {
+            self.owned_keys += 1;
+        }
         let key = ReadKey {
             revision: revision.map(Into::into),
             inspector,
@@ -333,23 +472,10 @@ impl Reads {
                 .map(|(key, value)| ((*key).into(), (*value).into()))
                 .collect(),
         };
-        match self.requests.get(&key) {
-            Some(ReadEntry::Cached {
-                deadline, result, ..
-            }) if now < *deadline => {
-                return match result {
-                    Ok(value) => Ok(Arc::clone(value)),
-                    Err(error) if error.is::<ApiError>() => {
-                        Err(error.downcast_ref::<ApiError>().unwrap().clone().into())
-                    }
-                    Err(error) => Err(anyhow!("{error:#}")),
-                };
-            }
-            Some(ReadEntry::Pending(_, wake)) => {
-                subscribe(&mut self.waiting_views, host, wake);
-                return Err(HttpPending.into());
-            }
-            _ => {}
+        if let Some(entry) = self.requests.get(&key)
+            && let Some(result) = entry.reuse(host, &mut self.waiting_views, now)
+        {
+            return result;
         }
         self.requests.retain(|_, entry| !entry.expired(now));
         if self.requests.len() < MAX_READS
@@ -424,6 +550,43 @@ impl Host {
         }
     }
 
+    /// Transfer an inspector reply to its next cache only after the caller
+    /// confirms it can retain the response. Declined replies and separately
+    /// requested full/diff replies keep their existing SDK-cache lifetime.
+    pub fn deferred_take_commit_inspector(
+        &self,
+        hash: &str,
+        accept: impl FnOnce(&Value, usize) -> bool,
+    ) -> Result<Value> {
+        let path = "/workspace/commit";
+        let query = [("hash", hash)];
+        if !self.deferred_http {
+            return self.prepare_http(path, &query, None, None, true)?();
+        }
+        let mut reads = self.http_reads.borrow_mut();
+        let value = reads.read(self, path, &query, true, None)?;
+        let matches = |key: &ReadKey| {
+            key.matches(
+                path,
+                &query,
+                self.session.as_deref(),
+                self.workspace.as_deref(),
+                true,
+                None,
+            )
+        };
+        let bytes = reads.requests.iter().find_map(|(key, entry)| {
+            if matches(key) && let ReadEntry::Cached { bytes, .. } = entry {
+                return Some(*bytes);
+            }
+            None
+        });
+        if bytes.is_some_and(|bytes| accept(&value, bytes)) {
+            reads.requests.retain(|key, _| !matches(key));
+        }
+        Ok(Arc::unwrap_or_clone(value))
+    }
+
     pub fn invalidate_http_reads(&self) {
         self.http_reads
             .borrow_mut()
@@ -476,6 +639,197 @@ mod tests {
     }
 
     #[test]
+    fn an_abandoned_http_body_does_not_begin_cache_accounting() {
+        // Drive the same worker without borrowing another test's HTTP slots.
+        static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut host = Host::default();
+        host.server = Some(super::super::Server {
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: "fixture".into(),
+        });
+
+        for abandoned in [false, true] {
+            let (measured, measurement) = mpsc::channel();
+            let request = host.prepare_http("/fixture", &[], None, None, false).unwrap();
+            let lease = ReadTransfer::start_read_accounted(&TEST_IN_FLIGHT, request, move |value| {
+                let bytes = ReadTransfer::response_bytes(value)?;
+                measured.send((value.as_array().unwrap().len(), bytes)).unwrap();
+                Ok(bytes)
+            })
+            .unwrap()
+            .expect("read worker slot");
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_request(&mut stream).starts_with("GET /fixture "));
+            let mut live = Some(lease);
+            if abandoned {
+                drop(live.take());
+            }
+            let body = format!("[{}0]", "17,".repeat(50_000));
+            reply(&mut stream, &body);
+            drop(stream);
+            let observed = measurement.recv_timeout(Duration::from_secs(4));
+            if abandoned {
+                assert_eq!(observed, Err(mpsc::RecvTimeoutError::Disconnected),
+                    "an abandoned response must not count 50,001 decoded entries");
+            } else {
+                assert_eq!(observed, Ok((50_001, body.len())));
+                let live = live.unwrap();
+                let (value, bytes) =
+                    live.response.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+                assert_eq!(value.as_array().unwrap().len(), 50_001);
+                assert_eq!(bytes, body.len());
+            }
+        }
+    }
+
+    #[test]
+    fn closing_last_window_retires_its_cached_http_snapshot_immediately() {
+        let mut host = Host::default();
+        for (context, session) in [("left", "/a"), ("sibling", "/a"), ("other", "/b")] {
+            host.route_context("context", &serde_json::json!({"context": context})).unwrap();
+            host.activate_session(Some(session.into()));
+            host.contexts.get_mut(context).unwrap().session = Some(session.into());
+        }
+        let mut weak = Vec::new();
+        for session in ["/a", "/b"] {
+            let body = Arc::new(Value::String("x".repeat(4 * 1024 * 1024)));
+            weak.push(Arc::downgrade(&body));
+            host.http_reads.get_mut().requests.insert(ReadKey {
+                revision: None, inspector: false, session: Some(session.into()),
+                workspace: None, path: "/fixture".into(), query: vec![],
+            }, ReadEntry::Cached {
+                deadline: Instant::now() + Duration::from_secs(60),
+                bytes: 4 * 1024 * 1024 + 2, result: Ok(body),
+            });
+        }
+        host.close_context("left");
+        assert!(weak[0].upgrade().is_some(), "the sibling still owns the session");
+        host.close_context("sibling");
+        assert!(weak[0].upgrade().is_none(), "closed session still owns its HTTP body");
+        assert!(weak[1].upgrade().is_some(), "the unrelated session is still live");
+    }
+
+    #[test]
+    fn switching_last_window_releases_the_displaced_session_http_cache() {
+        use crate::{Extension, Surface};
+        use serde_json::json;
+
+        struct Fixture;
+        impl Extension for Fixture {
+            fn render(&mut self, _: &mut Host, _: &str, _: Surface, _: Option<&str>) -> Result {
+                Ok(())
+            }
+        }
+        let mut host = Host::default();
+        let mut worker = Fixture;
+        for context in ["left", "right"] {
+            host.handle(&mut worker, json!({"type":"context","context":context,"session_dir":"/old"}))
+                .unwrap();
+        }
+        let body = Arc::new(Value::String("x".repeat(4 * 1024 * 1024)));
+        let old = Arc::downgrade(&body);
+        host.http_reads.get_mut().requests.insert(
+            ReadKey {
+                revision: None, inspector: false, session: Some("/old".into()),
+                workspace: None, path: "/fixture".into(), query: vec![],
+            },
+            ReadEntry::Cached {
+                deadline: Instant::now() + Duration::from_secs(60),
+                bytes: 4 * 1024 * 1024 + 2, result: Ok(body),
+            },
+        );
+        host.handle(&mut worker, json!({"type":"context","context":"left","session_dir":"/new"}))
+            .unwrap();
+        assert!(old.upgrade().is_some(), "right still owns /old");
+        host.handle(&mut worker, json!({"type":"session_snapshot","context":"right",
+            "session_dir":"/other","entries":[],"state":{}})).unwrap();
+        assert!(old.upgrade().is_none(), "displaced session still has a cached HTTP body");
+    }
+
+    #[test]
+    fn consuming_tool_state_moves_its_payload_without_evicting_other_reads() {
+        let session = "/fixture";
+        let mut host = Host {
+            deferred_http: true,
+            session: Some(session.into()),
+            workspace: Some("/window".into()),
+            ..Host::default()
+        };
+        host.features.insert("session.tool_state.v1".into());
+        let body = Arc::new(serde_json::json!({"revision":"proof","tool":{
+            "call_id":"saved","name":"update_plan","status":"done","effective_args":null,
+            "args":{"plan":[{"step":"task ".repeat(60_000),"status":"completed"}]}
+        }}));
+        let path = |tool: &Value| tool["args"]["plan"][0]["step"].as_str().unwrap().as_ptr();
+        let old = path(&body["tool"]);
+        for (name, value) in [("other_tool", Arc::new(Value::Null)), ("update_plan", body)] {
+            host.http_reads.get_mut().requests.insert(
+                ReadKey {
+                    revision: None,
+                    inspector: false,
+                    session: Some(session.into()),
+                    workspace: None,
+                    path: "/history/tool-state".into(),
+                    query: vec![("name".into(), name.into())],
+                },
+                ReadEntry::Cached {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    bytes: 300_100,
+                    result: Ok(value),
+                },
+            );
+        }
+        let tool = host.deferred_take_latest_tool_state("update_plan").unwrap().unwrap();
+        assert_eq!(tool["args"]["plan"][0]["step"].as_str().unwrap().len(), 300_000);
+        assert_eq!(path(&tool), old, "deep copied the decoded plan");
+        let reads = host.http_reads.borrow();
+        assert_eq!(reads.requests.len(), 1);
+        assert_eq!(reads.requests.keys().next().unwrap().query[0].1, "other_tool");
+    }
+
+    #[test]
+    fn a_single_cached_read_reuses_its_exact_key_without_copying_query_paths() {
+        let mut host = Host {
+            deferred_http: true,
+            session: Some("/fixture/session".into()),
+            workspace: Some("/fixture/workspace".into()),
+            ..Host::default()
+        };
+        let payload = Arc::new(serde_json::json!({"text":"fixture"}));
+        let path = "/workspace/file";
+        let file = "component/".repeat(32) + "notes.rs";
+        let query = [("path", file.as_str()), ("view", "text")];
+        host.http_reads.get_mut().requests.insert(
+            ReadKey {
+                revision: Some("v1".into()),
+                inspector: false,
+                session: host.session.clone(),
+                workspace: host.workspace.clone(),
+                path: path.into(),
+                query: query.iter().map(|&(k,v)| (k.into(),v.into())).collect(),
+            },
+            ReadEntry::Cached {
+                deadline: Instant::now() + Duration::from_secs(60),
+                bytes: 40,
+                result: Ok(Arc::clone(&payload)),
+            },
+        );
+        for _ in 0..512 {
+            let read = host.deferred_shared_api_for_revision(path, &query, Some("v1")).unwrap();
+            assert!(Arc::ptr_eq(&payload, &read));
+        }
+        assert_eq!(host.http_reads.borrow().owned_keys, 0, "rebuilt a hot request key");
+        assert!(host.deferred_shared_api_for_revision(path, &query, Some("v2")).is_err());
+        assert!(host.deferred_shared_api_for_revision(path, &[query[1],query[0]], Some("v1")).is_err());
+        host.workspace = Some("/another".into());
+        assert!(host.deferred_shared_api_for_revision(path, &query, Some("v1")).is_err());
+        host.workspace = Some("/fixture/workspace".into());
+        host.session = Some("/other-session".into());
+        assert!(host.deferred_shared_api_for_revision(path, &query, Some("v1")).is_err());
+    }
+
+    #[test]
     fn inspector_and_shared_full_commit_have_separate_cache_entries() {
         let mut host = Host::default();
         host.deferred_http = true;
@@ -515,6 +869,87 @@ mod tests {
         host.invalidate_http_reads();
         assert!(host.http_reads.borrow().requests.is_empty());
         assert_eq!(shared["patch"], "full");
+    }
+
+    #[test]
+    fn closing_the_last_saturated_read_waiter_retires_only_its_retry_tick() {
+        use super::super::Callback;
+        use crate::Surface;
+
+        for unscoped in [false, true] {
+            let mut host = Host { deferred_http: true, ..Host::default() };
+            for index in 0..MAX_READS {
+                host.http_reads.get_mut().requests.insert(
+                    ReadKey {
+                        revision: None, inspector: false, session: None, workspace: None,
+                        path: format!("/fixture/{index}"), query: vec![],
+                    },
+                    ReadEntry::Cached {
+                        deadline: Instant::now() + Duration::from_secs(60),
+                        bytes: 4, result: Ok(Arc::new(Value::Null)),
+                    },
+                );
+            }
+            for view in ["one", "two"] {
+                host.fixture_view(view, Surface::Panel);
+                let id = host.view_address(view);
+                host.with_callback(Some(Callback::Render(id)), |host| {
+                    assert!(host.deferred_shared_api("/waiting", &[]).unwrap_err().is::<HttpPending>());
+                });
+            }
+            if unscoped {
+                assert!(host.deferred_shared_api("/background", &[]).unwrap_err().is::<HttpPending>());
+            }
+
+            host.http_reads.get_mut().forget_view("one");
+            assert!(host.http_reads.get_mut().pending(), "the sibling still needs its retry");
+            host.http_reads.get_mut().forget_view("two");
+            assert_eq!(host.http_reads.get_mut().pending(), unscoped,
+                "a retry timer with no consumer must not keep ticking");
+            assert_eq!(host.http_reads.get_mut().requests.len(), MAX_READS);
+        }
+    }
+
+    #[test]
+    fn final_view_release_discards_only_pending_gets_without_an_unscoped_owner() {
+        for unscoped in [false, true] {
+            let mut reads = Reads::default();
+            let wake = Wake::default();
+            wake.without_view.store(unscoped, Ordering::Relaxed);
+            let discarded = Arc::new(AtomicBool::new(false));
+            let (_send, response) = mpsc::channel();
+            reads.requests.insert(
+                ReadKey {
+                    revision: None,
+                    inspector: false,
+                    session: None,
+                    workspace: None,
+                    path: "/fixture".into(),
+                    query: vec![],
+                },
+                ReadEntry::Pending(
+                    Transfer { response, discarded: Arc::clone(&discarded) },
+                    Arc::clone(&wake),
+                ),
+            );
+            for view in ["first", "sibling"] {
+                reads.waiting_views.insert(view.into(), vec![Arc::clone(&wake)]);
+            }
+            reads.retire_view("first");
+            assert!(reads.pending());
+            assert!(!discarded.load(Ordering::Acquire));
+
+            // An ordinary redraw replaces its subscriptions without
+            // abandoning the transfer it is about to rejoin.
+            reads.forget_view("sibling");
+            assert!(reads.pending());
+            assert!(!discarded.load(Ordering::Acquire));
+            reads.waiting_views.insert("sibling".into(), vec![Arc::clone(&wake)]);
+
+            reads.retire_view("sibling");
+            assert_eq!(reads.pending(), unscoped);
+            assert_eq!(discarded.load(Ordering::Acquire), !unscoped);
+        }
     }
 
     #[test]
@@ -783,6 +1218,10 @@ mod tests {
         };
         assert!(read("r1").unwrap_err().is::<HttpPending>());
         first.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..32 {
+            assert!(read("r1").unwrap_err().is::<HttpPending>());
+        }
+        assert_eq!(host.http_reads.borrow().owned_keys, 1);
         assert!(read("r2").unwrap_err().is::<HttpPending>());
         settle();
         let fresh = read("r2").unwrap();
@@ -863,4 +1302,43 @@ mod tests {
         assert!(host.http_reads.borrow().requests.is_empty());
         assert_eq!(snapshot.as_ref(), "new");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn accepted_inspector_reply_moves_into_the_package_without_retiring_its_full_sibling() {
+    let mut host = Host::default();
+    host.deferred_http = true;
+    let hash = "0123456789abcdef";
+    let summary = serde_json::json!({"commit_summary":{"body":"x".repeat(128 * 1024)}});
+    let body = summary["commit_summary"]["body"].as_str().unwrap().as_ptr();
+    let full = Arc::new(serde_json::json!({"patch":"full"}));
+    for (inspector, value) in [(true, Arc::new(summary)), (false, Arc::clone(&full))] {
+        host.http_reads.get_mut().requests.insert(
+            ReadKey {
+                revision: None,
+                inspector,
+                session: None,
+                workspace: None,
+                path: "/workspace/commit".into(),
+                query: vec![("hash".into(), hash.into())],
+            },
+            ReadEntry::Cached {
+                deadline: Instant::now() + Duration::from_secs(60),
+                bytes: 131_120,
+                result: Ok(value),
+            },
+        );
+    }
+    let declined = host.deferred_take_commit_inspector(hash, |_, _| false).unwrap();
+    assert_ne!(declined["commit_summary"]["body"].as_str().unwrap().as_ptr(), body);
+    assert_eq!(host.http_reads.borrow().requests.len(), 2);
+    let admitted = host.deferred_take_commit_inspector(hash, |value, bytes| {
+        assert_eq!(bytes, 131_120);
+        value.get("commit_summary").is_some()
+    }).unwrap();
+    assert_eq!(admitted["commit_summary"]["body"].as_str().unwrap().as_ptr(), body);
+    assert_eq!(host.http_reads.borrow().requests.len(), 1);
+    let other = host.deferred_shared_api("/workspace/commit", &[("hash", hash)]).unwrap();
+    assert!(Arc::ptr_eq(&other, &full));
 }

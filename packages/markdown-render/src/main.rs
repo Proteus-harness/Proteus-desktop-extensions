@@ -8,7 +8,7 @@ mod references;
 mod render;
 
 use anyhow::anyhow;
-use proteus_extension::{Content, Extension, Host, Result, Surface, Value, ValueExt, run};
+use proteus_extension::{Content, Extension, Host, Result, Surface, Value, run};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -39,7 +39,8 @@ impl<'a> RenderLanguages<'a> {
 
     fn can_embed(&self, language: &str) -> bool {
         // Authored Markdown fences are examples, not nested Markdown views.
-        !matches!(language, "md" | "markdown") && self.enabled.contains(&language)
+        !matches!(language, "md" | "markdown" | "text/markdown")
+            && self.enabled.contains(&language)
     }
 }
 
@@ -50,6 +51,22 @@ struct Markdown {
 }
 
 impl Markdown {
+    fn release_document(&mut self, view: &str) {
+        if self.views.remove(view).is_none() {
+            return;
+        }
+        let remaining = self.views.len();
+        if remaining == 0 {
+            // Keep a small allocation for ordinary close-and-reopen churn.
+            self.views.shrink_to(16);
+        } else if self.views.capacity() >= 128 && remaining <= self.views.capacity() / 4 {
+            // A history window can mount a large wave of Markdown documents.
+            // Retire unused inline Document buckets geometrically, but leave
+            // room for adjacent views and don't churn ordinary small windows.
+            self.views.shrink_to(remaining * 2);
+        }
+    }
+
     fn preview_root(&mut self) -> Result<Arc<Value>> {
         if let Some(root) = self.preview.upgrade() {
             return Ok(root);
@@ -62,7 +79,7 @@ impl Markdown {
             context: Value::Null,
             source_revision: None,
         });
-        let column = render::Document::default().render_shared(&sample, std::iter::empty())?;
+        let column = render::Document::default().render_shared(&sample)?;
         let root = Arc::new(serde_json::to_value(column)?);
         self.preview = Arc::downgrade(&root);
         Ok(root)
@@ -74,12 +91,12 @@ impl Extension for Markdown {
         if surface == Surface::Preview {
             // Render this package's own sample directly: competing language
             // registrations must never choose another renderer for the demo.
-            self.views.remove(view);
+            self.release_document(view);
             host.show_shared_root(view, self.preview_root()?);
             return Ok(());
         }
         if surface != Surface::Content {
-            self.views.remove(view);
+            self.release_document(view);
             return Err(anyhow!("Markdown requires a content surface"));
         }
         let content = host
@@ -88,7 +105,7 @@ impl Extension for Markdown {
         if content.language == "text/plain" {
             // Plain text never reuses Markdown segments. Drop this view's
             // parser cache before allocating its replacement HTML.
-            self.views.remove(view);
+            self.release_document(view);
             let root = plain::render(view, &content.source)?;
             host.show(view, root);
             return Ok(());
@@ -98,19 +115,14 @@ impl Extension for Markdown {
             Some(document) => document,
             None => self.views.entry(view.to_owned()).or_default(),
         };
-        let languages = content
-            .context
-            .list("languages")
-            .iter()
-            .filter_map(Value::as_str);
-        let root = document.render_shared(&content, languages)?;
+        let root = document.render_shared(&content)?;
         // The document already owns the reusable segments of this content view.
         host.show_transient_column(view, root);
         Ok(())
     }
 
     fn closed(&mut self, _: &mut Host, view: &str) {
-        self.views.remove(view);
+        self.release_document(view);
     }
 }
 
@@ -144,4 +156,39 @@ mod preview_tests {
 
 fn main() {
     run(Markdown::default());
+}
+
+#[cfg(test)]
+#[test]
+fn closing_a_content_wave_releases_markdown_cache_slots_without_losing_the_survivor() {
+    let mut extension = Markdown::default();
+    let mut host = Host::default();
+    let source = Arc::new(Content {
+        language: "text/markdown".into(),
+        source: "# Resident content\n\n```rust\nlet x = 2;\n```\n".into(),
+        context: Value::Null,
+        source_revision: Some(1),
+    });
+    for i in 0..2048 {
+        extension
+            .views
+            .insert(format!("row-{i}"), render::Document::default());
+    }
+    let resident = extension.views.get_mut("row-0").unwrap();
+    let original = serde_json::to_value(resident.render_shared(&source).unwrap()).unwrap();
+    let peak = extension.views.capacity();
+    for i in 1..2048 {
+        extension.closed(&mut host, &format!("row-{i}"));
+    }
+    let idle = extension.views.capacity();
+    eprintln!("Markdown view cache capacity {peak} -> {idle}");
+    assert!(peak >= 2048 && idle <= 128, "stale Markdown cache capacity");
+    assert_eq!(extension.views.len(), 1);
+    let survivor = extension.views.get_mut("row-0").unwrap();
+    assert_eq!(
+        serde_json::to_value(survivor.render_shared(&source).unwrap()).unwrap(),
+        original
+    );
+    extension.closed(&mut host, "row-0");
+    assert!(extension.views.capacity() <= 28);
 }

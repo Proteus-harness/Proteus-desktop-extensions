@@ -44,10 +44,16 @@ fn remaining(used: f64) -> f64 {
     (100. - used).clamp(0., 100.)
 }
 
+pub(crate) fn measured_percent(window: &Value) -> Option<f64> {
+    // A negative percentage does not measure spent quota. Keep genuine
+    // zero and overages distinct from unavailable telemetry.
+    window.f64("used_percent").filter(|used| used.is_finite() && *used >= 0.)
+}
+
 /// A missing measurement is not a full window. Cards already name the bucket;
 /// standalone badge lines prefix it. Both report the same measured remainder.
 pub(crate) fn window_line(window: &Value, now: f64, bucket: Option<&str>) -> Option<(f64, String)> {
-    let used = window.f64("used_percent")?;
+    let used = measured_percent(window)?;
     let left = remaining(used);
     let period = duration(window.i64("duration_seconds"), window.str("id"));
     let timestamp = window.f64("resets_at");
@@ -137,11 +143,19 @@ pub(crate) fn observed_at(snapshot: &Value) -> Option<f64> {
     snapshot.f64("observed_at")
 }
 
-fn display(value: &Value) -> Cow<'_, str> {
-    match value.as_str() {
-        Some(text) => Cow::Borrowed(text),
-        None => Cow::Owned(value.to_string()),
-    }
+// Preserve compact non-scalar balances accepted by older views, but do not
+// send arbitrary response metadata to a caption. The stack writer stops as
+// soon as its one-label budget is exhausted; only a complete value can fit.
+fn legacy_balance(balance: &Value) -> Option<String> {
+    const CAPTION_BYTES: usize = 256;
+    let mut writer = std::io::Cursor::new([0; CAPTION_BYTES]);
+    serde_json::to_writer(&mut writer, balance).ok()?;
+    let len = writer.position() as usize;
+    Some(
+        std::str::from_utf8(&writer.get_ref()[..len])
+            .ok()?
+            .to_owned(),
+    )
 }
 
 /// Project only the display value and whether the provider supplied an
@@ -173,12 +187,18 @@ pub(super) fn credit_caption(snapshot: &Value, hide_zero: bool) -> Option<(bool,
     if hide_zero && zero(balance) {
         return None;
     }
-    let caption = if !balance.is_null() {
-        display(balance)
-    } else if credits.bool("available") {
-        "доступны".into()
-    } else {
-        UNAVAILABLE.into()
+    let availability = || {
+        Cow::Borrowed(if credits.bool("available") {
+            "доступны"
+        } else {
+            UNAVAILABLE
+        })
+    };
+    let caption = match balance {
+        Value::Null => availability(),
+        Value::String(text) => Cow::Borrowed(text.as_str()),
+        Value::Number(number) => Cow::Owned(number.to_string()),
+        value => legacy_balance(value).map_or_else(availability, Cow::Owned),
     };
     Some((true, caption))
 }
@@ -245,9 +265,13 @@ pub(crate) fn describe(snapshot: &Value, now: f64, hide_zero_credits: bool) -> B
     let mut status = BucketStatus::default();
     // Plan and timestamp describe the snapshot, not a reported quota.
     let mut has_visible_quota = false;
-    let plan = snapshot.at("plan");
-    if !plan.is_null() {
-        lines.push(format!("План: {}", display(plan)));
+    // Match the popup's plan caption: only nonblank provider text.
+    if let Some(plan) = snapshot
+        .opt_str("plan")
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())
+    {
+        lines.push(format!("План: {plan}"));
     }
     for bucket in snapshot.list("buckets") {
         let name = bucket_name(bucket);
@@ -350,6 +374,35 @@ mod tests {
         }
         let (_, tip) = window_line(&window, 1_799_000_000., Some("Codex")).unwrap();
         assert!(tip.ends_with(&format!("Сброс {}", local_time(1_800_000_000.))));
+    }
+
+    #[test]
+    fn quota_badge_and_popup_distinguish_negative_usage_from_zero_usage() {
+        for (used, expected) in [
+            (json!(-1), None),
+            (json!(-0.001), None),
+            (Value::Null, None),
+            (json!(0), Some(100.)),
+            (json!(-0.0), Some(100.)),
+            (json!(25.5), Some(74.5)),
+            (json!(112), Some(0.)),
+        ] {
+            let snapshot = json!({"buckets":[{"id":"codex","windows":[
+                {"id":"weekly","used_percent":used}
+            ]}]});
+            let badge = describe(&snapshot, 10., true);
+            let (popup, popup_remaining) = crate::view::render(&snapshot, 10., true);
+            assert_eq!(badge.remaining, expected, "badge: {used}");
+            assert_eq!(badge.has_visible_quota, expected.is_some(), "badge: {used}");
+            assert_eq!(popup_remaining, expected, "popup: {used}");
+            let text = serde_json::to_string(&popup).unwrap();
+            assert_eq!(
+                text.contains("Провайдер не сообщил расход для этого окна"),
+                expected.is_none(),
+                "popup: {used}"
+            );
+            assert_eq!(text.contains("\"type\":\"progress\""), expected.is_some());
+        }
     }
 
     #[test]
@@ -480,6 +533,33 @@ mod tests {
             describe(&snapshot, 0., false).status,
             BucketStatus::Exhausted
         );
+    }
+
+    #[test]
+    fn quota_badge_does_not_publish_large_structured_metadata() {
+        let archive = "irrelevant provider metadata".repeat(4096);
+        let snapshot = json!({
+            "plan": {"diagnostic": archive},
+            "credits": {"available": true, "balance": [archive]},
+            "buckets": [{"id":"weekly","windows":[{"id":"weekly","used_percent":40}]}]
+        });
+        let summary = describe(&snapshot, 10., true);
+        assert_eq!(summary.remaining, Some(60.));
+        assert!(summary.has_visible_quota);
+        assert_eq!(
+            summary.lines.len(),
+            2,
+            "only the measured window and credit availability"
+        );
+        assert_eq!(summary.lines[1], "Кредиты: доступны");
+        assert_eq!(
+            credit_caption(&snapshot, true),
+            Some((true, Cow::Borrowed("доступны"))),
+        );
+
+        let scalar = json!({"plan":" pro ", "credits":{"available":false,"balance":12.5}});
+        let summary = describe(&scalar, 10., true);
+        assert_eq!(summary.lines, ["План: pro", "Кредиты: 12.5"]);
     }
 
     #[test]

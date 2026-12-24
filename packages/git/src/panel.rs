@@ -13,6 +13,8 @@ use crate::model::{self, CollapsedSections, Counts, FileRow, Group, Staging};
 use crate::widgets::{danger, file_status, stage_action};
 use crate::{Git, branch_name, history};
 
+const TRUNCATED_CHANGES: &str = "Список изменений обрезан";
+
 /// Zed's entry context menu.
 fn entry_menu((path, file): (&str, &str), status: &str, staging: Staging, created: bool) -> Value {
     // Each row owns seven actions. Allocate their final field count up front
@@ -72,12 +74,12 @@ fn entry_menu((path, file): (&str, &str), status: &str, staging: Staging, create
 }
 
 /// Header and file rows of the changes tree.
-pub fn change_rows<'a>(
-    entries: &'a [Value],
+pub fn change_rows(
+    entries: &[Value],
     group: Group,
     collapsed: &CollapsedSections,
     selected: Option<&str>,
-) -> (Vec<Value>, Counts<'a>) {
+) -> (Vec<Value>, Counts) {
     fn checked(staging: Staging) -> Value {
         match staging {
             Staging::Staged => true.into(),
@@ -88,8 +90,16 @@ pub fn change_rows<'a>(
 
     let (counts, sections) =
         model::panel_sections(entries, group, |section| !collapsed[section.index()]);
-    let mut rows = Vec::new();
-    for bucket in sections {
+    // These three buckets already know the exact visible row count,
+    // including collapsed headers and staged/unstaged duplicates.
+    let visible = sections.iter().map(|bucket| {
+        usize::from(bucket.count != 0) + bucket.items.len()
+    }).sum();
+    let mut rows = Vec::with_capacity(visible);
+    let selected_path = selected.map(|id| FileRow::parse(id).1);
+    let mut exact_selection = false;
+    let mut first_match = None;
+    for bucket in sections.into_iter().filter(|bucket| bucket.count != 0) {
         let (key, title) = bucket.section.heading();
         rows.push(
             proteus_extension::ui::tree_header(&format!("section:{key}"), title, bucket.open)
@@ -112,7 +122,11 @@ pub fn change_rows<'a>(
                 None => parent.to_owned(),
             };
             let hint = format!("{path} — {}", display.label);
-            let is_selected = selected == Some(id.as_str()) || selected == Some(path);
+            let is_selected = selected == Some(id.as_str());
+            exact_selection |= is_selected;
+            if first_match.is_none() && (selected_path == Some(path) || selected == Some(path)) {
+                first_match = Some(rows.len());
+            }
             // Move owned projections and the menu directly into their wire slots.
             // Tighten formatted strings as the previous JSON conversion did.
             let fields = [
@@ -137,6 +151,12 @@ pub fn change_rows<'a>(
             rows.push(Value::from_iter(fields.into_iter().chain(counts)));
         }
     }
+    // Regrouping or staging can retire one presentation ID while leaving
+    // the same logical file visible. Preserve the exact half while it still
+    // exists; otherwise select one replacement rather than both split rows.
+    if !exact_selection && let Some(index) = first_match {
+        rows[index]["selected"] = Value::Bool(true);
+    }
     (rows, counts)
 }
 
@@ -148,7 +168,7 @@ fn ask(title: &str, message: &str, ok: &str) -> Value {
 }
 
 /// Zed's panel context menu, opened by the chevron of «Добавить всё».
-fn panel_menu(counts: Counts<'_>) -> Vec<Value> {
+fn panel_menu(counts: Counts) -> Vec<Value> {
     fn discard(entry: Value, count: usize, title: &str, message: &str, ok: &str) -> Value {
         entry
             .with("danger", true)
@@ -378,7 +398,15 @@ impl Git {
         let (rows, counts) = if history {
             // The selected native tab alone is laid out. Keep the Changes
             // count and controls, but leave its file menus for the next tab action.
-            (None, Counts::scan(entries))
+            let counts = self.history_counts.as_ref()
+                .filter(|(snapshot, _)| snapshot.as_ptr() == Arc::as_ptr(&changes))
+                .map(|(_, counts)| *counts)
+                .unwrap_or_else(|| {
+                    let counts = Counts::scan(entries);
+                    self.history_counts = Some((Arc::downgrade(&changes), counts));
+                    counts
+                });
+            (None, counts)
         } else {
             let (rows, counts) = change_rows(
                 entries,
@@ -393,7 +421,8 @@ impl Git {
         changes_tab.push(self.footer(host, &changes));
         let head = changes.at("head");
         let short = head.opt_str("short").filter(|short| !short.is_empty());
-        changes_tab.push(self.commit_editor(short.is_some(), counts));
+        let partial_empty = counts.total == 0 && changes.bool("truncated");
+        changes_tab.push(self.commit_editor(short.is_some(), counts, entries, partial_empty));
         // If History is selected, its first page can also answer whether HEAD
         // has a parent. The hidden tab stays lazy and keeps the one-row lookup.
         let history_tab = if history {
@@ -410,7 +439,7 @@ impl Git {
     fn changes_tab(
         &self,
         changes: &Value,
-        counts: Counts<'_>,
+        counts: Counts,
         rows: Option<Vec<Value>>,
     ) -> Vec<Value> {
         let clean = counts.total == 0;
@@ -446,12 +475,16 @@ impl Git {
             split_button(label, action, panel_menu(counts)).with("disabled", clean),
         ]);
         let mut children = vec![bar(header).with("border", false)];
-        if clean {
-            children.push(empty("Нет изменений для коммита"));
-            return children;
+        let truncated = changes.bool("truncated");
+        if truncated {
+            children.push(note(TRUNCATED_CHANGES));
         }
-        if changes.bool("truncated") {
-            children.push(note("Список изменений обрезан"));
+        if clean {
+            // Zero visible paths in a partial inventory is not a clean worktree.
+            if !truncated {
+                children.push(empty("Нет изменений для коммита"));
+            }
+            return children;
         }
         children.push(match rows {
             Some(rows) => tree("changes", rows, "tree")
@@ -480,6 +513,15 @@ impl Git {
             Err(_) => return vec![empty("Не удалось загрузить историю коммитов")],
         };
         if log.entries.is_empty() {
+            // Neither a known HEAD nor a promised next page is evidence of
+            // an empty repository. With zero loaded rows, restart from page
+            // zero rather than trying to advance a nonexistent offset.
+            if log.more || !changes.at("head").str("short").is_empty() {
+                return vec![
+                    note("История коммитов неполна."),
+                    button("Повторить", "refresh").with("icon", "refresh-cw"),
+                ];
+            }
             return vec![empty("Коммитов пока нет")];
         }
         let mut children = history::panel_contents(&log.entries, changes, history::now());
@@ -520,8 +562,14 @@ impl Git {
     }
 
     /// Zed's commit editor and the commit footer under it.
-    fn commit_editor(&self, has_head: bool, counts: Counts<'_>) -> Value {
-        let suggestion = counts.suggestion();
+    fn commit_editor(
+        &self,
+        has_head: bool,
+        counts: Counts,
+        entries: &[Value],
+        partial_empty: bool,
+    ) -> Value {
+        let suggestion = counts.suggestion(entries);
         let message = model::commit_request(
             || counts,
             self.draft,
@@ -551,6 +599,7 @@ impl Git {
         .filter_map(|(on, flag)| on.then_some(flag))
         .collect();
         let hint = match message {
+            Err(_) if partial_empty && !self.amend() => TRUNCATED_CHANGES.to_owned(),
             Err(reason) => reason.to_owned(),
             Ok(_) => format!("{label} · git commit{flags}"),
         };
@@ -616,6 +665,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regrouping_changes_keeps_one_selected_row_for_the_same_file() {
+        let mut entries = [
+            json!({"path":"a.rs","status":"modified","staged":true,"unstaged":true}),
+            json!({"path":"b.rs","status":"modified","staged":false,"unstaged":true}),
+        ];
+        let selected_ids = |entries: &[Value], group, selected| {
+            change_rows(entries, group, &[false; 5], Some(selected)).0
+                .into_iter().filter(|row| row["selected"] == true)
+                .map(|row| row.str("id").to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(selected_ids(&entries, Group::Staging, "unstaged:a.rs"), ["unstaged:a.rs"]);
+        assert_eq!(selected_ids(&entries, Group::Status, "unstaged:a.rs"), ["file:a.rs"]);
+        assert_eq!(selected_ids(&entries, Group::Staging, "file:a.rs"), ["staged:a.rs"]);
+        assert_eq!(selected_ids(&entries, Group::Staging, "a.rs"), ["staged:a.rs"]);
+        entries[0]["unstaged"] = json!(false);
+        assert_eq!(selected_ids(&entries, Group::Staging, "unstaged:a.rs"), ["staged:a.rs"]);
+        assert!(selected_ids(&entries, Group::Status, "file:missing.rs").is_empty());
+    }
+
+    #[test]
+    fn an_inconsistent_empty_history_page_offers_refresh_not_an_empty_repo_claim() {
+        for (more, short, incomplete) in [
+            (true, "", true),
+            (false, "abcdef0", true),
+            (false, "", false),
+        ] {
+            let mut git = Git::default();
+            git.log.loaded = Some(crate::history_data::Log::decode_page(
+                &json!({"entries":[],"has_more":more}),
+                false,
+            ));
+            let changes = json!({"head":{"short":short}});
+            let widgets = git.history_tab(&Host::default(), &changes);
+            let encoded = serde_json::to_string(&widgets).unwrap();
+            assert_eq!(
+                encoded.contains("Коммитов пока нет"), !incomplete,
+                "wrong empty history claim: {encoded}",
+            );
+            assert_eq!(encoded.contains("История коммитов неполна"), incomplete);
+            assert_eq!(encoded.contains(r#""action":"refresh""#), incomplete);
+            assert!(!encoded.contains(r#""action":"more""#), "page-zero retry is not pagination");
+        }
+    }
+
+    #[test]
+    fn history_redraws_scan_each_worktree_snapshot_once() {
+        let entries = (0..4096).map(|index| json!({
+            "path": format!("untracked-{index}"), "status": "untracked", "unstaged": true,
+        })).collect::<Vec<_>>();
+        let mut git = Git {
+            changes: Arc::new(json!({"repository": true, "entries": entries})),
+            ..Git::default()
+        };
+        git.select_panel_tab("history", Some(1));
+        let host = Host::default();
+        model::WORKTREE_ROWS_SCANNED.set(0);
+        for _ in 0..8 {
+            let panel = git.panel(&host, "history");
+            assert_eq!(panel["children"][0]["tabs"][0]["count"], 4096);
+        }
+        let scans = model::WORKTREE_ROWS_SCANNED.get();
+        eprintln!("History rows scanned: {scans}");
+        assert_eq!(scans, 4096);
+
+        let retired = Arc::downgrade(&git.changes);
+        git.changes = Arc::new(json!({
+            "repository": true,
+            "entries": [{"path": "src/requested.rs", "status": "modified", "staged": true}],
+        }));
+        assert!(retired.upgrade().is_none(), "the cache must not hold status JSON");
+        let panel = git.panel(&host, "history");
+        assert_eq!(panel["children"][0]["tabs"][0]["count"], 1);
+        assert!(panel.to_string().contains("Обновить requested.rs"));
+        assert_eq!(model::WORKTREE_ROWS_SCANNED.get(), 4097);
+    }
+
+    #[test]
+    fn git_changes_panel_distinguishes_a_partial_inventory_from_a_clean_worktree() {
+        let host = Host::default();
+        for (entries, truncated, notice, empty) in [
+            (json!([]), true, true, false),
+            (json!([]), false, false, true),
+            (
+                json!([{"path":"src/main.rs","status":"modified","unstaged":true}]),
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let no_paths = entries.as_array().unwrap().is_empty();
+            let mut git = Git {
+                changes: Arc::new(json!({
+                    "repository":true, "truncated":truncated, "entries":entries,
+                })),
+                ..Git::default()
+            };
+            let panel = git.panel(&host, "changes");
+            let rows = panel["children"][0]["tabs"][0]["children"].as_array().unwrap();
+            let widget = |kind| rows.iter().any(|row| row["type"] == kind);
+            let wire = serde_json::to_string(rows).unwrap();
+            assert_eq!(wire.contains("Список изменений обрезан"), notice);
+            assert_eq!(wire.contains("Нет изменений для коммита"), empty);
+            assert_eq!(widget("tree"), !no_paths);
+            let controls = rows[0]["children"].as_array().unwrap();
+            for action in ["diff_all", "stage_all"] {
+                let control = controls.iter().find(|node| node["action"] == action).unwrap();
+                assert_eq!(control["disabled"], no_paths, "{action}");
+            }
+        }
+    }
+
+    #[test]
     fn remote_button_follows_the_upstream() {
         for (upstream, ahead, behind, label, action) in [
             (None, 3, 0, "Publish", "publish"),
@@ -654,4 +815,22 @@ mod tests {
             r#"{"type":"fill","children":[{"type":"tabs","action":"tab","tabs":[{"label":"Changes","count":0,"children":[]},{"label":"History","children":[]}]}]}"#
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wide_changes_tree_does_not_reserve_spare_widget_slots() {
+    let entries = (0..2500)
+        .map(|index| json!({"path": format!("src/file-{index}"), "status": "modified", "unstaged": true}))
+        .collect::<Vec<_>>();
+    let (rows, counts) = change_rows(&entries, Group::Status, &[false; 5], None);
+    assert_eq!(counts.total, 2500);
+    assert_eq!(rows.len(), 2501);
+    assert_eq!(rows[1]["id"], "file:src/file-0");
+    assert_eq!(rows[2500]["id"], "file:src/file-2499");
+    let (hidden, _) = change_rows(&entries, Group::Status, &[true; 5], None);
+    assert_eq!(hidden.len(), 1);
+    eprintln!("2501 Git row slots: capacity {}", rows.capacity());
+    assert_eq!(rows.capacity(), rows.len());
+    assert_eq!(hidden.capacity(), 1);
 }

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Weak};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,10 @@ impl Reply {
 
 /// Dropping the receiver makes obsolete responses ineligible for presentation.
 /// The bounded worker may finish its HTTP call in parallel with the new model.
-pub struct Pending(Cell<Option<Stage>>);
+pub struct Pending {
+    stage: Cell<Option<Stage>>,
+    _reader: Arc<()>,
+}
 
 // The worker sends exactly once. Even when a view observes a reply before
 // the shared poll, keep either the receiver or the result, never both.
@@ -41,8 +45,13 @@ enum Stage {
 }
 
 impl Pending {
+    #[cfg(test)]
     fn new(receiver: Receiver<Reply>) -> Self {
-        Self(Cell::new(Some(Stage::Waiting(receiver))))
+        Self::with_reader(receiver, Arc::new(()))
+    }
+
+    fn with_reader(receiver: Receiver<Reply>, reader: Arc<()>) -> Self {
+        Self { stage: Cell::new(Some(Stage::Waiting(receiver))), _reader: reader }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -55,7 +64,7 @@ impl Pending {
     }
 
     fn observe(&self, for_poll: bool) -> bool {
-        let stage = match self.0.take() {
+        let stage = match self.stage.take() {
             Some(Stage::Waiting(receiver)) => match receiver.try_recv() {
                 Ok(reply) => Stage::Staged(reply),
                 Err(TryRecvError::Empty) => Stage::Waiting(receiver),
@@ -67,7 +76,7 @@ impl Pending {
             None => return false,
         };
         let ready = !matches!(stage, Stage::Waiting(_));
-        self.0.set(Some(match stage {
+        self.stage.set(Some(match stage {
             Stage::Staged(reply) if for_poll => Stage::Publishable(reply),
             other => other,
         }));
@@ -75,14 +84,40 @@ impl Pending {
     }
 
     pub fn take_for_poll(&mut self) -> Option<Reply> {
-        match self.0.take() {
+        match self.stage.take() {
             Some(Stage::Publishable(reply)) => Some(reply),
             other => {
-                self.0.set(other);
+                self.stage.set(other);
                 None
             }
         }
     }
+}
+
+struct Job<F> {
+    reader: Weak<()>,
+    request: F,
+}
+
+impl<F: FnOnce() -> Result<Value>> Job<F> {
+    fn run(self) -> Reply {
+        // A replacement can drop the receiver before the new worker even
+        // starts. Avoid sending that retired request. An already started
+        // provider read keeps the existing bounded finish-and-discard behavior.
+        if self.reader.strong_count() == 0 {
+            return Reply::new(Err(anyhow!("quota request retired")));
+        }
+        Reply::new((self.request)())
+    }
+}
+
+fn spawn_pending<F: FnOnce() -> Result<Value>>(
+    request: F,
+    spawn: impl FnOnce(Job<F>) -> std::io::Result<Receiver<Reply>>,
+) -> Result<Pending> {
+    let reader = Arc::new(());
+    let receiver = spawn(Job { reader: Arc::downgrade(&reader), request })?;
+    Ok(Pending::with_reader(receiver, reader))
 }
 
 pub fn start(host: &Host) -> Result<Option<Pending>> {
@@ -90,8 +125,7 @@ pub fn start(host: &Host) -> Result<Option<Pending>> {
         return Ok(None);
     };
     let request = host.prepare_get("/model/quota")?;
-    let receiver = slot.spawn("quota-http", None, move || Reply::new(request()))?;
-    Ok(Some(Pending::new(receiver)))
+    spawn_pending(request, |job| slot.spawn("quota-http", None, move || job.run())).map(Some)
 }
 
 #[cfg(test)]
@@ -102,6 +136,37 @@ mod tests {
     fn request() -> (mpsc::SyncSender<Reply>, Pending) {
         let (send, receiver) = mpsc::sync_channel(1);
         (send, Pending::new(receiver))
+    }
+
+    #[test]
+    fn retired_quota_fetch_does_not_start_an_ordinary_provider_read() {
+        use std::sync::{Arc, atomic::Ordering};
+        let started = Arc::new(AtomicUsize::new(0));
+        for retire in [true, false] {
+            let mut queued = None;
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let counter = Arc::clone(&started);
+            let pending = spawn_pending(
+                move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(Value::Bool(true))
+                },
+                |job| {
+                    queued = Some(job);
+                    Ok(receiver)
+                },
+            ).unwrap();
+            let active = if retire { drop(pending); None } else { Some(pending) };
+            let reply = queued.take().unwrap().run();
+            if let Some(mut pending) = active {
+                sender.send(reply).ok().unwrap();
+                assert!(pending.begin_poll());
+                assert_eq!(pending.take_for_poll().unwrap().result.unwrap(), Value::Bool(true));
+            } else {
+                assert_eq!(started.load(Ordering::Relaxed), 0, "retired quota read started");
+            }
+        }
+        assert_eq!(started.load(Ordering::Relaxed), 1);
     }
 
     #[test]

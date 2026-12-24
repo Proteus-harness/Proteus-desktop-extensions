@@ -67,6 +67,12 @@ impl Extension for Plan {
         Some(model::compact_plan_inputs)
     }
 
+    fn ignores_projected_null_tail() -> bool {
+        // Both readers use only plan rows and indexed user-turn boundaries.
+        // Appending/removing placeholders after them changes neither.
+        true
+    }
+
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // Only mounted badges and popups consume a plan. Rebinding a view
         // to a demo or settings page must release its old shared lookup.

@@ -1,5 +1,7 @@
 //! Widget primitives shared by the host and UI facade.
 
+use std::sync::Arc;
+
 use crate::value::tight_string;
 use serde_json::{Value, json};
 
@@ -43,16 +45,34 @@ pub struct SharedColumn {
     kind: &'static str,
     direction: &'static str,
     gap: &'static str,
-    children: Vec<std::sync::Arc<Value>>,
+    children: ColumnChildren,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ColumnChildren {
+    Owned(Vec<Arc<Value>>),
+    Shared(Arc<Vec<Arc<Value>>>),
 }
 
 impl SharedColumn {
-    pub fn new(gap: &'static str, children: Vec<std::sync::Arc<Value>>) -> Self {
+    pub fn new(gap: &'static str, children: Vec<Arc<Value>>) -> Self {
         Self {
             kind: "stack",
             direction: "column",
             gap,
-            children,
+            children: ColumnChildren::Owned(children),
+        }
+    }
+
+    /// Reuse an immutable list as well as its widgets across repeated redraws.
+    /// Serializes to the same children array as an owned column.
+    pub fn with_shared_children(gap: &'static str, children: Arc<Vec<Arc<Value>>>) -> Self {
+        Self {
+            kind: "stack",
+            direction: "column",
+            gap,
+            children: ColumnChildren::Shared(children),
         }
     }
 }

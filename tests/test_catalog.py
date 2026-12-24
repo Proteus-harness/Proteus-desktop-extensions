@@ -27,6 +27,8 @@ class CatalogTests(unittest.TestCase):
         (package / "Cargo.toml").write_text(
             f'[package]\nname = "extension-{identity}"\n{version}\n'
             f'[[bin]]\nname = "{identity}"\npath = "src/main.rs"\n')
+        (package / "src").mkdir()
+        (package / "src/main.rs").write_text("fn main() {}\n")
         return package
 
     def test_committed_index_lists_every_production_package_as_workspace_sources(self):
@@ -148,6 +150,21 @@ raise SystemExit(module["main"](["--write"], root=pathlib.Path(sys.argv[2])))
                 self.assertEqual(catalog.main(["--write"], root=root), 0)
                 self.assertEqual(catalog.main(["--check"], root=root), 0)
             self.assertEqual(index.stat().st_mode & 0o777, 0o640)
+
+    def test_missing_or_directory_binary_source_is_not_advertised(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = self.fixture(root)
+            source = package / "src/main.rs"
+            source.unlink()
+            for is_directory in (False, True):
+                with self.subTest(is_directory=is_directory):
+                    if is_directory:
+                        source.mkdir()
+                    with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+                        self.assertEqual(catalog.main(["--write"], root=root), 1)
+                    self.assertIn("Cargo binary source is not a file", diagnostics.getvalue())
+                    self.assertFalse((root / catalog.INDEX).exists())
 
     def test_check_does_not_overwrite_stale_index_and_write_makes_it_current(self):
         with tempfile.TemporaryDirectory() as directory:

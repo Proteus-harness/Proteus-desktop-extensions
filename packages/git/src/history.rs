@@ -178,6 +178,17 @@ pub(super) struct Pages<const ALL: bool> {
 }
 
 impl<const ALL: bool> Pages<ALL> {
+    pub(super) fn loaded_stamp(&self) -> Option<(u64, usize, bool)> {
+        // Existing rows are immutable; only replacement advances the
+        // generation and only an append grows the retained rows.
+        let log = self.loaded.as_ref()?;
+        (!log.entries.is_empty()).then_some((
+            self.cache_generation,
+            log.entries.len(),
+            log.more,
+        ))
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.loaded = None;
         // An offset is scoped to the loaded ordering. Don't revive a cached
@@ -233,6 +244,27 @@ impl<const ALL: bool> Pages<ALL> {
     }
 }
 
+fn inspector_record<'a>(reply: &'a Value, hash: &str) -> Result<(CommitView, &'a Value)> {
+    if let Some(summary) = reply.get("commit_summary") {
+        if !oid_matches(summary.str("hash"), hash)
+            || summary.get("patch").is_some()
+            || summary.get("truncated").is_some()
+        {
+            proteus_extension::bail!("invalid Git commit inspector response");
+        }
+        return Ok((CommitView::Inspector, summary));
+    }
+    if reply.opt_str("patch").is_none() {
+        proteus_extension::bail!("missing Git commit patch");
+    }
+    // Older Core may ignore the inspector header. Its full record still
+    // cannot seed the cache for a different requested full object ID.
+    if matches!(hash.len(), 40 | 64) && !reply.str("hash").eq_ignore_ascii_case(hash) {
+        proteus_extension::bail!("invalid Git commit identity");
+    }
+    Ok((CommitView::Full, reply))
+}
+
 impl Git {
     /// HEAD has a parent: «Отменить коммит» has a commit to return to.
     pub fn head_has_parent(&mut self, host: &Host, short: &str) -> bool {
@@ -275,25 +307,19 @@ impl Git {
         if let Some((_, commit)) = self.history_cache.projected_commit(hash) {
             return Ok(commit);
         }
-        let mut reply = host.deferred_commit_inspector(hash)?;
-        let (view, value) = if let Some(summary) = reply.get_mut("commit_summary") {
-            if !oid_matches(summary.str("hash"), hash)
-                || summary.get("patch").is_some()
-                || summary.get("truncated").is_some()
-            {
-                proteus_extension::bail!("invalid Git commit inspector response");
-            }
-            (CommitView::Inspector, summary.take())
-        } else {
-            if reply.opt_str("patch").is_none() {
-                proteus_extension::bail!("missing Git commit patch");
-            }
-            // Do not seed the immutable full-OID cache with a different commit
-            // when an older server ignores the inspector header.
-            if matches!(hash.len(), 40 | 64) && !reply.str("hash").eq_ignore_ascii_case(hash) {
-                proteus_extension::bail!("invalid Git commit identity");
-            }
-            (CommitView::Full, reply)
+        let mut reply = host.deferred_take_commit_inspector(hash, |reply, bytes| {
+            let Ok((_, record)) = inspector_record(reply, hash) else {
+                return false;
+            };
+            self.history_cache.can_own_inspector_reply(
+                bytes,
+                [hash, record.str("hash"), record.str("short")],
+            )
+        })?;
+        let (view, _) = inspector_record(&reply, hash)?;
+        let value = match view {
+            CommitView::Inspector => reply["commit_summary"].take(),
+            CommitView::Full => reply,
         };
         Ok(self.history_cache.insert_projected(hash, value, view))
     }

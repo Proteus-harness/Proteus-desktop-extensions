@@ -14,6 +14,7 @@ pub trait ValueExt {
     /// Text field, or `""`.
     fn str(&self, key: &str) -> &str;
     fn opt_str(&self, key: &str) -> Option<&str>;
+    /// In-range signed measurement; fractional numbers truncate toward zero.
     fn i64(&self, key: &str) -> Option<i64>;
     fn f64(&self, key: &str) -> Option<f64>;
     fn bool(&self, key: &str) -> bool;
@@ -38,9 +39,15 @@ impl ValueExt for Value {
 
     fn i64(&self, key: &str) -> Option<i64> {
         let value = self.get(key)?;
-        value
-            .as_i64()
-            .or_else(|| value.as_f64().map(|number| number as i64))
+        value.as_i64().or_else(|| {
+            // MAX rounds up to 2^63 as f64. Keep exact integer reads above,
+            // and check the half-open range before Rust's saturating cast.
+            const MIN: f64 = i64::MIN as f64;
+            value
+                .as_f64()
+                .filter(|number| (MIN..-MIN).contains(number))
+                .map(|number| number as i64)
+        })
     }
 
     fn f64(&self, key: &str) -> Option<f64> {
@@ -101,5 +108,35 @@ pub(crate) fn compact(value: Value) -> Value {
 impl std::fmt::Write for EncodedByteBudget {
     fn write_str(&mut self, input: &str) -> std::fmt::Result {
         self.charge(input.len()).map_err(|_| std::fmt::Error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn signed_measurements_do_not_turn_overflow_into_a_plausible_value() {
+        let start = i64::MIN as f64;
+        let end = -start;
+        for (field, expected) in [
+            (json!(u64::MAX), None),
+            (json!(end), None),
+            (json!(end.next_up()), None),
+            (json!(start.next_down()), None),
+            (json!(1e120), None),
+            (json!(i64::MAX), Some(i64::MAX)),
+            (json!(i64::MIN), Some(i64::MIN)),
+            (json!(start), Some(i64::MIN)),
+            (json!(end.next_down()), Some(end.next_down() as i64)),
+            (json!(132.75), Some(132)),
+            (json!(-132.75), Some(-132)),
+            (json!("132"), None),
+            (Value::Null, None),
+        ] {
+            let telemetry = json!({"input_tokens":field});
+            assert_eq!(telemetry.i64("input_tokens"), expected, "{telemetry}");
+        }
     }
 }

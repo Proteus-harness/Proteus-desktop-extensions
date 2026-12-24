@@ -16,12 +16,13 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use proteus_extension::ui::{badge_preview, muted, tree};
 use proteus_extension::{
-    ApiError, Extension, HTTP_POLL, Host, PendingHttp, Result, Surface, Value, ValueExt, json, run,
+    ApiError, Extension, HTTP_POLL, Host, PendingHttp, Result, Surface, Value, ValueExt,
+    ViewReaders, json, run,
 };
 
 use details::GraphHit;
@@ -37,18 +38,26 @@ pub struct Git {
     /// The API replaces this immutable status snapshot as a whole. A panel or
     /// action may borrow its entries while mutating other extension state.
     changes: Arc<Value>,
+    // A redraw of History only needs scalar worktree counts. The weak key
+    // detects a new snapshot without retaining its predecessor's entries.
+    history_counts: Option<(Weak<Value>, model::Counts)>,
+    status_readers: ViewReaders,
     // A summary can refresh the badge, but never satisfies a detailed view.
     badge_summary: Option<BadgeSummary>,
     deadline: Option<Instant>,
     // Only mounted pickers that have published the clean current inventory.
     shown_branches: HashSet<String>,
-    /// Branch picker has a separate freshness window from the working-tree snapshot.
+    /// Panels and popups share branch inventory, separate from the worktree snapshot.
     branches: Option<BranchSnapshot>,
+    branch_readers: ViewReaders,
     /// History of the current branch and, for the graph document, of every ref.
     log: Pages<false>,
     /// Pagination errors belong to History, not worktree operations.
     branch_page_error: Option<String>,
     graph: Pages<true>,
+    graph_readers: ViewReaders,
+    // Only the clean, unselected graph can skip an identical timer redraw.
+    shown_graph_pages: HashMap<String, (u64, usize, bool)>,
     graph_revision: Option<String>,
     graph_deadline: Option<Instant>,
     legacy_graph_poll: bool,
@@ -192,7 +201,7 @@ impl BranchSnapshot {
     }
 }
 
-fn branch_names(reply: &Value) -> impl Iterator<Item = &str> {
+fn branch_names(reply: &Value) -> impl ExactSizeIterator<Item = &str> + DoubleEndedIterator {
     reply.list("branches").iter().map(|row| row.str("name"))
 }
 
@@ -235,9 +244,11 @@ impl Extension for Git {
 
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.panels.remove(view);
-        self.shown_branches.remove(view);
+        self.release_branch_reader(view);
+        self.release_status_reader(view);
         self.change_pages.remove(view);
         self.diffs.release_reader(view);
+        self.release_graph(view);
     }
 
     fn render(
@@ -247,7 +258,10 @@ impl Extension for Git {
         surface: Surface,
         argument: Option<&str>,
     ) -> Result {
-        if surface != Surface::Popup {
+        let has_session = host.session.as_deref().is_some_and(|s| !s.is_empty());
+        if !has_session || !matches!(surface, Surface::Panel | Surface::Popup) {
+            self.release_branch_reader(view);
+        } else if surface != Surface::Popup {
             self.shown_branches.remove(view);
         }
         // Rebinding drops the panel. A fresh mount resets only the host tab.
@@ -258,6 +272,20 @@ impl Extension for Git {
         }
         let document =
             (surface == Surface::Document).then(|| Document::parse(argument.unwrap_or_default()));
+        // Older servers use full status even for the graph. Keep its reader
+        // until the graph closes rather than changing that fallback.
+        if has_session && (surface == Surface::Panel
+            || document.as_ref().is_some_and(|doc| doc.reads_worktree() || *doc == Document::Graph))
+        {
+            self.status_readers.acquire(host, view);
+        } else {
+            self.release_status_reader(view);
+        }
+        if document == Some(Document::Graph) && has_session {
+            self.graph_readers.acquire(host, view);
+        } else {
+            self.release_graph(view);
+        }
         if document != Some(Document::Changes) {
             self.change_pages.remove(view);
         }
@@ -268,7 +296,7 @@ impl Extension for Git {
             host.show(view, preview(host));
             return Ok(());
         }
-        if host.session.as_deref().is_none_or(str::is_empty) {
+        if !has_session {
             if surface == Surface::Badge {
                 host.hide_badge(view, "Git");
             } else {
@@ -276,7 +304,9 @@ impl Extension for Git {
             }
             return Ok(());
         }
-        self.finish_mutation(host);
+        if self.finish_mutation(host).is_some() && self.status_readers.is_empty() {
+            self.release_status_rows();
+        }
         self.continue_history(host);
         if surface == Surface::Badge {
             if self
@@ -305,6 +335,7 @@ impl Extension for Git {
             return Ok(());
         }
         if surface == Surface::Popup {
+            self.branch_readers.acquire(host, view);
             if let Some(root) = self.branch_picker(host, view)? {
                 host.show(view, root);
             }
@@ -313,9 +344,14 @@ impl Extension for Git {
         let Some(document) = document else {
             if surface == Surface::Panel {
                 self.refresh(host)?;
+                if self.changes.bool("repository") {
+                    self.branch_readers.acquire(host, view);
+                } else {
+                    self.release_branch_reader(view);
+                }
                 self.continue_amend(host);
                 let root = self.panel(host, view);
-                host.show(view, root);
+                host.show_panel_on_change(view, root);
             }
             return Ok(());
         };
@@ -325,7 +361,19 @@ impl Extension for Git {
         } else {
             self.diffs.release_reader(view);
             if document == Document::Graph {
-                self.refresh_graph(host)?;
+                if let Err(error) = self.refresh_graph(host) {
+                    if !error.is::<proteus_extension::HttpPending>() {
+                        self.shown_graph_pages.remove(view);
+                    }
+                    return Err(error);
+                }
+                if host.is_poll_render()
+                    && host.is_shown(view)
+                    && let Some(stamp) = self.clean_graph_stamp()
+                    && self.shown_graph_pages.get(view) == Some(&stamp)
+                {
+                    return Ok(());
+                }
             }
         }
         let title = match &document {
@@ -335,6 +383,18 @@ impl Extension for Git {
             Document::Diff(path) => format!("{} · Diff", model::name(path)),
         };
         let root = self.document(host, view, &document)?;
+        if document == Document::Graph {
+            if let Some(stamp) = self.clean_graph_stamp() {
+                match self.shown_graph_pages.get_mut(view) {
+                    Some(seen) => *seen = stamp,
+                    None => {
+                        self.shown_graph_pages.insert(view.to_owned(), stamp);
+                    }
+                }
+            } else {
+                self.shown_graph_pages.remove(view);
+            }
+        }
         host.show_with_title(view, root, &title);
         Ok(())
     }
@@ -655,6 +715,29 @@ impl Git {
         }
     }
 
+    fn clean_graph_stamp(&self) -> Option<(u64, usize, bool)> {
+        if self.commit.is_some()
+            || !self.graph_query.is_default()
+            || self.graph.pending
+            || self.graph_page_error.is_some()
+            || self.error.is_some()
+        {
+            return None;
+        }
+        self.graph.loaded_stamp()
+    }
+
+    fn release_graph(&mut self, view: &str) {
+        self.shown_graph_pages.remove(view);
+        if self.graph_readers.release(view) {
+            // Branch history and immutable commit inspectors have independent
+            // owners. Only graph pagination and its derived layout are retired.
+            self.invalidate_graph_pages();
+            self.graph_deadline = None;
+            self.graph_page_error = None;
+        }
+    }
+
     fn continue_history(&mut self, host: &Host) {
         if self.graph.pending {
             self.graph.request(host, &mut self.graph_page_error);
@@ -709,9 +792,16 @@ impl Git {
         Ok(())
     }
 
+    fn invalidate_graph_pages(&mut self) {
+        self.graph.invalidate();
+        // A pending "more" click belongs to the discarded graph order, not
+        // whichever page zero loads at the next revision.
+        self.graph.pending = false;
+    }
+
     fn observe_graph_refs(&mut self, revision: Option<&str>) {
         if self.graph_revision.as_deref() != revision {
-            self.graph.invalidate();
+            self.invalidate_graph_pages();
             self.graph_revision = revision.map(str::to_owned);
         }
         self.graph_deadline = Some(Instant::now() + POLL);
@@ -726,19 +816,25 @@ impl Git {
         if !self.change_pages.is_empty() {
             let before = self.changes.list("entries");
             let after = changes.list("entries");
-            if before
-                .iter()
-                .map(|entry| entry.str("path"))
-                .ne(after.iter().map(|entry| entry.str("path")))
-            {
+            if before.len() != after.len() {
                 self.change_pages.clear();
             } else {
-                let same_status = self.changes == changes;
-                for page in self.change_pages.values_mut() {
-                    if !same_status || !page.reuse_ready(after) {
-                        page.revalidate(after);
+                let unchanged_prefix = before
+                    .iter()
+                    .zip(after)
+                    .position(|(before, after)| before.str("path") != after.str("path"))
+                    .unwrap_or(after.len());
+                let same_heading =
+                    changes::Heading::read(&self.changes) == changes::Heading::read(&changes);
+                self.change_pages.retain(|_, page| {
+                    // Earlier paths determine the offsets in the back stack.
+                    // A later path is read only if the user navigates to it.
+                    if !page.has_unchanged_path_prefix(unchanged_prefix, after.len()) {
+                        return false;
                     }
-                }
+                    page.update_rows(before, after, same_heading);
+                    true
+                });
             }
         }
         // The previous detailed reply already owns these fields. The badge
@@ -771,7 +867,7 @@ impl Git {
             // Older full replies cannot use the shared token; retain their
             // existing branch/HEAD invalidation rule.
             if current_refs.2.as_str().is_none() {
-                self.graph.invalidate();
+                self.invalidate_graph_pages();
             }
             self.has_detailed_snapshot = true;
         }
@@ -797,6 +893,7 @@ impl Git {
         self.branches = None;
         self.log = Pages::default();
         self.graph = Pages::default();
+        self.shown_graph_pages.clear();
         self.graph_deadline = None;
     }
 
@@ -972,11 +1069,12 @@ impl Git {
         if let Some(typed) = typed {
             self.edit_message(typed);
         }
+        let entries = self.changes.list("entries");
         let (message, all_tracked) = match model::commit_request(
-            || model::Counts::scan(self.changes.list("entries")),
+            || model::Counts::scan(entries),
             self.draft,
             &self.message,
-            |counts| counts.suggestion().map(std::borrow::Cow::Owned),
+            |counts| counts.suggestion(entries).map(std::borrow::Cow::Owned),
         ) {
             Ok(request) => request,
             Err(reason) => {
@@ -994,6 +1092,40 @@ impl Git {
             HOOKS,
             Mutation::Commit { clear_draft: true },
         );
+    }
+
+    fn release_status_reader(&mut self, view: &str) {
+        if self.status_readers.release(view) {
+            self.release_status_rows();
+        }
+    }
+
+    fn release_status_rows(&mut self) {
+        if self.changes.get("entries").is_none() {
+            return;
+        }
+        // Preserve badge count and headers (including HEAD for drafts). The
+        // summary also requires a new full read when a worktree view mounts.
+        self.badge_summary
+            .get_or_insert_with(|| BadgeSummary::from_changes(&self.changes));
+        if let Some(fields) = Arc::get_mut(&mut self.changes).and_then(Value::as_object_mut) {
+            fields.swap_remove("entries");
+        } else {
+            // The SDK may temporarily share the response. Don't clone the
+            // large entry list merely to remove it from this owner.
+            let headers = self.changes.as_object().unwrap().iter()
+                .filter(|(key, _)| *key != "entries")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            self.changes = Arc::new(Value::Object(headers));
+        }
+    }
+
+    fn release_branch_reader(&mut self, view: &str) {
+        self.shown_branches.remove(view);
+        if self.branch_readers.release(view) {
+            self.branches = None;
+        }
     }
 
     fn branch_snapshot(&mut self, host: &Host) -> Result<&BranchSnapshot> {
@@ -1017,26 +1149,156 @@ impl Git {
                 _ => None,
             };
             let truncated = reply.bool("truncated");
-            let refresh_at = Instant::now() + POLL;
-            if let Some(snapshot) = self.branches.as_mut().filter(|snapshot| {
-                snapshot.current.as_deref() == current
-                    && snapshot.truncated == truncated
-                    && branch_names(&reply).eq(snapshot.names.iter().map(String::as_str))
-            }) {
-                // The timer verified the same inventory; existing pickers
-                // still show its exact order, selection and truncation note.
-                snapshot.refresh_at = refresh_at;
-            } else {
-                self.shown_branches.clear();
-                self.branches = Some(BranchSnapshot {
-                    current: current.map(str::to_owned),
-                    names: branch_names(&reply).map(str::to_owned).collect(),
-                    truncated,
-                    refresh_at,
-                });
-            }
+            accept_branch_snapshot(
+                &mut self.branches,
+                &mut self.shown_branches,
+                &reply,
+                current,
+                truncated,
+                Instant::now() + POLL,
+            );
         }
         Ok(self.branches.as_ref().expect("branch catalogue was loaded"))
+    }
+}
+
+fn accept_branch_snapshot(
+    branches: &mut Option<BranchSnapshot>,
+    shown: &mut HashSet<String>,
+    reply: &Value,
+    current: Option<&str>,
+    truncated: bool,
+    refresh_at: Instant,
+) {
+    if let Some(snapshot) = branches.as_mut() {
+        let new_len = branch_names(reply).len();
+        let old_len = snapshot.names.len();
+        let prefix = branch_names(reply)
+            .zip(&snapshot.names)
+            .take_while(|(new, old)| *new == old.as_str())
+            .count();
+        let names_changed = prefix != old_len || prefix != new_len;
+        // A small edit to a wide ordered inventory need not reallocate its
+        // unchanged prefix and suffix, even when their positions shift.
+        if names_changed {
+            let suffix = branch_names(reply)
+                .rev()
+                .zip(snapshot.names.iter().rev())
+                .take(old_len.min(new_len) - prefix)
+                .take_while(|(new, old)| *new == old.as_str())
+                .count();
+            snapshot.names.splice(
+                prefix..old_len - suffix,
+                branch_names(reply)
+                    .skip(prefix)
+                    .take(new_len - prefix - suffix)
+                    .map(str::to_owned),
+            );
+            let capacity = snapshot.names.capacity();
+            if capacity >= 128 && new_len <= capacity / 4 {
+                snapshot.names.shrink_to_fit();
+            }
+        }
+        let selection_changed = snapshot.current.as_deref() != current;
+        if names_changed || selection_changed || snapshot.truncated != truncated {
+            shown.clear();
+        }
+        if selection_changed {
+            snapshot.current = current.map(str::to_owned);
+        }
+        snapshot.truncated = truncated;
+        snapshot.refresh_at = refresh_at;
+    } else {
+        shown.clear();
+        *branches = Some(BranchSnapshot {
+            current: current.map(str::to_owned),
+            names: branch_names(reply).map(str::to_owned).collect(),
+            truncated,
+            refresh_at,
+        });
+    }
+}
+
+
+#[cfg(test)]
+mod inventory_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn inventory_insert_and_remove_preserve_stable_names() {
+        let mut git = Git::default();
+        let now = Instant::now();
+        let mut names: Vec<_> = (0..4096)
+            .map(|index| format!("feature/{index:04}/{}", "long-component/".repeat(8)))
+            .collect();
+        let update = |git: &mut Git, names: &[String], truncated: bool| {
+            let reply = json!({"branches": names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()});
+            accept_branch_snapshot(
+                &mut git.branches, &mut git.shown_branches, &reply, Some("main"), truncated, now,
+            );
+            let snapshot = git.branches.as_ref().unwrap();
+            assert_eq!(snapshot.names, names);
+            assert_eq!(snapshot.truncated, truncated);
+            snapshot.names.iter().map(|name| name.as_ptr()).collect::<Vec<_>>()
+        };
+        let initial = update(&mut git, &names, false);
+        git.shown_branches.insert("picker".into());
+        names.insert(2048, "feature/2047/new".into());
+        let inserted = update(&mut git, &names, true);
+        assert!(git.shown_branches.is_empty());
+        let survivor = inserted[..2048].iter().chain(&inserted[2049..]);
+        assert_eq!(initial.iter().zip(survivor).filter(|(a, b)| a == b).count(), 4096);
+
+        git.shown_branches.insert("picker".into());
+        names.remove(2048);
+        assert_eq!(update(&mut git, &names, false), initial);
+        assert!(git.shown_branches.is_empty());
+
+        names.truncate(4);
+        assert_eq!(update(&mut git, &names, false), initial[..4]);
+        assert!(git.branches.as_ref().unwrap().names.capacity() < 128);
+    }
+
+    #[test]
+    fn metadata_refresh_invalidates_picker_but_keeps_branch_buffer() {
+        let names = |reversed| {
+            json!({"branches": (0..4096).map(|index| {
+                let index = if reversed { 4095 - index } else { index };
+                json!({"name":format!("feature/{index}/{}", "long-component/".repeat(8))})
+            }).collect::<Vec<_>>()})
+        };
+        let mut git = Git::default();
+        let refresh = |git: &mut Git, reply: &Value, current, truncated, time| {
+            accept_branch_snapshot(
+                &mut git.branches, &mut git.shown_branches, reply, current, truncated, time,
+            );
+        };
+        let initial = names(false);
+        let time = Instant::now();
+        refresh(&mut git, &initial, Some("old"), false, time);
+        git.shown_branches.insert("picker".into());
+        let pointers = |git: &Git| {
+            git.branches.as_ref().unwrap().names.iter()
+                .map(|name| name.as_ptr()).collect::<Vec<_>>()
+        };
+        let old = pointers(&git);
+
+        let time = time + POLL;
+        refresh(&mut git, &initial, Some("new"), true, time);
+        let snapshot = git.branches.as_ref().unwrap();
+        assert_eq!(snapshot.current.as_deref(), Some("new"));
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.refresh_at, time);
+        assert!(!git.shown_branches.contains("picker"));
+        let reused = pointers(&git).into_iter().zip(old).filter(|(a, b)| a == b).count();
+        assert_eq!(reused, 4096, "reused branch name allocations");
+        git.shown_branches.insert("picker".into());
+        refresh(&mut git, &initial, Some("new"), true, time);
+        assert!(git.shown_branches.contains("picker"), "identical inventory remains mounted");
+        refresh(&mut git, &names(true), Some("new"), true, time);
+        assert!(git.shown_branches.is_empty());
+        assert!(git.branches.as_ref().unwrap().names[0].starts_with("feature/4095/"));
+
     }
 }
 

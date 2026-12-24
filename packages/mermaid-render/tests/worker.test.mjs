@@ -470,6 +470,59 @@ test('a large fragmented request preserves UTF-8 without a second full frame buf
     `${frame.length - 1} bytes per full frame, allocated ${allocations} extra full frames`);
 });
 
+test('fragmented requests reuse modest scratch and release it after a large frame', { timeout: 5000 }, async t => {
+  const medium = { source: `flowchart LR\n %% ${'x'.repeat(23_000)}\n A[До 🧭] --> B[После]`, theme };
+  const large = { source: 'sequenceDiagram\n A->>B: done', theme: { ...theme, ignored: 'x'.repeat(99_000) } };
+  const directory = await mkdtemp(join(tmpdir(), 'proteus-mermaid-reuse-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const mediumPath = join(directory, 'medium');
+  const largePath = join(directory, 'large');
+  const preload = join(directory, 'split.mjs');
+  await writeFile(mediumPath, JSON.stringify(medium) + '\n');
+  await writeFile(largePath, JSON.stringify(large) + '\n');
+  await writeFile(preload, `
+    import { readFileSync } from 'node:fs';
+    const medium = readFileSync(${JSON.stringify(mediumPath)});
+    const large = readFileSync(${JSON.stringify(largePath)});
+    Object.defineProperty(process, 'stdin', { value: {
+      async *[Symbol.asyncIterator]() {
+        for (const [frame, cut] of [
+          ...Array(6).fill([medium, 12_000]),
+          [large, 96_000],
+          ...Array(6).fill([medium, 12_000]),
+        ]) {
+          yield frame.subarray(0, cut);
+          yield frame.subarray(cut);
+        }
+      },
+    } });
+    const allocate = Buffer.alloc;
+    let mediumAllocations = 0;
+    let largeAllocations = 0;
+    Buffer.alloc = function(size, ...args) {
+      mediumAllocations += Number(size === 12_000);
+      largeAllocations += Number(size === 96_000);
+      return allocate.call(Buffer, size, ...args);
+    };
+    process.on('exit', () => process.stderr.write(JSON.stringify({ mediumAllocations, largeAllocations })));
+  `);
+  const child = spawn(process.execPath,
+    ['--max-old-space-size=96', '--no-addons', '--import', preload,
+      fileURLToPath(new URL('../worker.mjs', import.meta.url))],
+    { stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => { child.kill(); });
+  let output = '';
+  let allocations = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { allocations += chunk; });
+  assert.equal((await once(child, 'close'))[0], 0);
+  const diagram = { ok: true, ...renderDiagram(medium) };
+  assert.deepEqual(output.trim().split('\n').map(line => JSON.parse(line)), [
+    ...Array(6).fill(diagram), { ok: true, ...renderDiagram(large) }, ...Array(6).fill(diagram),
+  ]);
+  assert.deepEqual(JSON.parse(allocations), { mediumAllocations: 2, largeAllocations: 1 });
+});
+
 test('wire errors keep whole Unicode characters at the diagnostic limit', { timeout: 5000 }, async t => {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../worker.mjs', import.meta.url))], { stdio: ['pipe', 'pipe', 'pipe'] });
   t.after(() => { child.kill(); });
@@ -517,6 +570,33 @@ test('flowchart subgraph titles get a native outline from the host palette', () 
   assert.deepEqual(outlines(renderDiagram({ source, theme: translucent }).svg), ['#990066a0']);
   const transparent = { ...opaque, surface_alt: '#ff000000', background: '#0000ff00' };
   assert.deepEqual(outlines(renderDiagram({ source, theme: transparent }).svg), ['#00000000']);
+});
+
+test('repeated subgraph outlines blend each exact stroke once per diagram', () => {
+  const source = ['flowchart TD'];
+  for (let index = 0; index < 120; index++) {
+    source.push(`subgraph Outer${index} [Outer ${index}]`, `A${index}[Start]`,
+      `subgraph Inner${index} [Inner ${index}]`, `B${index}[Finish]`, 'end', 'end', `A${index} --> B${index}`);
+  }
+  const exec = RegExp.prototype.exec;
+  let mixes = 0;
+  RegExp.prototype.exec = function (input) {
+    if (this.source.startsWith('^color-mix')) mixes++;
+    return exec.call(this, input);
+  };
+  let green;
+  let red;
+  try {
+    green = renderDiagram({ source: source.join('\n'),
+      theme: { ...theme, surface_alt: '#00ff00', background: '#0000ff' } }).svg;
+    red = renderDiagram({ source: source.join('\n'),
+      theme: { ...theme, surface_alt: '#ff0000', background: '#0000ff' } }).svg;
+  } finally {
+    RegExp.prototype.exec = exec;
+  }
+  assert.equal([...green.matchAll(/stroke="#00bf40" stroke-width="5"/g)].length, 120);
+  assert.equal([...red.matchAll(/stroke="#bf0040" stroke-width="5"/g)].length, 120);
+  assert.equal(mixes, 2, 'one mix per materialized diagram, not per outline');
 });
 
 test('only the vendored outline presentation stroke is materialized', () => {

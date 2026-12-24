@@ -85,7 +85,10 @@ pub(super) fn render_selected(
     if !has_summary || *models_open {
         let mut rows = if let Some(menu) = menu {
             let chooser = match menu {
-                ModelMenu::Grouped(routes) => grouped_models(source, routes),
+                ModelMenu::Grouped(routes) => grouped_models(source, routes, |provider| {
+                    settings::provider_label(source, provider)
+                        .unwrap_or_else(|| provider_title(provider))
+                }),
                 ModelMenu::Legacy(menu) => {
                     let switching = menu.switching_routes();
                     let (common, choices) = menu.choices();
@@ -247,32 +250,29 @@ fn provider_title(provider: &str) -> &str {
 fn grouped_models<'a>(
     source: settings::Source<'_>,
     routes: impl Iterator<Item = (&'a str, ModelRoute<'a>)>,
+    mut provider_title: impl FnMut(&'a str) -> &'a str,
 ) -> Value {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    let mut providers = BTreeMap::<_, Vec<_>>::new();
     let mut count = 0;
     for (provider, route) in routes {
         count += 1;
-        groups
-            .entry((
-                settings::provider_label(source, provider)
-                    .unwrap_or_else(|| provider_title(provider)),
-                provider,
-            ))
-            .or_default()
-            .push(route);
+        providers.entry(provider).or_default().push(route);
     }
+    // The label is a window preference shared by all models of a provider.
+    // Resolve it after grouping, then order by the original (title, ID) key.
+    let mut groups: Vec<_> = providers
+        .into_iter()
+        .map(|(provider, models)| ((provider_title(provider), provider), models))
+        .collect();
+    groups.sort_unstable_by_key(|(key, _)| *key);
     // Keep groups borrowed and build each final option once with exact map
     // capacity. Moving the array avoids a second serialization of the rows.
     let mut options = Vec::with_capacity(count);
     // The client groups adjacent rows by displayed text. Reserve visible
     // provider IDs before falling back to them: a friendly title equal to an
     // ID could otherwise join the very group this fallback is separating.
-    let provider_ids = (groups.len() > 1).then(|| {
-        groups
-            .keys()
-            .map(|(_, provider)| *provider)
-            .collect::<BTreeSet<_>>()
-    });
+    let provider_ids = (groups.len() > 1)
+        .then(|| groups.iter().map(|((_, provider), _)| *provider).collect::<BTreeSet<_>>());
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
     while let Some(((title, provider), mut choices)) = groups.next() {
@@ -298,6 +298,42 @@ fn grouped_models<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_model_picker_resolves_each_provider_title_only_once() {
+        let config = json!({"model_options": (0..2048).map(|i| json!({
+            "provider": if i % 2 == 0 { "backend-z" } else { "backend-a" },
+            "name": format!("model-{i:04}")
+        })).collect::<Vec<_>>()});
+        let source = settings::Source::Example {
+            config: &config,
+            grouped: true,
+        };
+        let routes = settings::grouped_routes(source, None).unwrap();
+        let mut resolved = Vec::new();
+        let picker = grouped_models(source, routes, |provider| {
+            resolved.push(provider);
+            if provider == "backend-z" {
+                "A first"
+            } else {
+                "Z last"
+            }
+        });
+        let options = picker["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2048);
+        for (group, title, provider) in [
+            (&options[..1024], "A first", "backend-z"),
+            (&options[1024..], "Z last", "backend-a"),
+        ] {
+            assert!(group.iter().all(|row| {
+                row["group"] == title
+                    && row["value"]["provider"] == provider
+                    && row["selected"] == false
+            }));
+        }
+        assert_eq!(resolved.len(), 2, "provider title lookups");
+        assert!(resolved.contains(&"backend-a") && resolved.contains(&"backend-z"));
+    }
 
     #[test]
     fn stepper_negotiates_empty_selection_and_empty_label_independently() {

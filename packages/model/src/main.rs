@@ -4,6 +4,7 @@ mod settings;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io;
 
 use proteus_extension::ui::{Node, badge_preview_with};
 use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
@@ -28,14 +29,17 @@ struct FallbackAttempt {
 }
 
 impl Model {
+    fn legacy_activity_busy(activity: &Value) -> Option<bool> {
+        activity.opt_str("status").map(|status| status != "idle")
+    }
+
     fn busy(host: &Host) -> bool {
         host.state.as_ref().is_some_and(|state| {
-            state.at("model_run_active").as_bool().unwrap_or_else(|| {
-                state
-                    .at("activity")
-                    .opt_str("status")
-                    .is_some_and(|s| s != "idle")
-            })
+            state
+                .at("model_run_active")
+                .as_bool()
+                .or_else(|| Self::legacy_activity_busy(state.at("activity")))
+                .unwrap_or(false)
         })
     }
 
@@ -46,8 +50,24 @@ impl Model {
         {
             let value = self.queued.take().unwrap();
             if settings::changed_model_value(host, &value).is_some() {
-                host.set_session("model", value)?;
+                self.write_model(host, value)?;
             }
+        }
+        Ok(())
+    }
+
+    fn write_model(&mut self, host: &mut Host, value: Value) -> Result {
+        if let Err(error) = host.set_session("model", value.clone()) {
+            // No command ID was allocated when the SDK declined for local
+            // backpressure. Keep only the newest click, from either entry
+            // point; admitted commands and remote refusals are never retried.
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+            {
+                self.queued = Some(value);
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -121,8 +141,16 @@ impl Extension for Model {
         // the authoritative active flag, not the run or its diagnostics.
         Some(|state| {
             if let Some(state) = state.as_object_mut() {
-                if let Some(execution) = state.remove("execution") {
-                    let active = !execution.at("active").is_null();
+                let activity = state.remove("activity");
+                let active = state
+                    .remove("execution")
+                    .map(|execution| !execution.at("active").is_null());
+                // A command acknowledgement can reproject an already narrowed
+                // state. Preserve its authority rather than treating a missing
+                // raw activity object as a newly idle session.
+                let retained = state.get("model_run_active").and_then(Value::as_bool);
+                let legacy = activity.as_ref().and_then(Self::legacy_activity_busy);
+                if let Some(active) = active.or(retained).or(legacy) {
                     state.insert("model_run_active".into(), active.into());
                 }
                 for name in ["pending", "context", "generation_metrics"] {
@@ -289,7 +317,7 @@ impl Extension for Model {
                 } else {
                     self.queued = None;
                     if let Some(value) = target {
-                        host.set_session("model", value.clone())?;
+                        self.write_model(host, value.clone())?;
                     }
                 }
                 self.close_models(view);

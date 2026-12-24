@@ -130,13 +130,32 @@ impl Refresh {
     }
 }
 
+#[derive(Default)]
+enum Average {
+    #[default]
+    Requested,
+    RetryAt(Instant),
+    Retrying,
+    Complete(Option<f64>),
+}
+
+impl Average {
+    fn value(&self) -> Option<f64> {
+        match self {
+            Self::Complete(value) => *value,
+            _ => None,
+        }
+    }
+}
+
 // The SDK already keeps one instance per addressed session.
 struct Tps {
     model: Option<Model>,
     measurement: Measurement,
-    average: Option<Option<f64>>,
+    average: Average,
     running: bool,
     readers: ViewReaders,
+    popups: ViewReaders,
     refresh: Refresh,
 }
 
@@ -145,9 +164,10 @@ impl Default for Tps {
         Self {
             model: None,
             measurement: Measurement::Loading,
-            average: None,
+            average: Average::Requested,
             running: false,
             readers: ViewReaders::default(),
+            popups: ViewReaders::default(),
             refresh: Refresh::Requested,
         }
     }
@@ -167,6 +187,10 @@ impl Extension for Tps {
         // The SDK compares this private projection after discarding unrelated
         // chat state. An unchanged sample need not redraw all mounted views.
         Some(|state| state)
+    }
+
+    fn session_state_render_compare() -> Option<fn(&Value, &Value) -> bool> {
+        Some(performance::same_visible_rates)
     }
 
     fn poll_during_input() -> bool {
@@ -219,11 +243,21 @@ impl Extension for Tps {
         if self.readers.is_empty() {
             return None;
         }
-        self.refresh.poll_delay(self.running)
+        let latest = self.refresh.poll_delay(self.running);
+        let average = match self.average {
+            Average::RetryAt(at) if !self.popups.is_empty() && self.can_read_average() => {
+                Some(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(50)))
+            }
+            _ => None,
+        };
+        latest.into_iter().chain(average).min()
     }
 
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         // Settings and previews can replace a sampling view without closing it.
+        if surface != Surface::Popup {
+            self.popups.release(view);
+        }
         if !reads_samples(surface) {
             self.readers.release(view);
             if host.is_poll_render() && matches!(surface, Surface::Page | Surface::Preview) {
@@ -267,6 +301,7 @@ impl Extension for Tps {
             host.invalidate_http_reads();
             *self = Self {
                 readers: std::mem::take(&mut self.readers),
+                popups: std::mem::take(&mut self.popups),
                 model: model.map(|(provider, name)| Model {
                     provider: provider.to_owned(),
                     name: name.to_owned(),
@@ -278,8 +313,12 @@ impl Extension for Tps {
         let can_read = addressed && host.server.is_some();
         if addressed {
             self.readers.acquire(host, view);
+            if surface == Surface::Popup {
+                self.popups.acquire(host, view);
+            }
         } else {
             self.readers.release(view);
+            self.popups.release(view);
         }
         self.running =
             !state.at("execution").at("active").is_null() || has_running_work(state.at("activity"));
@@ -324,29 +363,10 @@ impl Extension for Tps {
         };
         // SDK coalesces and bounds the background read and wakes only its
         // attached popup views. Draw live and latest rates while it runs.
-        if surface == Surface::Popup
-            && self.average.is_none()
-            && can_read
-            // Finishing an average releases the session's SDK snapshots.
-            // Do not invalidate a latest sample that is still in flight.
-            && !latest_pending
-            // A successful API reply without a latest measurement still
-            // permits an average of the earlier measured requests.
-            && matches!(
-                self.measurement,
-                Measurement::Loaded(_) | Measurement::Unmeasured(_)
-            )
-            && self.refresh.retries() == 0
-        {
-            self.average = host
-                .deferred_shared_api("/usage", &[("source", "cache")])
-                .ok()
-                .and_then(|snapshot| sample::mean(&snapshot, self.model.as_ref()));
-            if self.average.is_some() {
-                // All views of this session share the scalar. Release the
-                // SDK's copy of the ledger as soon as the fold completes.
-                host.invalidate_http_reads();
-            }
+        // Finishing an average releases the SDK's ledger, so don't race it
+        // against an in-flight latest sample.
+        if surface == Surface::Popup && can_read && !latest_pending && self.can_read_average() {
+            self.read_average(host);
         }
         if surface == Surface::Popup {
             let reading = if addressed {
@@ -354,7 +374,7 @@ impl Extension for Tps {
             } else {
                 Err("Нет активной сессии.")
             };
-            rates.average = self.average.flatten();
+            rates.average = self.average.value();
             host.show(view, metrics_popup(reading, precision, rates));
         } else {
             let (sample, tooltip, failed) = match &self.measurement {
@@ -388,6 +408,7 @@ impl Extension for Tps {
 
     fn closed(&mut self, _: &mut Host, view: &str) {
         self.readers.release(view);
+        self.popups.release(view);
     }
 
     fn event(&mut self, host: &mut Host, event: &str) {
@@ -395,7 +416,7 @@ impl Extension for Tps {
             // Discard the old freshness deadline: live surfaces sample immediately,
             // while settings and previews do not trigger a read.
             self.refresh = Refresh::Requested;
-            self.average = None;
+            self.average = Average::Requested;
             host.invalidate_http_reads();
         }
     }
@@ -415,6 +436,48 @@ impl Extension for Tps {
 }
 
 impl Tps {
+    fn can_read_average(&self) -> bool {
+        matches!(self.measurement, Measurement::Loaded(_) | Measurement::Unmeasured(_))
+            && self.refresh.retries() == 0
+    }
+
+    fn read_average(&mut self, host: &Host) {
+        let retry = match self.average {
+            Average::Requested => false,
+            Average::RetryAt(at) if Instant::now() >= at => true,
+            Average::Retrying => true,
+            Average::RetryAt(_) | Average::Complete(_) => return,
+        };
+        match host.deferred_shared_api("/usage", &[("source", "cache")]) {
+            Ok(snapshot) => {
+                if let Some(rate) = sample::mean(&snapshot, self.model.as_ref()) {
+                    self.average = Average::Complete(rate);
+                    host.invalidate_http_reads();
+                } else {
+                    // HTTP null means Core's cache is not ready, not an empty
+                    // ledger. An idle popup has no latest-sample timer left.
+                    self.average = if retry {
+                        Average::Complete(None)
+                    } else {
+                        Average::RetryAt(Instant::now() + POLL)
+                    };
+                }
+            }
+            Err(error) if error.is::<proteus_extension::HttpPending>() => {
+                if retry {
+                    self.average = Average::Retrying;
+                }
+            }
+            Err(error)
+                if !retry && error.downcast_ref::<proteus_extension::ApiError>()
+                    .is_some_and(|error| matches!(error.status, 500 | 502 | 503 | 504)) =>
+            {
+                self.average = Average::RetryAt(Instant::now() + POLL);
+            }
+            Err(_) => self.average = Average::Complete(None),
+        }
+    }
+
     fn usage(&self, host: &Host) -> Result<Arc<Value>> {
         let cached = ("source", "cache");
         if let Some(model) = &self.model {
@@ -532,6 +595,32 @@ mod scope_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_average_retry_remains_parked_without_a_live_popup() {
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        let at = Instant::now() + POLL;
+        let mut tps = Tps {
+            measurement: Measurement::Loaded(None),
+            average: Average::RetryAt(at),
+            refresh: Refresh::Waiting { until: at, retries: 0 },
+            ..Tps::default()
+        };
+        tps.render(&mut host, "badge", Surface::Badge, None).unwrap();
+        assert_eq!(tps.poll(), None);
+        for view in ["popup", "sibling"] {
+            tps.render(&mut host, view, Surface::Popup, None).unwrap();
+        }
+        assert!(tps.poll().is_some());
+        tps.closed(&mut host, "popup");
+        assert!(tps.poll().is_some());
+        tps.render(&mut host, "sibling", Surface::Page, None).unwrap();
+        assert_eq!(tps.poll(), None);
+        tps.render(&mut host, "sibling", Surface::Popup, None).unwrap();
+        assert!(tps.poll().is_some());
+        assert!(matches!(tps.average, Average::RetryAt(original) if original == at));
     }
 
     #[test]

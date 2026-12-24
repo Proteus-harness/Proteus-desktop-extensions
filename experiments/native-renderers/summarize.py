@@ -101,10 +101,10 @@ def check_memory(sample):
         require(sample[key] == total, "sample memory total differs from its processes")
 
 
-def protocol_parameters(records, expected_language):
+def protocol_parameters(records, expected_language, protocol):
     sent = [row["message"] for row in records if row["direction"] == "send"]
     hello = [message for message in sent if message["type"] == "hello"]
-    require(len(hello) == 1 and hello[0]["protocol"] == 4, "unexpected protocol handshake")
+    require(len(hello) == 1 and type(hello[0]["protocol"]) is int and hello[0]["protocol"] == protocol, "unexpected protocol handshake")
     require(not any(message["type"] == "settings" for message in sent),
             "settings messages require an explicit exporter schema update")
     renders = [message for message in sent if message["type"] == "render"]
@@ -127,7 +127,7 @@ def protocol_parameters(records, expected_language):
     require(all(theme == themes[0] for theme in themes), "theme changes between render requests")
     require([m["view"] for m in sent if m["type"] == "close"] == ["first", "second"],
             "expected both view close requests")
-    return dict(protocol=4, theme=themes[0], renderer_settings="package defaults; no settings messages sent")
+    return dict(protocol=protocol, theme=themes[0], renderer_settings="package defaults; no settings messages sent")
 
 
 def collect_case(root, name, expected_source, current_hashes):
@@ -155,7 +155,11 @@ def collect_case(root, name, expected_source, current_hashes):
             "command does not match the measured package manifest")
     language = "latex" if kind == "rust-latex" else "mermaid"
     require(data["language"] == language, "report language differs")
-    params = protocol_parameters(jsonl(raw["protocol"]), language)
+    protocol = manifest.get("protocol")
+    require(type(protocol) is int and protocol in (1, 4), "unexpected manifest protocol")
+    reported = data.get("protocol", 4)
+    require(type(reported) is int and reported == protocol, "report protocol differs from manifest")
+    params = protocol_parameters(jsonl(raw["protocol"]), language, protocol)
     events = jsonl(raw["samples"])
     samples = [event for event in events if event.get("type") == "sample"]
     require(bool(samples), "missing memory samples")
@@ -232,8 +236,12 @@ def collect_case(root, name, expected_source, current_hashes):
                   scan_duration_ms=distribution(sample["scan_duration_seconds"] * 1000 for sample in samples),
                   local_evidence_sha256={key: digest(value) for key, value in raw.items()}, ok=True)
     result["cached_process_median_ms"] = statistics.median(result["cached_ms"])
-    # Detect a concurrent rerun before publishing an export of mixed evidence.
-    require(all(read(paths[key]) == value for key, value in raw.items()), f"case changed during export: {name}")
+    # Detect a concurrent rerun against the bytes used for this report.
+    # Reuse the original receipts and stream the second read instead of
+    # retaining a second full-size JSONL response beside its parsed samples.
+    receipts = result["local_evidence_sha256"]
+    require(all(read(path, digest_only=True) == receipts[key] for key, path in paths.items()),
+            f"case changed during export: {name}")
     return result, params, list(environments.values()), samples[0]["monotonic_ns"]
 
 

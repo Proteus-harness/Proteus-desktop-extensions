@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
 
 use crate::{Host, ValueExt, ui, value::EncodedByteBudget};
@@ -99,7 +99,7 @@ impl Analytics {
         let roster = self
             .cache
             .fetch(host, SESSION_ROSTER, &[], None, self.ttl)?;
-        let sessions = roster.as_array().map(Vec::as_slice).unwrap_or_default();
+        let sessions = roster.as_array().context("expected an array from /sessions")?;
         let selected = Value::from(self.selected_session(host));
         Ok(session_select(sessions, &selected))
     }
@@ -108,7 +108,12 @@ impl Analytics {
     pub fn action(&mut self, action: &str, value: &Value) -> bool {
         match action {
             "session" => {
-                self.chosen = value.as_str().map(str::to_owned);
+                let chosen = value.as_str().filter(|id| !id.is_empty());
+                let current = self.chosen.as_deref().filter(|id| !id.is_empty());
+                if current == chosen {
+                    return false;
+                }
+                self.chosen = chosen.map(str::to_owned);
                 if self.ttl.is_some() {
                     // Core's global roster does not change when the picker
                     // selects a different report. Keep only its existing TTL.
@@ -149,17 +154,35 @@ impl Cache {
             return Ok(value);
         }
 
-        // Own a key only when there is an answer to retain.
+        // Freshness is measured from fetch, not from LRU promotion. Retire
+        // all expired responses before a slow miss or its admission can keep
+        // their payloads alive or displace a still-fresh report.
+        if let Some(ttl) = ttl {
+            let now = Instant::now();
+            self.entries.retain(|entry| now.saturating_duration_since(entry.fetched) < ttl);
+        }
+
         let value = host.api_for(path, query, session)?;
-        let key = (
-            path.to_owned(),
-            session.map(str::to_owned),
-            query
-                .iter()
-                .map(|&(name, value)| (name.into(), value.into()))
-                .collect(),
-        );
-        Ok(self.remember(key, value))
+        // An unexpected roster is not an empty workspace. Don't retain it
+        // under the global roster key or evict a valid cached report for it.
+        if path == SESSION_ROSTER && session.is_none() && query.is_empty() {
+            ensure!(value.is_array(), "expected an array from /sessions");
+        }
+        // Measure the borrowed key before copying it. A large reply or
+        // query that cannot enter the cache needs no owned request strings.
+        let bytes = encoded_size_parts(path, session, query, &value, self.byte_limit);
+        Ok(self.remember_measured(value, bytes, || {
+            #[cfg(test)]
+            OWNED_ANALYTICS_KEYS.set(OWNED_ANALYTICS_KEYS.get() + 1);
+            (
+                path.to_owned(),
+                session.map(str::to_owned),
+                query
+                    .iter()
+                    .map(|&(name, value)| (name.into(), value.into()))
+                    .collect(),
+            )
+        }))
     }
 
     fn lookup(
@@ -202,9 +225,20 @@ impl Cache {
         Some(value)
     }
 
+    #[cfg(test)]
     fn remember(&mut self, key: Key, value: Value) -> Arc<Value> {
+        let bytes = encoded_size(&key, &value, self.byte_limit);
+        self.remember_measured(value, bytes, || key)
+    }
+
+    fn remember_measured(
+        &mut self,
+        value: Value,
+        bytes: Option<usize>,
+        key: impl FnOnce() -> Key,
+    ) -> Arc<Value> {
         let value = Arc::new(value);
-        let Some(bytes) = encoded_size(&key, &value, self.byte_limit) else {
+        let Some(bytes) = bytes else {
             // Keep an oversized answer only in its active view, without an
             // extra cache copy or eviction of useful small answers.
             return value;
@@ -220,7 +254,7 @@ impl Cache {
             retained -= removed.bytes;
         }
         self.entries.push_back(Cached {
-            key,
+            key: key(),
             fetched: Instant::now(),
             value: Arc::clone(&value),
             bytes,
@@ -475,16 +509,136 @@ mod session_preview_tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OWNED_ANALYTICS_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_analytics_reads_do_not_copy_an_unretained_query_key() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut host = Host::default();
+    host.server = Some(crate::Server {
+        origin: format!("http://{}", listener.local_addr().unwrap()),
+        token: "fixture".into(),
+    });
+    host.session = Some("/fixture".into());
+    let worker = std::thread::spawn(move || {
+        for (expected, body) in [("big", "{\"result\":1}"), ("short", "{\"result\":2}")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            assert!(request.contains(expected), "{request}");
+            loop {
+                request.clear();
+                assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                if request == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+    });
+
+    let mut page = Analytics::new(None);
+    page.cache.byte_limit = 120;
+    let long = format!("big{}", "x".repeat(8192));
+    OWNED_ANALYTICS_KEYS.set(0);
+    let first = page.fetch_shared(&host, "/analysis", &[("turn_id", &long)], true).unwrap();
+    assert_eq!(first["result"], 1);
+    assert!(page.cache.entries.is_empty());
+    let rejected = OWNED_ANALYTICS_KEYS.get();
+    let query = [("turn_id", "short")];
+    let next = page.fetch_shared(&host, "/analysis", &query, true).unwrap();
+    let hit = page.fetch_shared(&host, "/analysis", &query, true).unwrap();
+    assert_eq!(next["result"], 2);
+    assert!(Arc::ptr_eq(&next, &hit));
+    worker.join().unwrap();
+    assert_eq!((rejected, OWNED_ANALYTICS_KEYS.get()), (0, 1));
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_session_roster_does_not_become_an_empty_cached_picker() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut host = Host::default();
+    host.server = Some(crate::Server {
+        origin: format!("http://{}", listener.local_addr().unwrap()),
+        token: "fixture".into(),
+    });
+    host.session = Some("/saved".into());
+    let worker = std::thread::spawn(move || {
+        for body in [
+            "{}",
+            r#"[{"session_dir":"/saved","preview":"Saved chat","message_count":2}]"#,
+            "[]",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /sessions HTTP/"), "{line}");
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+    });
+
+    let mut page = Analytics::new(Some(Duration::from_secs(60)));
+    let first = page.session_picker(&host);
+    assert!(first.is_err(), "malformed roster was rendered: {first:?}");
+    assert!(page.cache.entries.is_empty());
+    let recovered = page.session_picker(&host).unwrap();
+    assert_eq!(recovered["options"][0]["value"], "/saved");
+    assert_eq!(recovered["options"][0]["selected"], true);
+    assert_eq!(page.session_picker(&host).unwrap(), recovered);
+    page.action("refresh", &Value::Null);
+    let empty = page.session_picker(&host).unwrap();
+    assert_eq!(empty["options"].as_array().unwrap().len(), 0);
+    worker.join().unwrap();
+}
+
+#[cfg(test)]
+fn encoded_size(key: &Key, value: &Value, limit: usize) -> Option<usize> {
+    encoded_size_parts(&key.0, key.1.as_deref(), &key.2, value, limit)
+}
+
 /// Measure serde's exact UTF-8 encoding without allocating a second JSON body.
 /// Stop walking a large answer as soon as retaining it would exceed the budget.
-fn encoded_size(key: &Key, value: &Value, limit: usize) -> Option<usize> {
-    let bytes = key
-        .0
-        .len()
-        .checked_add(key.1.as_ref().map_or(0, String::len))?;
+fn encoded_size_parts(
+    path: &str,
+    session: Option<&str>,
+    query: &(impl std::fmt::Debug + ?Sized),
+    value: &Value,
+    limit: usize,
+) -> Option<usize> {
+    let bytes = path.len().checked_add(session.map_or(0, str::len))?;
     let mut size = EncodedByteBudget::new(bytes, limit, "analytics cache budget exceeded");
-    // Keep the previous encoded-key charge without materializing a Debug string.
-    std::fmt::write(&mut size, format_args!("{:?}", key.2)).ok()?;
+    // Borrowed string pairs and boxed pairs have the same Debug representation.
+    std::fmt::write(&mut size, format_args!("{query:?}")).ok()?;
     serde_json::to_writer(&mut size, value).ok()?;
     Some(size.bytes())
 }

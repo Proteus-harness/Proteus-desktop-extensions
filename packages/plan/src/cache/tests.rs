@@ -403,3 +403,29 @@ fn current_popups_share_only_mounted_roots_for_the_same_projection() {
         &ui::text("rebuilt")
     );
 }
+
+#[test]
+fn saved_plan_refreshes_when_projected_execution_appears_and_settles() {
+    let mut host = host();
+    let mut cache = Cache::default();
+    let mut reads = 0;
+    for (epoch, active, expected_calls, label) in [
+        (1, Value::Null, 1, "previous plan"),
+        (2, json!({"unneeded": true}), 2, "active plan"),
+        (3, json!({"unneeded": false}), 2, "active plan"),
+        (4, Value::Null, 3, "settled plan"),
+    ] {
+        let mut state = json!({"execution":{"active":active}});
+        project_session_state(&mut state);
+        host.state = Some(state);
+        let result = cache
+            .lookup(key(&host), epoch, || {
+                reads += 1;
+                Ok(Some(tool(label)))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.snapshot.steps[0].text, label);
+        assert_eq!(reads, expected_calls);
+    }
+}

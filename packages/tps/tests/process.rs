@@ -179,8 +179,52 @@ fn only_changed_projected_state_republishes_mounted_tps_views() {
     assert_eq!(idle["hidden"], true);
 }
 
+#[test]
+fn live_tps_jitter_within_both_display_precisions_does_not_republish_widgets() {
+    let mut process = Process::start_with("", &["session.state_only.v1", "preferences.visual.v1"]);
+    process.send(json!({"type":"context","context":"decimal","session_dir":"/a",
+        "window_visual":{"revision":1,"preferences":{"precision":"decimal"}}}));
+    let state = |rate| json!({
+        "config":{"model":{"provider":"fixture","name":"model"}},
+        "activity":{"running_runs":1},
+        "generation_metrics":{"model":{"provider":"fixture","model":"model"},
+            "live_tps":rate,"ttft_ms_sum":1200,"ttft_samples":2}
+    });
+    let update = |state| json!({"type":"session_update","context":"fixture","session_dir":"/a",
+        "update":{"type":"state","state":state}});
+    process.send(json!({"type":"session_snapshot","context":"fixture","session_dir":"/a",
+        "entries":[],"state":state(42.21)}));
+    process.render("whole", "badge", Some("/a"));
+    process.read(|f| f["view"] == "whole" && f["face"]["text"] == "≈42 TPS");
+    process.send(json!({"type":"render","context":"decimal","view":"precise",
+                       "surface":"popup","session_dir":"/a"}));
+    process.read(|f| f["view"] == "precise" && f.to_string().contains("≈42,2 TPS"));
+
+    for i in 0..64 {
+        process.send(update(state(if i % 2 == 0 { 42.22 } else { 42.23 })));
+    }
+    // The decimal window crosses a label boundary before the whole one.
+    process.send(update(state(42.26)));
+    let mut duplicate = 0;
+    process.read(|f| {
+        let text = f.to_string();
+        if f["view"] == "precise" && text.contains("≈42,2 TPS") {
+            duplicate += 1;
+        }
+        f["view"] == "precise" && text.contains("≈42,3 TPS")
+    });
+    assert_eq!(duplicate, 0, "unchanged visible TPS was republished");
+
+    process.send(update(state(42.51)));
+    process.read(|f| f["view"] == "whole" && f["face"]["text"] == "≈43 TPS");
+}
+
 impl Process {
     fn start(origin: &str) -> Self {
+        Self::start_with(origin, &["session.state_only.v1"])
+    }
+
+    fn start_with(origin: &str, features: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tps"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -203,7 +247,7 @@ impl Process {
             messages,
         };
         process.send(
-            json!({"type":"hello","protocol":1,"features":["session.state_only.v1"],
+            json!({"type":"hello","protocol":1,"features":features,
             "workspace":"/fixture","server":{"origin":origin,"token":"fixture"}}),
         );
         process
@@ -641,4 +685,70 @@ fn unmeasured_latest_does_not_hide_the_average_of_earlier_measured_requests() {
         ledger.recv_timeout(Duration::from_millis(100)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
+}
+
+#[test]
+fn idle_popup_retries_a_transient_average_failure_once_without_new_session_events() {
+    let (send, ledger) = mpsc::channel();
+    let api = serve_with_ledger(Some(send));
+    let mut process = Process::start(&api.origin);
+    process.render("popup", "popup", Some("/a"));
+    let mut first = ledger.recv_timeout(Duration::from_secs(2)).unwrap();
+    let body = r#"{"error":"temporary ledger read failure"}"#;
+    write!(
+        first,
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    drop(first);
+    process.read(|m| m["view"] == "popup" && m.to_string().contains("60 TPS"));
+    assert!(matches!(
+        ledger.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let retry = ledger
+        .recv_timeout(Duration::from_secs(3))
+        .expect("idle popup should retry its average once");
+    reply_ledger(retry, "model", 75);
+    process.read(|m| m["view"] == "popup" && m.to_string().contains("AVG · 75 TPS"));
+    assert!(matches!(
+        ledger.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn idle_popup_rechecks_a_ledger_cache_that_is_not_ready_yet() {
+    fn reply_cache_miss(mut stream: TcpStream) {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull"
+        ).unwrap();
+    }
+
+    for publishes_average in [true, false] {
+        let (send, ledger) = mpsc::channel();
+        let api = serve_with_ledger(Some(send));
+        let mut process = Process::start(&api.origin);
+        process.render("popup", "popup", Some("/a"));
+        reply_cache_miss(ledger.recv_timeout(Duration::from_secs(2)).unwrap());
+        process.read(|message| message["view"] == "popup" && message.to_string().contains("60 TPS"));
+        let retry = ledger
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the mounted idle popup needs a wake after a cache miss");
+        if publishes_average {
+            reply_ledger(retry, "model", 75);
+            process.read(|message| message["view"] == "popup"
+                && message.to_string().contains("AVG · 75 TPS"));
+        } else {
+            reply_cache_miss(retry);
+        }
+        assert!(matches!(
+            ledger.recv_timeout(Duration::from_millis(2250)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ), "the second response must settle the background retry");
+        assert_eq!(api.requests.load(Ordering::SeqCst), 1, "no extra latest read");
+    }
 }

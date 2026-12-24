@@ -1,5 +1,8 @@
 //! Only the owning view can edit its demo. A live Host is never a write target here.
 
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
 use crate::settings;
 use proteus_extension::{Value, ValueExt, json};
 
@@ -11,7 +14,7 @@ pub(super) struct ModelView {
 }
 
 struct Example {
-    config: Value,
+    config: Rc<Value>,
     grouped: bool,
 }
 
@@ -22,6 +25,35 @@ impl Example {
             grouped: self.grouped,
         }
     }
+}
+
+thread_local! {
+    static EXAMPLE_CATALOG: RefCell<Weak<Value>> = const { RefCell::new(Weak::new()) };
+}
+
+/// All untouched demos share their sample catalog. Editing one view detaches
+/// only that view; the hint never retains a catalog after its last owner.
+fn example_catalog() -> Rc<Value> {
+    EXAMPLE_CATALOG.with_borrow_mut(|hint| {
+        if let Some(catalog) = hint.upgrade() {
+            return catalog;
+        }
+        let catalog = Rc::new(json!({
+            "profile":"Пример", "model":{"provider":"openai_codex","name":"Модель A"},
+            "model_options":[
+                {"provider":"openai_codex","name":"Модель A","default_reasoning_effort":"high"},
+                {"provider":"openai_codex","name":"Модель B","default_reasoning_effort":"low"},
+                {"provider":"opencode","name":"Модель C","default_reasoning_effort":"low"},
+                {"provider":"opencode","name":"Модель D","default_reasoning_effort":"high"}
+            ],
+            "controls":{
+                "model":{"options":[{"value":"Модель A","name":"Модель A"},{"value":"Модель B","name":"Модель B"}]},
+                "reasoning_effort":{"value":"_default","options":[{"value":"_default","name":"По профилю"},{"value":"effort:low","name":"Низкое"},{"value":"effort:high","name":"Высокое"}]}
+            }
+        }));
+        *hint = Rc::downgrade(&catalog);
+        catalog
+    })
 }
 
 impl ModelView {
@@ -36,19 +68,7 @@ impl ModelView {
     fn example(grouped: bool) -> Example {
         Example {
             grouped,
-            config: json!({
-                "profile":"Пример", "model":{"provider":"openai_codex","name":"Модель A"},
-                "model_options":[
-                    {"provider":"openai_codex","name":"Модель A","default_reasoning_effort":"high"},
-                    {"provider":"openai_codex","name":"Модель B","default_reasoning_effort":"low"},
-                    {"provider":"opencode","name":"Модель C","default_reasoning_effort":"low"},
-                    {"provider":"opencode","name":"Модель D","default_reasoning_effort":"high"}
-                ],
-                "controls":{
-                    "model":{"options":[{"value":"Модель A","name":"Модель A"},{"value":"Модель B","name":"Модель B"}]},
-                    "reasoning_effort":{"value":"_default","options":[{"value":"_default","name":"По профилю"},{"value":"effort:low","name":"Низкое"},{"value":"effort:high","name":"Высокое"}]}
-                }
-            }),
+            config: example_catalog(),
         }
     }
 
@@ -81,13 +101,31 @@ impl ModelView {
         };
         match action {
             "model" => {
-                self.models_open = false;
-                // Only config.model owns the choice. The select just lists offers.
-                if let Some(name) = value.opt_str("model").or_else(|| value.as_str())
-                    && let Some(model) = sample.config.get_mut("model")
+                let (name, provider) = if let Some(name) = value.as_str() {
+                    (name, None)
+                } else if let (Some(name), Some(provider)) =
+                    (value.opt_str("model"), value.opt_str("provider"))
                 {
+                    (name, Some(provider))
+                } else {
+                    return;
+                };
+                let current = sample.config.at("model");
+                let selected_provider = provider.unwrap_or_else(|| current.str("provider"));
+                // Grouped rows name both parts of a route. A bare legacy row
+                // belongs to the current provider, not another example group.
+                if !sample.config.list("model_options").iter().any(|offered| {
+                    offered.str("provider") == selected_provider && offered.str("name") == name
+                }) {
+                    return;
+                }
+                self.models_open = false;
+                if current.str("name") == name && current.str("provider") == selected_provider {
+                    return; // A repeat must not detach the shared example.
+                }
+                if let Some(model) = Rc::make_mut(&mut sample.config).get_mut("model") {
                     model["name"] = json!(name);
-                    if let Some(provider) = value.opt_str("provider") {
+                    if let Some(provider) = provider {
                         model["provider"] = json!(provider);
                     }
                 }
@@ -102,9 +140,86 @@ impl ModelView {
                 else {
                     return;
                 };
-                sample.config["controls"]["reasoning_effort"]["value"] = chosen;
+                Rc::make_mut(&mut sample.config)["controls"]["reasoning_effort"]["value"] = chosen;
             }
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn independent_previews_share_the_unedited_catalog_and_detach_on_edit() {
+    let mut views = (0..64).map(|_| ModelView::default()).collect::<Vec<_>>();
+    let mut catalogs = std::collections::HashSet::new();
+    for (index, view) in views.iter_mut().enumerate() {
+        let (source, open) = view.preview(index % 2 == 0);
+        assert!(!*open);
+        assert_eq!(source.config()["model"]["name"], "Модель A");
+        catalogs.insert(source.config() as *const Value);
+    }
+    views[0].edit_preview("model", &json!({"provider":"opencode","model":"Модель C"}));
+    views[1].edit_preview("effort", &Value::Null);
+    let selected = views[0].preview(true).0.config();
+    assert_eq!(selected["model"]["name"], "Модель C");
+    assert_eq!(
+        selected["controls"]["reasoning_effort"]["value"],
+        "_default"
+    );
+    let second = views[1].preview(false).0.config();
+    assert_eq!(second["model"]["name"], "Модель A");
+    assert!(second["controls"]["reasoning_effort"]["value"].is_null());
+    for view in &mut views[2..] {
+        let unchanged = view.preview(true).0.config();
+        assert_eq!(unchanged["model"]["name"], "Модель A");
+        assert_eq!(
+            unchanged["controls"]["reasoning_effort"]["value"],
+            "_default"
+        );
+    }
+    eprintln!(
+        "64 unedited model previews: {} distinct catalogs",
+        catalogs.len()
+    );
+    assert_eq!(catalogs.len(), 1);
+    drop(views);
+    assert!(EXAMPLE_CATALOG.with_borrow(|hint| hint.upgrade().is_none()));
+}
+
+#[cfg(test)]
+#[test]
+fn model_demo_rejects_stale_routes_and_keeps_its_catalog_on_noop() {
+    let mut first = ModelView::default();
+    let mut sibling = ModelView::default();
+    let catalog = sibling.preview(true).0.config() as *const Value;
+    let (source, open) = first.preview(true);
+    assert_eq!(source.config() as *const Value, catalog);
+    *open = true;
+
+    first.edit_preview("model", &json!({"provider":"opencode","model":"Модель A"}));
+    let (source, open) = first.preview(true);
+    assert_eq!(source.config()["model"]["provider"], "openai_codex");
+    assert!(*open, "a stale click should not close the picker");
+    assert_eq!(source.config() as *const Value, catalog);
+
+    first.edit_preview("model", &json!({"provider":"openai_codex","model":"Модель A"}));
+    let (source, open) = first.preview(true);
+    assert!(!*open, "choosing the visible model still closes the picker");
+    assert_eq!(source.config() as *const Value, catalog);
+
+    first.edit_preview("model", &json!({"provider":"opencode","model":"Модель C"}));
+    first.edit_preview("model", &json!("Модель B"));
+    let (source, _) = first.preview(true);
+    assert_eq!(
+        source.config()["model"],
+        json!({"provider":"opencode","name":"Модель C"})
+    );
+    assert_ne!(source.config() as *const Value, catalog);
+    assert_eq!(sibling.preview(true).0.config()["model"]["name"], "Модель A");
+
+    sibling.edit_preview("model", &json!("Модель B"));
+    assert_eq!(
+        sibling.preview(false).0.config()["model"],
+        json!({"provider":"openai_codex","name":"Модель B"})
+    );
 }

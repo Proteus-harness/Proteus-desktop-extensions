@@ -266,12 +266,13 @@ pub fn select_owned(
 ) -> Value {
     let choices = choices.into_iter();
     let (lower, upper) = choices.size_hint();
-    // Reserve the final vector exactly for bounded iterators such as periods.
-    let mut options = Vec::with_capacity(if upper == Some(lower) { lower } else { 0 });
+    let exact = upper == Some(lower);
+    let mut options = Vec::with_capacity(if exact { lower } else { 0 });
     for (value, label) in choices {
         let selected = &value == selected;
         options.push(select_option(value, label, selected));
     }
+    compact_choice_slots(&mut options);
     select_options(id, label, options, action)
 }
 
@@ -352,7 +353,17 @@ fn picker_option(
         .with("selected", selected)
 }
 
-fn picker_options(id: &str, options: Vec<Value>, action: &str) -> Value {
+fn compact_choice_slots(options: &mut Vec<Value>) {
+    // Large filtered catalogs can leave geometric growth slack in a retained
+    // widget. Keep the cheap path for small menus and already tight arrays.
+    const MIN_UNUSED_CHOICES: usize = 256;
+    if options.capacity() - options.len() >= MIN_UNUSED_CHOICES {
+        options.shrink_to_fit();
+    }
+}
+
+fn picker_options(id: &str, mut options: Vec<Value>, action: &str) -> Value {
+    compact_choice_slots(&mut options);
     json!({"type":"picker","id":id})
         .with("options", Value::Array(options))
         .with("action", action)
@@ -592,6 +603,47 @@ mod tests {
             string_picker("b", [], None, "select").to_string(),
             picker("b", &[], &Value::Null, "select").to_string()
         );
+    }
+
+    #[test]
+    fn large_select_releases_unused_capacity_after_a_filtered_tail() {
+        let common = (0..1500).map(|n| (Value::from(n), format!("Choice {n}")));
+        let optional = (1500..1800)
+            .filter(|_| false)
+            .map(|n| (Value::from(n), format!("Choice {n}")));
+        let choices = common.chain(optional);
+        assert_eq!(choices.size_hint(), (1500, Some(1800)));
+
+        let root = select_owned("model", "Model", choices, &Value::from(1234), "choose");
+        let options = root["options"].as_array().unwrap();
+        assert_eq!(options.len(), 1500);
+        assert_eq!(options[0]["label"], "Choice 0");
+        assert_eq!(options[1234]["selected"], true);
+        assert_eq!(options[1499]["value"], 1499);
+        assert_eq!(
+            options.capacity(),
+            options.len(),
+            "unneeded choices retained in the widget"
+        );
+    }
+
+    #[test]
+    fn wide_native_picker_releases_unpublished_option_slots() {
+        let names = (0..8192).map(|i| format!("ветка-{i}")).collect::<Vec<_>>();
+        let chosen = names[8190].as_str();
+        let visible = names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| (i % 2 == 0 || i == 8191).then_some(name.as_str()));
+        let widget = string_picker("branches", visible, Some(chosen), "checkout");
+        let options = widget["options"].as_array().unwrap();
+        assert_eq!(options.len(), 4097);
+        assert_eq!(widget["id"], "branches");
+        assert_eq!(widget["action"], "checkout");
+        assert_eq!(options[0], json!({"value":"ветка-0","label":"ветка-0","selected":false}));
+        assert_eq!(options[4095], json!({"value":chosen,"label":chosen,"selected":true}));
+        assert_eq!(options[4096], json!({"value":"ветка-8191","label":"ветка-8191","selected":false}));
+        assert_eq!(options.capacity(), options.len(), "unused option slots");
     }
 
     #[test]

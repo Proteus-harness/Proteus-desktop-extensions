@@ -28,11 +28,11 @@ pub struct Sample {
 
 impl Sample {
     pub fn rate(&self) -> f64 {
-        rate(self.output, self.elapsed_ms)
+        rate(self.output.into(), self.elapsed_ms.into())
     }
 }
 
-fn rate(tokens: u64, elapsed_ms: u64) -> f64 {
+fn rate(tokens: u128, elapsed_ms: u128) -> f64 {
     tokens as f64 * 1000. / elapsed_ms as f64
 }
 
@@ -63,22 +63,36 @@ fn measure(row: &Value, start: Option<i64>, end: i64) -> Result<(u64, u64), &'st
     Ok((tokens, ms as u64))
 }
 
-/// None retries later; Some(None) caches an empty result. Unlike latest,
-/// the ledger accepts numeric timestamps and skips rows without a measurement.
+/// None means no usable ledger; Some(None) means a valid ledger without
+/// measurable requests (including the legacy null requests field).
 pub(super) fn mean(snapshot: &Value, selected: Option<&Model>) -> Option<Option<f64>> {
-    (!snapshot.is_null()).then(|| {
-        let (mut tokens, mut elapsed) = (0_u64, 0_u64);
-        for row in snapshot.list("requests") {
-            if completed(row)
-                && matches_model(row, selected)
-                && let Some(end) = row.i64("finished_at_ms")
-                && let Ok((output, ms)) = measure(row, row.i64("started_at_ms"), end)
-            {
-                tokens = tokens.checked_add(output)?;
-                elapsed = elapsed.checked_add(ms)?;
-            }
+    let requests = match snapshot.get("requests")? {
+        Value::Null => return Some(None),
+        requests => requests.as_array()?,
+    };
+    // Each observation is bounded by u64, but a whole ledger need not be.
+    // Widen the exact integer totals and round only when displaying the rate.
+    let (mut tokens, mut elapsed) = (0_u128, 0_u128);
+    for row in requests {
+        if completed(row)
+            && matches_model(row, selected)
+            && let Some(end) = row.i64("finished_at_ms")
+            && let Ok((output, ms)) = measure(row, row.i64("started_at_ms"), end)
+        {
+            tokens += u128::from(output);
+            elapsed += u128::from(ms);
         }
-        (elapsed > 0).then(|| rate(tokens, elapsed))
+    }
+    Some((elapsed > 0).then(|| rate(tokens, elapsed)))
+}
+
+// Some JSON bridges encode integral milliseconds as decimal numbers.
+// Keep native integers exact, and never truncate fractional decimal times.
+fn latest_timestamp(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        let number = value.as_f64()?;
+        const EXACT_INTEGER_LIMIT: f64 = (1_u64 << 53) as f64;
+        (number.abs() < EXACT_INTEGER_LIMIT && number.fract() == 0.).then(|| number as i64)
     })
 }
 
@@ -91,10 +105,7 @@ pub fn latest(snapshot: &Value, selected: Option<&Model>) -> Result<Option<Sampl
         .ok_or("Журнал скорости недоступен для этого чата.")?;
     let mut latest = None;
     for request in requests.iter().rev() {
-        if !completed(request) {
-            continue;
-        }
-        let Some(finished_at) = request.at("finished_at_ms").as_i64() else {
+        let Some(finished_at) = latest_timestamp(request.at("finished_at_ms")) else {
             continue;
         };
         // The last row wins an equal finish. An older or tied row cannot
@@ -105,14 +116,18 @@ pub fn latest(snapshot: &Value, selected: Option<&Model>) -> Result<Option<Sampl
         {
             continue;
         }
-        if matches_model(request, selected) {
+        // Keep scanning: the ledger is not guaranteed to be in finish
+        // order. But a row that cannot win needs no status/model lookup.
+        #[cfg(test)]
+        LATEST_STATUS_INSPECTIONS.set(LATEST_STATUS_INSPECTIONS.get() + 1);
+        if completed(request) && matches_model(request, selected) {
             latest = Some((request, finished_at));
         }
     }
     let Some((request, finished_at)) = latest else {
         return Ok(None);
     };
-    let (output, elapsed_ms) = measure(request, request.at("started_at_ms").as_i64(), finished_at)?;
+    let (output, elapsed_ms) = measure(request, latest_timestamp(request.at("started_at_ms")), finished_at)?;
     // Borrow the SDK snapshot. Only the winner's model identity is retained.
     let model = request.at("model");
     Ok(Some(Sample {
@@ -173,12 +188,39 @@ mod tests {
     }
 
     #[test]
-    fn cache_distinguishes_null_empty_and_overflow() {
+    fn malformed_ledgers_do_not_settle_the_average_as_empty() {
+        for snapshot in [
+            Value::Null,
+            json!({}),
+            json!({"requests":false}),
+            json!({"requests":{"request":"not an array"}}),
+        ] {
+            assert_eq!(mean(&snapshot, None), None, "malformed ledger: {snapshot}");
+        }
+        assert_eq!(mean(&json!({"requests":[]}), None), Some(None));
+        assert_eq!(
+            mean(&json!({"requests":[request(3000, json!(60))]}), None),
+            Some(Some(30.))
+        );
+    }
+
+    #[test]
+    fn cache_distinguishes_null_and_empty_and_accumulates_wide_counters() {
         let row = json!({"origin":"direct","status":"completed","started_at_ms":0,
             "finished_at_ms":1000,"usage":{"output_tokens":1}});
         let mut max = row.clone();
         max["usage"]["output_tokens"] = json!(u64::MAX);
-        assert_eq!(mean(&json!({"requests":[max,row]}), None), Some(None));
+        assert_eq!(
+            mean(&json!({"requests":[max,row]}), None),
+            Some(Some((u64::MAX as f64 + 1.) / 2.))
+        );
+        // Three valid signed durations can also exceed a u64 total.
+        let mut long = request(i64::MAX, json!(1));
+        long["started_at_ms"] = json!(0);
+        assert_eq!(
+            mean(&json!({"requests":[&long,&long,&long]}), None),
+            Some(Some(1000. / i64::MAX as f64))
+        );
         assert_eq!(mean(&json!({"requests":null}), None), Some(None));
         assert_eq!(mean(&Value::Null, None), None);
     }
@@ -209,6 +251,24 @@ mod tests {
         assert_eq!(sample.rate(), 50.);
         assert_eq!(decimal(sample.rate()), "50,0");
         assert_eq!(sample.output, 100);
+    }
+
+    #[test]
+    fn latest_does_not_skip_a_newer_integral_decimal_timestamp() {
+        let old = request(2000, json!(90));
+        let mut current = request(4000, json!(60));
+        current["started_at_ms"] = json!(1000.0);
+        current["finished_at_ms"] = json!(4000.0);
+        let ledger = json!({"requests":[old.clone(),current.clone()]});
+        assert_eq!(latest(&ledger, None).unwrap().unwrap().rate(), 20.);
+
+        // Preserve strict handling of fractional times and avoid fabricating
+        // integer time from decimal numbers outside the exact IEEE-754 range.
+        for start in [json!(0.25), json!(-9007199254740994.0), json!(i64::MIN)] {
+            current["started_at_ms"] = start;
+            let ledger = json!({"requests":[old.clone(),current.clone()]});
+            assert!(latest(&ledger, None).is_err());
+        }
     }
 
     #[test]
@@ -308,4 +368,28 @@ mod tests {
         assert_eq!(decimal(0.05), "0,1");
         assert_eq!(decimal(12.5), "12,5");
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LATEST_STATUS_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn latest_speed_avoids_status_checks_on_older_ledger_rows() {
+    let mut rows = (1..=4096).map(|i| proteus_extension::json!({
+        "origin":"direct","status":"completed","started_at_ms":0,"finished_at_ms":i,
+        "model":{"provider":"fixture","model":"model"},"usage":{"output_tokens":i}
+    })).collect::<Vec<_>>();
+    let mut auxiliary = rows[1].clone();
+    auxiliary["finished_at_ms"] = proteus_extension::json!(8000);
+    auxiliary["origin"] = proteus_extension::json!("auxiliary");
+    rows.insert(0, auxiliary);
+    LATEST_STATUS_INSPECTIONS.set(0);
+    let sample = latest(&proteus_extension::json!({"requests":rows}), None).unwrap().unwrap();
+    assert_eq!((sample.output, sample.elapsed_ms), (4096, 4096));
+    let checks = LATEST_STATUS_INSPECTIONS.get();
+    eprintln!("4097 latency-ledger rows: {checks} origin/status inspections");
+    assert_eq!(checks, 2);
 }

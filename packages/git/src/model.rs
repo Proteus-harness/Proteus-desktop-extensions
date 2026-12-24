@@ -248,7 +248,7 @@ pub fn panel_sections(
     entries: &[Value],
     group: Group,
     is_open: impl Fn(Section) -> bool,
-) -> (Counts<'_>, impl Iterator<Item = SectionRows<'_>>) {
+) -> (Counts, [SectionRows<'_>; 3]) {
     let mut buckets = group.section_order().map(|section| SectionRows {
         section,
         open: is_open(section),
@@ -283,10 +283,7 @@ pub fn panel_sections(
             }
         }
     });
-    (
-        summary,
-        buckets.into_iter().filter(|bucket| bucket.count != 0),
-    )
+    (summary, buckets)
 }
 
 #[cfg(test)]
@@ -295,7 +292,21 @@ fn sections(
     group: Group,
     is_open: impl Fn(Section) -> bool,
 ) -> impl Iterator<Item = SectionRows<'_>> {
-    panel_sections(entries, group, is_open).1
+    panel_sections(entries, group, is_open)
+        .1
+        .into_iter()
+        .filter(|bucket| bucket.count != 0)
+}
+
+fn read_section_flag(entry: &Value, key: &str) -> bool {
+    #[cfg(test)]
+    SECTION_FLAG_READS.set(SECTION_FLAG_READS.get() + 1);
+    entry.at(key).truthy()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SECTION_FLAG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An action on one header does not need the unrelated sections.
@@ -309,10 +320,24 @@ fn section_items(
     } else {
         &[]
     };
+    // A split header needs only its own flag. Conflict rows never
+    // belong to either half, even when Core gives them both flags.
+    let key = match section {
+        Section::Staged => Some("staged"),
+        Section::Unstaged => Some("unstaged"),
+        _ => None,
+    };
     entries.iter().filter(move |entry| {
+        let status = entry.str("status");
+        if let Some(key) = key {
+            return status != "conflict" && read_section_flag(entry, key);
+        }
         group
-            .members(entry.str("status"), || {
-                (entry.at("staged").truthy(), entry.at("unstaged").truthy())
+            .members(status, || {
+                (
+                    read_section_flag(entry, "staged"),
+                    read_section_flag(entry, "unstaged"),
+                )
             })
             .contains(&Some(section))
     })
@@ -322,17 +347,18 @@ fn section_items(
 /// direction; a mixed header needs only the first not-fully-staged member.
 pub fn section_paths(entries: &[Value], group: Group, section: Section) -> (bool, Vec<&str>) {
     let items = section_items(entries, group, section);
-    let fixed = match section {
-        Section::Staged => Some(true),
-        Section::Unstaged => Some(false),
-        _ => None,
-    };
-    let mut unstage = fixed.unwrap_or(true);
+    if matches!(section, Section::Staged | Section::Unstaged) {
+        return (
+            section == Section::Staged,
+            items.map(|entry| entry.str("path")).collect(),
+        );
+    }
+    let mut unstage = true;
     let mut paths = Vec::new();
     for entry in items {
-        let staged = entry.at("staged").truthy();
-        let unstaged = entry.at("unstaged").truthy();
-        if fixed.is_none() && unstage && (!staged || unstaged) {
+        let staged = read_section_flag(entry, "staged");
+        let unstaged = read_section_flag(entry, "unstaged");
+        if unstage && (!staged || unstaged) {
             // Every earlier row was fully staged, so none belongs to the
             // stage action. Start collecting the other direction in place.
             paths.clear();
@@ -369,22 +395,27 @@ fn section_staging(section: Section, items: &[&Value]) -> Staging {
 /// The editor and submit action derive their suggestion from the same
 /// entries as the button state. A collapsed section still counts.
 #[derive(Clone, Copy, Default)]
-pub struct Counts<'a> {
+pub struct Counts {
     pub total: usize,
     pub staged: usize,
     pub tracked: usize,
     pub untracked: usize,
     pub has_unstaged: bool,
     has_unstaged_conflict: bool,
-    candidate: Option<&'a Value>,
+    candidate: Option<usize>,
 }
 
-impl<'a> Counts<'a> {
-    pub fn scan(entries: &'a [Value]) -> Self {
+#[cfg(test)]
+thread_local! {
+    pub(super) static WORKTREE_ROWS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Counts {
+    pub fn scan(entries: &[Value]) -> Self {
         Self::scan_with(entries, |_, _, _, _| {})
     }
 
-    fn scan_with(
+    fn scan_with<'a>(
         entries: &'a [Value],
         mut visit: impl FnMut(&'a Value, &'a str, bool, bool),
     ) -> Self {
@@ -392,8 +423,10 @@ impl<'a> Counts<'a> {
             total: entries.len(),
             ..Self::default()
         };
+        #[cfg(test)]
+        WORKTREE_ROWS_SCANNED.set(WORKTREE_ROWS_SCANNED.get() + entries.len());
         let mut has_conflict = false;
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             let status = entry.str("status");
             let staged = entry.at("staged").truthy();
             let unstaged = entry.at("unstaged").truthy();
@@ -407,7 +440,7 @@ impl<'a> Counts<'a> {
             summary.has_unstaged_conflict |= conflict && unstaged;
             // Once the index has a file, no unstaged row can displace it.
             if staged || (tracked && summary.staged == 0) {
-                summary.candidate = Some(entry);
+                summary.candidate = Some(index);
             }
             visit(entry, status, staged, unstaged);
         }
@@ -417,9 +450,13 @@ impl<'a> Counts<'a> {
         summary
     }
 
-    pub fn suggestion(self) -> Option<String> {
-        let entry = self.candidate?;
-        let verb = match entry.str("status") {
+    pub fn suggestion(self, entries: &[Value]) -> Option<String> {
+        let entry = entries.get(self.candidate?)?;
+        // The combined status may describe a later worktree change.
+        // A staged candidate commits only the index. Older status replies
+        // with a boolean staged flag still use the combined status.
+        let status = entry.opt_str("staged").unwrap_or_else(|| entry.str("status"));
+        let verb = match status {
             "deleted" => "Удалить",
             "added" | "untracked" => "Создать",
             "modified" | "renamed" => "Обновить",
@@ -453,7 +490,7 @@ impl AmendDraft {
 /// Height of the commit editor in lines, Zed's `MAX_PANEL_EDITOR_LINES`.
 pub const EDITOR_LINES: usize = 6;
 
-pub(super) fn commit_label(counts: Counts<'_>, amend: bool) -> &'static str {
+pub(super) fn commit_label(counts: Counts, amend: bool) -> &'static str {
     match (amend, counts.staged > 0, counts.tracked > 0) {
         (true, false, true) => "Amend Tracked",
         (true, ..) => "Amend",
@@ -466,10 +503,10 @@ pub(super) fn commit_label(counts: Counts<'_>, amend: bool) -> &'static str {
 /// Wait for Amend before reading worktree rows, and build a suggestion only
 /// if an empty draft can actually commit. The panel may already have its hint.
 pub(super) fn commit_request<'a>(
-    counts: impl FnOnce() -> Counts<'a>,
+    counts: impl FnOnce() -> Counts,
     draft: AmendDraft,
     typed: &'a str,
-    suggestion: impl FnOnce(Counts<'a>) -> Option<Cow<'a, str>>,
+    suggestion: impl FnOnce(Counts) -> Option<Cow<'a, str>>,
 ) -> Result<(Cow<'a, str>, bool), &'static str> {
     if let Some(reason) = draft.wait() {
         return Err(reason);
@@ -564,6 +601,41 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn fixed_staging_sections_read_only_their_own_flag() {
+        let count = 8192;
+        let mut entries: Vec<_> = (0..count)
+            .map(|at| {
+                entry(
+                    &format!("file-{at}"),
+                    "modified",
+                    (at % 3 != 0).then_some("yes"),
+                    (at % 3 != 1).then_some("yes"),
+                )
+            })
+            .collect();
+        entries.push(entry("separate-conflict", "conflict", Some("yes"), Some("yes")));
+
+        for (section, unstage, excluded) in
+            [(Section::Staged, true, 0), (Section::Unstaged, false, 1)]
+        {
+            SECTION_FLAG_READS.set(0);
+            let (operation, paths) = section_paths(&entries, Group::Staging, section);
+            let reads = SECTION_FLAG_READS.get();
+            assert_eq!(operation, unstage);
+            let expected: Vec<_> = entries[..count]
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| at % 3 != excluded)
+                .map(|(_, row)| row.str("path"))
+                .collect();
+            assert_eq!(paths, expected);
+            eprintln!("{section:?}: {reads} flag inspections for {count} ordinary rows");
+            assert_eq!(reads, count);
+            assert_eq!(section_paths(&entries, Group::Status, section), (unstage, vec![]));
+        }
     }
 
     #[test]
@@ -713,7 +785,7 @@ mod tests {
             entry("b.py", "modified", None, Some("modified")),
         ];
         assert_eq!(
-            Counts::scan(&staged).suggestion().as_deref(),
+            Counts::scan(&staged).suggestion(&staged).as_deref(),
             Some("Обновить a.rs")
         );
         let tracked = [
@@ -721,31 +793,66 @@ mod tests {
             entry("new.md", "untracked", None, Some("untracked")),
         ];
         assert_eq!(
-            Counts::scan(&tracked).suggestion().as_deref(),
+            Counts::scan(&tracked).suggestion(&tracked).as_deref(),
             Some("Удалить gone.txt")
         );
         let created = [entry("n.rs", "added", Some("added"), None)];
         assert_eq!(
-            Counts::scan(&created).suggestion().as_deref(),
+            Counts::scan(&created).suggestion(&created).as_deref(),
             Some("Создать n.rs")
         );
         let many = [
             entry("a", "modified", None, Some("modified")),
             entry("b", "modified", None, Some("modified")),
         ];
-        assert_eq!(Counts::scan(&many).suggestion(), None);
+        assert_eq!(Counts::scan(&many).suggestion(&many), None);
         let proposed = Counts::scan(&created);
         let request = |typed| {
             commit_request(
                 || proposed,
                 AmendDraft::Off,
                 typed,
-                |counts| counts.suggestion().map(Cow::Owned),
+                |counts| counts.suggestion(&created).map(Cow::Owned),
             )
         };
         assert_eq!(request("").unwrap().0, "Создать n.rs");
         assert_eq!(request("  ").unwrap_err(), "Нет сообщения коммита");
         assert_eq!(request("Fix").unwrap().0, "Fix");
+    }
+
+    #[test]
+    fn commit_suggestion_describes_the_index_not_an_unstaged_removal() {
+        let submit = |entry: Value| {
+            let entries = [entry];
+            let counts = Counts::scan(&entries);
+            commit_request(
+                || counts,
+                AmendDraft::Off,
+                "",
+                |counts| counts.suggestion(&entries).map(Cow::Owned),
+            )
+            .map(|(message, tracked)| (message.into_owned(), tracked))
+        };
+
+        // The Core combines staged/unstaged with status priority. Deleted
+        // wins over both Added and Modified even when only the index commits.
+        for (staged, expected) in [
+            ("added", "Создать a.rs"),
+            ("modified", "Обновить a.rs"),
+        ] {
+            assert_eq!(
+                submit(entry("src/a.rs", "deleted", Some(staged), Some("deleted"))),
+                Ok((expected.to_owned(), false)),
+            );
+        }
+        assert_eq!(
+            submit(entry("src/a.rs", "deleted", None, Some("deleted"))),
+            Ok(("Удалить a.rs".to_owned(), true)),
+        );
+        assert_eq!(
+            submit(json!({"path":"src/a.rs","status":"modified","staged":true})),
+            Ok(("Обновить a.rs".to_owned(), false)),
+        );
     }
 
     #[test]
@@ -756,15 +863,15 @@ mod tests {
             entry("src/c", "added", Some("added"), None),
         ];
         assert_eq!(
-            Counts::scan(&entries).suggestion().as_deref(),
+            Counts::scan(&entries).suggestion(&entries).as_deref(),
             Some("Создать c")
         );
         entries.rotate_right(1);
         let (hidden, _) = panel_sections(&entries, Group::Staging, |_| false);
         assert!(hidden.has_unstaged);
-        assert!(std::ptr::eq(hidden.candidate.unwrap(), &entries[0]));
+        assert_eq!(hidden.candidate, Some(0));
         entries.push(entry("d", "conflict", None, Some("conflict")));
-        assert_eq!(Counts::scan(&entries).suggestion(), None);
+        assert_eq!(Counts::scan(&entries).suggestion(&entries), None);
         entries.pop();
         entries.push(entry("d", "conflict", None, None));
         let counts = Counts::scan(&entries);
@@ -772,7 +879,7 @@ mod tests {
         assert!(counts.candidate.is_none());
         entries.pop();
         entries.push(entry("e", "untracked", Some("added"), None));
-        assert_eq!(Counts::scan(&entries).suggestion(), None);
+        assert_eq!(Counts::scan(&entries).suggestion(&entries), None);
     }
 
     #[test]

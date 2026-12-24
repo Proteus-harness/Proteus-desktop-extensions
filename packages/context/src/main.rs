@@ -30,6 +30,7 @@ struct Context {
 struct PopupRead {
     origin: Option<String>,
     usage: String,
+    usage_observation: (u64, bool),
     phase: PopupPhase,
 }
 
@@ -79,6 +80,11 @@ impl Extension for Context {
     fn render(&mut self, host: &mut Host, view: &str, surface: Surface, _: Option<&str>) -> Result {
         if surface != Surface::Popup {
             self.release_popup(host, view);
+            // This timer belongs to a failed popup read, not the live badge
+            // state or the settings view. Those still render on input/state changes.
+            if host.is_poll_render() && matches!(surface, Surface::Badge | Surface::Page) {
+                return Ok(());
+            }
         }
         match surface {
             Surface::Preview => {
@@ -231,11 +237,14 @@ impl Context {
         self.popups.acquire(host, view);
         let origin = host.server.as_ref().map(|server| &server.origin);
         let usage = context_hint(host);
-        if self
-            .read
-            .as_ref()
-            .is_none_or(|read| read.origin.as_ref() != origin || !key_matches(&read.usage, usage))
-        {
+        // The SDK advances this epoch before replacing the session state.
+        // A config-only reply can create state before a snapshot but cannot
+        // change its context field, so track presence separately.
+        let observation = (host.session_event_epoch(), usage.is_some());
+        if self.read.as_ref().is_none_or(|read| {
+            read.origin.as_ref() != origin
+                || (read.usage_observation != observation && !key_matches(&read.usage, usage))
+        }) {
             host.invalidate_http_reads();
             let compact = usage.and_then(hinted_usage).is_some();
             // Same-server backoff survives a new hint, but the next read uses
@@ -247,10 +256,13 @@ impl Context {
             self.read = Some(PopupRead {
                 origin: origin.cloned(),
                 usage: usage.map(ToString::to_string).unwrap_or_default(),
+                usage_observation: observation,
                 phase: PopupPhase::Reading { compact, retry },
             });
         }
-        self.read.as_mut().unwrap().root(host)
+        let read = self.read.as_mut().unwrap();
+        read.usage_observation = observation;
+        read.root(host)
     }
 }
 
@@ -295,7 +307,7 @@ impl PopupRead {
     /// The hint picks a route. The actual report always comes from Core.
     fn snapshot(host: &Host, compact: &mut bool) -> Result<(Arc<Value>, view::Report)> {
         if *compact {
-            match host.deferred_shared_api("/context", &[("view", "usage")]) {
+            match host.deferred_context_report(true) {
                 Ok(snapshot) => {
                     // An older server may have sent a full report already.
                     let report = view::Report::read(&snapshot);
@@ -318,14 +330,21 @@ impl PopupRead {
             // expire in the SDK before a slow full response arrives.
             *compact = false;
         }
-        host.deferred_shared_api("/context", &[]).map(|snapshot| {
+        host.deferred_context_report(false).map(|snapshot| {
             let report = view::Report::read(&snapshot);
             (snapshot, report)
         })
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static KEY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn key_matches(saved_usage: &str, usage: Option<&Value>) -> bool {
+    #[cfg(test)]
+    KEY_COMPARISONS.with(|count| count.set(count.get() + 1));
     let Some(usage) = usage else {
         return saved_usage.is_empty();
     };
@@ -387,6 +406,39 @@ mod popup_tests {
                 assert_eq!(host.state, expected);
             }
         }
+    }
+
+    #[test]
+    fn sibling_popup_renders_do_not_repeat_the_same_hint_comparison() {
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        host.state = Some(json!({"context":{"used":25,"max":100,"extra":"x".repeat(256 * 1024)}}));
+        let mut extension = Context::default();
+        let ready = Arc::new(json!({"report":25}));
+        extension.popup(&host, "left");
+        extension.read.as_mut().unwrap().phase = PopupPhase::Ready(Arc::clone(&ready));
+
+        KEY_COMPARISONS.with(|count| count.set(0));
+        for _ in 0..128 {
+            assert!(Arc::ptr_eq(&extension.popup(&host, "left"), &ready));
+            assert!(Arc::ptr_eq(&extension.popup(&host, "right"), &ready));
+        }
+        let checks = KEY_COMPARISONS.with(std::cell::Cell::get);
+        eprintln!("same snapshot, 256 popup renders: {checks} comparisons");
+        assert_eq!(checks, 0);
+    }
+
+    #[test]
+    fn same_epoch_config_state_preserves_missing_vs_null_hint() {
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        let mut extension = Context::default();
+        extension.popup(&host, "left");
+        assert_eq!(extension.read.as_ref().unwrap().usage, "");
+
+        host.state = Some(json!({}));
+        extension.popup(&host, "left");
+        assert_eq!(extension.read.as_ref().unwrap().usage, "null");
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn render_document(document: Value, table_filters: bool) -> Result<Value> {
     let (mut root, elements) = element_tree::open(document)?;
     let mut validation = Validation {
         count: 0,
+        tab_headers: 0,
         table_filters,
         elements,
         property_error: None,
@@ -131,6 +132,7 @@ fn tone(map: &Map<String, Value>) -> Result<()> {
 
 struct Validation {
     count: usize,
+    tab_headers: usize,
     table_filters: bool,
     elements: Option<Map<String, Value>>,
     property_error: Option<anyhow::Error>,
@@ -235,8 +237,18 @@ fn check(value: &mut Value, depth: usize, validation: &mut Validation) -> Result
     match kind {
         WidgetKind::Stack | WidgetKind::Card => children(map, depth, validation)?,
         WidgetKind::Tabs => {
+            let tabs = array(map, "tabs")?;
+            // Named tabs each consume a unique authored element. Inline
+            // headers may have no children, so bound them across the
+            // document without changing the existing widget count rules.
+            if validation.elements.is_none() {
+                validation.tab_headers += tabs.len();
+                if validation.tab_headers > MAX_NODES {
+                    bail!("visualization exceeds {MAX_NODES} tab headers");
+                }
+            }
             let mut labels = labels.into_iter();
-            for tab in array(map, "tabs")? {
+            for tab in tabs {
                 if let Some(label) = labels.next() {
                     if !label.is_string() {
                         bail!("tab label must be a string");
@@ -362,3 +374,26 @@ fn properties(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn inline_tab_headers_share_a_document_wide_budget() {
+    // An empty tab still creates a native tab header. Use two strips so
+    // neither strip exceeds the budget on its own.
+    let input = |second: usize| {
+        let tabs = |count| vec![serde_json::json!({"label":"Summary","children":[]}); count];
+        serde_json::json!({"type":"stack","children":[
+            {"type":"tabs","tabs":tabs(MAX_NODES / 2)},
+            {"type":"tabs","tabs":tabs(second)},
+        ]})
+        .to_string()
+    };
+    let within = input(MAX_NODES / 2);
+    let root = render_json(&within, true).unwrap();
+    assert_eq!(root["children"][0]["tabs"].as_array().unwrap().len(), MAX_NODES / 2);
+    assert_eq!(root["children"][1]["tabs"].as_array().unwrap().len(), MAX_NODES / 2);
+    let over = input(MAX_NODES / 2 + 1);
+    assert!(over.len() < MAX_SOURCE);
+    let error = render_json(&over, true).err().expect("too many tab headers rendered");
+    assert_eq!(error.to_string(), format!("visualization exceeds {MAX_NODES} tab headers"));
+}

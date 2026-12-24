@@ -31,7 +31,7 @@ fn host(config: Value) -> Host {
 }
 
 #[test]
-fn picker_keeps_activity_and_pending_edits_without_runs_or_chat_payloads() {
+fn picker_keeps_busy_and_pending_edits_without_runs_or_chat_payloads() {
     let mut h = host(json!({"model": {"provider":"p", "name":"current"}}));
     let next = json!({"provider":"p", "model":"next"});
     h.set_session("model", next.clone()).unwrap();
@@ -40,6 +40,7 @@ fn picker_keeps_activity_and_pending_edits_without_runs_or_chat_payloads() {
     state["activity"] = json!({"status":"running"});
     state["future"] = json!({"key":true});
     let mut expected = state.clone();
+    expected.as_object_mut().unwrap().remove("activity");
     expected["model_run_active"] = true.into();
     state["execution"] = json!({"active":{"run_id":"r"},"last":{"error":"diagnostic"}});
     state["context"] = json!({"used":10,"max":20});
@@ -64,7 +65,7 @@ fn selector_keeps_model_catalog_settings_and_unknown_fields_on_mount() {
         "future_config":{"key":true}, "profile":"work", "model_catalog_error":"offline"}));
     h.state.as_mut().unwrap()["activity"] = json!({"status":"running"});
     let expected = json!({
-        "activity":{"status":"running"},
+        "model_run_active":true,
         "config":{
             "model":{"provider":"p","name":"first"},
             "model_options":[{"provider":"p","name":"first"}], "session_settings":[],

@@ -1,20 +1,24 @@
 //! GFM policy, retained segment conversions and closed-fence routing.
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::vec::IntoIter;
 
 use super::{RenderLanguages, fences, inlines};
-use proteus_extension::{Content, Result, Value, json, ui, ui::Node as _};
+use proteus_extension::{Content, Result, Value, ValueExt, json, ui, ui::Node as _};
 
 const MAX_PROSE_SECTIONS: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Document {
+    last_input: Weak<Content>,
     segments: Vec<Segment>,
+    unchanged_children: Option<Arc<Vec<Arc<Value>>>>,
     prefix: Prefix,
     languages: Vec<String>,
     definitions: String,
     #[cfg(test)]
     parsed_bytes: usize,
+    #[cfg(test)]
+    column_builds: std::cell::Cell<usize>,
 }
 
 #[derive(Default)]
@@ -68,6 +72,22 @@ impl Prefix {
         } else {
             policy.enabled
         }
+    }
+}
+
+// Block routing reads membership; inline math chooses latex before tex
+// independently of registration order. Duplicate registrations likewise
+// cannot alter an output node. The host still owns contributor selection.
+fn same_registrations(previous: &[String], next: &[&str]) -> bool {
+    const SHORT: usize = 16;
+    if previous.len().max(next.len()) <= SHORT {
+        previous.iter().all(|name| next.contains(&name.as_str()))
+            && next.iter().all(|name| previous.iter().any(|old| old == *name))
+    } else {
+        use std::collections::HashSet;
+        let previous: HashSet<_> = previous.iter().map(String::as_str).collect();
+        let next: HashSet<_> = next.iter().copied().collect();
+        previous == next
     }
 }
 
@@ -154,9 +174,10 @@ struct Definitions {
     header_len: usize,
 }
 
-// Only this prose may read the document's reference table during rendering.
+// Even a shortcut reference needs a closing bracket after its opener.
+// A lone bracket is common in shell examples and unfinished streamed text.
 fn reads_definitions(source: &str) -> bool {
-    source.contains('[')
+    source.split_once('[').is_some_and(|(_, tail)| tail.contains(']'))
 }
 
 impl Definitions {
@@ -205,17 +226,50 @@ impl Definitions {
 impl Document {
     #[cfg(test)]
     pub fn render(&mut self, source: &str, languages: &[String]) -> Result<Value> {
-        let input = test_input(source);
-        let root = self.render_shared(&input, languages.iter().map(String::as_str))?;
+        let mut input = test_input(source);
+        Arc::get_mut(&mut input).unwrap().context = json!({"languages": languages});
+        let root = self.render_shared(&input)?;
         Ok(serde_json::to_value(root)?)
     }
 
-    pub fn render_shared<'a>(
-        &mut self,
-        input: &Arc<Content>,
-        languages: impl Iterator<Item = &'a str> + Clone,
-    ) -> Result<ui::SharedColumn> {
+    pub fn render_shared(&mut self, input: &Arc<Content>) -> Result<ui::SharedColumn> {
+        // The SDK reuses this immutable payload on callbacks that didn't
+        // deliver new text or renderer policy. Neither parse nor hash it again.
+        if self.last_input.as_ptr() == Arc::as_ptr(input) {
+            #[cfg(test)]
+            {
+                self.parsed_bytes = 0;
+            }
+            // A repeated callback still publishes the full column on wire,
+            // but need not allocate and clone all of its child handles.
+            if self.unchanged_children.is_none() {
+                self.unchanged_children = Some(Arc::new(self.children()));
+            }
+            return Ok(ui::SharedColumn::with_shared_children(
+                "medium",
+                Arc::clone(self.unchanged_children.as_ref().expect("children built")),
+            ));
+        }
+        // An error or unwind can retire the previous segments. A failed render
+        // must not make either snapshot eligible to reuse their replacement.
+        self.last_input = Weak::new();
+        self.unchanged_children = None;
+        let root = self.render_input(input)?;
+        // One prose segment already has its own fast path. Don't make the
+        // SDK replace its Content allocation on every plain-prose update.
+        if !matches!(self.segments.as_slice(), [Segment::Prose { .. }]) {
+            self.last_input = Arc::downgrade(input);
+        }
+        Ok(root)
+    }
+
+    fn render_input(&mut self, input: &Arc<Content>) -> Result<ui::SharedColumn> {
         let source = input.source.as_str();
+        let languages = input
+            .context
+            .list("languages")
+            .iter()
+            .filter_map(Value::as_str);
         // The entire source was already classified as prose, with no routed
         // block. Only its inline math slots depend on a registered renderer.
         if let [segment] = self.segments.as_mut_slice()
@@ -231,10 +285,17 @@ impl Document {
             return Ok(self.root());
         }
         // The parse path needs frequent lookups; cache hits don't build this list.
-        let languages: Vec<_> = languages.collect();
+        let mut languages: Vec<_> = languages.collect();
+        // Fences depend on membership and inline math has an explicit
+        // preference. Registry order and duplicates cannot change a widget.
+        languages.sort_unstable();
+        languages.dedup();
         let policy = RenderLanguages::new(&languages);
         let had_blocks = self.prefix.blocks != 0;
-        let policy_changed = self.languages != self.prefix.language_key(&policy);
+        let key = self.prefix.language_key(&policy);
+        let registry_changed = self.languages != key;
+        let policy_changed = registry_changed
+            && (!had_blocks || !same_registrations(&self.languages, key));
         use std::hash::{Hash, Hasher};
         fn fingerprint(source: &str) -> u64 {
             let mut hash = std::hash::DefaultHasher::new();
@@ -417,7 +478,7 @@ impl Document {
             prefix.definition_bytes += parsed.retained_definitions;
         }
         self.segments = pieces;
-        if policy_changed || had_blocks != (prefix.blocks != 0) {
+        if registry_changed || had_blocks != (prefix.blocks != 0) {
             self.languages = prefix
                 .language_key(&policy)
                 .iter()
@@ -429,14 +490,23 @@ impl Document {
     }
 
     fn root(&self) -> ui::SharedColumn {
-        let children = self
-            .segments
-            .iter()
-            .filter_map(Segment::node)
-            .cloned()
-            .collect();
-        ui::SharedColumn::new("medium", children)
+        ui::SharedColumn::new("medium", self.children())
     }
+
+    fn children(&self) -> Vec<Arc<Value>> {
+        #[cfg(test)]
+        self.column_builds.set(self.column_builds.get() + 1);
+        let visible = self.segments.iter().filter_map(Segment::node);
+        if self.segments.len() < 256 {
+            return visible.cloned().collect();
+        }
+        // The column can keep this vector across idle redraws. Count only
+        // visible nodes; invisible whitespace and definitions need no slots.
+        let mut children = Vec::with_capacity(visible.clone().count());
+        children.extend(visible.cloned());
+        children
+    }
+
 }
 
 // Cache identity is the source position; only a freshly rendered widget needs
@@ -530,6 +600,40 @@ mod tests {
     }
 
     #[test]
+    fn mounted_fenced_content_reuses_the_exact_snapshot_without_reparsing() {
+        let source = format!("```mermaid\nA-->B\n```\n\n{}", "z".repeat(256 * 1024));
+        let mut doc = Document::default();
+        let input = test_input(&source);
+        let original = serde_json::to_value(doc.render_shared(&input).unwrap()).unwrap();
+        assert_eq!(original["children"][0]["type"], "code");
+        assert_eq!(doc.parsed_bytes, source.len());
+
+        let mut repeated = 0;
+        for _ in 0..4 {
+            let root = doc.render_shared(&input).unwrap();
+            assert_eq!(serde_json::to_value(root).unwrap(), original);
+            repeated += doc.parsed_bytes;
+        }
+        assert_eq!(
+            repeated, 0,
+            "unchanged mounted snapshot reparsed {repeated} bytes"
+        );
+
+        let mut updated = test_input(&source);
+        Arc::get_mut(&mut updated).unwrap().context = json!({"languages":["mermaid"]});
+        let root = doc.render_shared(&updated).unwrap();
+        let root = serde_json::to_value(root).unwrap();
+        assert_eq!(root["children"][0]["type"], "content");
+        let previous = Arc::downgrade(&input);
+        drop(input);
+        assert!(previous.upgrade().is_none());
+
+        let prose = test_input("One paragraph uses the existing prose fast path.");
+        doc.render_shared(&prose).unwrap();
+        assert_eq!(Arc::weak_count(&prose), 0);
+    }
+
+    #[test]
     fn exact_paragraphs_borrow_their_rendered_bytes_but_edits_keep_source_identity() {
         let mut doc = Document::default();
         let plain = "Простой текст без преобразований. ".repeat(1024);
@@ -569,7 +673,7 @@ mod tests {
         let mut doc = Document::default();
         let first = test_input(&source);
         let original = Arc::downgrade(&first);
-        doc.render_shared(&first, std::iter::empty()).unwrap();
+        doc.render_shared(&first).unwrap();
         let [segment] = doc.segments.as_slice() else {
             panic!("one synthetic paragraph");
         };
@@ -581,7 +685,7 @@ mod tests {
 
         let mut refresh = test_input(&source);
         Arc::get_mut(&mut refresh).unwrap().context = json!({"fixture":"updated metadata"});
-        doc.render_shared(&refresh, std::iter::empty()).unwrap();
+        doc.render_shared(&refresh).unwrap();
         assert!(original.upgrade().is_none());
         assert_eq!(doc.parsed_bytes, 0);
         assert_eq!(
@@ -600,7 +704,7 @@ example
         ));
         let old = Arc::downgrade(&refresh);
         drop(refresh);
-        doc.render_shared(&fenced, std::iter::empty()).unwrap();
+        doc.render_shared(&fenced).unwrap();
         assert!(
             old.upgrade().is_none(),
             "a fragment cannot keep a previous document alive"
@@ -620,9 +724,29 @@ example
     }
 
     #[test]
+    fn prose_with_only_opening_brackets_does_not_reparse_the_reference_table() {
+        let header: String = (0..1024)
+            .map(|i| format!("[ref-{i}]: <https://example.test/{}>\n", "prefix".repeat(20)))
+            .collect();
+        assert!(header.len() > 128 * 1024);
+        let (mut definitions, _) = Definitions::prepare(String::new(), 0, header.clone());
+        let source = "The shell builtin `[` is a command, not a reference.";
+        let full = format!("{header}\n{source}");
+        let old = inlines::render("same", &full, None).unwrap();
+        let selected = definitions.for_prose(source);
+        assert_eq!(inlines::render("same", selected, None).unwrap(), old);
+        assert_eq!(selected.len(), source.len(), "prepended an unused definition table");
+        assert_eq!(selected.as_ptr(), source.as_ptr());
+
+        let link = definitions.for_prose("See [ref-42] for details.");
+        let widget = inlines::render("same", link, None).unwrap().unwrap();
+        assert!(widget["html"].as_str().unwrap().contains("href=\"https://example.test/"));
+    }
+
+    #[test]
     fn changing_reference_target_keeps_independent_tail_prose() {
         let mut doc = Document::default();
-        let source = "[doc]: /old\n\n```rs\n1\n```\n\nIndependent\n\n```rs\n2\n```\n\nRead [doc]";
+        let source = "[doc]: /old\n\n```rs\n1\n```\n\nIndependent shell example with `[`\n\n```rs\n2\n```\n\nRead [doc]";
         let capture = |doc: &Document, needle: &str| {
             let piece = doc
                 .segments
@@ -979,7 +1103,7 @@ example
         for (text, expected) in [
             ("Проза $x$.", &["latex"][..]),
             ("~~~svg\nx\n~~~", &["latex"][..]), // still at EOF
-            ("~~~svg\nx\n~~~\n", &["svg", "tex", "latex", "mermaid"][..]),
+            ("~~~svg\nx\n~~~\n", &["latex", "mermaid", "svg", "tex"][..]),
             ("Снова $x$.", &["latex"][..]),
         ] {
             let warm = document.render(text, &names).unwrap();
@@ -988,6 +1112,87 @@ example
         }
         document.render("Без формул", &["svg".into()]).unwrap();
         assert!(document.languages.is_empty());
+    }
+
+    #[test]
+    fn equivalent_registry_keeps_the_finished_fence_when_the_tail_grows() {
+        let code = "A-->B\n".repeat(2048);
+        let source = format!("```mermaid\n{code}```\nTail");
+        let updated = format!("{source} continued");
+        let initial = ["mermaid", "tex", "latex", "svg"].map(str::to_owned);
+        let reordered = ["svg", "latex", "mermaid", "tex", "latex"].map(str::to_owned);
+        let mut document = Document::default();
+        let first = document.render(&source, &initial).unwrap();
+        let actual = document.render(&updated, &reordered).unwrap();
+        assert_eq!(first["children"][0], actual["children"][0]);
+        assert_eq!(
+            actual,
+            Document::default().render(&updated, &reordered).unwrap()
+        );
+        assert_eq!(document.parsed_bytes, "\nTail continued".len());
+    }
+
+    #[test]
+    fn a_wide_stable_markdown_column_keeps_only_visible_child_slots() {
+        let initial = "~~~rust\nlet _ = 1;\n~~~\n\n".repeat(2049);
+        let input = test_input(&initial);
+        let mut document = Document::default();
+        let first = document.render_shared(&input).unwrap();
+        let repeated = document.render_shared(&input).unwrap();
+        let children = document.unchanged_children.as_ref().unwrap();
+        assert_eq!(children.len(), 2049);
+        assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&repeated).unwrap());
+        assert_eq!(children.capacity(), children.len(), "unused child slots");
+    }
+
+    #[test]
+    fn repeated_rich_snapshot_keeps_the_visible_child_list() {
+        let initial = "~~~rust\nlet _ = 1;\n~~~\n\n".repeat(768);
+        let input = test_input(&initial);
+        let mut document = Document::default();
+        let expected = serde_json::to_vec(&document.render_shared(&input).unwrap()).unwrap();
+        // Let the first idle redraw establish the immutable child list.
+        assert_eq!(serde_json::to_vec(&document.render_shared(&input).unwrap()).unwrap(), expected);
+        let built = document.column_builds.get();
+        for _ in 0..32 {
+            let repeated = document.render_shared(&input).unwrap();
+            assert_eq!(serde_json::to_vec(&repeated).unwrap(), expected);
+        }
+        let rebuilds = document.column_builds.get() - built;
+        assert_eq!(rebuilds, 0, "reassembled a 768-child column on stable input");
+        let changed = test_input(&format!("{initial}A new tail."));
+        let actual = serde_json::to_vec(&document.render_shared(&changed).unwrap()).unwrap();
+        assert_ne!(actual, expected);
+        assert_eq!(actual, serde_json::to_vec(&Document::default().render_shared(&changed).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn equivalent_registry_reorder_keeps_closed_fence_prefix_mounted() {
+        let before_languages = ["svg", "tex", "latex", "mermaid", "svg"].map(str::to_owned);
+        let after_languages = ["latex", "mermaid", "svg", "tex"].map(str::to_owned);
+        let initial = format!(
+            "~~~svg\n{}~~~\n\nMath is $x$.\n\nTail",
+            "content for the closed figure 🧪\n".repeat(2048)
+        );
+        let mut doc = Document::default();
+        doc.render(&initial, &before_languages).unwrap();
+        assert!(doc.prefix.bytes > 64 * 1024);
+        let previous = Arc::clone(doc.segments[0].node().unwrap());
+        let edited = format!("{initial} grows");
+        let actual = doc.render(&edited, &after_languages).unwrap();
+        assert_eq!(actual, Document::default().render(&edited, &after_languages).unwrap());
+        assert!(
+            doc.parsed_bytes < 64, "equivalent registrations reparsed {} bytes",
+            doc.parsed_bytes
+        );
+        assert!(Arc::ptr_eq(&previous, doc.segments[0].node().unwrap()));
+        assert_eq!(doc.languages, after_languages);
+
+        let removed_svg = ["mermaid", "latex", "tex"].map(str::to_owned);
+        let actual = doc.render(&edited, &removed_svg).unwrap();
+        assert_eq!(actual, Document::default().render(&edited, &removed_svg).unwrap());
+        assert!(!Arc::ptr_eq(&previous, doc.segments[0].node().unwrap()));
+        assert_eq!(doc.parsed_bytes, edited.len());
     }
 
     #[test]

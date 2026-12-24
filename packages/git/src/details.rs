@@ -95,6 +95,10 @@ const MAX_CACHED_HITS: usize = 4096;
 const MAX_CACHED_QUERY_BYTES: usize = 512;
 
 impl GraphQuery {
+    pub(super) fn is_default(&self) -> bool {
+        self.text.is_empty() && !self.case_sensitive
+    }
+
     pub(super) fn set(&mut self, text: &str) {
         if self.text != text {
             self.text = text.to_owned();

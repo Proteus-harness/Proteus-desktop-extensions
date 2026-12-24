@@ -8,6 +8,7 @@ const HAS_SOURCE_TEXT = /\S/;
 export const MAX_SOURCE = 50_000;
 export const MAX_SVG = 1024 * 1024;
 const MAX_REQUEST = 512 * 1024;
+const KEEP_REQUEST_SCRATCH = 64 * 1024;
 
 export function checkedSvg(source) {
   // Each UTF-16 code unit contributes at most three UTF-8 bytes.
@@ -73,7 +74,8 @@ async function main() {
     const capacity = pending?.length ?? 0;
     if (nextLength > capacity) {
       // Only an unfinished line needs a larger byte buffer.
-      const next = Buffer.alloc(Math.min(MAX_REQUEST, Math.max(nextLength, capacity * 2)));
+      const ceiling = nextLength <= KEEP_REQUEST_SCRATCH ? KEEP_REQUEST_SCRATCH : MAX_REQUEST;
+      const next = Buffer.alloc(Math.min(ceiling, Math.max(nextLength, capacity * 2)));
       if (pendingLength) pending.copy(next, 0, 0, pendingLength);
       pending = next;
     }
@@ -98,7 +100,9 @@ async function main() {
           line = decoder.write(pending.subarray(0, pendingLength))
             + decoder.end(chunk.subarray(start, end));
         }
-        pending = undefined;
+        // Reuse modest capacity for the next fragmented request. Large
+        // reservations belong only to the frame that needed them.
+        if (pending.length > KEEP_REQUEST_SCRATCH) pending = undefined;
         pendingLength = 0;
         reply(line);
       } else {

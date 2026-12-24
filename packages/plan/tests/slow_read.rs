@@ -123,3 +123,38 @@ fn slow_saved_plan_does_not_block_other_surfaces_or_publish_a_superseded_reply()
             .all(|f| !f.to_string().contains("closed plan"))
     );
 }
+
+#[test]
+fn projected_tail_updates_keep_the_plan_until_a_real_turn_boundary() {
+    let mut ext = Fixture::with_features(
+        env!("CARGO_BIN_EXE_plan"),
+        &["session.tool_state.v1", "preferences.visual.v1"],
+    );
+    ext.send(json!({
+        "type":"session_snapshot","context":"window","session_dir":"/a",
+        "state":{"execution":{"active":null}},
+        "entries":[{"role":"user"},{"role":"assistant","tool":{
+            "call_id":"saved","name":"update_plan","status":"done",
+            "args":{"plan":[{"step":"visible plan","status":"pending"}]},"effective_args":null
+        }}]
+    }));
+    ext.render("plan", "popup", "/a");
+    let visible = |frame: &Value| frame["view"] == "plan";
+    let initial = ext.read(visible);
+    assert!(initial.to_string().contains("visible plan"));
+
+    let edit = |start, removed, entries| {
+        json!({
+            "type":"session_update","context":"window","session_dir":"/a",
+            "update":{"type":"entries","start":start,"removed":removed,"entries":entries}
+        })
+    };
+    ext.send(edit(2, 0, json!([null, null])));
+    assert_eq!(ext.read(visible)["root"], initial["root"]);
+    ext.send(edit(2, 2, json!([null])));
+    assert_eq!(ext.read(visible)["root"], initial["root"]);
+    ext.send(edit(3, 0, json!([{"role":"user"}])));
+    let cleared = ext.read(visible);
+    assert!(!cleared.to_string().contains("visible plan"));
+    ext.no_request(Duration::from_millis(100));
+}

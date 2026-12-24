@@ -23,6 +23,11 @@ const MAX_READINGS: usize = 2;
 const MAX_PUBLISHERS: usize = 16;
 const MAX_READING_WIRE_BYTES: usize = 32 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static RESET_WINDOWS_INSPECTED: Cell<usize> = const { Cell::new(0) };
+}
+
 #[derive(Default)]
 struct Cache {
     generation: u64,
@@ -167,6 +172,11 @@ impl Request {
     }
 
     pub(super) fn publish(self, snapshot: &Rc<Value>, deadline: Instant) -> Option<Freshness> {
+        // Invalidation already forbids reuse. The caller still owns the
+        // response for local display, without walking its quota windows.
+        if CACHE.with_borrow(|cache| cache.generation != self.generation) {
+            return None;
+        }
         let wall = crate::now();
         let observed = crate::describe::observed_at(snapshot)?;
         let age = wall - observed;
@@ -180,7 +190,7 @@ impl Request {
         if !codex
             .list("windows")
             .iter()
-            .any(|w| w.f64("used_percent").is_some())
+            .any(|window| crate::describe::measured_percent(window).is_some())
         {
             return None;
         }
@@ -188,26 +198,31 @@ impl Request {
             .list("buckets")
             .iter()
             .flat_map(|b| b.list("windows"))
-            .filter_map(|w| w.f64("resets_at"))
-            .fold(REFRESH.as_secs_f64() - age, |left, reset| {
-                left.min(reset - wall)
-            });
-        if remaining <= 0. {
-            return None;
-        }
-        let deadline = deadline.min(Instant::now() + std::time::Duration::from_secs_f64(remaining));
+            .filter_map(|w| {
+                #[cfg(test)]
+                RESET_WINDOWS_INSPECTED.set(RESET_WINDOWS_INSPECTED.get() + 1);
+                w.f64("resets_at")
+            })
+            .try_fold(REFRESH.as_secs_f64() - age, |left, reset| {
+                // Later reset times cannot make an expired reading current.
+                let remaining = left.min(reset - wall);
+                (remaining > 0.).then_some(remaining)
+            })?;
+        let now = Instant::now();
+        let deadline = deadline.min(now + std::time::Duration::from_secs_f64(remaining));
         CACHE.with_borrow_mut(|cache| {
-            if cache.generation != self.generation {
-                return None;
-            }
             let freshness = Freshness {
                 origin: Rc::clone(&self.publisher.origin),
                 generation: self.generation,
                 deadline,
             };
-            if !self.publisher.superseded.get()
+            if deadline > now
+                && !self.publisher.superseded.get()
                 && within_budget(&freshness.origin, &self.publisher.config, snapshot)
             {
+                // A recent quota observation can expire before an older
+                // observation of a different profile (different reset times).
+                cache.readings.retain(|reading| reading.freshness.deadline > now);
                 if cache.readings.len() == MAX_READINGS {
                     cache.readings.pop_back();
                 }
@@ -277,6 +292,52 @@ mod tests {
     fn snapshot() -> Rc<Value> {
         Rc::new(json!({"observed_at":crate::now() - 1., "buckets":[
             {"id":"codex","windows":[{"used_percent":11}]}]}))
+    }
+
+    #[test]
+    fn unusable_readings_stop_the_reset_scan() {
+        let (host, config) = source();
+        let mut report = (*snapshot()).clone();
+        let windows = report["buckets"][0]["windows"].as_array_mut().unwrap();
+        windows[0]["resets_at"] = json!(crate::now() - 10.);
+        windows.extend((0..4096).map(|_| json!({"resets_at":crate::now() + 10.})));
+        let report = Rc::new(report);
+        let deadline = Instant::now() + REFRESH;
+
+        let stale = Request::start(&host, &config).unwrap();
+        invalidate();
+        RESET_WINDOWS_INSPECTED.set(0);
+        assert!(stale.publish(&report, deadline).is_none());
+        let stale_visits = RESET_WINDOWS_INSPECTED.get();
+
+        let current = Request::start(&host, &config).unwrap();
+        RESET_WINDOWS_INSPECTED.set(0);
+        assert!(current.publish(&report, deadline).is_none());
+        let expired_visits = RESET_WINDOWS_INSPECTED.get();
+
+        eprintln!("unusable quota response visits: stale={stale_visits}, expired={expired_visits}");
+        assert_eq!((stale_visits, expired_visits), (0, 1));
+        assert!(lookup(&host, &config).is_none());
+    }
+
+    #[test]
+    fn reusable_quota_requires_a_real_measurement_not_a_negative_placeholder() {
+        let (host, config) = source();
+        let until = Instant::now() + REFRESH;
+        let mut report = (*snapshot()).clone();
+        report["buckets"][0]["windows"][0]["used_percent"] = json!(-1);
+        let invalid = Rc::new(report.clone());
+        assert!(
+            Request::start(&host, &config).unwrap().publish(&invalid, until).is_none()
+        );
+        assert!(lookup(&host, &config).is_none());
+
+        report["buckets"][0]["windows"][0]["used_percent"] = json!(0);
+        let measured_zero = Rc::new(report);
+        assert!(
+            Request::start(&host, &config).unwrap().publish(&measured_zero, until).is_some()
+        );
+        assert!(Rc::ptr_eq(&lookup(&host, &config).unwrap().snapshot, &measured_zero));
     }
 
     #[test]
@@ -386,6 +447,48 @@ mod tests {
         assert!(lookup(&host, &large).is_none());
         assert!(lookup(&host, &work).is_some());
         assert!(lookup(&host, &third).is_some());
+    }
+
+    #[test]
+    fn shared_admission_reclaims_expired_slots_before_evicting_another_profile() {
+        let (host, work) = source();
+        let profile = |name: &str| {
+            let mut config = (*work).clone();
+            config["profile"] = json!(name);
+            Rc::new(config)
+        };
+        let personal = profile("personal");
+        let new = profile("new");
+        let expired_reply = profile("expired-reply");
+        let deadline = Instant::now() + REFRESH;
+        let publish = |config: &Rc<Value>, value: &Rc<Value>, until| {
+            Request::start(&host, config).unwrap().publish(value, until).unwrap()
+        };
+        let still_valid = snapshot();
+        publish(&work, &still_valid, deadline);
+        let personal_reply = snapshot();
+        let retired = Rc::downgrade(&personal_reply);
+        publish(&personal, &personal_reply, deadline);
+        drop(personal_reply);
+        // Expiry is independent of LRU order. The most recent slot can
+        // expire first when it was published just before a quota reset.
+        CACHE.with_borrow_mut(|cache| {
+            assert_eq!(cache.readings[0].config.as_ref(), personal.as_ref());
+            cache.readings[0].freshness.deadline = Instant::now();
+        });
+
+        let fresh = snapshot();
+        publish(&new, &fresh, deadline);
+        assert!(retired.upgrade().is_none(), "expired recent slot was retained");
+        let work_reading = lookup(&host, &work).expect("evicted a still-fresh quota profile");
+        assert!(Rc::ptr_eq(&work_reading.snapshot, &still_valid));
+
+        let own = publish(&expired_reply, &snapshot(), Instant::now());
+        assert!(!own.is_current(&host), "expired answer must still settle locally");
+        let new_reading = lookup(&host, &new).expect("expired admission evicted a fresh answer");
+        assert!(Rc::ptr_eq(&new_reading.snapshot, &fresh));
+        assert!(lookup(&host, &expired_reply).is_none());
+        assert!(lookup(&host, &work).is_some());
     }
 
     #[test]

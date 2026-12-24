@@ -14,6 +14,23 @@ const BYTES: usize = 4 * 1024 * 1024;
 const PREFETCH: usize = 4;
 const INCOMPLETE: &str = "Список изменений неполный.";
 
+// Exactly the global inputs to this document's caption, not the status
+// panel's branch, ahead/behind, or other metadata.
+#[derive(PartialEq, Eq)]
+pub(super) struct Heading {
+    pub(super) truncated: bool,
+    lines: [i64; 2],
+}
+
+impl Heading {
+    pub(super) fn read(changes: &Value) -> Self {
+        Self {
+            truncated: changes.bool("truncated"),
+            lines: crate::model::worktree_line_counts(changes),
+        }
+    }
+}
+
 // Reserve the same framing and escaped header for loading and ready rows.
 fn fit_header(left: usize, header: &FileHeader<'_>) -> Option<usize> {
     let left = left.checked_sub(32)?;
@@ -113,9 +130,22 @@ impl Page {
         }
     }
 
+    pub(super) fn update_rows(&mut self, before: &[Value], after: &[Value], same_heading: bool) {
+        let displayed = self.start..self.boundary(after.len());
+        // Ordered path membership was checked by the caller. Changes to a
+        // later page or branch metadata do not affect this page's tree.
+        if same_heading
+            && self.reuse_ready(after)
+            && before.get(displayed.clone()) == after.get(displayed)
+        {
+            return;
+        }
+        self.revalidate(after);
+    }
+
     // Only ready pages with exact source tokens can survive revalidation
     // without another publication. An unavailable or oversized patch cannot.
-    pub(super) fn reuse_ready(&self, entries: &[Value]) -> bool {
+    fn reuse_ready(&self, entries: &[Value]) -> bool {
         self.published_ready && self.confirmed(entries)
     }
 
@@ -133,6 +163,10 @@ impl Page {
                             .opt_str("revision")
                             .is_some_and(|revision| diff.opt_str("revision") == Some(revision))
                 })
+    }
+
+    pub(super) fn has_unchanged_path_prefix(&self, prefix: usize, total: usize) -> bool {
+        self.boundary(total) <= prefix
     }
 
     fn boundary(&self, total: usize) -> usize {
@@ -257,8 +291,7 @@ impl Git {
     pub(super) fn changes_document(&mut self, host: &Host, view: &str) -> Result<Vec<Value>> {
         let changes = Arc::clone(&self.changes);
         let entries = changes.list("entries");
-        let truncated = changes.bool("truncated");
-        let [added, deleted] = crate::model::worktree_line_counts(&changes);
+        let Heading { truncated, lines: [added, deleted] } = Heading::read(&changes);
         let count = if truncated {
             "Загружено изменений"
         } else {
@@ -345,6 +378,63 @@ mod tests {
         Ok(WorkingDiff::shared(
             json!({"path":path,"kind":"text","revision":"r1","patch":format!("+{path}\n")}),
         ))
+    }
+
+    #[test]
+    fn only_exact_visible_rows_and_the_caption_keep_the_worktree_publication() {
+        let files = entries(41);
+        let mut status = json!({"entries":files,"added":10,"deleted":2});
+        let mut git = Git::default();
+        git.update(status.clone());
+        let mut page = Page::default();
+        assert!(page.load(&files, patch));
+        page.published_ready = true;
+        git.change_pages.insert("worktree".into(), page);
+
+        status["entries"][40]["revision"] = json!("r2");
+        git.update(status.clone());
+        let current = &git.change_pages["worktree"];
+        assert!(current.published_ready, "changing a later page reissued this page");
+        assert_eq!(current.parts.len(), 40);
+
+        status["entries"][0]["status"] = json!("deleted");
+        git.update(status.clone());
+        assert!(!git.change_pages["worktree"].published_ready);
+        assert_eq!(git.change_pages["worktree"].parts.len(), 40);
+
+        git.change_pages.get_mut("worktree").unwrap().published_ready = true;
+        status["truncated"] = json!(true);
+        git.update(status);
+        assert!(!git.change_pages["worktree"].published_ready);
+    }
+
+    #[test]
+    fn path_replacement_after_the_visible_page_preserves_navigation() {
+        let files = entries(85);
+        let mut git = Git::default();
+        let mut status = json!({"entries":files, "added":85, "deleted":1});
+        git.update(status.clone());
+        let mut page = Page::default();
+        assert!(page.load(&files, patch));
+        page.navigate(&json!([0, 40]));
+        assert!(page.load(&files, patch));
+        page.published_ready = true;
+        git.change_pages.insert("worktree".into(), page);
+
+        status["entries"][82]["path"] = json!("replacement.txt");
+        git.update(status.clone());
+        let page = &git.change_pages["worktree"];
+        assert_eq!(
+            (page.start, page.back.as_slice(), page.next),
+            (40, &[0][..], Some(80))
+        );
+        assert!(page.published_ready);
+        assert_eq!(page.parts.len(), 40);
+
+        // A prior page changed, so the remembered offsets are invalid.
+        status["entries"][3]["path"] = json!("earlier.txt");
+        git.update(status);
+        assert!(!git.change_pages.contains_key("worktree"));
     }
 
     #[test]

@@ -155,6 +155,20 @@ def copy_binary(package, binary, program, target):
 def stage_package(root, source, artifact):
     """Materialize the same distributable layout for bundles, ZIPs and user installs."""
     destination = root / source.name
+    ignore_source = shutil.ignore_patterns(*SOURCE)
+
+    def development_files(directory, names):
+        ignored = ignore_source(directory, names)
+        if (artifact is None and Path(directory) == source
+                and not (source / "Cargo.toml").exists()):
+            ignored.discard("bin")
+        # Rust integration fixtures are checkout-only. Do not strip a
+        # same-named directory inside the package's vendored runtime assets.
+        if (artifact is not None and Path(directory) == source and "tests" in names
+                and (source / "tests").is_dir()):
+            ignored.add("tests")
+        return ignored
+
     if artifact is not None:
         destination.mkdir(parents=True)
         binary, program = artifact
@@ -163,7 +177,7 @@ def stage_package(root, source, artifact):
         copy_binary(source, binary, program, target)
     # SOURCE ignores bin. Apply source directory modes only after staging
     # the generated worker so read-only source trees can be packaged.
-    shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*SOURCE),
+    shutil.copytree(source, destination, ignore=development_files,
                     dirs_exist_ok=artifact is not None)
     # copytree follows the crate's LICENSE-GPL/LICENSE-APACHE symlink.
     if not any(path.is_file() for path in destination.glob("LICENSE*")):
@@ -259,6 +273,7 @@ def built_binaries(packages, command):
     artifacts = dict.fromkeys(packages)
     duplicate = False
     finished = None
+    artifact_after_finish = False
     invalid_json = False
     # Cargo's JSON stream and package metadata are UTF-8, regardless of the CI locale.
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8") as process:
@@ -293,7 +308,10 @@ def built_binaries(packages, command):
                         and isinstance(profile, dict) and profile.get("test") is False
                         and isinstance(message.get("executable"), str)
                         and message["executable"]):
-                    if artifacts[package] is not None:
+                    if finished is not None:
+                        # Cargo's terminal record closes the build receipt.
+                        artifact_after_finish = True
+                    elif artifacts[package] is not None:
                         duplicate = True
                     else:
                         artifacts[package] = Path(message["executable"])
@@ -306,6 +324,8 @@ def built_binaries(packages, command):
         raise subprocess.CalledProcessError(status, command)
     if invalid_json:
         raise SystemExit(f"{name}: invalid Cargo JSON output")
+    if artifact_after_finish:
+        raise SystemExit(f"{name}: Cargo executable reported after build-finished")
     if finished is not True or duplicate or None in artifacts.values():
         raise SystemExit(f"{name}: expected one executable from one successful Cargo build")
     for package, binary in artifacts.items():
@@ -368,15 +388,20 @@ def publish_set(items, commit, restore):
         raise
 
 
-def replace_file(staged, destination):
-    # Keep the live pathname present even on filesystems without hard links.
+def existing_package_file(destination):
     try:
         mode = destination.lstat().st_mode
     except FileNotFoundError:
-        previous = None
-    else:
-        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
-            raise OSError(f"Not a package file: {destination}")
+        return False
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise OSError(f"Not a package file: {destination}")
+    return True
+
+
+def replace_file(staged, destination):
+    # Keep the live pathname present even on filesystems without hard links.
+    previous = None
+    if existing_package_file(destination):
         previous = staged.with_name("old")
         try:
             os.link(destination, previous, follow_symlinks=False)
@@ -402,7 +427,9 @@ def staged_files():
 
         yield stage
         if len(items) == 1:
-            os.replace(*items[0])
+            staged, destination = items[0]
+            existing_package_file(destination)
+            os.replace(staged, destination)
             return
         try:
             publish_set(items, replace_file, os.replace)

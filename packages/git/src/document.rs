@@ -45,12 +45,20 @@ impl Git {
             .list("entries")
             .iter()
             .find(|entry| entry.str("path") == path);
-        let working_diff = self.diffs.read_patch(
-            host,
-            path,
-            entry.and_then(|entry| entry.opt_str("revision")),
-        )?;
+        let expected = entry.and_then(|entry| entry.opt_str("revision"));
+        let working_diff = self.diffs.read_patch(host, path, expected)?;
+        let data = working_diff.data();
+        // A diff can be newer than the status that selected it. Show the
+        // patch but not controls or status from a known different version.
+        // Older replies without revisions keep their existing behavior.
+        let diverged = expected
+            .zip(data.opt_str("revision"))
+            .is_some_and(|(status, patch)| status != patch);
+        let entry = entry.filter(|_| !diverged);
         let mut header = Vec::with_capacity(4);
+        if diverged {
+            header.push(note("Состояние файла изменилось. Ожидаем обновления…"));
+        }
         header.push(spacer());
         if let Some(entry) = entry {
             header.push(stage_action(button, path, model::staging(entry)));
@@ -72,7 +80,6 @@ impl Git {
             );
         }
         header.push(icon_button("copy", "copy", path, "Копировать путь"));
-        let data = working_diff.data();
         Ok(vec![
             row(header),
             diff("diff", data.str("patch"))

@@ -1,7 +1,7 @@
 // Адаптировано из Zed: crates/editor/src/items.rs (entry_git_aware_label_color)
 //! Git status of project entries and the label colour it gives them.
 
-use std::{cell::OnceCell, collections::HashMap};
+use std::{cell::OnceCell, collections::HashMap, sync::Arc};
 
 use proteus_extension::{ApiError, Host, Result, Value, ValueExt};
 
@@ -69,6 +69,9 @@ impl RowStatus {
 struct FileStatus {
     latest: Option<Status>,
     strongest: Option<Status>,
+    // None means not yet seen in this refresh. Some(None) remembers an
+    // existing entry that had no recognized color.
+    previous: Option<Option<Status>>,
 }
 
 #[derive(Default)]
@@ -82,10 +85,10 @@ pub struct Git {
 }
 
 impl Git {
-    pub fn poll(host: &Host, legacy: &mut bool) -> Result<Self> {
+    pub fn poll(host: &Host, legacy: &mut bool) -> Result<Arc<Value>> {
         if !*legacy {
             match host.deferred_shared_api("/workspace/changes/paths", &[]) {
-                Ok(changes) => return Ok(Self::parse(&changes)),
+                Ok(changes) => return Ok(changes),
                 Err(error)
                     if error.downcast_ref::<ApiError>().is_some_and(|error| {
                         error.status == 404 && error.message == "unknown app-server HTTP endpoint"
@@ -97,50 +100,65 @@ impl Git {
             }
         }
         host.deferred_shared_api("/workspace/changes", &[])
-            .map(|changes| Self::parse(&changes))
     }
 
+    #[cfg(test)]
     pub fn parse(changes: &Value) -> Self {
-        let mut git = Self {
-            repository: changes.bool("repository"),
-            truncated: changes.bool("truncated"),
-            ..Self::default()
-        };
+        let mut git = Self::default();
+        git.apply_snapshot(changes);
+        git
+    }
+
+    pub(super) fn apply_snapshot(&mut self, changes: &Value) {
+        self.repository = changes.bool("repository");
+        self.truncated = changes.bool("truncated");
+        let mut changed_colors = false;
         for entry in changes.list("entries") {
             let path = entry.str("path");
             if path.is_empty() || path.starts_with("../") {
                 continue;
             }
             let status = Status::parse(entry.str("status"));
-            // The last row owns file actions, but folder color uses every row.
-            git.files
-                .entry(path.into())
-                .and_modify(|file| {
-                    file.latest = status;
+            // Borrow the decoded path while refreshing an existing slot.
+            // The last row owns file actions; all duplicates color folders.
+            if let Some(file) = self.files.get_mut(path) {
+                file.latest = status;
+                if file.previous.is_none() {
+                    file.previous = Some(file.strongest);
+                    file.strongest = status;
+                } else {
                     file.strongest = file.strongest.max(status);
-                })
-                .or_insert(FileStatus {
-                    latest: status,
-                    strongest: status,
-                });
+                }
+            } else {
+                changed_colors = true;
+                self.files.insert(
+                    path.into(),
+                    FileStatus {
+                        latest: status,
+                        strongest: status,
+                        previous: Some(None),
+                    },
+                );
+            }
         }
-        git
-    }
-
-    pub(super) fn replace_snapshot(&mut self, mut next: Self) {
-        // The poll owns fresh file actions and flags. Folder colors only
-        // depend on the changed paths and each path's strongest status.
-        if self.folders.get().is_some()
-            && self.files.len() == next.files.len()
-            && self.files.iter().all(|(path, old)| {
-                next.files
-                    .get(path.as_ref())
-                    .is_some_and(|new| new.strongest == old.strongest)
-            })
-        {
-            next.folders = std::mem::take(&mut self.folders);
+        self.files.retain(|_, file| match file.previous.take() {
+            Some(previous) => {
+                changed_colors |= previous != file.strongest;
+                true
+            }
+            None => {
+                changed_colors = true;
+                false
+            }
+        });
+        if changed_colors {
+            self.release_folder_colors();
         }
-        *self = next;
+        // In-place reconciliation must still return a large obsolete map
+        // after a commit, branch switch, or empty report.
+        if self.files.capacity() > 128 && self.files.len().saturating_mul(2) < self.files.capacity() {
+            self.files.shrink_to_fit();
+        }
     }
 
     fn folder_colors(&self) -> &HashMap<Box<str>, Status> {
@@ -280,6 +298,50 @@ mod tests {
     }
 
     #[test]
+    fn failed_last_tree_publication_releases_the_derived_folder_index() {
+        use crate::{Files, tree::Listing};
+        use proteus_extension::{Extension, Surface};
+
+        let changes: Vec<_> = (0..2048)
+            .map(|i| json!({"path":format!("projects/item-{i}/src/file.rs"),"status":"modified"}))
+            .collect();
+        let mut files = Files {
+            git: Git::parse(&json!({"repository":true,"entries":changes})),
+            deadline: Some(std::time::Instant::now() + crate::POLL),
+            ..Files::default()
+        };
+        // Start both real panel renders from a previously successful listing.
+        files.project.lines("fixture", &mut |path: &str| {
+            Ok(if path.is_empty() {
+                Listing::parse(&json!({"workspace_path":"/fixture","entries":[
+                    {"name":"docs","path":"docs","kind":"directory"},
+                    {"name":"projects","path":"projects","kind":"directory"}
+                ]}))
+            } else {
+                Listing::default()
+            })
+        }).unwrap();
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        for view in ["left", "right"] {
+            files.render(&mut host, view, Surface::Panel, None).unwrap();
+        }
+        let count = |files: &Files| files.git.folders.get().map_or(0, HashMap::len);
+        assert_eq!(count(&files), 4_098);
+
+        // A fresh listing is not available. Each failed render retires its
+        // snapshot, but an independently published sibling still owns colors.
+        files.project.invalidate(true);
+        assert!(files.render(&mut host, "left", Surface::Panel, None).is_err());
+        assert_eq!(count(&files), 4_098);
+        assert!(files.render(&mut host, "right", Surface::Panel, None).is_err());
+        assert_eq!(count(&files), 0, "failed renders left folder colors without an owner");
+        assert!(files.panel_inputs.is_empty());
+        assert_eq!(files.git.row("projects/item-0/src/file.rs", false),
+            RowStatus::Changed(Some(Status::Modified)));
+    }
+
+    #[test]
     fn repeated_git_refreshes_preserve_only_the_still_valid_folder_index() {
         use std::time::Instant;
 
@@ -294,7 +356,7 @@ mod tests {
         let first_path = "src/crate0/deep/data.rs";
         let folder = "src/crate0/deep";
         let refresh = |files: &mut crate::Files, at, body: &Value| {
-            files.refresh_with(at, |_| Ok(Git::parse(body)));
+            files.refresh_with(at, |_| Ok(Arc::new(body.clone())));
         };
         refresh(&mut files, now, &response);
         assert!(files.git.folders.get().is_none(), "still lazy");
@@ -306,7 +368,15 @@ mod tests {
         // One root, src, and two ancestors per changed file.
         assert_eq!(index.len(), 4098);
         let token = index.get_key_value(folder).unwrap().0.as_ptr();
+        let known_paths = files.git.files.len();
+        let mut reused_names = 0;
         for round in 0..16 {
+            let names: Vec<_> = files
+                .git
+                .files
+                .keys()
+                .map(|name| (name.to_string(), name.as_ptr()))
+                .collect();
             let latest = if round % 2 == 0 { "added" } else { "modified" };
             if round == 0 {
                 // A duplicate changes the file action but not the directory color.
@@ -319,6 +389,12 @@ mod tests {
             }
             now += crate::POLL;
             refresh(&mut files, now, &response);
+            reused_names += names
+                .iter()
+                .filter(|(name, original)| {
+                    files.git.files.get_key_value(name.as_str()).unwrap().0.as_ptr() == *original
+                })
+                .count();
             assert_eq!(
                 files.git.row(first_path, false),
                 RowStatus::Changed(Status::parse(latest))
@@ -334,6 +410,9 @@ mod tests {
                 RowStatus::Folder(Status::Deleted)
             );
         }
+
+        eprintln!("{reused_names} unchanged path allocations reused across 16 status reads");
+        assert_eq!(reused_names, 16 * known_paths);
 
         now += crate::POLL;
         response["entries"][0]["status"] = json!("conflict");
@@ -352,6 +431,16 @@ mod tests {
             files.git.row(folder, true),
             RowStatus::Folder(Status::Modified)
         );
+
+        // An empty follow-up must not retain stale statuses or the large
+        // table allocation after a commit clears the worktree.
+        now += crate::POLL;
+        refresh(&mut files, now, &json!({"repository":true,"entries":[]}));
+        assert!(files.git.repository);
+        assert!(files.git.files.is_empty());
+        assert!(files.git.files.capacity() <= 128);
+        assert!(files.git.folders.get().is_none());
+        assert_eq!(files.git.row(first_path, false), RowStatus::Clean);
     }
 
     #[test]
@@ -572,4 +661,44 @@ mod tests {
             (Some(Status::Conflict), false, false)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_live_file_tab_keeps_status_until_the_last_files_consumer_closes() {
+    use crate::{Files, POLL, tree::Listing};
+    use proteus_extension::{Extension, Surface, json};
+    use std::time::Instant;
+
+    let paths: Vec<_> = (0..1000)
+        .map(|n| json!({"path":format!("generated-file-{n}.rs"),"status":"modified"}))
+        .collect();
+    let response = Arc::new(json!({"repository":true,"entries":paths}));
+    let deadline = Instant::now() + POLL;
+    let mut files = Files {
+        git: Git::parse(&response),
+        deadline: Some(deadline),
+        ..Files::default()
+    };
+    files.project.lines("fixture", &mut |_: &str| Ok(Listing::default())).unwrap();
+    let mut host = Host::default();
+    host.session = Some("/fixture".into());
+    files.render(&mut host, "tree", Surface::Panel, None).unwrap();
+    files.render(&mut host, "file", Surface::Document, Some("generated-file-0.rs")).unwrap();
+    files.closed(&mut host, "tree");
+    assert_eq!(files.git.files.len(), 1000);
+    assert!(files.git.row("generated-file-0.rs", false).changed());
+
+    files.closed(&mut host, "file");
+    eprintln!("{} direct Git paths retained with no Files consumer", files.git.files.len());
+    assert!(files.git.files.is_empty());
+    assert_eq!(files.deadline, Some(deadline), "tree polling is independent");
+
+    let mut refreshed = false;
+    files.refresh_with(Instant::now(), |_| {
+        refreshed = true;
+        Ok(Arc::clone(&response))
+    });
+    assert!(refreshed, "a reopened view must not wait for the tree timer");
+    assert_eq!(files.git.files.len(), 1000);
 }

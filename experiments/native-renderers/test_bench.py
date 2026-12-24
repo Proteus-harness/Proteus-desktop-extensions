@@ -411,6 +411,36 @@ class BenchmarkTests(unittest.TestCase):
             root = report["resources"]["per_process_vm_hwm_kib"][0]["pid"]
             self.assertFalse(Path(f"/proc/{root}").exists())
 
+    def test_render_deadline_uses_the_wire_receipt_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            process = BENCH.Process.__new__(BENCH.Process)
+            process.started = 99.0
+            process.timeout = 0.1
+            process.reader_error = None
+            process.saved_root_bytes = 0
+            process.queue = mock.Mock()
+            process.recorder = mock.Mock()
+            process.send = mock.Mock()
+            process.sample = mock.Mock()
+            process.event = mock.Mock()
+            response = dict(type="view", view="test", session_dir="/synthetic",
+                            source_revision=1, root=dict(type="svg", source="<svg/>"))
+
+            def render(received):
+                process.queue.reset_mock()
+                process.queue.get.return_value = (received, response)
+                with mock.patch.object(BENCH.time, "monotonic", side_effect=[100., 100.095, 100.096]):
+                    return process.render("left", "/synthetic", "test", "sample", "mermaid", 1, output)
+
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                render(100.101)
+            self.assertFalse(list(output.glob("*.svg")))
+            self.assertEqual(process.saved_root_bytes, 0)
+            self.assertAlmostEqual(render(100.099)["render_ms"], 99.)
+            wait = process.queue.get.call_args.kwargs["timeout"]
+            self.assertAlmostEqual(wait, 0.004)
+
     def test_timeout_fails_and_process_is_reaped(self):
         with tempfile.TemporaryDirectory() as directory:
             args = self.fixture(Path(directory), "hang")

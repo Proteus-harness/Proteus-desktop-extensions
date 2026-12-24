@@ -13,12 +13,20 @@ pub fn exact(value: Option<i64>) -> String {
     let Some(value) = value else {
         return "—".to_owned();
     };
-    let digits = value.to_string();
+    if (-999..=999).contains(&value) {
+        return value.to_string();
+    }
+
+    // The temporary decimal representation fits on the stack even for
+    // i64::MIN (19 digits plus sign). Only the grouped label needs ownership.
+    use std::io::Write as _;
+    let mut ascii = [0; 20];
+    let mut spare = ascii.as_mut_slice();
+    write!(&mut spare, "{value}").expect("i64 decimal fits into 20 bytes");
+    let len = 20 - spare.len();
+    let digits = std::str::from_utf8(&ascii[..len]).expect("i64 decimal is ASCII");
     let sign = usize::from(value < 0);
     let separators = (digits.len() - sign - 1) / 3;
-    if separators == 0 {
-        return digits;
-    }
     const SEPARATOR: char = '\u{202f}';
     let first_group = digits.len() - separators * 3;
     let mut out = String::with_capacity(digits.len() + separators * SEPARATOR.len_utf8());
@@ -92,6 +100,65 @@ pub fn file_suffix_icon(suffix: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Track allocations only on this test thread and only around exact().
+    struct Counter;
+
+    thread_local! {
+        static CALLS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for Counter {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = CALLS.try_with(|calls| {
+                if let Some(count) = calls.get() {
+                    calls.set(Some(count + 1));
+                }
+            });
+            unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counter = Counter;
+
+    #[test]
+    fn exact_token_counts_allocate_only_the_published_text() {
+        let values = [
+            i64::MIN,
+            -1_000_001,
+            -999,
+            0,
+            999,
+            1000,
+            1_000_001,
+            i64::MAX,
+        ];
+        let expected = [
+            "-9 223 372 036 854 775 808",
+            "-1 000 001",
+            "-999",
+            "0",
+            "999",
+            "1 000",
+            "1 000 001",
+            "9 223 372 036 854 775 807",
+        ];
+        let mut total = 0;
+        for _ in 0..512 {
+            for (number, label) in values.into_iter().zip(expected) {
+                CALLS.set(Some(0));
+                let rendered = exact(Some(number));
+                total += CALLS.replace(None).unwrap();
+                assert_eq!(rendered, label);
+            }
+        }
+        assert_eq!(total, 512 * values.len(), "one owned output per count");
+    }
 
     #[test]
     fn formats_numbers_and_icons() {

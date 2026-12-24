@@ -29,13 +29,12 @@ pub(super) struct ContentRender<'a> {
     request_id: Option<&'a str>,
 }
 
-fn token(message: &Value, field: &str) -> Result<String> {
+fn token<'a>(message: &'a Value, field: &str) -> Result<&'a str> {
     message
         .opt_str(field)
         .filter(|value| {
             !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
         })
-        .map(str::to_owned)
         .ok_or_else(|| anyhow!("invalid {field}"))
 }
 
@@ -74,11 +73,14 @@ impl Host {
     pub(super) fn handle_content_request(
         &mut self,
         extension: &mut dyn Extension,
-        message: Value,
+        mut message: Value,
     ) -> Result {
         // Capture before routing/content validation: a valid request envelope
         // still completes when its payload or context is invalid.
-        let id = token(&message, "render_request_id")?;
+        token(&message, "render_request_id")?;
+        // Only the acknowledgement layer consumes this field. Move the
+        // already validated token into the request instead of cloning it.
+        let id = take_text(&mut message, "render_request_id").expect("validated token");
         let view = message
             .opt_str("view")
             .filter(|view| !view.is_empty())
@@ -197,3 +199,34 @@ impl Host {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn negotiated_content_ack_adopts_the_decoded_request_id() {
+    struct Track(usize);
+
+    impl Extension for Track {
+        fn render(&mut self, host: &mut Host, view: &str, _: Surface, _: Option<&str>) -> Result {
+            self.0 = host.content_requests.active.as_ref().unwrap().id.as_ptr() as usize;
+            host.show(view, ui::text("rendered"));
+            Ok(())
+        }
+    }
+
+    let mut host = Host::default();
+    host.features.insert(FEATURE.into());
+    host.enable_content_render_ack(&json!({"nonce":"fixture"})).unwrap();
+    let mut frame = json!({"type":"render","context":"c","view":"v","surface":"content",
+        "session_dir":"/chat","content":{"language":"markdown","source":"word","context":{},
+        "source_revision":1},"render_request_id":"fixture-request-id"});
+    let id = "decoded-request-id".to_owned();
+    let allocation = id.as_ptr() as usize;
+    frame["render_request_id"] = Value::String(id);
+    let mut tracked = Track(0);
+    host.handle(&mut tracked, frame).unwrap();
+    let sent = host.sent.borrow();
+    assert_eq!(sent.last().unwrap()["type"], "render_done");
+    assert_eq!(sent.last().unwrap()["render_request_id"], "decoded-request-id");
+    assert_eq!(sent.last().unwrap()["outcome"], "complete");
+    assert_eq!(tracked.0, allocation, "a request-token copy was allocated");
+}

@@ -9,14 +9,47 @@ pub fn read<T>(
     overflow: &'static str,
     decode: impl FnOnce(&[u8]) -> T,
 ) -> io::Result<Option<T>> {
-    let mut line = Vec::new();
+    read_with_buffer(reader, &mut Vec::new(), 0, limit, strict, overflow, decode)
+}
+
+/// Reuse a caller-owned assembly buffer for ordinary split frames. A large
+/// reply must not leave more than the requested warm capacity in the caller.
+pub fn read_with_buffer<T>(
+    reader: &mut impl BufRead,
+    buffer: &mut Vec<u8>,
+    keep_capacity: usize,
+    limit: usize,
+    strict: bool,
+    overflow: &'static str,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> io::Result<Option<T>> {
+    buffer.clear();
+    let result = read_into(reader, buffer, limit, strict, overflow, decode);
+    if buffer.capacity() > keep_capacity {
+        *buffer = Vec::new();
+    } else {
+        buffer.clear();
+    }
+    result
+}
+
+fn read_into<T>(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+    strict: bool,
+    overflow: &'static str,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> io::Result<Option<T>> {
     loop {
         let available = match reader.fill_buf() {
-            Err(error) if !strict && error.kind() == io::ErrorKind::Interrupted => continue,
+            // No bytes were consumed; preserve the partial frame even for a
+            // strict worker, which still rejects torn EOF and oversized input.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             other => other?,
         };
         if available.is_empty() {
-            return Ok((!strict && !line.is_empty()).then(|| decode(&line)));
+            return Ok((!strict && !line.is_empty()).then(|| decode(line)));
         }
         let remaining = limit - line.len();
         let prefix = &available[..available.len().min(remaining.saturating_add(1))];
@@ -38,7 +71,7 @@ pub fn read<T>(
         line.extend_from_slice(&prefix[..take]);
         reader.consume(take);
         if end.is_some() {
-            return Ok(Some(decode(&line)));
+            return Ok(Some(decode(line)));
         }
     }
 }

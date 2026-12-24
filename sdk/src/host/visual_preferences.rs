@@ -26,6 +26,7 @@ struct Write {
     key: String,
     value: Option<Value>,
     encoded_bytes: usize,
+    sender_closed: bool,
 }
 
 impl Host {
@@ -101,6 +102,7 @@ impl Host {
             key: key.into(),
             value,
             encoded_bytes,
+            sender_closed: false,
         });
         state.error = None;
         if let Some(Callback::Action { visual_write, .. }) = &mut self.callback {
@@ -179,8 +181,15 @@ impl Host {
         let preferences = Preferences::from_values(values)?;
         state.preferences = preferences;
         state.revision = revision;
+        let sender_closed = sent.sender_closed;
         state.pending.pop_front();
-        state.error = take_text(&mut message, "error");
+        // The authoritative values are still needed if the sender moved or
+        // closed. Its error, however, must not discard sibling edits.
+        state.error = if sender_closed {
+            None
+        } else {
+            take_text(&mut message, "error")
+        };
         drop(message);
         if state.error.is_some() {
             state.pending.clear();
@@ -231,14 +240,19 @@ impl Host {
     pub(super) fn forget_visual_view(&mut self, context: &str, view: &str) {
         if let Some(scope) = self.contexts.get_mut(context) {
             let state = &mut scope.visual;
-            let invalidates = state
-                .pending
-                .front()
-                .is_some_and(|write| write.view == view);
-            state.pending.retain(|write| write.view != view);
-            if invalidates {
-                self.send_next_visual(context);
-            }
+            let mut front = true;
+            state.pending.retain_mut(|write| {
+                let sent = std::mem::take(&mut front);
+                if write.view != view {
+                    return true;
+                }
+                // Only the front was sent. Even if its view is gone,
+                // the Desktop can already have committed this revision.
+                if sent {
+                    write.sender_closed = true;
+                }
+                sent
+            });
         }
     }
 

@@ -414,3 +414,111 @@ fn conditional_refresh_preserves_confirmed_totals_and_never_falls_back_on_sessio
     );
     ext.no_request(Duration::from_millis(450));
 }
+
+#[test]
+fn settling_multiple_runs_coalesces_behind_the_outstanding_usage_read() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
+    ext.render("usage", "popup", "/a");
+    let first = ext.request(&url("a", None));
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход —"));
+    let settled =
+        json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"});
+    for _ in 0..8 {
+        ext.send(settled.clone());
+    }
+    // A different context fences the event frames without also being a reader.
+    ext.send(json!({"type":"render","context":"fence","session_dir":"/b",
+        "view":"fence","surface":"preview"}));
+    ext.read(|frame| frame["view"] == "fence");
+    ext.no_request(Duration::from_millis(250));
+
+    reply(first, "200 OK", &summary(15));
+    // Superseded results are not published and cannot advance the revision.
+    let follow_up = ext.request(&url("a", None));
+    reply(follow_up, "200 OK", &summary(23));
+    ext.read(|frame| frame["view"] == "usage" && frame.to_string().contains("Вход 23"));
+    ext.no_request(Duration::from_millis(250));
+}
+
+#[test]
+fn same_session_usage_is_one_read_across_windows_with_different_workspaces() {
+    for old_core in [false, true] {
+        let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
+        ext.send(
+            json!({"type":"context","context":"window","session_dir":"/a",
+            "workspace":"/left-workspace"}),
+        );
+        ext.render("left", "popup", "/a");
+        let reading = if old_core {
+            reply(ext.request(&url("a", None)), "404 Not Found", "{}");
+            ext.request("/usage?source=cache&session_dir=%2Fa")
+        } else {
+            ext.request(&url("a", None))
+        };
+        ext.send(
+            json!({"type":"context","context":"right-window","session_dir":"/a",
+            "workspace":"/right-workspace"}),
+        );
+        ext.send(
+            json!({"type":"render","context":"right-window","session_dir":"/a",
+            "view":"right","surface":"popup"}),
+        );
+        ext.read(|frame| frame["view"] == "right" && frame.to_string().contains("Вход —"));
+        ext.no_request(Duration::from_millis(250));
+
+        let report = if old_core {
+            json!({"requests":[{"usage":{"input_tokens":91}}]}).to_string()
+        } else {
+            summary(91)
+        };
+        reply(reading, "200 OK", &report);
+        let mut updated = [false; 2];
+        ext.read(|frame| {
+            if frame.to_string().contains("Вход 91") {
+                updated[0] |= frame["view"] == "left";
+                updated[1] |= frame["view"] == "right";
+            }
+            updated.iter().all(|value| *value)
+        });
+        ext.no_request(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn unchanged_conditional_poll_does_not_republish_the_usage_popup() {
+    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_usage"));
+    ext.render("usage", "popup", "/a");
+    reply(ext.request(&url("a", None)), "200 OK", &summary(90));
+    let initial = ext.read(|f| f["view"] == "usage" && f.to_string().contains("Вход 90"));
+    ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
+    let (path, conditional) = ext.requests.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert_eq!(path, url("a", Some("90")));
+    // The foreground settlement event renders all readers. Fence that redraw
+    // before counting frames caused by the deferred HTTP completion itself.
+    ext.send(json!({"type":"render","context":"fence","session_dir":"/b",
+        "view":"fence","surface":"preview"}));
+    ext.read(|frame| frame["view"] == "fence");
+    reply(conditional, "200 OK", r#"{"unchanged":true}"#);
+    let mut frames = 0;
+    let mut bytes = 0;
+    let until = std::time::Instant::now() + Duration::from_millis(400);
+    while let Ok(frame) = ext
+        .frames
+        .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+    {
+        if frame["view"] == "usage" {
+            frames += 1;
+            bytes += frame.to_string().len();
+        }
+    }
+    assert_eq!((frames, bytes), (0, 0), "unchanged Usage poll republished");
+
+    ext.render("usage", "popup", "/a");
+    let explicit = ext.read(|f| f["view"] == "usage");
+    assert_eq!(initial["root"], explicit["root"]);
+    ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
+    let (path, conditional) = ext.requests.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert_eq!(path, url("a", Some("90")));
+    reply(conditional, "200 OK", &summary(91));
+    ext.read(|f| f["view"] == "usage" && f.to_string().contains("Вход 91"));
+}

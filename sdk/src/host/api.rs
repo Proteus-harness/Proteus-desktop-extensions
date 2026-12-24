@@ -1,5 +1,5 @@
 //! Optional HTTP client for extensions that query the Core API.
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail};
 use serde_json::Value;
@@ -85,6 +85,39 @@ impl Host {
         crate::ConversationView::from_value(self.api_for("/conversation", &[], session)?)
     }
 
+    /// Read aggregate usage for the addressed chat. Window workspaces do
+    /// not affect this endpoint or its deferred cache identity.
+    pub fn deferred_usage_summary(&self, query: &[(&str, &str)]) -> Result<Arc<Value>> {
+        self.deferred_addressed_session_read("/usage/summary", query)
+    }
+
+    /// Compatibility read for older Core servers without aggregate usage.
+    pub fn deferred_cached_usage(&self) -> Result<Arc<Value>> {
+        self.deferred_addressed_session_read("/usage", &[("source", "cache")])
+    }
+
+    /// Read the context report of the addressed chat. Only the compact/full
+    /// selector changes the response; sibling window workspaces do not.
+    pub fn deferred_context_report(&self, compact: bool) -> Result<Arc<Value>> {
+        let query: &[(&str, &str)] = if compact { &[("view", "usage")] } else { &[] };
+        self.deferred_addressed_session_read("/context", query)
+    }
+
+    fn deferred_addressed_session_read(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Arc<Value>> {
+        if self.session.as_deref().is_none_or(str::is_empty) {
+            bail!("активная сессия не выбрана");
+        }
+        if self.deferred_http {
+            self.http_reads.borrow_mut().read_session_only(self, path, query)
+        } else {
+            self.api(path, query).map(Arc::new)
+        }
+    }
+
     /// Latest accepted exact-name tool state, including history outside the
     /// client's resident window. Only a successful `tool:null` means absence;
     /// HTTP 409 remains an [`ApiError`] while the server cache is not ready.
@@ -96,15 +129,26 @@ impl Host {
     /// The same checked read, without blocking the protocol callback.
     /// HttpPending wakes the attached views when the scoped reply is ready.
     pub fn deferred_latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
+        self.read_deferred_tool_state(name, false)
+    }
+
+    /// Like the deferred read, but consumes that completed cache entry.
+    /// Use when the caller immediately keeps its own detached projection.
+    pub fn deferred_take_latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
+        self.read_deferred_tool_state(name, true)
+    }
+
+    fn read_deferred_tool_state(&self, name: &str, consume: bool) -> Result<Option<Value>> {
         const PATH: &str = "/history/tool-state";
         self.check_tool_state_request(name)?;
         let query = [("name", name)];
         let reply = if self.deferred_http {
-            let shared = self
-                .http_reads
-                .borrow_mut()
-                .read_session_only(self, PATH, &query)?;
-            std::sync::Arc::unwrap_or_clone(shared)
+            let mut reads = self.http_reads.borrow_mut();
+            if consume {
+                reads.take_session_only(self, PATH, &query)?
+            } else {
+                std::sync::Arc::unwrap_or_clone(reads.read_session_only(self, PATH, &query)?)
+            }
         } else {
             self.api(PATH, &query)?
         };

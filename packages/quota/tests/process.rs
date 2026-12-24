@@ -732,6 +732,38 @@ fn unrelated_chat_state_does_not_republish_loading_quota_views() {
 }
 
 #[test]
+fn a_finished_local_quota_read_is_not_held_by_settings_after_the_last_live_view() {
+    let (origin, requests) = controlled_server();
+    let mut process = Process::start(&origin);
+    let render = |view: &str, surface: &str| {
+        json!({"type":"render","context":"fixture","view":view,
+            "surface":surface,"session_dir":"/a"})
+    };
+    process.send(render("badge", "badge"));
+    reply(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 20);
+    process.badge(|f| f["view"] == "badge" && f["face"]["percent"].as_f64() == Some(80.));
+
+    process.send(render("popup", "popup"));
+    process.badge(|f| f["view"] == "popup" && f.to_string().contains("осталось 80%"));
+    process.send(json!({"type":"close","view":"badge"}));
+    process.send(render("popup", "popup"));
+    process.badge(|f| f["view"] == "popup" && f.to_string().contains("осталось 80%"));
+    assert!(
+        requests.try_recv().is_err(),
+        "the sibling still owns its reading"
+    );
+
+    process.send(render("popup", "page"));
+    process.badge(|f| f["view"] == "popup" && f.to_string().contains("Скрывать нулевой"));
+    process.send(render("popup", "popup"));
+    let fresh = requests
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reopening the last live view needs a new local reading");
+    reply(fresh, 40);
+    process.badge(|f| f["view"] == "popup" && f.to_string().contains("осталось 60%"));
+}
+
+#[test]
 fn quota_completion_does_not_poll_a_settings_only_view() {
     let (origin, requests) = controlled_server();
     let mut process = Process::start(&origin);

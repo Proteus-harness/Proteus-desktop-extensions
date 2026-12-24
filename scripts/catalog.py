@@ -45,9 +45,11 @@ def catalog(root=ROOT):
                 or not all(isinstance(arg, str) for arg in command)):
             raise ValueError(f"{identity}: expected command bin/{identity}")
         spec = tomllib.loads(path.with_name("Cargo.toml").read_text(encoding="utf-8"))
-        if (spec["package"].get("name") != f"extension-{identity}"
-                or not any(binary.get("name") == identity for binary in spec.get("bin", []))):
+        binary = next((entry for entry in spec.get("bin", []) if entry.get("name") == identity), None)
+        if spec["package"].get("name") != f"extension-{identity}" or binary is None:
             raise ValueError(f"{identity}: Cargo package/bin does not match the package selector")
+        if "path" in binary and not (path.parent / binary["path"]).is_file():
+            raise ValueError(f"{identity}: Cargo binary source is not a file: {binary['path']}")
         version = spec["package"].get("version")
         if isinstance(version, dict) and version == {"workspace": True}:
             version = workspace["package"]["version"]

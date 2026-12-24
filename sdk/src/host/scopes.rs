@@ -52,6 +52,7 @@ pub(super) fn retain_live_sessions<T>(
     if sessions.is_empty() {
         return;
     }
+    let before = sessions.len();
     let routes = contexts.values().map(|scope| scope.session.as_deref());
     // Skip a per-message index for a handful of session keys. Bound the
     // repeated scans so large multi-window sets still use the hash index.
@@ -59,8 +60,32 @@ pub(super) fn retain_live_sessions<T>(
     if sessions.len() <= DIRECT_KEYS || contexts.len() <= 1 {
         sessions.retain(|session, _| routes.clone().any(|route| route == session.as_deref()));
     } else {
-        let live: HashSet<_> = routes.collect();
+        // Many windows can share one session. Do not let the iterator's
+        // window count preallocate a much larger temporary session index.
+        let mut live = HashSet::with_capacity(sessions.len().min(contexts.len()));
+        for route in routes {
+            live.insert(route);
+        }
+        #[cfg(test)]
+        LIVE_ROUTE_CAPACITY.set(live.capacity());
         sessions.retain(|session, _| live.contains(&session.as_deref()));
+    }
+    if sessions.len() != before {
+        contract_after_departure(sessions);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIVE_ROUTE_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Keep normal close/reopen traffic warm. Only release a burst-sized table
+// when most slots are now spare, and leave room for the next arrivals.
+fn contract_after_departure<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    let len = map.len();
+    if map.capacity() > len.saturating_mul(4).max(28) {
+        map.shrink_to(len.saturating_mul(2).max(16));
     }
 }
 
@@ -223,15 +248,37 @@ impl Host {
         {
             return;
         }
-        self.sessions_need_prune |= self.contexts.remove(context).is_some();
+        if let Some(closed) = self.contexts.remove(context) {
+            contract_after_departure(&mut self.contexts);
+            self.sessions_need_prune = true;
+            self.retire_orphan_http_reads(closed.session.as_deref());
+        }
         if self.current_context.as_deref() == Some(context) {
             self.current_context = None;
             if let Some(next) = self.contexts.keys().next().cloned() {
                 self.switch_context(next);
             } else {
+                // A render may create the next context before its metadata
+                // arrives. It must not inherit the closed window's folder.
+                self.workspace = None;
                 self.active_document = None;
             }
         }
+    }
+
+    pub(super) fn retire_orphan_http_reads(&mut self, session: Option<&str>) {
+        #[cfg(feature = "http-api")]
+        if !self
+            .contexts
+            .values()
+            .any(|scope| scope.session.as_deref() == session)
+        {
+            // Completed reads no longer have a polling tick to retire them.
+            // Free the session's cache budget unless a sibling still uses it.
+            self.http_reads.get_mut().invalidate(session);
+        }
+        #[cfg(not(feature = "http-api"))]
+        let _ = session;
     }
 
     pub(super) fn prune_sessions(&mut self) {
@@ -243,6 +290,7 @@ impl Host {
         if !std::mem::take(&mut self.sessions_need_prune) && !unbound {
             return;
         }
+        self.session_prune_epoch = self.session_prune_epoch.wrapping_add(1);
         retain_live_sessions(&self.contexts, &mut self.sessions);
         if unbound {
             self.session = None;
@@ -409,6 +457,79 @@ mod tests {
         assert!(!host.sessions_need_prune);
         assert!(!host.sessions.contains_key(&old));
         assert!(host.sessions.contains_key(&sibling));
+    }
+
+    #[test]
+    fn reopening_a_context_cannot_inherit_the_closed_windows_workspace() {
+        #[derive(Default)]
+        struct Fixture(Vec<Option<String>>);
+        impl Extension for Fixture {
+            fn render(&mut self, host: &mut Host, _: &str, _: Surface, _: Option<&str>) -> Result {
+                self.0.push(host.workspace.clone());
+                Ok(())
+            }
+        }
+
+        let mut host = Host::default();
+        let mut ext = Fixture::default();
+        for frame in [
+            json!({"type":"context","context":"peer","workspace":"/peer-project"}),
+            json!({"type":"context","context":"old","workspace":"/old-project"}),
+            json!({"type":"close_context","context":"old"}),
+            json!({"type":"render","context":"peer","view":"peer-panel","surface":"panel"}),
+            json!({"type":"close","view":"peer-panel"}),
+            json!({"type":"close_context","context":"peer"}),
+            json!({"type":"render","context":"new","view":"new-panel","surface":"panel"}),
+            json!({"type":"context","context":"new","workspace":"/new-project"}),
+            json!({"type":"render","context":"new","view":"new-panel","surface":"panel"}),
+        ] {
+            host.handle(&mut ext, frame).unwrap();
+        }
+        assert_eq!(
+            ext.0,
+            [
+                Some("/peer-project".into()),
+                None,
+                Some("/new-project".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_session_windows_do_not_size_prune_storage_by_window_count() {
+        let contexts = (0..4096).map(|index| {
+            let session = match index % 3 {
+                0 => Some("/shared/a".into()),
+                1 => Some("/shared/b".into()),
+                _ => None,
+            };
+            (
+                Arc::from(format!("window-{index}")),
+                Scope { session, ..Scope::default() },
+            )
+        }).collect();
+        let mut sessions: HashMap<_, _> = (0..9)
+            .map(|index| (Some(format!("/retired/{index}")), index))
+            .collect();
+        sessions.extend([
+            (Some("/shared/a".into()), 11),
+            (Some("/shared/b".into()), 22),
+            (None, 33),
+        ]);
+
+        LIVE_ROUTE_CAPACITY.set(0);
+        retain_live_sessions(&contexts, &mut sessions);
+        assert_eq!(
+            sessions,
+            HashMap::from([
+                (Some("/shared/a".into()), 11),
+                (Some("/shared/b".into()), 22),
+                (None, 33),
+            ])
+        );
+        let capacity = LIVE_ROUTE_CAPACITY.get();
+        eprintln!("{} windows, {} kept sessions, {capacity} scratch slots", contexts.len(), sessions.len());
+        assert!((3..=28).contains(&capacity), "temporary route index had {capacity} slots");
     }
 
     #[test]

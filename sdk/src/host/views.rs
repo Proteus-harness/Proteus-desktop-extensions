@@ -101,7 +101,11 @@ impl Host {
         // belongs to this snapshot, without cloning or rotating the list.
         let mut preferred = None;
         let mut others = Vec::new();
-        for (view, _) in self.routes.iter().filter(|(_, route)| matches(self, route)) {
+        for (view, _) in self
+            .routes
+            .iter()
+            .filter(|(_, route)| !route.hidden && matches(self, route))
+        {
             if first == Some(view.as_ref()) {
                 preferred = first;
             } else {
@@ -113,6 +117,28 @@ impl Host {
         }
         for view in others {
             self.render_view(extension, &view);
+        }
+    }
+
+    /// Publish a panel normally, except when its exact plain root is already
+    /// displayed and an idle timer or HTTP completion just rechecked it.
+    /// Does not suppress explicit requests, action replies, or error recovery.
+    pub fn show_panel_on_change(&mut self, view: &str, root: Value) {
+        if self.is_background_render()
+            && self.routes.get(view).is_some_and(|route| {
+                route.surface == Some(crate::Surface::Panel)
+                    && route.background_panel_root.get()
+                    && matches!(route.publication.root(), Some(Shown::Owned(previous))
+                        if Self::same_render_key(previous, &root))
+            })
+        {
+            return;
+        }
+        self.show(view, root);
+        if let Some(route) = self.routes.get(view)
+            && route.surface == Some(crate::Surface::Panel)
+        {
+            route.background_panel_root.set(true);
         }
     }
 
@@ -141,6 +167,7 @@ impl Host {
             keys,
         });
         if let Some(route) = self.routes.get_mut(view) {
+            route.background_panel_root.set(false);
             let keep = matches!(on_content, OnContent::Retain)
                 || route.surface != Some(crate::Surface::Content);
             route.publication.replace(keep.then_some(root));
@@ -161,6 +188,10 @@ impl Host {
 
     pub(super) fn failed(&self, view: &str, error: &str) {
         let route = self.routes.get(view);
+        if let Some(route) = route {
+            // The error is drawn over the saved root, not replaced in it.
+            route.background_panel_root.set(false);
+        }
         if let Some(route) = route.filter(|route| route.surface == Some(crate::Surface::Content)) {
             self.send_content_error(view, route, error);
             return;
@@ -430,4 +461,35 @@ mod tests {
         host.show("panel", ui::text("second"));
         assert_eq!(host.last_root("panel").unwrap() as *const Shown, address);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stable_background_panel_uses_only_its_own_clean_exact_root() {
+    use crate::{Surface, json, ui};
+
+    let mut host = Host::default();
+    host.fixture_view("panel", Surface::Panel);
+    let root = json!({"type":"text","text":"stable","hint":"first"});
+    host.show_panel_on_change("panel", root.clone());
+    assert_eq!(host.sent.borrow().len(), 1);
+    host.background_render = true;
+    host.show_panel_on_change("panel", root.clone());
+    assert_eq!(host.sent.borrow().len(), 1);
+    host.failed("panel", "temporary");
+    host.show_panel_on_change("panel", root.clone());
+    assert_eq!(host.sent.borrow().len(), 3, "must clear the error overlay");
+    host.show_with_keys("panel", root.clone(), json!({"escape":"close"}));
+    host.show_panel_on_change("panel", root.clone());
+    assert_eq!(host.sent.borrow().len(), 5, "must clear other key bindings");
+    host.show_panel_on_change("panel", json!({"hint":"first","text":"stable","type":"text"}));
+    assert_eq!(host.sent.borrow().len(), 6, "do not conflate JSON field order");
+    host.background_render = false;
+    host.show_panel_on_change("panel", root.clone());
+    assert_eq!(host.sent.borrow().len(), 7, "explicit render always acknowledges");
+    host.fixture_view("document", Surface::Document);
+    host.background_render = true;
+    host.show_panel_on_change("document", ui::text("non-panel"));
+    host.show_panel_on_change("document", ui::text("non-panel"));
+    assert_eq!(host.sent.borrow().len(), 9);
 }

@@ -524,6 +524,55 @@ fn live_plan_replacements_release_shadowed_inputs_without_losing_previous_turns(
 }
 
 #[test]
+fn private_plan_projection_releases_non_plan_transcript_payloads() {
+    let payload = "x".repeat(256 * 1024);
+    let mut rows = vec![
+        json!({"role":"user","text":payload}),
+        plan("earlier", "pending"),
+        json!({"role":"assistant","text":payload}),
+        json!({"role":"user","text":payload,"attachments":[{"data":payload}]}),
+        json!({"role":"assistant","tool":{"name":"read_file","status":"done","result":payload}}),
+        plan("current", "in_progress"),
+        json!({"role":"assistant","text":payload}),
+    ];
+    let visible = |entries: &[Value]| {
+        (1..=entries.len())
+            .map(|end| current(&entries[..end], true).map(|s| presentation::details(s.steps)))
+            .collect::<Vec<_>>()
+    };
+    let expected = visible(&rows);
+    let count = rows.len();
+    let backing = rows.as_ptr();
+    let before_bytes = rows.iter().map(|row| row.to_string().len()).sum::<usize>();
+    assert!(before_bytes >= 1536 * 1024);
+    model::compact_plan_inputs(&mut rows);
+    assert_eq!(rows.len(), count);
+    assert_eq!(rows.as_ptr(), backing);
+    assert_eq!(visible(&rows), expected);
+    for index in [0, 3] {
+        assert!(
+            rows[index] == json!({"role":"user"}),
+            "user row {index} was not reduced to its turn boundary"
+        );
+    }
+    for index in [2, 4, 6] {
+        assert!(
+            rows[index].is_null(),
+            "non-plan row {index} retained its payload"
+        );
+    }
+    let after_bytes = rows.iter().map(|row| row.to_string().len()).sum::<usize>();
+    assert!(
+        after_bytes < 1024,
+        "projection retained {after_bytes} bytes"
+    );
+    eprintln!("logical projected row bytes: {before_bytes} -> {after_bytes}");
+    let projected = rows.clone();
+    model::compact_plan_inputs(&mut rows);
+    assert_eq!(rows, projected);
+}
+
+#[test]
 fn discarding_shadowed_arguments_preserves_positions_user_boundaries_and_fallbacks() {
     let mut fallback = plan("authored", "pending");
     fallback["tool"]["effective_args"] = Value::Null;
@@ -539,7 +588,7 @@ fn discarding_shadowed_arguments_preserves_positions_user_boundaries_and_fallbac
         Value::Null,
         replaced,
         malformed,
-        unrelated.clone(),
+        unrelated,
     ];
     let expected: Vec<_> = (1..=rows.len())
         .map(|end| current(&rows[..end], true).map(|s| presentation::details(s.steps)))
@@ -548,7 +597,7 @@ fn discarding_shadowed_arguments_preserves_positions_user_boundaries_and_fallbac
     assert_eq!(rows[1], fallback);
     assert_eq!(rows[3]["tool"]["args"], Value::Null);
     assert_eq!(rows[4]["tool"]["args"], Value::Null);
-    assert_eq!(rows[5], unrelated);
+    assert_eq!(rows[5], Value::Null);
     assert_eq!(
         expected,
         (1..=rows.len())

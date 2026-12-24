@@ -190,6 +190,20 @@ function materializeWithTheme(svg, variables, color) {
     }
     return result;
   };
+  // Every subgraph title can have the same concrete outline once its
+  // scoped aliases are resolved. Cache just the last short stroke attribute;
+  // neither another palette nor another materialization can reuse it.
+  let outlineKey;
+  let outlineAttribute;
+  const materializeOutline = value => {
+    if (value === outlineKey) return outlineAttribute;
+    const attribute = encodeAttribute('stroke', materializeStroke(value));
+    if (value.length <= 128) {
+      outlineKey = value;
+      outlineAttribute = attribute;
+    }
+    return attribute;
+  };
   const restore = depth => {
     if (changes.at(-3) === depth) expansions = undefined;
     while (changes.at(-3) === depth) {
@@ -278,7 +292,7 @@ function materializeWithTheme(svg, variables, color) {
           const resolved = resolve(value);
           const peleOutline = key === 'stroke' && value.startsWith('color-mix(in srgb,var(--_a) ')
             && value.endsWith(',var(--_bg))');
-          output.push(encodeAttribute(key, peleOutline ? materializeStroke(resolved) : resolved));
+          output.push(peleOutline ? materializeOutline(resolved) : encodeAttribute(key, resolved));
         } else {
           output.push(` ${key}="${value.replace(LITERAL_ATTRIBUTE, literalAttributeEntity)}"`);
         }

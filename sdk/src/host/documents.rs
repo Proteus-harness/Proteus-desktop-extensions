@@ -53,8 +53,13 @@ impl Host {
 
     /// A single selection replaces the shared preview tab; double click or
     /// Enter (`open`) retains the document and moves focus into it.
+    /// Other events belong to the source widget and must not replace a preview.
     pub fn browse_document(&self, argument: &str, event: &str) {
-        self.open_document(argument, event != "open", event == "open");
+        match event {
+            "select" | "preview" => self.open_document(argument, true, false),
+            "open" => self.open_document(argument, false, true),
+            _ => {}
+        }
     }
 
     /// Retarget this package's documents in the addressed session, including
@@ -108,6 +113,35 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsing_only_emits_document_commands_for_navigation_events() {
+        let mut host = Host::default();
+        host.current_context = Some("window".into());
+        host.callback = Some(Callback::Addressed("changes".into()));
+        for action in ["expand", "collapse", "check", "unknown", ""] {
+            host.browse_document("not-a-navigation.rs", action);
+        }
+        assert!(
+            host.sent.borrow().is_empty(),
+            "non-navigation event replaced the active preview"
+        );
+
+        for (event, preview, focus) in [
+            ("select", true, false),
+            ("preview", true, false),
+            ("open", false, true),
+        ] {
+            host.browse_document("wanted.rs", event);
+            assert_eq!(
+                host.sent.borrow_mut().pop(),
+                Some(
+                    json!({"type":"open_document","context":"window","view":"changes",
+                    "argument":"wanted.rs","preview":preview,"focus":focus})
+                ),
+            );
+        }
+    }
 
     #[test]
     fn retarget_preserves_surfaces_and_sequences_and_excludes_other_sessions() {

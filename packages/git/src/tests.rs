@@ -252,6 +252,37 @@ fn button<'a>(all: &'a [Value], action: &str) -> &'a Value {
 }
 
 #[test]
+fn closing_last_graph_reader_drops_rows_and_pagination_not_branch_history() {
+    let mut fake = Fake::new();
+    for view in ["first", "last"] {
+        fake.git
+            .render(
+                &mut fake.host,
+                view,
+                proteus_extension::Surface::Document,
+                Some(super::Document::GRAPH_ARGUMENT),
+            )
+            .unwrap();
+    }
+    let Fake { mut git, mut host, .. } = fake;
+    let count = 8_192;
+    git.graph.loaded = Some(Log::from_page(json!({
+        "entries": (0..count).map(|i| json!({"hash":format!("{i:040x}")})).collect::<Vec<_>>()
+    })));
+    git.graph.pending = true;
+    git.log.loaded = Some(Log::from_page(reply("/workspace/log")));
+    git.log.pending = true;
+    git.closed(&mut host, "first");
+    assert_eq!(git.graph.loaded.as_ref().unwrap().entries.len(), count);
+    assert!(git.graph.pending);
+    git.closed(&mut host, "last");
+    assert!(git.graph.loaded.is_none(), "closed graph retained {count} rows");
+    assert!(!git.graph.pending);
+    assert_eq!(git.log.loaded.as_ref().unwrap().entries.len(), 1);
+    assert!(git.log.pending);
+}
+
+#[test]
 fn completing_one_history_page_preserves_the_other_request() {
     let mut fake = Fake::new();
     fake.git.log.load(&fake.host).unwrap();
@@ -423,6 +454,77 @@ fn branch_names_release_the_snapshot_and_keep_legacy_blank_rows() {
             .is_none()
     );
     assert!(crate::branch_names(&Value::Null).next().is_none());
+}
+
+#[test]
+fn last_status_reader_releases_dirty_file_rows_but_keeps_badge_and_refs() {
+    use proteus_extension::Surface;
+    let mut fake = Fake::new();
+    for view in ["left", "right"] {
+        fake.git.render(&mut fake.host, view, Surface::Panel, None).unwrap();
+    }
+    let heavy = Arc::new(json!({
+        "repository":true, "branch":"main","refs_revision":"refs-1",
+        "head":{"short":"abc1234","summary":"Last"},
+        "entries":(0..4096).map(|i| json!({
+            "path":format!("src/file-{i}/{}", "component-".repeat(12)),
+            "status":"modified"
+        })).collect::<Vec<_>>()
+    }));
+    let weak = Arc::downgrade(&heavy);
+    fake.git.update(heavy);
+    fake.git.closed(&mut fake.host, "left");
+    assert_eq!(fake.git.changes["entries"].as_array().unwrap().len(), 4096);
+    assert!(weak.upgrade().is_some());
+    fake.git.render(&mut fake.host, "right", Surface::Preview, None).unwrap();
+    assert!(weak.upgrade().is_none(), "retained worktree status after last panel");
+    assert_eq!(fake.git.changes["refs_revision"], "refs-1");
+    assert_eq!(fake.git.changes["head"]["short"], "abc1234");
+    assert_eq!(
+        fake.git.badge_summary.as_ref().unwrap().lines()[0],
+        "Изменений: 4096",
+    );
+    fake.git.render(&mut fake.host, "right", Surface::Panel, None).unwrap();
+    assert_eq!(fake.git.changes["entries"], changes()["entries"]);
+}
+
+#[test]
+fn branch_inventory_is_released_when_the_last_panel_or_popup_rebinds() {
+    let mut fake = Fake::new();
+    fake.responses.lock().unwrap().insert(
+        "/workspace/branches".into(),
+        json!({"current":"main","branches": (0..4096).map(|i| {
+            json!({"name":format!("feature/{i}/{}", "component-".repeat(16))})
+        }).collect::<Vec<_>>() }),
+    );
+    let calls = |fake: &Fake| {
+        fake.calls.lock().unwrap().iter()
+            .filter(|(path, _)| path == "/workspace/branches").count()
+    };
+    for (view, surface) in [
+        ("picker", proteus_extension::Surface::Popup),
+        ("sidebar", proteus_extension::Surface::Panel),
+    ] {
+        fake.git.render(&mut fake.host, view, surface, None).unwrap();
+    }
+    let names = fake.git.branches.as_ref().unwrap().names.as_ptr();
+    let retained_bytes: usize = fake.git.branches.as_ref().unwrap().names
+        .iter().map(String::capacity).sum();
+    assert!(retained_bytes > 512 * 1024);
+    assert_eq!(calls(&fake), 1);
+    fake.git.closed(&mut fake.host, "picker");
+    assert_eq!(fake.git.branches.as_ref().unwrap().names.as_ptr(), names);
+    fake.git.render(&mut fake.host, "sidebar", proteus_extension::Surface::Preview, None).unwrap();
+    assert!(fake.git.branches.is_none(), "retained {retained_bytes} name bytes without a reader");
+    fake.responses.lock().unwrap().insert(
+        "/workspace/branches".into(),
+        json!({"current":"main","branches":[{"name":"fresh-after-close"}]}),
+    );
+    fake.git.render(&mut fake.host, "picker", proteus_extension::Surface::Popup, None).unwrap();
+    assert_eq!(calls(&fake), 2);
+    assert_eq!(fake.git.branches.as_ref().unwrap().names, ["fresh-after-close"]);
+    fake.git.closed(&mut fake.host, "picker");
+    assert!(fake.git.branches.is_none());
 }
 
 #[test]
