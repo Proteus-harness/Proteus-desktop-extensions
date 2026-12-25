@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use proteus_extension::{Host, Value, ValueExt, ui::select_owned};
+use proteus_extension::{
+    Host, Value, ValueExt,
+    ui::{Node, button, row as buttons, select_owned},
+};
 
 pub const DEFAULT: &str = "_default";
 pub const GROUPED_PICKER: &str = "widgets.picker.v4";
@@ -965,6 +968,24 @@ pub(super) fn extra_rows(host: &Host) -> Option<impl Iterator<Item = Value>> {
             // The last key need not be stored. A single row allocates no table.
             first.get(id).copied().unwrap_or_else(effective)
         };
+        let offered = control.list("options");
+        if speed_id(id) && (2..=4).contains(&offered.len()) {
+            let action = format!("setting:{id}");
+            let pending = host.pending_setting(id).is_some();
+            return Some(buttons(
+                offered
+                    .iter()
+                    .map(|option| {
+                        let value = option.at("value");
+                        button(option.str("name"), &action)
+                            .with("value", value.clone())
+                            .with("selected", value == selected)
+                            .with("disabled", pending)
+                            .maybe("hint", option.opt_str("description"))
+                    })
+                    .collect(),
+            ));
+        }
         let choices = control
             .list("options")
             .iter()
@@ -1012,10 +1033,24 @@ fn extra_id(id: &str) -> bool {
 }
 
 /// Resolve an action against the advertised select, independently of popup traversal.
-pub fn can_change_extra(host: &Host, id: &str) -> bool {
+fn speed_id(id: &str) -> bool {
+    id.starts_with("model/") && id.ends_with("/service_tier")
+}
+
+pub fn can_change_extra(host: &Host, id: &str, value: &Value) -> bool {
     extra_id(id)
         && host.pending_setting("model").is_none()
-        && addressed_selects(host).any(|(key, _)| key == id)
+        && addressed_selects(host).any(|(key, row)| {
+            key == id
+                && (!speed_id(id)
+                    || (host.pending_setting(id).is_none()
+                        && row.at("control").at("value") != value
+                        && row
+                            .at("control")
+                            .list("options")
+                            .iter()
+                            .any(|v| v.at("value") == value)))
+        })
 }
 
 #[cfg(test)]

@@ -98,9 +98,17 @@ fn model_releases_mode_selectors_without_reordering_other_controls() {
         json!([first, other, second])
     );
     assert_eq!(popup::render(&h, false), before);
-    assert!(settings::can_change_extra(&h, "org.example/mode"));
-    assert!(!settings::can_change_extra(&h, "mode"));
-    assert!(!settings::can_change_extra(&h, "behavior_mode"));
+    assert!(settings::can_change_extra(
+        &h,
+        "org.example/mode",
+        &Value::Null
+    ));
+    assert!(!settings::can_change_extra(&h, "mode", &Value::Null));
+    assert!(!settings::can_change_extra(
+        &h,
+        "behavior_mode",
+        &Value::Null
+    ));
 }
 
 #[test]
@@ -1340,4 +1348,18 @@ fn busy_provider_change_waits_for_idle_keeps_last_route_and_can_be_cancelled() {
         Some(&json!({"provider":"custom","model":"luna"}))
     );
     assert!(model.queued.is_none());
+}
+
+#[test]
+fn speed_buttons_follow_only_the_advertised_session_options() {
+    let id = "model/subscription/service_tier";
+    let h = host(json!({"session_settings":[select(id, "_default", &["_default", "fast"])]}));
+    let row = settings::extra_rows(&h).unwrap().next().unwrap();
+    assert_eq!(row["children"][0]["selected"], true);
+    assert_eq!(row["children"][1]["action"], format!("setting:{id}"));
+    assert_eq!(row["children"][1]["value"], "fast");
+    assert!(settings::can_change_extra(&h, id, &json!("fast")));
+    assert!(!settings::can_change_extra(&h, id, &json!("flex")));
+    assert!(!settings::can_change_extra(&h, id, &json!("_default")));
+    assert!(settings::extra_rows(&host(json!({}))).is_none());
 }

@@ -329,7 +329,7 @@ impl Extension for Model {
             }
             _ => {
                 if let Some(id) = action.strip_prefix("setting:")
-                    && settings::can_change_extra(host, id)
+                    && settings::can_change_extra(host, id, value)
                 {
                     host.set_session(id, value.clone())?;
                 }
