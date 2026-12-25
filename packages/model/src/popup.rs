@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proteus_extension::ui::{
-    Node, button, disclosure, muted, note, picker_from_matching, row, stack, text,
+    Node, bar, button, disclosure, muted, note, picker_from_matching, row, select_owned, spacer,
+    stack, text,
 };
-use proteus_extension::{Host, Value, json};
+use proteus_extension::{Host, Value, ValueExt, json};
 
 use crate::settings::{self, ModelMenu, ModelRoute};
 
@@ -63,7 +64,12 @@ pub(super) fn render_selected(
     // A pending switch owns a read-only preview, never the old model's controls.
     let efforts = settings::adjustable_stepper(selection);
     let mut extra = std::cell::LazyCell::new(|| source.live().and_then(settings::extra_rows));
-    let has_summary = pending || efforts.is_some() || extra.is_some();
+    let speed = if pending {
+        None
+    } else {
+        source.live().and_then(settings::speed)
+    };
+    let has_summary = pending || efforts.is_some() || speed.is_some() || extra.is_some();
     // A child picker belongs to this summary. A snapshot that removes
     // either page also retires the request, including for Escape/back.
     *models_open &= has_summary && can_choose_model;
@@ -123,15 +129,19 @@ pub(super) fn render_selected(
         rows.extend(catalog_notice);
         return Page::Models { back: has_summary }.frame(layout, rows);
     }
-    let header = vec![if can_choose_model {
+    let model = if can_choose_model {
         button(name, "models")
             .with("icon", "chevron-right")
             .with("variant", "ghost")
             .with("hint", "Выбрать модель")
     } else {
         text(name)
-    }];
-    let mut rows = vec![row(header)];
+    };
+    let mut rows = vec![summary_header(
+        model,
+        speed,
+        source.has_feature("widgets.controls.v1"),
+    )];
     if selection.queued {
         rows.push(note("Модель сменится после ответа"));
     }
@@ -170,6 +180,81 @@ pub(super) fn render_selected(
     }
     rows.extend(extra.take().into_iter().flatten());
     Page::Summary.frame(layout, rows)
+}
+
+/// Reserve the right edge for the tier. The model name can shrink without
+/// moving the buttons or adding another row above the reasoning control.
+fn summary_header(model: Value, speed: Option<settings::Speed<'_>>, compact: bool) -> Value {
+    let Some(speed) = speed else {
+        return row(vec![model]);
+    };
+    let mut header = vec![model];
+    if compact {
+        header.push(spacer());
+    }
+    let action = format!("setting:{}", speed.id);
+    // The descriptor names the wire mode (e.g. `priority` on Codex),
+    // while actions must still use the advertised session value (`fast`).
+    // An older host may instead expose its internal default caption.
+    let caption = |opt: &Value| {
+        let name = opt.str("name");
+        match (opt.str("value"), name) {
+            (settings::DEFAULT, "Профиль" | "По умолчанию" | settings::DEFAULT | "") => {
+                "default".to_owned()
+            }
+            _ => name.to_owned(),
+        }
+    };
+    // Two compact choices (or auto/fast/flex) fit beside a model in the
+    // 280px popup. Wider sets use one selector, never a second speed row.
+    let explicit = speed.options.iter().any(|v| v.str("value") == "default");
+    if !explicit
+        && speed.options.len() <= 3
+        && speed
+            .options
+            .iter()
+            .map(|v| v.str("name").chars().count())
+            .sum::<usize>()
+            <= 15
+    {
+        for option in speed.options {
+            header.push(
+                button(&caption(option), &action)
+                    .with("selected", option.at("value") == speed.selected)
+                    .with("disabled", speed.pending)
+                    .with("value", option.at("value").clone())
+                    .maybe("hint", option.opt_str("description")),
+            );
+        }
+    } else {
+        let current = speed
+            .options
+            .iter()
+            .find(|v| v.at("value") == speed.selected)
+            .map(caption)
+            .unwrap_or_else(|| "service_tier".to_owned());
+        let choices = speed.options.iter().map(|v| {
+            let mut name = caption(v);
+            // The connection's tier can also be pinned explicitly. Distinguish
+            // resetting to it from pinning it, without replacing the API name.
+            if explicit && v.str("value") == settings::DEFAULT {
+                name.push_str(" ↩");
+            }
+            (v.at("value").clone(), name)
+        });
+        header.push(select_owned(
+            speed.id,
+            &current,
+            choices,
+            speed.selected,
+            &action,
+        ));
+    }
+    if compact {
+        bar(header).with("border", false)
+    } else {
+        row(header)
+    }
 }
 
 /// Only the model list can open as a child of the summary.
@@ -271,8 +356,12 @@ fn grouped_models<'a>(
     // The client groups adjacent rows by displayed text. Reserve visible
     // provider IDs before falling back to them: a friendly title equal to an
     // ID could otherwise join the very group this fallback is separating.
-    let provider_ids = (groups.len() > 1)
-        .then(|| groups.iter().map(|((_, provider), _)| *provider).collect::<BTreeSet<_>>());
+    let provider_ids = (groups.len() > 1).then(|| {
+        groups
+            .iter()
+            .map(|((_, provider), _)| *provider)
+            .collect::<BTreeSet<_>>()
+    });
     let mut groups = groups.into_iter().peekable();
     let mut previous = None;
     while let Some(((title, provider), mut choices)) = groups.next() {

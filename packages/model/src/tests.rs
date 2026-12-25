@@ -514,7 +514,7 @@ fn partial_catalog_keeps_advertised_choices_in_the_legacy_picker() {
     assert_eq!(rows[0]["type"], "picker");
     assert_eq!(rows[0]["options"][1]["value"], "b");
     assert_eq!(rows[1]["type"], "disclosure");
-    assert_eq!(badge(&host).1[1], "Часть моделей недоступна");
+    assert_eq!(badge(&host).1[0], "Часть моделей недоступна");
 }
 
 #[test]
@@ -1351,15 +1351,71 @@ fn busy_provider_change_waits_for_idle_keeps_last_route_and_can_be_cancelled() {
 }
 
 #[test]
-fn speed_buttons_follow_only_the_advertised_session_options() {
+fn speed_buttons_use_wire_labels_and_session_keys_at_the_end_of_the_model_header() {
     let id = "model/subscription/service_tier";
-    let h = host(json!({"session_settings":[select(id, "_default", &["_default", "fast"])]}));
-    let row = settings::extra_rows(&h).unwrap().next().unwrap();
-    assert_eq!(row["children"][0]["selected"], true);
-    assert_eq!(row["children"][1]["action"], format!("setting:{id}"));
-    assert_eq!(row["children"][1]["value"], "fast");
+    let mut h = host(
+        json!({"profile":"default","model":{"provider":"subscription","name":"astra"},
+        "session_settings":[select("model", "astra", &["astra","other"]), select(id, "_default", &["_default", "fast"])]}),
+    );
+    h.features.insert("widgets.controls.v1".into());
+    let options =
+        &mut h.state.as_mut().unwrap()["config"]["session_settings"][1]["control"]["options"];
+    options[0]["name"] = json!("default");
+    options[1]["name"] = json!("priority");
+    let root = popup::render(&h, false);
+    assert_eq!(root.list("children").len(), 1);
+    let row = &root["children"][0];
+    assert_eq!(row["type"], "bar");
+    assert_eq!(row["children"][0]["action"], "models");
+    assert_eq!(row["children"][1]["type"], "spacer");
+    assert_eq!(row["children"][2]["label"], "default");
+    assert_eq!(row["children"][2]["value"], "_default");
+    assert_eq!(row["children"][2]["selected"], true);
+    let fast = &row["children"][3];
+    assert_eq!(fast["label"], "priority");
+    assert_eq!(fast["selected"], false);
+    assert_eq!(fast["action"], format!("setting:{id}"));
+    assert_eq!(fast["value"], "fast");
+    assert!(badge(&h).1.iter().all(|line| !line.contains("Профиль")));
     assert!(settings::can_change_extra(&h, id, &json!("fast")));
     assert!(!settings::can_change_extra(&h, id, &json!("flex")));
     assert!(!settings::can_change_extra(&h, id, &json!("_default")));
+    h.set_session(id, json!("fast")).unwrap();
+    let busy = popup::render(&h, false);
+    assert_eq!(busy["children"][0]["children"][2]["disabled"], true);
+    assert!(!settings::can_change_extra(&h, id, &json!("_default")));
+    let mut h = host(
+        json!({"session_settings":[select(id,"fast", &["_default","fast","flex"]), select("style","short", &["short","long"])]}),
+    );
+    h.state.as_mut().unwrap()["config"]["session_settings"][0]["control"]["options"][0]["name"] =
+        json!("auto");
+    let root = popup::render(&h, false);
+    assert_eq!(root["children"][0]["direction"], "row");
+    let options = &root["children"][0]["children"];
+    assert_eq!(options[1]["value"], "_default");
+    assert_eq!(options[1]["label"], "auto");
+    assert_eq!(options[2]["selected"], true);
+    assert_eq!(options[3]["value"], "flex");
+    assert_eq!(root["children"][1]["id"], "style");
+    assert!(settings::can_change_extra(&h, id, &json!("_default")));
+}
+
+#[test]
+fn explicit_standard_stays_distinct_from_the_connection_default_and_does_not_leak_on_switch() {
+    let id = "model/subscription/service_tier";
+    let mut h = host(
+        json!({"model":{"provider":"subscription","name":"astra"},"session_settings":[select(id, "_default", &["_default", "default", "fast", "ultrafast"])]}),
+    );
+    let root = popup::render(&h, false);
+    let speed = &root["children"][0]["children"][1];
+    assert_eq!(speed["label"], "default");
+    assert_eq!(speed["options"][0]["label"], "default ↩");
+    assert_eq!(speed["options"][1]["value"], "default");
+    h.set_session("model", json!("other")).unwrap();
+    assert!(
+        !popup::render(&h, false)
+            .to_string()
+            .contains("service_tier")
+    );
     assert!(settings::extra_rows(&host(json!({}))).is_none());
 }

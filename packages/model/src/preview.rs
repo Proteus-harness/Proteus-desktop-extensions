@@ -48,7 +48,7 @@ fn example_catalog() -> Rc<Value> {
             ],
             "controls":{
                 "model":{"options":[{"value":"Модель A","name":"Модель A"},{"value":"Модель B","name":"Модель B"}]},
-                "reasoning_effort":{"value":"_default","options":[{"value":"_default","name":"По профилю"},{"value":"effort:low","name":"Низкое"},{"value":"effort:high","name":"Высокое"}]}
+                "reasoning_effort":{"value":"_default","options":[{"value":"_default","name":"default"},{"value":"effort:low","name":"Низкое"},{"value":"effort:high","name":"Высокое"}]}
             }
         }));
         *hint = Rc::downgrade(&catalog);

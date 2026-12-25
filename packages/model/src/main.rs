@@ -360,7 +360,7 @@ fn selected_badge(selection: settings::ModelSelection<'_>) -> (Value, Vec<String
     let hidden = selected.is_none() && !error && !settings::has_badge_source(&selection);
     let effort = selection.badge_effort();
     let text = badge_label(selected.map(|model| model.name), effort);
-    let mut lines = vec![format!("Профиль {}", source.config().str("profile"))];
+    let mut lines = Vec::new();
     if pending {
         lines.push(
             if selection.queued {

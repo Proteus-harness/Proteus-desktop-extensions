@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use proteus_extension::{
-    Host, Value, ValueExt,
-    ui::{Node, button, row as buttons, select_owned},
-};
+use proteus_extension::{Host, Value, ValueExt, ui::select_owned};
 
 pub const DEFAULT: &str = "_default";
 pub const GROUPED_PICKER: &str = "widgets.picker.v4";
@@ -950,7 +947,7 @@ fn addressed_selects(host: &Host) -> impl Iterator<Item = (&str, &Value)> {
 /// for their ID. An unconfirmed write (including null) shadows that value.
 pub(super) fn extra_rows(host: &Host) -> Option<impl Iterator<Item = Value>> {
     let mut rows = addressed_selects(host)
-        .filter(|(id, _)| extra_id(id))
+        .filter(|(id, _)| extra_id(id) && !speed_id(id))
         .peekable();
     // Checking availability does not resolve a value or inspect its options.
     rows.peek()?;
@@ -968,24 +965,6 @@ pub(super) fn extra_rows(host: &Host) -> Option<impl Iterator<Item = Value>> {
             // The last key need not be stored. A single row allocates no table.
             first.get(id).copied().unwrap_or_else(effective)
         };
-        let offered = control.list("options");
-        if speed_id(id) && (2..=4).contains(&offered.len()) {
-            let action = format!("setting:{id}");
-            let pending = host.pending_setting(id).is_some();
-            return Some(buttons(
-                offered
-                    .iter()
-                    .map(|option| {
-                        let value = option.at("value");
-                        button(option.str("name"), &action)
-                            .with("value", value.clone())
-                            .with("selected", value == selected)
-                            .with("disabled", pending)
-                            .maybe("hint", option.opt_str("description"))
-                    })
-                    .collect(),
-            ));
-        }
         let choices = control
             .list("options")
             .iter()
@@ -1032,11 +1011,33 @@ fn extra_id(id: &str) -> bool {
     !mode_id(id) && !matches!(id, "model" | "reasoning_effort")
 }
 
-/// Resolve an action against the advertised select, independently of popup traversal.
 fn speed_id(id: &str) -> bool {
     id.starts_with("model/") && id.ends_with("/service_tier")
 }
 
+pub(super) struct Speed<'a> {
+    pub id: &'a str,
+    pub options: &'a [Value],
+    pub selected: &'a Value,
+    pub pending: bool,
+}
+
+/// A session describes only the active model's options. Never derive the
+/// tiers from a model name or let a pending choice fall back to stale state.
+pub(super) fn speed(host: &Host) -> Option<Speed<'_>> {
+    let (id, row) = addressed_selects(host).find(|(id, _)| speed_id(id))?;
+    let control = row.at("control");
+    let options = control.list("options");
+    let pending = host.pending_setting(id);
+    (options.len() > 1).then(|| Speed {
+        id,
+        options,
+        selected: pending.unwrap_or_else(|| control.at("value")),
+        pending: pending.is_some(),
+    })
+}
+
+/// Resolve an action against the advertised select, independently of popup traversal.
 pub fn can_change_extra(host: &Host, id: &str, value: &Value) -> bool {
     extra_id(id)
         && host.pending_setting("model").is_none()
