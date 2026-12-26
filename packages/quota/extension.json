@@ -10,11 +10,13 @@
   "surfaces": {
     "badge": {
       "place": "composer_start",
-      "narrow": true
+      "narrow": true,
+      "ring_number_inside": true
     },
     "preview": {},
     "page": {"embedded": true},
     "popup": {
+      "preview_on_hover": true,
       "width": 360,
       "height": 560
     }

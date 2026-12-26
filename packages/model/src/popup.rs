@@ -133,7 +133,6 @@ pub(super) fn render_selected(
         button(name, "models")
             .with("icon", "chevron-right")
             .with("variant", "ghost")
-            .with("hint", "Выбрать модель")
     } else {
         text(name)
     };
@@ -206,7 +205,7 @@ fn summary_header(model: Value, speed: Option<settings::Speed<'_>>, compact: boo
         }
     };
     // Two compact choices (or auto/fast/flex) fit beside a model in the
-    // 280px popup. Wider sets use one selector, never a second speed row.
+    // summary popup. Wider sets use one selector, never a second speed row.
     let explicit = speed.options.iter().any(|v| v.str("value") == "default");
     if !explicit
         && speed.options.len() <= 3

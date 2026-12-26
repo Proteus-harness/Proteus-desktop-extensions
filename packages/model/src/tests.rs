@@ -1367,6 +1367,7 @@ fn speed_buttons_use_wire_labels_and_session_keys_at_the_end_of_the_model_header
     let row = &root["children"][0];
     assert_eq!(row["type"], "bar");
     assert_eq!(row["children"][0]["action"], "models");
+    assert!(row["children"][0].get("hint").is_none());
     assert_eq!(row["children"][1]["type"], "spacer");
     assert_eq!(row["children"][2]["label"], "default");
     assert_eq!(row["children"][2]["value"], "_default");

@@ -14,7 +14,7 @@
       "place": "composer_start"
     },
     "popup": {
-      "width": 280,
+      "width": 332,
       "escape_action": "escape"
     },
     "preview": {}
