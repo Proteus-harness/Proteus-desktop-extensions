@@ -1,15 +1,8 @@
-use std::{borrow::Cow, cmp::Reverse, collections::BinaryHeap};
-
+#[cfg(test)]
+use crate::context_map::{CELLS, Part, allocate};
+use crate::context_map::{COLUMNS, chart};
 use proteus_extension::ui::{Node, cells};
 use proteus_extension::{Map, Value, ValueExt, tokens};
-
-const COLUMNS: u8 = 16;
-const CELLS: u8 = COLUMNS * 6;
-const PALETTE: [&str; 6] = [
-    "#6b9eff", "#5cc784", "#d8a21e", "#c08cf0", "#5cc0d8", "#ef8fb7",
-];
-const FREE: &str = "#2e2e2e";
-const RESERVE: &str = "#54383d";
 
 /// Token count and its origin travel together from the session report to the UI.
 #[derive(Clone, Copy)]
@@ -43,89 +36,6 @@ pub fn percent_of(tokens: f64, limit: f64) -> f64 {
     tokens / limit * 100.
 }
 
-fn category(name: &str) -> Option<(&'static str, &'static str)> {
-    Some(match name {
-        "instructions" => ("инструкции", "#6b9eff"),
-        "messages" => ("история сообщений", "#5cc784"),
-        "context" => ("эфемерный контекст", "#c08cf0"),
-        "tool_calls" => ("вызовы инструментов", "#e0975c"),
-        "tool_results" => ("результаты инструментов", "#d8a21e"),
-        "tool_schemas" => ("схемы инструментов", "#5cc0d8"),
-        "files" => ("файлы", "#7fd4b2"),
-        "patches" => ("патчи", "#ef8fb7"),
-        _ => return None,
-    })
-}
-
-// A segment cannot occupy more cells than the whole grid. Store its count
-// next to the estimate flag rather than keeping a second vector in sync.
-#[derive(Default)]
-struct Part {
-    label: Cow<'static, str>,
-    color: &'static str,
-    value: f64,
-    estimated: bool,
-    cells: u8,
-}
-
-fn allocate(parts: &mut [Part], total: u8) -> f64 {
-    // When capacity is unknown, labels fall back to this measured total.
-    let whole: f64 = parts.iter().map(|part| part.value).sum();
-    if whole <= 0. {
-        return whole;
-    }
-    let mut remainders = Vec::with_capacity(parts.len());
-    let mut used = 0usize;
-    for (index, part) in parts.iter_mut().enumerate() {
-        let exact = part.value / whole * total as f64;
-        part.cells = exact as u8;
-        remainders.push((index, exact - part.cells as f64));
-        used += usize::from(part.cells);
-    }
-    let missing = usize::from(total).saturating_sub(used);
-    if missing > 0 {
-        if missing < remainders.len() {
-            remainders.select_nth_unstable_by(missing, |(a_index, a), (b_index, b)| {
-                b.total_cmp(a).then_with(|| a_index.cmp(b_index))
-            });
-        }
-        for &(index, _) in remainders.iter().take(missing) {
-            parts[index].cells += 1;
-        }
-    }
-    // Only initially multi-cell categories can donate. A recipient
-    // gets one cell, so it can never join this set. Build the queue only
-    // when a positive category would otherwise be invisible.
-    if let Some(first) = parts
-        .iter()
-        .position(|part| part.value > 0. && part.cells == 0)
-    {
-        let mut donors: BinaryHeap<_> = remainders
-            .into_iter()
-            .filter_map(|(index, _)| {
-                let cells = parts[index].cells;
-                (cells > 1).then_some((cells, Reverse(index)))
-            })
-            .collect();
-        for index in first..parts.len() {
-            if parts[index].value <= 0. || parts[index].cells != 0 {
-                continue;
-            }
-            let Some(mut donor) = donors.peek_mut() else {
-                break;
-            };
-            if donor.0 <= 1 {
-                break;
-            }
-            let (_, Reverse(source)) = *donor;
-            donor.0 -= 1;
-            parts[source].cells = donor.0;
-            parts[index].cells = 1;
-        }
-    }
-    whole
-}
-
 /// Build the complete optional grid; allocation and display share its dimensions.
 pub(super) fn grid(
     occupancy: Occupancy,
@@ -134,83 +44,20 @@ pub(super) fn grid(
     categories: Vec<Value>,
     can_hide_legend: bool,
 ) -> Option<Value> {
-    let used = occupancy.tokens() as f64;
-    let maximum = maximum.map(|limit| limit as f64);
-    let mut parts = Vec::new();
-    let part = |label, color, value, estimated| Part {
-        label,
-        color,
-        value,
-        estimated,
-        cells: 0,
-    };
-    if used > 0. {
-        // Release each input row before building the widget tree. Unknown
-        // labels without separators can become the displayed text directly.
-        let categories =
-            categories.into_iter().filter_map(|mut item| {
-                let tokens = item.f64("tokens")?;
-                let Value::String(name) = item.get_mut("name")?.take() else {
-                    return None;
-                };
-                (tokens > 0. && !name.is_empty() && !name.starts_with("provider_cache"))
-                    .then_some((name, tokens, item.str("source") != "provider"))
-            });
-        let mut total = 0.;
-        for (index, (name, tokens, estimated)) in categories.enumerate() {
-            total += tokens;
-            let (label, color) = match category(&name) {
-                Some((label, color)) => (Cow::Borrowed(label), color),
-                None => {
-                    let label = if name.contains('_') {
-                        name.replace('_', " ")
-                    } else {
-                        name
-                    };
-                    (Cow::Owned(label), PALETTE[index % PALETTE.len()])
-                }
-            };
-            parts.push(part(label, color, tokens, estimated));
-        }
-        if parts.is_empty() {
-            let estimated = occupancy.estimated();
-            parts.push(part("занято".into(), PALETTE[0], used, estimated));
-        } else {
-            let rescaled = used != total;
-            for part in &mut parts {
-                part.value = used * (part.value / total);
-                part.estimated |= rescaled;
-            }
-        }
-    }
-    if let Some(maximum) = maximum {
-        let reserve = trigger
-            .map(|trigger| trigger as f64)
-            .filter(|trigger| *trigger > 0. && *trigger < maximum)
-            .map(|trigger| maximum - trigger)
-            .unwrap_or(0.)
-            .min((maximum - used).max(0.));
-        let free = (maximum - used - reserve).max(0.);
-        // The summary already calls the full headroom «Свободно».
-        let free_label = if reserve > 0. {
-            "до автокомпакта"
-        } else {
-            "свободно"
+    let categories = categories.into_iter().filter_map(|mut item| {
+        let tokens = item.f64("tokens")?;
+        let Value::String(name) = item.get_mut("name")?.take() else {
+            return None;
         };
-        for (label, color, value) in [
-            (free_label, FREE, free),
-            ("резерв автокомпакта", RESERVE, reserve),
-        ] {
-            if value > 0. {
-                parts.push(part(label.into(), color, value, false));
-            }
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let whole = allocate(&mut parts, CELLS);
-    let basis = maximum.unwrap_or(whole).max(1.);
+        Some((name, tokens, item.str("source") != "provider"))
+    });
+    let (parts, basis) = chart(
+        occupancy.tokens(),
+        occupancy.estimated(),
+        maximum,
+        trigger,
+        categories,
+    )?;
     let segments = parts
         .into_iter()
         .map(|part| {

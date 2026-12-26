@@ -1,3 +1,4 @@
+mod context_map;
 mod view;
 mod window;
 
