@@ -12,7 +12,8 @@
   "surfaces": {
     "badge": {
       "place": "rail_end",
-      "narrow": true
+      "narrow": true,
+      "ring_number_inside": true
     },
     "popup": {
       "width": 288
