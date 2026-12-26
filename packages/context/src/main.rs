@@ -257,13 +257,36 @@ impl Context {
                 origin: origin.cloned(),
                 usage: usage.map(ToString::to_string).unwrap_or_default(),
                 usage_observation: observation,
-                phase: PopupPhase::Reading { compact, retry },
+                phase: usage
+                    .and_then(|hint| inline_report(hint, host.has_feature(OPTIONAL_LEGEND)))
+                    .map(|root| PopupPhase::Ready(Arc::new(root)))
+                    .unwrap_or(PopupPhase::Reading { compact, retry }),
             });
         }
         let read = self.read.as_mut().unwrap();
         read.usage_observation = observation;
         read.root(host)
     }
+}
+
+// A current host ships the chart with its badge sample. Older hosts only
+// supply a number; without provenance we must not label it as measured.
+fn inline_report(hint: &Value, legend: bool) -> Option<Value> {
+    let breakdown = hint.get("breakdown")?;
+    let estimated = breakdown.get("estimated")?.as_bool()?;
+    let categories = breakdown.get("categories")?.as_array()?;
+    let used = hint.i64("used").filter(|n| *n >= 0)?;
+    let mut usage = json!({
+        "max_input_tokens":hint.at("max"),
+        "compaction_trigger_tokens":hint.at("trigger"),
+        "categories":categories,
+    });
+    if estimated {
+        usage["estimated_input_tokens"] = used.into()
+    } else {
+        usage["actual"] = json!({"input_tokens":used})
+    };
+    Some(view::root(json!({"latest_usage":usage}), legend))
 }
 
 impl PopupRead {
@@ -304,7 +327,7 @@ impl PopupRead {
         }
     }
 
-    /// The hint picks a route. The actual report always comes from Core.
+    /// Legacy hints without a chart still pick the Core report route.
     fn snapshot(host: &Host, compact: &mut bool) -> Result<(Arc<Value>, view::Report)> {
         if *compact {
             match host.deferred_context_report(true) {
@@ -373,6 +396,31 @@ impl io::Write for KeySuffix<'_> {
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+
+    #[test]
+    fn first_open_without_server_matches_the_report_and_tracks_equal_total_changes() {
+        let mut host = Host::default();
+        host.session = Some("/fixture".into());
+        let mut extension = Context::default();
+        assert!(inline_report(&json!({"used":25,"max":100}), false).is_none());
+        for estimated in [false, true] {
+            let categories = json!([{"name":"messages","tokens":25}]);
+            let hint = json!({"used":25,"max":100,"trigger":80,"breakdown":{"categories":categories,"estimated":estimated}});
+            host.state = Some(json!({"context":hint}));
+            let mut raw = json!({"max_input_tokens":100,"compaction_trigger_tokens":80,"categories":categories});
+            if estimated {
+                raw["estimated_input_tokens"] = 25.into()
+            } else {
+                raw["actual"] = json!({"input_tokens":25})
+            };
+            let expected = view::root(json!({"latest_usage":raw}), false);
+            let first = extension.popup(&host, "left");
+            assert_eq!(first.as_ref(), &expected);
+            extension.release_popup(&host, "left");
+            assert_eq!(extension.popup(&host, "left").as_ref(), &expected);
+            extension.release_popup(&host, "left");
+        }
+    }
 
     #[test]
     fn keep_only_window_data_even_before_the_first_render() {
